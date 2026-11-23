@@ -301,6 +301,15 @@ bool UInventoryModule::CaptureCheckpoint(FInventoryCheckpoint& OutCheckpoint, FS
     return true;
 }
 
+bool UInventoryModule::FlushDomainState(FString& OutError)
+{
+    for(const TPair<FName, TSharedRef<IInventoryDomainAdapter>>& Entry : Adapters)
+    {
+        if(!Entry.Value->FlushPersistentState(OutError)) return false;
+    }
+    return true;
+}
+
 bool UInventoryModule::SaveCheckpoint(FString& OutError)
 {
     if(IsInGameThread() && Journal.IsTransient())
@@ -309,6 +318,12 @@ bool UInventoryModule::SaveCheckpoint(FString& OutError)
         return false;
     }
     if(!IsInGameThread() || !IsReady() || bCommitting || bPublishing || IsArchiveFrozen())
+    {
+        OutError = TEXT("Inventory.CheckpointNotReady");
+        return false;
+    }
+    if(!FlushDomainState(OutError)) return false;
+    if(!IsReady() || bCommitting || bPublishing || IsArchiveFrozen())
     {
         OutError = TEXT("Inventory.CheckpointNotReady");
         return false;
@@ -322,7 +337,7 @@ bool UInventoryModule::SaveCheckpoint(FString& OutError)
     return true;
 }
 
-bool UInventoryModule::CaptureArchiveSnapshot(FInventoryArchiveSnapshot& OutSnapshot, FString& OutError) const
+bool UInventoryModule::CaptureArchiveSnapshot(FInventoryArchiveSnapshot& OutSnapshot, FString& OutError)
 {
     if(IsInGameThread() && Journal.IsTransient())
     {
@@ -330,6 +345,12 @@ bool UInventoryModule::CaptureArchiveSnapshot(FInventoryArchiveSnapshot& OutSnap
         return false;
     }
     if(!IsInGameThread() || !IsReady() || bCommitting || bPublishing)
+    {
+        OutError = TEXT("Inventory.ArchiveCaptureNotReady");
+        return false;
+    }
+    if(!FlushDomainState(OutError)) return false;
+    if(!IsReady() || bCommitting || bPublishing)
     {
         OutError = TEXT("Inventory.ArchiveCaptureNotReady");
         return false;
@@ -364,18 +385,20 @@ bool UInventoryModule::FreezeArchive(const FGuid& InOperationId, FInventoryArchi
         OutError = TEXT("Inventory.WorldUnavailable");
         return false;
     }
+    FInventoryArchiveSnapshot Snapshot;
+    if(!CaptureArchiveSnapshot(Snapshot, OutError))
+    {
+        return false;
+    }
+    if(!IsReady() || IsArchiveFrozen() || ArchiveFreeze != Freeze || WorldEpoch != OriginalEpoch || StoreId != OriginalStore)
+    {
+        OutError = TEXT("Inventory.ArchiveFreezeChanged");
+        return false;
+    }
     Freeze->OperationId = InOperationId;
     Freeze->WorldEpoch = OriginalEpoch;
     Freeze->StoreId = OriginalStore;
     Freeze->Sequence = Journal.GetSequence();
-    FInventoryArchiveSnapshot Snapshot;
-    if(!CaptureArchiveSnapshot(Snapshot, OutError))
-    {
-        FString ReleaseError;
-        if (!Freeze->Release(InOperationId, OriginalEpoch, OriginalStore, ReleaseError))
-            OutError += TEXT("; Inventory freeze release failed: ") + ReleaseError;
-        return false;
-    }
     Freeze->CheckpointCrc = FCrc::MemCrc32(Snapshot.CheckpointBytes.GetData(), Snapshot.CheckpointBytes.Num());
     OutSnapshot = MoveTemp(Snapshot);
     return true;
@@ -470,6 +493,7 @@ bool UInventoryModule::CloseStore(bool bInCheckpoint, FString& OutError)
         OutError = TEXT("Inventory.TransientArchiveUnsupported");
         return false;
     }
+    if(bInCheckpoint && bOpen && !bClosing && !FlushDomainState(OutError)) return false;
     TGuardValue<bool> ClosingGuard(bCloseInProgress, true);
     bClosing = true;
     if (!bCloseNotificationSent)

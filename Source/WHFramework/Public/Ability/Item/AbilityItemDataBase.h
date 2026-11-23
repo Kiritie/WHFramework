@@ -100,7 +100,7 @@ public:
 	int32 ClampLevel(int32 InLevel) const;
 
 	UFUNCTION(BlueprintPure)
-	EAbilityItemType GetItemType() const;
+	virtual EAbilityItemType GetItemType() const;
 
 	UFUNCTION(BlueprintPure)
 	virtual FString GetItemAbilityInfo(int32 InLevel = 1) const;

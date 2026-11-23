@@ -9,8 +9,8 @@
 #include "Scene/SceneMarkerTypes.h"
 #include "Scene/SceneStreamingTypes.h"
 #include "Scene/SceneActorSaveTypes.h"
-#include "Scene/WorldTimerTypes.h"
-#include "Scene/WorldWeatherTypes.h"
+#include "Scene/SceneTimerTypes.h"
+#include "Scene/SceneWeatherTypes.h"
 #include "Scene/Camera/CameraStreamingBridge.h"
 
 #include "Camera/CameraModuleStatics.h"
@@ -41,8 +41,11 @@
 #include "Math/MathHelper.h"
 #include "Runtime/LevelSequence/Public/LevelSequenceActor.h"
 #include "Runtime/LevelSequence/Public/LevelSequencePlayer.h"
-#include "Scene/Object/WorldTimer.h"
-#include "Scene/Object/WorldWeather.h"
+#include "Scene/Object/SceneTimer.h"
+#include "Scene/Object/SceneWeather.h"
+#include "Scene/Object/SceneObjectActor.h"
+#include "Scene/Object/SceneObjectData.h"
+#include "Scene/Object/SceneObjectSaveTypes.h"
 #include "Scene/Actor/SceneActorInterface.h"
 #include "Scene/Actor/PhysicsVolume/PhysicsVolumeBase.h"
 #include "Scene/Capture/MiniMapCapture.h"
@@ -69,13 +72,14 @@ USceneModule::USceneModule()
 
 
 	bSaveActorDatas = false;
+	bSaveSceneObjects = true;
 
 	SeaLevel = 0.f;
 	bMiniMapRotatable = false;
-	MiniMapSource = EWorldMiniMapSource::SceneCapture;
+	MiniMapSource = ESceneMiniMapSource::SceneCapture;
 	MapBackgroundWidgetClass = nullptr;
 
-	MiniMapMode = EWorldMiniMapMode::None;
+	MiniMapMode = ESceneMiniMapMode::None;
 	MiniMapPoint = FTransform::Identity;
 	MiniMapRange = 512.f;
 	MiniMapMinRange = 128.f;
@@ -99,8 +103,8 @@ USceneModule::USceneModule()
 	bDrawSceneArea = false;
 	SceneAreaHeight = 1000.f;
 
-	WorldTimer = nullptr;
-	WorldWeather = nullptr;
+	SceneTimer = nullptr;
+	SceneWeather = nullptr;
 
 	SceneActors = TArray<AActor*>();
 	SceneActorMap = TMap<FGuid, AActor*>();
@@ -173,13 +177,13 @@ void USceneModule::OnInitialize()
 	UEventModuleStatics::SubscribeEvent<FEventSetLevelOwnerPlayer>(this, &ThisClass::OnSetLevelOwnerPlayer);
 	BeginOwnerMappingMonitoring();
 
-	if(WorldTimer)
+	if(SceneTimer)
 	{
-		WorldTimer->OnInitialize();
+		SceneTimer->OnInitialize();
 	}
-	if(WorldWeather)
+	if(SceneWeather)
 	{
-		WorldWeather->OnInitialize();
+		SceneWeather->OnInitialize();
 	}
 
 	for(auto Iter : SceneActors)
@@ -260,14 +264,14 @@ void USceneModule::OnPreparatory(EPhase InPhase)
 	if(PHASEC(InPhase, EPhase::Final))
 	{
 		UpdateMiniMapCapture();
-		if(WorldTimer)
-    	{
-    		WorldTimer->OnPreparatory();
-    	}
-    	if(WorldWeather)
-    	{
-    		WorldWeather->OnPreparatory();
-    	}
+		if(SceneTimer)
+		{
+			SceneTimer->OnPreparatory();
+		}
+		if(SceneWeather)
+		{
+			SceneWeather->OnPreparatory();
+		}
 	}
 }
 
@@ -286,14 +290,14 @@ void USceneModule::OnRefresh(float DeltaSeconds, bool bInEditor)
 	}
 
 
-	if(WorldTimer)
+	if(SceneTimer)
 	{
-		WorldTimer->OnRefresh(DeltaSeconds);
+		SceneTimer->OnRefresh(DeltaSeconds);
 	}
 
-	if(WorldWeather)
+	if(SceneWeather)
 	{
-		WorldWeather->OnRefresh(DeltaSeconds);
+		SceneWeather->OnRefresh(DeltaSeconds);
 	}
 
 
@@ -332,13 +336,13 @@ void USceneModule::OnPause()
 {
 	Super::OnPause();
 
-	if(WorldTimer)
+	if(SceneTimer)
 	{
-		WorldTimer->OnPause();
+		SceneTimer->OnPause();
 	}
-	if(WorldWeather)
+	if(SceneWeather)
 	{
-		WorldWeather->OnPause();
+		SceneWeather->OnPause();
 	}
 }
 
@@ -346,13 +350,13 @@ void USceneModule::OnUnPause()
 {
 	Super::OnUnPause();
 
-	if(WorldTimer)
+	if(SceneTimer)
 	{
-		WorldTimer->OnUnPause();
+		SceneTimer->OnUnPause();
 	}
-	if(WorldWeather)
+	if(SceneWeather)
 	{
-		WorldWeather->OnUnPause();
+		SceneWeather->OnUnPause();
 	}
 }
 
@@ -407,6 +411,63 @@ void USceneModule::LoadData(const FParameter& InSaveData, EPhase InPhase)
 	const FSceneModuleSaveData* Data = InSaveData.GetPtr<FSceneModuleSaveData>();
 	if (!Data || bSceneRuntimeClosing) return;
 	const FSceneModuleSaveData& SaveData = *Data;
+	if (bSaveActorDatas || bSaveSceneObjects)
+	{
+		TSet<FGuid> SeenActorIds;
+		for (const FSceneActorSaveRecord& Record : SaveData.ActorSaveRecords)
+		{
+			if (!bSaveActorDatas && (!bSaveSceneObjects || !Record.bSceneObject)) continue;
+			if (!Record.ActorId.IsValid() || SeenActorIds.Contains(Record.ActorId))
+			{
+				UE_LOG(LogTemp, Error, TEXT("Scene save has an invalid or duplicate actor identity: %s"), *Record.ActorId.ToString());
+				return;
+			}
+			SeenActorIds.Add(Record.ActorId);
+			if (Record.bSceneObject)
+			{
+				const AActor* Existing = GetSceneActor(Record.ActorId.ToString(), nullptr, false);
+				if (Existing && !Existing->IsA<ASceneObjectActor>())
+				{
+					UE_LOG(LogTemp, Error, TEXT("Scene object identity resolves to an incompatible actor: %s"), *Record.ActorId.ToString());
+					return;
+				}
+				if (Record.bDestroyed) continue;
+				const FSceneObjectSaveData* ObjectData = Record.Data.GetPtr<FSceneObjectSaveData>();
+				const ASceneObjectActor* ExistingObject = Cast<ASceneObjectActor>(Existing);
+				if (!ObjectData || ObjectData->ActorID != Record.ActorId || !Record.Transform.IsValid() || !ObjectData->SpawnTransform.IsValid() ||
+					(ObjectData->ObjectData != FPrimaryAssetId() && !USceneObjectData::ResolveAsset(ObjectData->ObjectData, ExistingObject ? ExistingObject->GetSceneObjectData() : nullptr)))
+				{
+					UE_LOG(LogTemp, Error, TEXT("Scene object save has invalid data, identity, or transform: %s"), *Record.ActorId.ToString());
+					return;
+				}
+				if (!Existing && PHASEC(InPhase, EPhase::Primary))
+				{
+					UClass* ActorClass = Record.bRuntimeSpawned && !Record.ActorClass.IsNull() ? Record.ActorClass.TryLoadClass<AActor>() : nullptr;
+					if (!ActorClass || !ActorClass->IsChildOf(ASceneObjectActor::StaticClass()))
+					{
+						UE_LOG(LogTemp, Error, TEXT("Scene object cannot be restored from class: %s"), *Record.ActorClass.ToString());
+						return;
+					}
+				}
+			}
+		}
+	}
+	TArray<TWeakObjectPtr<AActor>> ActorsSpawnedForLoad;
+	ON_SCOPE_EXIT
+	{
+		if (!bLastSceneLoadSucceeded)
+		{
+			for (const TWeakObjectPtr<AActor>& Spawned : ActorsSpawnedForLoad)
+			{
+				if (AActor* Actor = Spawned.Get())
+				{
+					// A failed restore is not a gameplay deletion.
+					RemoveSceneActor(Actor);
+					Actor->Destroy();
+				}
+			}
+		}
+	};
 
 	if(PHASEC(InPhase, EPhase::All))
 	{
@@ -425,38 +486,48 @@ void USceneModule::LoadData(const FParameter& InSaveData, EPhase InPhase)
 			NotifySceneMarkersChanged();
 		}
 
-		if(WorldTimer && WorldTimer->IsAutoSave())
+		if(SceneTimer && SceneTimer->IsAutoSave())
 		{
-			if (!WorldTimer->LoadSaveData(FParameter(SaveData.TimerData), InPhase)) return;
+			if (!SceneTimer->LoadSaveData(FParameter(SaveData.TimerData), InPhase)) return;
 		}
 
-		if(WorldWeather && WorldWeather->IsAutoSave())
+		if(SceneWeather && SceneWeather->IsAutoSave())
 		{
-			if (!WorldWeather->LoadSaveData(FParameter(SaveData.WeatherData), InPhase)) return;
+			if (!SceneWeather->LoadSaveData(FParameter(SaveData.WeatherData), InPhase)) return;
 		}
 
-		if(WorldTimer)
+		if(SceneTimer)
 		{
-			WorldTimer->OnRefresh(0.f);
+			SceneTimer->OnRefresh(0.f);
 		}
-		if(WorldWeather)
+		if(SceneWeather)
 		{
-			WorldWeather->OnRefresh(0.f);
+			SceneWeather->OnRefresh(0.f);
 		}
 
-		if(bSaveActorDatas)
+		if(bSaveActorDatas || bSaveSceneObjects)
 		{
-			if (PHASEC(InPhase, EPhase::Primary)) DestroyedSceneActorIds.Reset();
+			if (PHASEC(InPhase, EPhase::Primary))
+			{
+				DestroyedSceneActorIds.Reset();
+				DestroyedSceneObjectIds.Reset();
+			}
 			for(const FSceneActorSaveRecord& Record : SaveData.ActorSaveRecords)
 			{
-				if (!Record.ActorId.IsValid()) return;
+				if (!bSaveActorDatas && (!bSaveSceneObjects || !Record.bSceneObject)) continue;
 				AActor* Actor = GetSceneActor(Record.ActorId.ToString(), nullptr, false);
+				if (Actor && Record.bSceneObject && !Actor->IsA<ASceneObjectActor>())
+				{
+					UE_LOG(LogTemp, Error, TEXT("Scene object identity resolves to an incompatible actor: %s"), *Record.ActorId.ToString());
+					return;
+				}
 				if (Record.bDestroyed)
 				{
 					if (PHASEC(InPhase, EPhase::Primary))
 					{
 						if (Actor && !Actor->Destroy()) return;
 						DestroyedSceneActorIds.Add(Record.ActorId);
+						if (Record.bSceneObject) DestroyedSceneObjectIds.Add(Record.ActorId);
 					}
 					continue;
 				}
@@ -465,6 +536,11 @@ void USceneModule::LoadData(const FParameter& InSaveData, EPhase InPhase)
 					if(!Actor && Record.bRuntimeSpawned && !Record.ActorClass.IsNull())
 					{
 						UClass* ActorClass = Record.ActorClass.TryLoadClass<AActor>();
+						if (ActorClass && Record.bSceneObject && !ActorClass->IsChildOf(ASceneObjectActor::StaticClass()))
+						{
+							UE_LOG(LogTemp, Error, TEXT("Scene object save refers to an incompatible class: %s"), *Record.ActorClass.ToString());
+							return;
+						}
 						if(ActorClass)
 						{
 							Actor = GetWorld()->SpawnActorDeferred<AActor>(ActorClass, Record.Transform);
@@ -472,7 +548,12 @@ void USceneModule::LoadData(const FParameter& InSaveData, EPhase InPhase)
 							{
 								if (!ISceneActorInterface::Execute_SetActorID(Actor, Record.ActorId)) { Actor->Destroy(); return; }
 								UGameplayStatics::FinishSpawningActor(Actor, Record.Transform);
-								if (!AddSceneActor(Actor) && GetSceneActor(Record.ActorId.ToString(), nullptr, false) != Actor) return;
+								if (!AddSceneActor(Actor) && GetSceneActor(Record.ActorId.ToString(), nullptr, false) != Actor)
+								{
+									Actor->Destroy();
+									return;
+								}
+								ActorsSpawnedForLoad.Add(Actor);
 							}
 							else if (Actor)
 							{
@@ -483,6 +564,11 @@ void USceneModule::LoadData(const FParameter& InSaveData, EPhase InPhase)
 					}
 				}
 				if (!::IsValid(Actor)) return;
+				if (Record.bSceneObject && !Actor->IsA<ASceneObjectActor>())
+				{
+					UE_LOG(LogTemp, Error, TEXT("Scene object identity resolves to an incompatible actor: %s"), *Record.ActorId.ToString());
+					return;
+				}
 				Actor->SetActorTransform(Record.Transform);
 				ISaveDataAgentInterface* Agent = Cast<ISaveDataAgentInterface>(Actor);
 				if (!Agent || !Agent->LoadSaveData(Record.Data, InPhase)) return;
@@ -505,10 +591,10 @@ FParameter USceneModule::ToData()
 	{
 		if (Iter.Value.bPersistent) SaveData.Markers.Add(Iter.Value);
 	}
-	if (WorldTimer && WorldTimer->IsAutoSave())
+	if (SceneTimer && SceneTimer->IsAutoSave())
 	{
-		const FParameter Data = WorldTimer->GetSaveData(true);
-		const FWorldTimerSaveData* Timer = Data.GetPtr<FWorldTimerSaveData>();
+		const FParameter Data = SceneTimer->GetSaveData(true);
+		const FSceneTimerSaveData* Timer = Data.GetPtr<FSceneTimerSaveData>();
 		if (!Timer)
 		{
 			UE_LOG(LogTemp, Error, TEXT("Scene capture failed for the world timer"));
@@ -516,10 +602,10 @@ FParameter USceneModule::ToData()
 		}
 		SaveData.TimerData = *Timer;
 	}
-	if (WorldWeather && WorldWeather->IsAutoSave())
+	if (SceneWeather && SceneWeather->IsAutoSave())
 	{
-		const FParameter Data = WorldWeather->GetSaveData(true);
-		const FWorldWeatherSaveData* Weather = Data.GetPtr<FWorldWeatherSaveData>();
+		const FParameter Data = SceneWeather->GetSaveData(true);
+		const FSceneWeatherSaveData* Weather = Data.GetPtr<FSceneWeatherSaveData>();
 		if (!Weather)
 		{
 			UE_LOG(LogTemp, Error, TEXT("Scene capture failed for the world weather"));
@@ -527,7 +613,7 @@ FParameter USceneModule::ToData()
 		}
 		SaveData.WeatherData = *Weather;
 	}
-	if (bSaveActorDatas)
+	if (bSaveActorDatas || bSaveSceneObjects)
 	{
 		const TMap<FGuid, AActor*> CapturedActors = SceneActorMap;
 		for (const TPair<FGuid, AActor*>& Iter : CapturedActors)
@@ -538,6 +624,9 @@ FParameter USceneModule::ToData()
 				UE_LOG(LogTemp, Error, TEXT("Scene capture lost a registered actor"));
 				return FParameter();
 			}
+			const bool bSceneObject = Actor->IsA<ASceneObjectActor>();
+			if (const ASceneObjectActor* Object = Cast<ASceneObjectActor>(Actor); Object && Object->IsExternallyPersisted()) continue;
+			if (!bSaveActorDatas && (!bSaveSceneObjects || !bSceneObject)) continue;
 			if (ISaveDataAgentInterface* Agent = Cast<ISaveDataAgentInterface>(Actor))
 			{
 				FSceneActorSaveRecord Record;
@@ -545,6 +634,7 @@ FParameter USceneModule::ToData()
 				Record.ActorClass = FSoftClassPath(Actor->GetClass());
 				Record.Transform = Actor->GetActorTransform();
 				Record.bRuntimeSpawned = !Actor->HasAnyFlags(RF_WasLoaded);
+				Record.bSceneObject = bSceneObject;
 				Record.Data = Agent->GetSaveData(true);
 				if (!Record.Data.HasValue())
 				{
@@ -560,9 +650,12 @@ FParameter USceneModule::ToData()
 		}
 		for (const FGuid& ActorId : DestroyedSceneActorIds)
 		{
+			const bool bSceneObject = DestroyedSceneObjectIds.Contains(ActorId);
+			if (!bSaveActorDatas && (!bSaveSceneObjects || !bSceneObject)) continue;
 			FSceneActorSaveRecord Record;
 			Record.ActorId = ActorId;
 			Record.bDestroyed = true;
+			Record.bSceneObject = bSceneObject;
 			SaveData.ActorSaveRecords.Add(MoveTemp(Record));
 		}
 	}
@@ -869,21 +962,21 @@ bool USceneModule::SetTrackedMarker(FGuid InPlayerID, FGuid InMarkerID)
 	return true;
 }
 
-UWorldTimer* USceneModule::GetWorldTimer(TSubclassOf<UWorldTimer> InClass) const
+USceneTimer* USceneModule::GetSceneTimer(TSubclassOf<USceneTimer> InClass) const
 {
-	return GetDeterminesOutputObject(WorldTimer, InClass);
+	return GetDeterminesOutputObject(SceneTimer, InClass);
 }
 
 int64 USceneModule::GetWorldTicks(UWorld* InWorld)
 {
 	const USceneModule* Scene = GetPtr(InWorld);
-	const UWorldTimer* Timer = Scene ? Scene->GetWorldTimer() : nullptr;
+	const USceneTimer* Timer = Scene ? Scene->GetSceneTimer() : nullptr;
 	return Timer ? Timer->GetDateTime().GetTicks() : 0;
 }
 
-UWorldWeather* USceneModule::GetWorldWeather(TSubclassOf<UWorldWeather> InClass) const
+USceneWeather* USceneModule::GetSceneWeather(TSubclassOf<USceneWeather> InClass) const
 {
-	return GetDeterminesOutputObject(WorldWeather, InClass);
+	return GetDeterminesOutputObject(SceneWeather, InClass);
 }
 
 void USceneModule::OnAsyncLoadLevels(UObject* InSender, const FEventAsyncLoadLevels& InEvent)
@@ -1098,6 +1191,7 @@ bool USceneModule::TryAddSceneActor(AActor* InActor, bool bReportConflict, const
 	}
 	SceneActorMap.Add(Id, InActor);
 	SceneActorReservations.Remove(Id);
+	OnSceneActorRegistered.Broadcast(InActor);
 	bool bMarkerChanged = false;
 	for (const auto& Pair : Markers) if (Pair.Value.ActorID == Id) { bMarkerChanged = true; break; }
 	if (bMarkerChanged && bNotifyMarkers) NotifySceneMarkersChanged();
@@ -1242,7 +1336,11 @@ void USceneModule::MarkSceneActorDestroyed(AActor* InActor)
 {
 	if (InActor && InActor->GetWorld() == GetWorld() && InActor->HasAnyFlags(RF_WasLoaded))
 	{
-		if (const FGuid* Id = SceneActorMap.FindKey(InActor)) DestroyedSceneActorIds.Add(*Id);
+		if (const FGuid* Id = SceneActorMap.FindKey(InActor))
+		{
+			DestroyedSceneActorIds.Add(*Id);
+			if (InActor->IsA<ASceneObjectActor>()) DestroyedSceneObjectIds.Add(*Id);
+		}
 	}
 }
 

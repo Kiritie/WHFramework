@@ -39,7 +39,7 @@ APanelMediaPlayer::APanelMediaPlayer()
 	Arrow->SetupAttachment(RootComponent);
 	Arrow->ArrowSize = 0.5f;
 
-	static ConstructorHelpers::FObjectFinder<UMediaPlayer> PanelMediaPlayerFinder(TEXT("MediaPlayer'/WHFramework/Media/Video/MP_PanelMedia.MP_PanelMedia'"));
+	static ConstructorHelpers::FObjectFinder<UMediaPlayer> PanelMediaPlayerFinder(TEXT("MediaPlayer'/WHFramework/DataAssets/Video/MP_PanelMedia.MP_PanelMedia'"));
 	if(PanelMediaPlayerFinder.Succeeded())
 	{
 		MediaPlayer = PanelMediaPlayerFinder.Object;

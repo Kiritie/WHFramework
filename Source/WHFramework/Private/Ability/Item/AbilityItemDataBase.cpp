@@ -1,4 +1,5 @@
 #include "Ability/Item/AbilityItemDataBase.h"
+
 #include "Ability/AbilityItemTypes.h"
 #include "Ability/Inventory/InventoryItemTypes.h"
 #include "GameplayEffect.h"
@@ -49,7 +50,8 @@ int32 UAbilityItemDataBase::ClampLevel(int32 InLevel) const
 
 EAbilityItemType UAbilityItemDataBase::GetItemType() const
 {
-	return static_cast<EAbilityItemType>(StaticEnum<EAbilityItemType>()->GetValueByNameString(Type.ToString()));
+	const int64 ItemType = StaticEnum<EAbilityItemType>()->GetValueByNameString(Type.ToString());
+	return ItemType == INDEX_NONE ? EAbilityItemType::Misc : static_cast<EAbilityItemType>(ItemType);
 }
 
 FString UAbilityItemDataBase::GetItemAbilityInfo(int32 InLevel) const

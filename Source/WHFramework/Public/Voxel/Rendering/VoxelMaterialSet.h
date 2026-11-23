@@ -12,6 +12,8 @@ struct WHFRAMEWORK_API FVoxelMaterialBank
     UPROPERTY(VisibleAnywhere) int32 SliceCount=0;
     UPROPERTY(VisibleAnywhere) TObjectPtr<UTexture2DArray> Textures=nullptr;
     UPROPERTY(VisibleAnywhere) TObjectPtr<UMaterialInterface> Material=nullptr;
+	/** Authored model materials consume vertex attributes directly instead of VoxelArray. */
+	UPROPERTY(VisibleAnywhere) bool bModelMaterial = false;
 	UPROPERTY(VisibleAnywhere)
 	TMap<uint8, TObjectPtr<UMaterialInterface>> Variants;
 };

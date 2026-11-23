@@ -1,4 +1,6 @@
 #include "Voxel/VoxelModule.h"
+#include "Voxel/VoxelRuntimeSettings.h"
+#include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Common/LifecycleTypes.h"
 #include "Ability/Inventory/InventorySnapshotTypes.h"
@@ -56,7 +58,6 @@
 #include "Voxel/Save/VoxelDeltaCodec.h"
 #include "Voxel/Save/VoxelSceneColumnCodec.h"
 #include "Voxel/Prefabs/Data/VoxelPrefabData.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
@@ -151,6 +152,30 @@ namespace
 
 IMPLEMENTATION_MODULE(UVoxelModule)
 
+const FVoxelSceneObjectRegistry* UVoxelModule::GetSceneObjectRegistry() const
+{
+	return SceneObjectRegistry.Get();
+}
+
+const FVoxelSceneObjectDataRuntime* UVoxelModule::FindSceneObjectDefinition(const FPrimaryAssetId& InAssetId) const
+{
+	const FVoxelSceneObjectRegistry* Objects = GetSceneObjectRegistry();
+	return Objects ? Objects->Find(InAssetId) : nullptr;
+}
+
+bool UVoxelModule::ConfigureSceneObjectDefinitions(const TArray<UVoxelSceneObjectData*>& InDefinitions, FString& OutError)
+{
+	TArray<UVoxelSceneObjectData*> Definitions;
+	for (UVoxelSceneObjectData* Definition : SceneObjectDefinitions) Definitions.Add(Definition);
+	for (UVoxelSceneObjectData* Definition : InDefinitions) Definitions.AddUnique(Definition);
+	TSharedRef<FVoxelSceneObjectRegistry> Updated = MakeShared<FVoxelSceneObjectRegistry>();
+	if (!Updated->Build(Definitions, OutError)) return false;
+	SceneObjectRegistry = Updated;
+	SceneObjectDefinitions.Reset();
+	for (UVoxelSceneObjectData* Definition : Definitions) SceneObjectDefinitions.Add(Definition);
+	return true;
+}
+
 UVoxelModule::UVoxelModule(FVTableHelper& Helper)
 	: Super(Helper)
 {
@@ -210,7 +235,7 @@ bool UVoxelModule::CreateGenerationOverlay(
 
 TSoftObjectPtr<UVoxelMaterialSet> UVoxelModule::ResolveMaterialSetAsset() const
 {
-	return MaterialSetAsset;
+	return MaterialSetAsset.IsNull() ? GetDefault<UVoxelRuntimeSettings>()->DefaultMaterialSet : MaterialSetAsset;
 }
 
 uint64 UVoxelModule::GetGenerationIdentitySalt(const EVoxelTerrainType InTerrainType) const
@@ -264,6 +289,15 @@ void UVoxelModule::OnInitialize()
 	{
 		WorldState = EVoxelWorldState::Failed;
 		UE_LOG(LogTemp, Error, TEXT("Voxel registry: %s"), *Error);
+		return;
+	}
+	TArray<UVoxelSceneObjectData*> ObjectDefinitions;
+	for (UVoxelSceneObjectData* Definition : SceneObjectDefinitions) ObjectDefinitions.Add(Definition);
+	SceneObjectRegistry = MakeShared<FVoxelSceneObjectRegistry>();
+	if (!SceneObjectRegistry->Build(ObjectDefinitions, Error))
+	{
+		WorldState = EVoxelWorldState::Failed;
+		UE_LOG(LogTemp, Error, TEXT("Voxel scene object registry: %s"), *Error);
 		return;
 	}
 	TSharedRef<FVoxelShapeRegistry, ESPMode::ThreadSafe> NewShapes = MakeShared<FVoxelShapeRegistry, ESPMode::ThreadSafe>();
@@ -608,12 +642,6 @@ void UVoxelModule::OnRefresh(
 		MapTileCache->Tick(TerrainFrameContext.Deadline(0.25));
 	}
 
-	if (DetailView)
-	{
-		DetailView->Tick(
-			CollectDetailObservers());
-	}
-
 	AdvanceSceneRegions();
 
 	const double AfterScenes = FPlatformTime::Seconds();
@@ -721,7 +749,8 @@ void UVoxelModule::OnTermination(const EPhase InPhase)
 	{
 		if (Scheduler) Scheduler->StopAndJoin();
 		FString Error;
-		if (!StopWorld(false, Error))
+		// 瞬态世界没有持久化目标，宿主终止时应丢弃其日志并释放运行资源。
+		if (!StopWorld(!bPersistenceEnabledForCurrentWorld, Error))
 		{
 			RecordRetirementFailure(Error);
 			UE_LOG(LogTemp, Error, TEXT("Voxel world could not be retired during host termination: %s"), *Error);
@@ -953,22 +982,15 @@ bool UVoxelModule::StopWorldInternal(const bool bDiscardDirty, FString& OutError
 	}
 	if (WorldRetirementStage == 4)
 	{
-		if (DetailView && !DetailView->TryResetForWorldStop(OutError)) return false;
-
-		WorldRetirementStage = 5;
-	}
-	if (WorldRetirementStage == 5)
-	{
 		if (CollisionPresenter) CollisionPresenter->Reset();
 
-		WorldRetirementStage = 6;
+		WorldRetirementStage = 5;
 	}
 	check(Epoch < MAX_uint64);
 	++Epoch;
 	ViewManager.Reset();
 	NavigationPresenter.Reset();
 	CollisionPresenter.Reset();
-	DetailView.Reset();
 	if (PhysicsRetirement) PhysicsRetirement->Close();
 	PhysicsRetirement.Reset();
 	SceneRegionHead = SceneRegionTail = SceneRegionCursor = nullptr;
@@ -2302,6 +2324,16 @@ void UVoxelModule::RefreshInterest(
 	AttemptStamp.OwnerIncarnation = 1;
 	AttemptStamp.WorldEpoch = Epoch;
 	AttemptStamp.Token = InterestAttemptSerial + 1;
+	int32 CustomModelPaddingCells = 0;
+	FString CustomModelBoundsError;
+	const auto RegistrySnapshot = GetRegistry();
+	if (!RegistrySnapshot || !RegistrySnapshot->GetCustomModelPaddingCells(Manifest.BlockSizeCentimeters,
+		CustomModelPaddingCells, CustomModelBoundsError))
+	{
+		RecordInterestBuildFailure(CustomModelBoundsError.IsEmpty() ? TEXT("InvalidRequest: missing voxel registry") : CustomModelBoundsError,
+			CapturedSourceRevision, AttemptStamp.Token);
+		return;
+	}
 	const auto AcceptAllocation = [this, InNow, PlanningResources, AttemptStamp, CapturedSourceRevision](
 		const EVoxelTerrainResourceAdmission Admission, const TCHAR* InStage, const uint64 InBytes, const uint64 InRequiredInput)
 	{
@@ -2429,7 +2461,7 @@ void UVoxelModule::RefreshInterest(
 		FString CallbackBindingError;
 		if (!Request.BindExecute((*Scheduler).GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : (*Scheduler).GetControlConsumer()),
 			[SourcesCapture, WorldManifest = Manifest, Settings = ViewSettings,
-		Runtime = InterestRuntime, Capture, Payload, ShapeRevision = Shapes->GetContentHash(),
+		Runtime = InterestRuntime, Capture, Payload, ShapeRevision = Shapes->GetContentHash(), CustomModelPaddingCells,
 		Resources = Scheduler->GetTerrainResources(), PlanningStamp = Request.Stamp, PlanningAge = Request.FirstRunnableSeconds](const TAtomic<bool>& Cancel)
 	{
 		FVoxelTaskResult Result;
@@ -2445,6 +2477,7 @@ void UVoxelModule::RefreshInterest(
 		Payload->bCapacityWaiting.Store(false);
 		if (!Payload->CandidateRuntime)
 			Payload->CandidateRuntime = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestRuntime>(Payload->MetadataLease, *Runtime);
+		Payload->CandidateRuntime->SetCustomModelPaddingCells(CustomModelPaddingCells);
 		Payload->CandidateRuntime->BindPlanningResources(Resources, {EVoxelGenerationConsumerKind::WorldFact,
 			PlanningStamp.WorldEpoch, PlanningStamp.OwnerId, PlanningStamp.OwnerIncarnation,
 			EVoxelGenerationSpatialKind::Bounds, FIntVector(MIN_int32), FIntVector(MAX_int32), PlanningStamp.Token}, PlanningAge);
@@ -2706,12 +2739,6 @@ void UVoxelModule::ApplyTask(FVoxelTaskResult&& InResult)
 			ViewManager->OnTask(MoveTemp(InResult));
 		}
 		return;
-	case EVoxelTaskKind::BuildDetails:
-		if (DetailView)
-		{
-			DetailView->OnTask(MoveTemp(InResult));
-		}
-		return;
 	default:
 		return;
 	}
@@ -2882,21 +2909,6 @@ TArray<FVector> UVoxelModule::CollectLocalViewObservers() const
 		{
 			Observers.Add(Controller->GetPawn()->GetActorLocation());
 		}
-	}
-	return Observers;
-}
-
-TArray<FVector> UVoxelModule::CollectDetailObservers() const
-{
-	TArray<FVector> Observers;
-	if (!CurrentInterest) return Observers;
-	// Detail/近场物理由独立 Source 能力决定；专服的 Simulation Source 不依赖本地视觉玩家。
-	for (const auto& Pair : CurrentInterest->Sources)
-	{
-		const auto& Source = Pair.Value.Source;
-		if (Source.Has(EVoxelStreamingCapability::Collision | EVoxelStreamingCapability::Simulation) ||
-			(Source.bLocalView && Source.Has(EVoxelStreamingCapability::FineVisual)))
-			Observers.AddUnique(FVector(Source.Center) * BlockSize());
 	}
 	return Observers;
 }

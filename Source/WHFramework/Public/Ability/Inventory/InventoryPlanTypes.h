@@ -23,6 +23,7 @@ struct WHFRAMEWORK_API FInventoryPlan
     int64 RemainingCount = 0;
     TArray<FInventorySnapshot> Before;
     TArray<FInventorySnapshot> After;
+    TSet<FGuid> DeletedInventories;
     FInventoryChangeSet Changes;
     TArray<FInventoryOperationResult> Operations;
     TArray<FInventoryQuantityDelta> QuantityDeltas;

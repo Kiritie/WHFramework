@@ -98,6 +98,7 @@ namespace
 			TArray<FVector3f> Vertices;
 			TArray<int32> Remap;
 			TArray<Chaos::TVector<int32, 3>> Triangles;
+			int32 VisitedTriangles = 0;
 			Welded.Reserve(Input->GetVertexCount());
 			Vertices.Reserve(Input->GetVertexCount());
 			Triangles.Reserve(Input->GetIndexCount() / 3);
@@ -109,7 +110,11 @@ namespace
 				{
 					if ((Index & 4095) == 0 && Work->bCanceled.Load()) return false;
 					const FVector3f Position = (FVector3f(InVertices[Index]) + FVector3f(InOffset)) * float(Work->BlockSize);
-					if (Position.ContainsNaN()) return false;
+					if (Position.ContainsNaN())
+					{
+						UE_LOG(LogTemp, Error, TEXT("Voxel collision mesh has invalid vertex: section=%s vertex=%d"), *Input->Stamp.Section.ToString(), Index);
+						return false;
+					}
 					if (const int32* Existing = Welded.Find(Position)) Remap[Index] = *Existing;
 					else
 					{
@@ -121,14 +126,23 @@ namespace
 				for (int32 Index = 0; Index < InIndices.Num(); Index += 3)
 				{
 					if ((Index & 4095) == 0 && Work->bCanceled.Load()) return false;
+					++VisitedTriangles;
 					const int32 A = InIndices[Index];
 					const int32 B = InIndices[Index + (bReverseWinding ? 2 : 1)];
 					const int32 C = InIndices[Index + (bReverseWinding ? 1 : 2)];
-					if (!Remap.IsValidIndex(A) || !Remap.IsValidIndex(B) || !Remap.IsValidIndex(C)) return false;
+					if (!Remap.IsValidIndex(A) || !Remap.IsValidIndex(B) || !Remap.IsValidIndex(C))
+					{
+						UE_LOG(LogTemp, Error, TEXT("Voxel collision mesh has invalid triangle indices: section=%s triangle=%d indices=(%d,%d,%d) vertices=%d"),
+							*Input->Stamp.Section.ToString(), Index / 3, A, B, C, Remap.Num());
+						return false;
+					}
 					const int32 WA = Remap[A], WB = Remap[B], WC = Remap[C];
 					if (WA == WB || WB == WC || WC == WA ||
 						FVector3f::CrossProduct(Vertices[WB] - Vertices[WA], Vertices[WC] - Vertices[WA]).SizeSquared() <= UE_SMALL_NUMBER)
-						return false;
+					{
+						// 换算到物理精度后折叠或低于既有面积门槛的切片不生成碰撞面。
+						continue;
+					}
 					Triangles.Emplace(WA, WB, WC);
 				}
 				return true;
@@ -150,7 +164,12 @@ namespace
 				}
 			}
 			else if (!AppendMesh(Input->Vertices, Input->Triangles, FVector::ZeroVector, false)) return false;
-			if (Triangles.Num() != Input->GetIndexCount() / 3) return false;
+			if (VisitedTriangles != Input->GetIndexCount() / 3 || Triangles.IsEmpty())
+			{
+				UE_LOG(LogTemp, Error, TEXT("Voxel collision triangle input invalid: section=%s visited=%d expected=%d valid=%d"),
+					*Input->Stamp.Section.ToString(), VisitedTriangles, Input->GetIndexCount() / 3, Triangles.Num());
+				return false;
+			}
 			Chaos::FTriangleMeshImplicitObject::ParticlesType Particles;
 			Particles.AddParticles(Vertices.Num());
 			for (int32 Index = 0; Index < Vertices.Num(); ++Index) Particles.SetX(Index, Vertices[Index]);

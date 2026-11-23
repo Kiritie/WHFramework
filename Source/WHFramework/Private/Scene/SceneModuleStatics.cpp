@@ -40,12 +40,12 @@ AMiniMapCapture* USceneModuleStatics::GetMiniMapCapture(const UObject* WorldCont
 	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetMiniMapCapture(InPlayer);
 }
 
-EWorldMiniMapMode USceneModuleStatics::GetMiniMapMode(const UObject* WorldContextObject)
+ESceneMiniMapMode USceneModuleStatics::GetMiniMapMode(const UObject* WorldContextObject)
 {
 	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetMiniMapMode();
 }
 
-void USceneModuleStatics::SetMiniMapMode(const UObject* WorldContextObject, EWorldMiniMapMode InMiniMapMode)
+void USceneModuleStatics::SetMiniMapMode(const UObject* WorldContextObject, ESceneMiniMapMode InMiniMapMode)
 {
 	USceneModule::Get(ResolveSceneWorld(WorldContextObject)).SetMiniMapMode(InMiniMapMode);
 }
@@ -207,14 +207,14 @@ bool USceneModuleStatics::HasSceneArea(const UObject* WorldContextObject, const 
 	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).HasSceneArea(InName);
 }
 
-UWorldTimer* USceneModuleStatics::GetWorldTimer(const UObject* WorldContextObject, TSubclassOf<UWorldTimer> InClass)
+USceneTimer* USceneModuleStatics::GetSceneTimer(const UObject* WorldContextObject, TSubclassOf<USceneTimer> InClass)
 {
-	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetWorldTimer(InClass);
+	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetSceneTimer(InClass);
 }
 
-UWorldWeather* USceneModuleStatics::GetWorldWeather(const UObject* WorldContextObject, TSubclassOf<UWorldWeather> InClass)
+USceneWeather* USceneModuleStatics::GetSceneWeather(const UObject* WorldContextObject, TSubclassOf<USceneWeather> InClass)
 {
-	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetWorldWeather(InClass);
+	return USceneModule::Get(ResolveSceneWorld(WorldContextObject)).GetSceneWeather(InClass);
 }
 
 bool USceneModuleStatics::HasTraceMapping(const UObject* WorldContextObject, const FName InName, bool bEnsured)

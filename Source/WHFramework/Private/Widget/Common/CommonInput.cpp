@@ -1,6 +1,7 @@
 #include "Widget/Common/CommonInput.h"
 
 #include "Blueprint/WidgetTree.h"
+#include "Components/MultiLineEditableTextBox.h"
 #include "Widget/Style/CommonInputStyle.h"
 #include "CommonNumericText.h"
 
@@ -15,6 +16,13 @@ EWidgetStyleKind UCommonInput::GetStyleKind() const
 
 void UCommonInput::BuildNativeLayout()
 {
+	if (bMultiline)
+	{
+		MultiLine_Value = WidgetTree->ConstructWidget<UMultiLineEditableTextBox>(UMultiLineEditableTextBox::StaticClass(), TEXT("MultiLine_Value"));
+		MultiLine_Value->SetAutoWrapText(true);
+		WidgetTree->RootWidget = MultiLine_Value;
+		return;
+	}
 	TxtBox_Value = WidgetTree->ConstructWidget<UEditableTextBox>(UEditableTextBox::StaticClass(), TEXT("TxtBox_Value"));
 	const bool bNumeric = ParameterValueType == FParameterIntValue::StaticStruct() || ParameterValueType == FParameterInt64Value::StaticStruct() ||
 		ParameterValueType == FParameterFloatValue::StaticStruct() || ParameterValueType == FParameterDoubleValue::StaticStruct();
@@ -25,6 +33,13 @@ void UCommonInput::BuildNativeLayout()
 void UCommonInput::SynchronizeProperties()
 {
 	Super::SynchronizeProperties();
+	if (MultiLine_Value)
+	{
+		TGuardValue<bool> Guard(bSynchronizingValue, true);
+		MultiLine_Value->SetText(Text);
+		MultiLine_Value->SetHintText(HintText);
+		MultiLine_Value->SetIsReadOnly(bReadOnly);
+	}
 	if (TxtBox_Value)
 	{
 		TGuardValue<bool> Guard(bSynchronizingValue, true);
@@ -41,6 +56,18 @@ void UCommonInput::SynchronizeProperties()
 void UCommonInput::ApplyResolvedStyle(const UObject* InStyle)
 {
 	const UCommonInputStyle* Style = Cast<UCommonInputStyle>(InStyle);
+	if (Style && MultiLine_Value)
+	{
+		MultiLine_Value->WidgetStyle = Style->InputStyle;
+		if (!bUseStyleBackground)
+		{
+			MultiLine_Value->WidgetStyle.BackgroundImageNormal.DrawAs = ESlateBrushDrawType::NoDrawType;
+			MultiLine_Value->WidgetStyle.BackgroundImageHovered.DrawAs = ESlateBrushDrawType::NoDrawType;
+			MultiLine_Value->WidgetStyle.BackgroundImageFocused.DrawAs = ESlateBrushDrawType::NoDrawType;
+			MultiLine_Value->WidgetStyle.BackgroundImageReadOnly.DrawAs = ESlateBrushDrawType::NoDrawType;
+		}
+		MultiLine_Value->SynchronizeProperties();
+	}
 	if (Style && TxtBox_Value)
 	{
 		TxtBox_Value->WidgetStyle = Style->InputStyle;
@@ -57,6 +84,11 @@ void UCommonInput::ApplyResolvedStyle(const UObject* InStyle)
 
 void UCommonInput::BindControlEvents()
 {
+	if (MultiLine_Value)
+	{
+		MultiLine_Value->OnTextChanged.AddUniqueDynamic(this, &ThisClass::HandleTextChanged);
+		MultiLine_Value->OnTextCommitted.AddUniqueDynamic(this, &ThisClass::HandleTextCommitted);
+	}
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->OnTextChanged.AddUniqueDynamic(this, &ThisClass::HandleTextChanged);
@@ -66,6 +98,11 @@ void UCommonInput::BindControlEvents()
 
 void UCommonInput::UnbindControlEvents()
 {
+	if (MultiLine_Value)
+	{
+		MultiLine_Value->OnTextChanged.RemoveDynamic(this, &ThisClass::HandleTextChanged);
+		MultiLine_Value->OnTextCommitted.RemoveDynamic(this, &ThisClass::HandleTextCommitted);
+	}
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->OnTextChanged.RemoveDynamic(this, &ThisClass::HandleTextChanged);
@@ -120,6 +157,7 @@ void UCommonInput::HandleTextCommitted(const FText& InText, ETextCommit::Type In
 
 FText UCommonInput::GetText() const
 {
+	if (MultiLine_Value) return MultiLine_Value->GetText();
 	return TxtBox_Value ? TxtBox_Value->GetText() : Text;
 }
 
@@ -127,6 +165,10 @@ void UCommonInput::SetText(const FText& InText, bool bNotify)
 {
 	TGuardValue<bool> Guard(bSynchronizingValue, true);
 	Text = InText;
+	if (MultiLine_Value)
+	{
+		MultiLine_Value->SetText(InText);
+	}
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->SetText(InText);
@@ -250,6 +292,7 @@ void UCommonInput::SetValue(const FParameter& InValue)
 void UCommonInput::SetIsReadOnly(bool bInReadOnly)
 {
 	bReadOnly = bInReadOnly;
+	if (MultiLine_Value) MultiLine_Value->SetIsReadOnly(bReadOnly);
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->SetIsReadOnly(bReadOnly);
@@ -268,6 +311,7 @@ void UCommonInput::SetIsPassword(bool bInPassword)
 void UCommonInput::SetHintText(const FText& InHintText)
 {
 	HintText = InHintText;
+	if (MultiLine_Value) MultiLine_Value->SetHintText(HintText);
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->SetHintText(HintText);
@@ -276,8 +320,14 @@ void UCommonInput::SetHintText(const FText& InHintText)
 
 void UCommonInput::SetInputFocus()
 {
+	if (MultiLine_Value) MultiLine_Value->SetKeyboardFocus();
 	if (TxtBox_Value)
 	{
 		TxtBox_Value->SetKeyboardFocus();
 	}
+}
+
+void UCommonInput::SetMultiline(bool bInMultiline)
+{
+	bMultiline = bInMultiline;
 }

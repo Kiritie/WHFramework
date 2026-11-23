@@ -69,6 +69,14 @@ public:
 
 	UFUNCTION(BlueprintCallable)
 	bool PlaceSelected();
+
+	/** Submit a standalone creative placement without changing the active selection. */
+	bool PlaceCreativeItem(FPrimaryAssetId InItemId);
+
+	/** Select an item for standalone creative placement without an inventory slot. */
+	UFUNCTION(BlueprintCallable, Category = "Voxel|Interaction")
+	bool SetCreativeSelection(FPrimaryAssetId InItemId);
+	FPrimaryAssetId GetCreativeSelection() const;
 	bool CapturePlacement(FVoxelEditIntent& OutIntent) const;
 	bool SubmitPlacement(const FVoxelEditIntent& InIntent);
 
@@ -155,13 +163,16 @@ public:
 
 
 private:
+	FPrimaryAssetId CreativeSelection;
+	bool IsCreativeItemAvailable(const FPrimaryAssetId& InItemId) const;
 	bool View(
 		FVector& OutOrigin,
 		FVector& OutDirection) const;
 
 	bool MakeIntent(
 		EVoxelEditAction InAction,
-		FVoxelEditIntent& OutIntent) const;
+		FVoxelEditIntent& OutIntent,
+		FPrimaryAssetId InCreativeItem = FPrimaryAssetId()) const;
 	FGuid GetInventoryStoreId() const;
 
 	bool Send(

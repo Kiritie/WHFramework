@@ -10,7 +10,7 @@
 #include "Voxel/Rendering/VoxelPublishBudget.h"
 #include "Voxel/Rendering/VoxelFinePage.h"
 #include "Voxel/Rendering/VoxelPublishGroups.h"
-#include "Voxel/Rendering/DWLodTransition.h"
+#include "Voxel/Rendering/VoxelLodTransition.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
 #include "Voxel/Streaming/VoxelInterest.h"
 #include "Voxel/Rendering/VoxelFineBuildState.h"

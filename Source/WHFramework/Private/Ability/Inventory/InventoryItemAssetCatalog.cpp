@@ -34,9 +34,14 @@ bool UInventoryItemAssetCatalog::Initialize(TConstArrayView<UAbilityItemDataBase
             OutError = TEXT("物品网格变换或动画类型无效: ") + Asset->GetPathName();
             return false;
         }
-        if (!Definition.ItemId.IsValid() || Candidate.Contains(Definition.ItemId))
+        if (!Definition.ItemId.IsValid())
         {
-            OutError = FString::Printf(TEXT("物品资产身份无效或重复: %s"), *Definition.ItemId.ToString());
+            OutError = FString::Printf(TEXT("物品资产身份无效: %s (%s)"), *Definition.ItemId.ToString(), *Asset->GetPathName());
+            return false;
+        }
+        if (const TObjectPtr<UAbilityItemDataBase>* Existing = Candidate.Find(Definition.ItemId))
+        {
+            OutError = FString::Printf(TEXT("物品资产身份重复: %s (%s, %s)"), *Definition.ItemId.ToString(), *GetPathNameSafe(Existing->Get()), *Asset->GetPathName());
             return false;
         }
         Candidate.Add(Definition.ItemId, Asset);

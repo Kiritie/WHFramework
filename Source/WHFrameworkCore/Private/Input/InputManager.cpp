@@ -102,9 +102,11 @@ void FInputManager::UpdateInputMode()
 		EInputMode InputMode = PlayerMode.CommonUIMode.Get(PlayerMode.DefaultMode);
 		int32 InputPriority = MIN_int32;
 		int32 InputModeRank = MIN_int32;
+		bool bHasSelectedRequest = false;
 		for(const TPair<const void*, FInputModeRequest>& Pair : InputModeRequests)
 		{
 			const FInputModeRequest& Request = Pair.Value;
+			if (Request.bYieldToCommonUI && PlayerMode.CommonUIMode.IsSet()) continue;
 			const int32 CandidateModeRank = GetInputModeRank(Request.InputMode);
 			if(Request.Priority > InputPriority
 				|| (Request.Priority == InputPriority && CandidateModeRank > InputModeRank))
@@ -112,10 +114,11 @@ void FInputManager::UpdateInputMode()
 				InputPriority = Request.Priority;
 				InputModeRank = CandidateModeRank;
 				InputMode = Request.InputMode;
+				bHasSelectedRequest = true;
 			}
 		}
 
-		const bool bIsCommonUIControlled = PlayerMode.CommonUIMode.IsSet() && InputModeRequests.IsEmpty();
+		const bool bIsCommonUIControlled = PlayerMode.CommonUIMode.IsSet() && !bHasSelectedRequest;
 		const EInputMode PreviousInputMode = PlayerMode.ResolvedMode;
 		PlayerMode.ResolvedMode = InputMode;
 		if (PreviousInputMode != InputMode && (InputMode == EInputMode::None || InputMode == EInputMode::UIOnly))
@@ -164,10 +167,10 @@ void FInputManager::UpdateInputMode()
 	}
 }
 
-void FInputManager::RequestInputMode(const void* InOwner, EInputMode InInputMode, int32 InPriority)
+void FInputManager::RequestInputMode(const void* InOwner, EInputMode InInputMode, int32 InPriority, bool bInYieldToCommonUI)
 {
 	if(!InOwner) return;
-	InputModeRequests.FindOrAdd(InOwner) = { InInputMode, InPriority };
+	InputModeRequests.FindOrAdd(InOwner) = { InInputMode, InPriority, bInYieldToCommonUI };
 	UpdateInputMode();
 }
 

@@ -132,7 +132,7 @@ bool FVoxelProxyPageMesh::Advance(const FVoxelVoxelProxyData& InData, const FVox
 	}
 	FVoxelSectionMeshResult Plan;
 	if (!FVoxelSectionMesher::Build(Snapshot, InRegistry, InShapes, Plan, InCancel, InTextureRepeats,
-		InContext, false, false, Offset, PageSide, true))
+		InContext, false, false, Offset, PageSide, true, nullptr, 0.0, true))
 	{ OutError = TEXT("Failed to mesh proxy execution window"); return false; }
 	const uint64 PlanBytes = Plan.PlannedBytes();
 	const uint64 PlannedBatchBytes = VoxelBoundedAllocation::ArrayBytes<FVoxelRenderBatch>(Plan.Batches.Num());
@@ -163,7 +163,7 @@ bool FVoxelProxyPageMesh::Advance(const FVoxelVoxelProxyData& InData, const FVox
 	{ OutError = TEXT("Oversized: proxy geometry exceeds its admitted result capacity"); return false; }
 	FVoxelSectionMeshResult Part;
 	if (!FVoxelSectionMesher::Build(Snapshot, InRegistry, InShapes, Part, InCancel, InTextureRepeats,
-		InContext, false, false, Offset, PageSide, false, &Plan))
+		InContext, false, false, Offset, PageSide, false, &Plan, 0.0, true))
 	{ OutError = TEXT("Failed to build counted proxy execution window"); return false; }
 	if (NewBatchBytes + Mesh.Batches.GetAllocatedSize() + Part.Batches.GetAllocatedSize() + ScratchBytes + HaloBytes > PieceLimit ||
 		Mesh.AllocatedBytes() - Mesh.Batches.GetAllocatedSize() +

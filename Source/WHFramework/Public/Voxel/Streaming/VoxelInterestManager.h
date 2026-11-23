@@ -10,6 +10,9 @@ class FVoxelTerrainDomainPlanner;
 class WHFRAMEWORK_API FVoxelInterestManager
 {
 public:
+	void SetCustomModelPaddingCells(int32 InPadding) { CustomModelPaddingCells = InPadding; }
+	bool InitializeFineResidency(FVoxelFineResidency& InOutResidency, const FVoxelStreamingSource& InSource,
+		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings, FString& OutError) const;
 	void BindResources(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
 		const FVoxelGenerationConsumerKey& InConsumer)
 	{
@@ -58,6 +61,7 @@ private:
 		int32 InAdditionalKeys, FString& OutError) const;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources;
 	FVoxelGenerationConsumerKey Consumer;
+	int32 CustomModelPaddingCells = 0;
 
 	void AddExactSource(
 		const FVoxelStreamingSource& InSource,

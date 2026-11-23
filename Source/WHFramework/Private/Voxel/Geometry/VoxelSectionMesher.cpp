@@ -1,7 +1,7 @@
 #include "Voxel/Geometry/VoxelSectionMesher.h"
-#include "Voxel/Geometry/DWVoxelFaceVisibility.h"
+#include "Voxel/Geometry/VoxelFaceVisibility.h"
 #include "Voxel/Geometry/VoxelFaceMerger.h"
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Rendering/VoxelBoundaryRaster.h"
 #include "Voxel/Rendering/VoxelCoveragePartition.h"
@@ -169,7 +169,7 @@ bool FVoxelMeshBuffers::Validate()const
     int32 N=Vertices.Num();if(N!=Normals.Num()||N!=UV0.Num()||N!=UV1.Num()||N!=UV2.Num()||N!=Colors.Num()||N!=Tangents.Num()||Triangles.Num()%3)return false;
     for(int32 I:Triangles)if(I<0||I>=N)return false;
     for(int32 I=0;I<N;++I)if(Vertices[I].ContainsNaN()||Normals[I].ContainsNaN()||!FMath::IsFinite(UV0[I].X)||!FMath::IsFinite(UV0[I].Y)||
-        !FMath::IsFinite(UV1[I].X)||!FMath::IsFinite(UV1[I].Y)||!FMath::IsFinite(UV2[I].X))return false;
+        !FMath::IsFinite(UV1[I].X)||!FMath::IsFinite(UV1[I].Y)||!FMath::IsFinite(UV2[I].X)||!FMath::IsFinite(UV2[I].Y))return false;
     return true;
 }
 uint64 FVoxelMeshBuffers::AllocatedBytes() const
@@ -256,13 +256,16 @@ double VerticalExtent)
 	);
 }
 bool Visible(const FVoxelSectionSnapshot&S,const FVoxelRegistrySnapshot&R,const FVoxelShapeRegistry&H,
-    FIntVector P,FVoxelBlockState A,uint8 Face,const FVoxelShapeQuad*Quad)
+    FIntVector P,FVoxelBlockState A,uint8 Face,const FVoxelShapeQuad*Quad, bool bCoarseCustomAsCube)
 {
     FVoxelBlockState B;
     if (!S.TrySample(P + VoxelCoord::Direction(Face), B))
     {
         return false;
     }
+    const FVoxelRuntimeDefinition* Neighbor = B.IsAir() ? nullptr : R.Find(B.TypeId);
+    if (bCoarseCustomAsCube && Neighbor && Neighbor->Shape == EVoxelShapeKind::Custom && Neighbor->bSolid && Neighbor->bOccludes)
+        return false;
     return VoxelFaceVisibility::ShouldRender(R, H, A, B, Face, Quad);
 }
 void AppendQuad(FVoxelMeshBuffers&O,const FVector*P,const FVector2D*UV,const FVoxelRuntimeFaceRef&T,EVoxelRenderGroup G,const FVector&Cell,bool bPlantWind=false)
@@ -279,7 +282,9 @@ void AppendQuad(FVoxelMeshBuffers&O,const FVector*P,const FVector2D*UV,const FVo
     {
         O.Vertices.Add(P[I]+Cell);O.Normals.Add(Normal);O.UV0.Add(UV[I]);O.UV1.Add(FVector2D(T.Layer,T.Frames));O.UV2.Add(FVector2D(T.FPS,0));
         const float Wind=bPlantWind&&G==EVoxelRenderGroup::Foliage?float(FMath::Clamp(P[I].Z,0.0,1.0)):0.f;
-        O.Colors.Add(G==EVoxelRenderGroup::Opaque?T.Tint:FLinearColor(Wind,0,1,1));O.Tangents.Add(FProcMeshTangent(Tangent,false));
+        O.Colors.Add(G==EVoxelRenderGroup::Opaque ? T.Tint :
+            G==EVoxelRenderGroup::Foliage ? FLinearColor(T.Tint.R,T.Tint.G,T.Tint.B,Wind) : FLinearColor(Wind,0,1,1));
+        O.Tangents.Add(FProcMeshTangent(Tangent,false));
     }
 	O.Triangles.Append({N, N + 2, N + 1, N, N + 3, N + 2});}
 }
@@ -296,7 +301,8 @@ uint64 FVoxelSectionMesher::TransitionClipScratchBytes(const FVoxelBoundaryTrans
 bool FVoxelSectionMesher::Build(const FVoxelSectionSnapshot&S,const FVoxelRegistrySnapshot&R,const FVoxelShapeRegistry&H,
     FVoxelSectionMeshResult&O,const TAtomic<bool>*Cancel, const double InTextureRepeatsPerCell,
     const FVoxelBoundaryTransitionContext* InTransition, const bool bBoundaryOnly, const bool bIncludeBoundary, const FIntVector& InLocalCellOffset, const int32 InTextureGridSide,
-    const bool bCountOnly, const FVoxelSectionMeshResult* InCapacityPlan)
+    const bool bCountOnly, const FVoxelSectionMeshResult* InCapacityPlan, const double InCustomModelBlockSizeCm,
+    const bool bCoarseCustomAsCube)
 {
     TGuardValue<bool> CountGuard(CountSectionMesh, bCountOnly);
     TGuardValue<bool> CapacityGuard(SectionCapacityValid, true);
@@ -429,8 +435,11 @@ bool FVoxelSectionMesher::Build(const FVoxelSectionSnapshot&S,const FVoxelRegist
         for(int32 Y=0;Y<Side;++Y)for(int32 X=0;X<Side;++X)
         {
             FIntVector P(0,0,0);P[A]=Slice;P[U]=X;P[V]=Y;FVoxelBlockState B=FVoxelBlockState::Unpack(S.Blocks[P.X + Side * (P.Y + Side * P.Z)]);
-            if(B.IsAir())continue;const auto*D=R.Find(B.TypeId);if(D->Shape!=EVoxelShapeKind::FullCube||
-                (InTransition && InTransition->CoversCell(F,P + InLocalCellOffset))||!Visible(S,R,H,P,B,F,nullptr))continue;
+            if(B.IsAir())continue;const auto*D=R.Find(B.TypeId);
+            const bool bCube = D->Shape == EVoxelShapeKind::FullCube ||
+                (bCoarseCustomAsCube && D->Shape == EVoxelShapeKind::Custom && D->bSolid);
+            if(!bCube || (InTransition && InTransition->CoversCell(F,P + InLocalCellOffset))||
+                !Visible(S,R,H,P,B,F,nullptr,bCoarseCustomAsCube))continue;
             FFaceKey&K=Mask[X+Side*Y];K.Visible=true;K.Group=D->RenderGroup;
             uint8 MF=FVoxelShapeRegistry::RotateFace(F,uint8((4-(B.State&3))&3));K.Texture=D->Face(B.State,MF);
         }
@@ -516,14 +525,19 @@ bool FVoxelSectionMesher::Build(const FVoxelSectionSnapshot&S,const FVoxelRegist
                         if (State.IsAir()) return true;
                         const auto* Definition = R.Find(State.TypeId);
                         const auto* OtherDefinition = Other.IsAir() ? nullptr : R.Find(Other.TypeId);
-                        const auto* Shape = Definition ? Definition->FindShape(H, State.State) : nullptr;
-                        const auto* OtherShape = OtherDefinition ? OtherDefinition->FindShape(H, Other.State) : nullptr;
+                        const bool bStateCoarseCube = Definition && StateStep > 1 && Definition->Shape == EVoxelShapeKind::Custom && Definition->bSolid;
+                        const bool bOtherCoarseCube = OtherDefinition && OtherStep > 1 && OtherDefinition->Shape == EVoxelShapeKind::Custom && OtherDefinition->bSolid;
+                        const auto* Shape = bStateCoarseCube ? H.Find(EVoxelShapeKind::FullCube, 0) :
+                            Definition ? Definition->FindShape(H, State.State) : nullptr;
+                        const auto* OtherShape = bOtherCoarseCube ? H.Find(EVoxelShapeKind::FullCube, 0) :
+                            OtherDefinition ? OtherDefinition->FindShape(H, Other.State) : nullptr;
                         if (!Definition || !Shape || (!Other.IsAir() && (!OtherDefinition || !OtherShape))) return false;
                         if (!Shape->Quads.ContainsByPredicate([OutputFace](const FVoxelShapeQuad& Quad)
                             { return Quad.bBoundary && Quad.Face == OutputFace; })) return true;
                         const bool bOtherOccludes = OtherDefinition && (OtherDefinition->bOccludes ||
                             (State.TypeId == Other.TypeId && (Definition->RenderGroup == EVoxelRenderGroup::Water ||
                                 Definition->RenderGroup == EVoxelRenderGroup::Translucent)));
+                        if (bOtherCoarseCube && bOtherOccludes) return true;
                         if (OtherDefinition && OtherDefinition->Shape == EVoxelShapeKind::FullCube &&
                             !VoxelFaceVisibility::ShouldRender(R, H, State, Other, OutputFace, nullptr)) return true;
                         // 形状的规范分辨率是 1/16 cell。两侧使用实际 sample 的形状截面，不能把状态合并成 filled。
@@ -614,10 +628,57 @@ bool FVoxelSectionMesher::Build(const FVoxelSectionSnapshot&S,const FVoxelRegist
     {
         if((I&63)==0&&Cancel&&Cancel->Load())return false;
         auto B=FVoxelBlockState::Unpack(S.Blocks[I]);if(B.IsAir())continue;const auto*D=R.Find(B.TypeId);
-        if(D->Shape==EVoxelShapeKind::FullCube)continue;const auto*Shape=D->FindShape(H, B.State);if(!Shape)return false;
+        // Coarse samples never carry authored model triangles. Solid custom samples
+        // were emitted as coarse cubes above; non-solid decoration contributes no
+        // coarse cube and must not enter the fine-model path either.
+        if(D->Shape==EVoxelShapeKind::FullCube || (bCoarseCustomAsCube && D->Shape == EVoxelShapeKind::Custom))continue;
+        if (D->Shape == EVoxelShapeKind::Custom && InCustomModelBlockSizeCm > 0.0 && !InTransition)
+        {
+            const FIntVector Cell(I % Side, (I / Side) % Side, I / (Side * Side));
+            for (const FVoxelBakedModelSection& Section : D->BakedModel)
+            {
+                if (Section.BakedMaterialBank < 0 || Section.BakedMaterialBank > 65535) return false;
+                FVoxelMeshBuffers& Mesh = Batch(Section.BakedRenderGroup, uint16(Section.BakedMaterialBank));
+                for (int32 Index = 0; Index < Section.Indices.Num(); Index += 3)
+                {
+                    if ((Index % 768) == 0 && Cancel && Cancel->Load()) return false;
+                    if (bCountOnly)
+                    {
+                        Mesh.PlannedVertices += 3;
+                        Mesh.PlannedIndices += 3;
+                        continue;
+                    }
+                    if (Mesh.PlannedVertices > 0 && (Mesh.Vertices.Num() + 3 > Mesh.PlannedVertices ||
+                        Mesh.Triangles.Num() + 3 > Mesh.PlannedIndices)) return false;
+                    const int32 Base = Mesh.Vertices.Num();
+                    const FVector Tangent = (Section.PositionsCm[Section.Indices[Index + 1]] -
+                        Section.PositionsCm[Section.Indices[Index]]).GetSafeNormal();
+                    for (int32 Corner = 0; Corner < 3; ++Corner)
+                    {
+                        const int32 SourceIndex = Section.Indices[Index + Corner];
+                        Mesh.Vertices.Add(FVector(Cell) + (Section.PositionsCm[SourceIndex] + D->ModelOffsetCm) /
+                            InCustomModelBlockSizeCm + FVector(0.5, 0.5, 0.0));
+                        Mesh.Normals.Add(Section.Normals[SourceIndex]);
+                        Mesh.UV0.Add(Section.UVs[SourceIndex]);
+                        Mesh.UV1.Add({double(D->ModelFace.Layer), double(D->ModelFace.Frames)});
+                        const double Height = D->ModelBoundsCm.Max.Z - D->ModelBoundsCm.Min.Z;
+                        const double Wind = Height > UE_SMALL_NUMBER ? FMath::Clamp(
+                            (Section.PositionsCm[SourceIndex].Z + D->ModelOffsetCm.Z - D->ModelBoundsCm.Min.Z) / Height, 0.0, 1.0) : 0.0;
+                        Mesh.UV2.Add({double(D->ModelFace.FPS), Wind});
+                        Mesh.Colors.Add(Section.VertexColors[SourceIndex]);
+                        Mesh.Tangents.Add(FProcMeshTangent(Tangent, false));
+                        Mesh.Triangles.Add(Base + Corner);
+                    }
+                    TotalVertices += 3;
+                    if (OverBudget()) return false;
+                }
+            }
+            continue;
+        }
+        const auto*Shape=D->FindShape(H, B.State);if(!Shape)return false;
         FIntVector P=FIntVector(I % Side, (I / Side) % Side, I / (Side * Side));for(const auto&Q:Shape->Quads)
         {
-            if(Q.bBoundary&&!Visible(S,R,H,P,B,Q.Face,&Q))continue;
+            if(Q.bBoundary&&!Visible(S,R,H,P,B,Q.Face,&Q,bCoarseCustomAsCube))continue;
             const auto& Tex = D->Face(B.State,Q.MaterialFace);
             if (Q.bBoundary && InTransition)
             {
@@ -634,7 +695,7 @@ bool FVoxelSectionMesher::Build(const FVoxelSectionSnapshot&S,const FVoxelRegist
             }
             else
             {
-                AppendQuad(Batch(D->RenderGroup,Tex.Bank),Q.Vertices,Q.UV,Tex,D->RenderGroup,FVector(P),D->Shape==EVoxelShapeKind::CrossPlant);
+                AppendQuad(Batch(D->RenderGroup,Tex.Bank),Q.Vertices,Q.UV,Tex,D->RenderGroup,FVector(P),false);
                 TotalVertices += 4;
             }
             if(OverBudget())return false;

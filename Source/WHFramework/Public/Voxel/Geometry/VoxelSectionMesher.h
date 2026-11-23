@@ -89,5 +89,7 @@ public:
 		bool bBoundaryOnly = false, bool bIncludeBoundary = true,
 		const FIntVector& InLocalCellOffset = FIntVector::ZeroValue,
 		int32 InTextureGridSide = 0, bool bCountOnly = false,
-		const FVoxelSectionMeshResult* InCapacityPlan = nullptr);
+		const FVoxelSectionMeshResult* InCapacityPlan = nullptr,
+		double InCustomModelBlockSizeCm = 0.0,
+		bool bCoarseCustomAsCube = false);
 };

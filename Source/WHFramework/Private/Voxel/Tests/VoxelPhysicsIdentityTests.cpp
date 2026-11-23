@@ -124,9 +124,72 @@ bool FVoxelCollisionFrozenBuildTest::RunTest(const FString& InParameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCustomCollisionTest,
+	"WHFramework.Voxel.FineRefactor.Physics.CustomModel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCustomCollisionTest::RunTest(const FString& InParameters)
+{
+	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
+	FVoxelRuntimeDefinition& Definition = Registry.Definitions[1];
+	Definition.Shape = EVoxelShapeKind::Custom;
+	Definition.bSolid = true;
+	Definition.ModelOffsetCm = FVector(0, 0, 10);
+	FVoxelBakedModelSection& Section = Definition.BakedModel.AddDefaulted_GetRef();
+	Section.PositionsCm = {FVector(0, 0, 0), FVector(20, 0, 0), FVector(0, 20, 0)};
+	Section.Indices = {0, 1, 2};
+	FVoxelShapeRegistry Shapes;
+	Shapes.BuildDefaults();
+	FVoxelSectionSnapshot Snapshot;
+	Snapshot.Blocks.Init(0, VoxelBlock::Volume);
+	Snapshot.Blocks[VoxelCoord::Linear(FIntVector(2, 3, 4))] = FVoxelBlockState(1, 0).Pack();
+	FVoxelSectionCollisionResult Result;
+	if (!TestTrue(TEXT("Custom collision builds"), FVoxelCollisionBuilder::Build(Snapshot, Registry, Shapes, Result, nullptr, 100.0))) return false;
+	TestEqual(TEXT("The authored triangle contributes collision"), Result.Triangles.Num(), 3);
+	if (Result.Triangles.Num() == 3)
+		TestTrue(TEXT("Independent collision uses the same winding as shared fine geometry"),
+			Result.Triangles[0] == 0 && Result.Triangles[1] == 2 && Result.Triangles[2] == 1);
+	if (Result.Vertices.Num() == 3)
+		TestTrue(TEXT("Collision retains the model anchor and offset"), FVector(Result.Vertices[0]).Equals(FVector(2.5, 3.5, 4.1), 1.e-5));
+	Definition.bSolid = false;
+	FVoxelSectionCollisionResult NonBlocking;
+	TestTrue(TEXT("Nonblocking custom models do not create blocking triangles"),
+		FVoxelCollisionBuilder::Build(Snapshot, Registry, Shapes, NonBlocking, nullptr, 100.0) && NonBlocking.IsEmpty());
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCollisionExactCapacityTest,
 	"WHFramework.Voxel.FineRefactor.Physics.ExactCollisionCapacity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCollisionFloatPartitionTest,
+	"WHFramework.Voxel.FineRefactor.Physics.FloatPartition",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCollisionFloatPartitionTest::RunTest(const FString& InParameters)
+{
+	(void)InParameters;
+	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
+	auto& Definition = Registry.Definitions[1];
+	Definition.bSolid = true;
+	Definition.Shape = EVoxelShapeKind::Pane;
+	FVoxelShapeRegistry Shapes;
+	Shapes.BuildDefaults();
+	FVoxelSectionSnapshot Snapshot;
+	Snapshot.Blocks.Init(FVoxelBlockState{}.Pack(), VoxelBlock::Volume);
+	Snapshot.Blocks[0] = FVoxelBlockState{1, VoxelState::WithConnections(0, 15)}.Pack();
+	FVoxelSectionCollisionResult Result;
+	if (!TestTrue(TEXT("相邻碰撞盒可以构建表面"), FVoxelCollisionBuilder::Build(Snapshot, Registry, Shapes, Result))) return false;
+	TestTrue(TEXT("保留可表示的碰撞表面"), !Result.Triangles.IsEmpty());
+	for (int32 Index = 0; Index < Result.Triangles.Num(); Index += 3)
+	{
+		const FVector3f A = Result.Vertices[Result.Triangles[Index]];
+		const FVector3f B = Result.Vertices[Result.Triangles[Index + 1]];
+		const FVector3f C = Result.Vertices[Result.Triangles[Index + 2]];
+		if (!TestTrue(TEXT("每个输出三角形在单精度下有面积"), FVector3f::CrossProduct(B - A, C - A).SizeSquared() > 0.0f)) return false;
+	}
+	return true;
+}
 
 bool FVoxelCollisionExactCapacityTest::RunTest(const FString& InParameters)
 {

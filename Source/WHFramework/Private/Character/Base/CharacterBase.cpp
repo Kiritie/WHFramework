@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "Character/Base/CharacterBase.h"
+#include "Math/MathTypes.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Scene/Actor/SceneActorIdentity.h"
 #include "Scene/SceneModule.h"

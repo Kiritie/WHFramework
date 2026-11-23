@@ -238,7 +238,8 @@ bool FInventoryClientRequest::NetSerialize(FArchive& InArchive, UPackageMap* InM
     }
     InArchive << TargetEntityId;
     InArchive << TargetLocation;
-    if(TargetLocation.ContainsNaN() || !InventoryNetworkFormat::SerializeSignature(InArchive, ExpectedSignature) ||
+    InArchive << PlacementYaw;
+    if(TargetLocation.ContainsNaN() || !FMath::IsFinite(PlacementYaw) || !InventoryNetworkFormat::SerializeSignature(InArchive, ExpectedSignature) ||
        Participants.Num() > InventoryNetworkFormat::MaximumParticipants)
     {
         return true;

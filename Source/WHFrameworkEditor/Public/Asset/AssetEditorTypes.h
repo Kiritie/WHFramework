@@ -25,6 +25,8 @@ public:
 
 public:
 	TSharedPtr< FUICommandInfo > OpenAssetModifierEditorWindow;
+	TSharedPtr<FUICommandInfo> OpenAssetCreatorWindow;
+	TSharedPtr<FUICommandInfo> OpenAssetReferencesWindow;
 };
 
 //////////////////////////////////////////////////////////////////////////

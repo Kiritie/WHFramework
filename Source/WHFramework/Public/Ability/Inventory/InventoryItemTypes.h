@@ -35,7 +35,8 @@ enum class EInventoryUsePolicy : uint8
     SkillSocket,
     PlaceVoxel,
     Recipe,
-    QuestKey
+    QuestKey,
+    PlaceSceneObject
 };
 
 UENUM(BlueprintType)

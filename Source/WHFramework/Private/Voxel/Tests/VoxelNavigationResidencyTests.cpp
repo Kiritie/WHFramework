@@ -727,11 +727,11 @@ bool FVoxelNavigationReadIdentityTest::RunTest(const FString& InParameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelNavigationDoorClearanceTest,
-	"WHFramework.Voxel.Navigation.ObjectDoorClearanceTransition",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelNavigationBlockClearanceTest,
+	"WHFramework.Voxel.Navigation.BlockClearanceTransition",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelNavigationDoorClearanceTest::RunTest(const FString& InParameters)
+bool FVoxelNavigationBlockClearanceTest::RunTest(const FString& InParameters)
 {
 	(void)InParameters;
 	FVoxelRegistrySnapshot Registry;
@@ -740,7 +740,7 @@ bool FVoxelNavigationDoorClearanceTest::RunTest(const FString& InParameters)
 	Registry.Definitions[1].bSolid = true;
 	Registry.Definitions[2].TypeId = 2;
 	Registry.Definitions[2].bSolid = true;
-	Registry.Definitions[2].Shape = EVoxelShapeKind::ObjectPart;
+	Registry.Definitions[2].Shape = EVoxelShapeKind::FullCube;
 	FVoxelShapeRegistry Shapes;
 	Shapes.BuildDefaults();
 	FVoxelSectionSnapshot Section;
@@ -749,14 +749,14 @@ bool FVoxelNavigationDoorClearanceTest::RunTest(const FString& InParameters)
 	const int32 DoorCell = 4 + 16 * (4 + 16);
 	Section.Blocks[DoorCell] = FVoxelBlockState(2, 0).Pack();
 	FVoxelNavigationSurface Surface;
-	TestTrue(TEXT("Closed-door geometry builds"), FVoxelNavigationSurfaceBuilder::Build(Section, nullptr, Registry, Shapes, 25., 175., Surface));
-	TestTrue(TEXT("Closed object door removes floor clearance"), Surface.Indices.IsEmpty());
-	Section.Blocks[DoorCell] = FVoxelBlockState(2, VoxelState::OpenMask).Pack();
-	TestTrue(TEXT("Open-door geometry rebuilds"), FVoxelNavigationSurfaceBuilder::Build(Section, nullptr, Registry, Shapes, 25., 175., Surface));
-	TestEqual(TEXT("Opening the actual collision state restores the floor face"), Surface.Indices.Num(), 6);
+	TestTrue(TEXT("Blocking geometry builds"), FVoxelNavigationSurfaceBuilder::Build(Section, nullptr, Registry, Shapes, 25., 175., Surface));
+	TestTrue(TEXT("A blocking voxel removes floor clearance"), Surface.Indices.IsEmpty());
+	Section.Blocks[DoorCell] = FVoxelBlockState().Pack();
+	TestTrue(TEXT("Removing the blocker rebuilds geometry"), FVoxelNavigationSurfaceBuilder::Build(Section, nullptr, Registry, Shapes, 25., 175., Surface));
+	TestEqual(TEXT("Removing the blocker restores the floor face"), Surface.Indices.Num(), 6);
 	Section.Blocks[DoorCell] = FVoxelBlockState(2, 0).Pack();
 	FVoxelNavigationSurfaceBuilder::Build(Section, nullptr, Registry, Shapes, 25., 175., Surface);
-	TestTrue(TEXT("Closing again replaces rather than appends to old geometry"), Surface.Indices.IsEmpty());
+	TestTrue(TEXT("Restoring the blocker replaces rather than appends to old geometry"), Surface.Indices.IsEmpty());
 	return true;
 }
 

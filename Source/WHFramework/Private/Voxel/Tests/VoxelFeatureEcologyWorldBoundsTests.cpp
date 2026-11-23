@@ -498,11 +498,11 @@ bool FVoxelEcologyFinalizedWorldDomainTest::RunTest(const FString& InParameters)
 	(void)InParameters;
 	FVoxelEcologyPlan Plan;
 	const FVoxelStableId OwnerId{31, 37};
-	Plan.Writes.Add({{MIN_int32, 0, 0}, 3, 2, OwnerId});
-	Plan.Writes.Add({{MAX_int32 - 1, 0, 0}, 3, 2, OwnerId});
-	Plan.Writes.Add({{MAX_int32, 0, 0}, 3, 2, OwnerId});
-	Plan.Writes.Add({{0, MAX_int32, 0}, 3, 2, OwnerId});
-	Plan.Writes.Add({{0, 0, MAX_int32}, 3, 2, OwnerId});
+	Plan.Writes.Add({{MIN_int32, 0, 0}, 3, 2, EVoxelEcologySourceKind::Tree, OwnerId});
+	Plan.Writes.Add({{MAX_int32 - 1, 0, 0}, 3, 2, EVoxelEcologySourceKind::Tree, OwnerId});
+	Plan.Writes.Add({{MAX_int32, 0, 0}, 3, 2, EVoxelEcologySourceKind::Tree, OwnerId});
+	Plan.Writes.Add({{0, MAX_int32, 0}, 3, 2, EVoxelEcologySourceKind::Tree, OwnerId});
+	Plan.Writes.Add({{0, 0, MAX_int32}, 3, 2, EVoxelEcologySourceKind::Tree, OwnerId});
 	Plan.Finalize();
 	TestEqual(TEXT("Finalize只索引合法cell"), Plan.Writes.Num(), 2);
 	uint32 Value = 0;

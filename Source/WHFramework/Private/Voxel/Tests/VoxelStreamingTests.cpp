@@ -1467,8 +1467,7 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 		Sample.SourcePriority = int32(WorkClass) % 3 - 1;
 		PrioritySamples.Add(Sample.MakePriorityCopy());
 	}
-	for (const EVoxelTaskKind Kind : {EVoxelTaskKind::ProjectBackground, EVoxelTaskKind::BuildGenerationPlan,
-		EVoxelTaskKind::BuildDetails})
+	for (const EVoxelTaskKind Kind : {EVoxelTaskKind::ProjectBackground, EVoxelTaskKind::BuildGenerationPlan})
 	{
 		for (const int32 Source : {-10, 10})
 		{

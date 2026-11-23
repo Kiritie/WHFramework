@@ -370,12 +370,25 @@ namespace InventoryRuntimeTests
         int32 CancelCount = 0;
         int32 PublishCount = 0;
         int32 RestoreCount = 0;
+        int32 FlushCount = 0;
         bool bRejectPrepare = false;
         bool bRejectApply = false;
+        bool bRejectFlush = false;
 
         virtual FName GetDomain() const override
         {
             return CounterDomain;
+        }
+
+        virtual bool FlushPersistentState(FString& OutError) override
+        {
+            ++FlushCount;
+            if(bRejectFlush)
+            {
+                OutError = TEXT("Inventory.TestFlushFailure");
+                return false;
+            }
+            return true;
         }
 
         virtual bool Prepare(const FGuid& InTransactionId, TConstArrayView<FInventoryDomainRedo> InChanges, FString& OutError) override
@@ -505,7 +518,8 @@ namespace InventoryRuntimeTests
             }
         }
 
-        bool Start(bool bInCreateNew, TSharedPtr<IInventoryDomainAdapter> InAdapter = nullptr, bool bInTransient = false)
+        bool Start(bool bInCreateNew, TSharedPtr<IInventoryDomainAdapter> InAdapter = nullptr, bool bInTransient = false,
+            FInventorySnapshotProjector InProjector = {})
         {
             UWorld::InitializationValues Values;
             Values.AllowAudioPlayback(false).CreatePhysicsScene(false).CreateNavigation(false).CreateAISystem(false).ShouldSimulatePhysics(false);
@@ -525,6 +539,10 @@ namespace InventoryRuntimeTests
                 return false;
             }
             if(InAdapter && !Store->RegisterDomainAdapter(InAdapter.ToSharedRef(), Error))
+            {
+                return false;
+            }
+            if(InProjector && !Store->RegisterSnapshotProjector(TEXT("Automation.DeleteObservation"), MoveTemp(InProjector), Error))
             {
                 return false;
             }
@@ -553,6 +571,54 @@ namespace InventoryRuntimeTests
             InOutBytes[InOutBytes.Num() - 4 + ByteIndex] = static_cast<uint8>(Checksum >> (ByteIndex * 8));
         }
     }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInventoryDomainFlushTest,
+    "WHFramework.Inventory.Runtime.DomainFlush", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInventoryDomainFlushTest::RunTest(const FString& Parameters)
+{
+    InventoryRuntimeTests::FWorldFixture Fixture;
+    const auto Adapter = MakeShared<InventoryRuntimeTests::FCounterAdapter>();
+    if(!TestTrue(TEXT("Initialize inventory fixture"), Fixture.Data.Initialize(3)) ||
+       !TestTrue(TEXT("Open inventory store"), Fixture.Start(true, Adapter))) return false;
+    FInventoryArchiveSnapshot Snapshot;
+    Adapter->bRejectFlush = true;
+    const FGuid OperationId = FGuid::NewGuid();
+    TestFalse(TEXT("Freeze fails when a domain cannot flush"), Fixture.Store->FreezeArchive(OperationId, Snapshot, Fixture.Error));
+    TestFalse(TEXT("Failed flush leaves the store unfrozen"), Fixture.Store->IsArchiveFrozen());
+    Adapter->bRejectFlush = false;
+    if(!TestTrue(TEXT("Freeze succeeds after domains flush"), Fixture.Store->FreezeArchive(OperationId, Snapshot, Fixture.Error))) return false;
+    TestTrue(TEXT("Successful snapshot freezes the store"), Fixture.Store->IsArchiveFrozen());
+    TestEqual(TEXT("Both freeze attempts requested domain state"), Adapter->FlushCount, 2);
+    TestTrue(TEXT("Release the snapshot freeze"), Fixture.Store->ReleaseArchive(OperationId, Fixture.Error));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInventoryProjectorDeletionTest,
+    "WHFramework.Inventory.Runtime.ProjectorDeletion", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FInventoryProjectorDeletionTest::RunTest(const FString& Parameters)
+{
+    TArray<TSet<FGuid>> ObservedDeletions;
+    InventoryRuntimeTests::FWorldFixture Fixture;
+    const FInventorySnapshotProjector Projector = [&ObservedDeletions](const FInventoryAuthorityContext&, const FInventoryPlan& Plan,
+        TArray<FInventoryDomainRedo>&, FString&)
+    {
+        ObservedDeletions.Add(Plan.DeletedInventories);
+        return EInventoryResultCode::Success;
+    };
+    if (!TestTrue(TEXT("Initialize inventory definitions"), Fixture.Data.Initialize()) ||
+        !TestTrue(TEXT("Open store with deletion observer"), Fixture.Start(true, nullptr, true, Projector))) return false;
+    const FInventorySnapshot Empty = Fixture.Data.State(52);
+    FInventoryBatchRequest Create;
+    Create.CreateInventories.Add(Empty);
+    if (!TestTrue(TEXT("Create empty inventory"), Fixture.Execute(Create).IsSuccess())) return false;
+    FInventoryBatchRequest Delete;
+    Delete.DeleteInventories.Add(Empty.InventoryId);
+    if (!TestTrue(TEXT("Delete empty inventory"), Fixture.Execute(Delete).IsSuccess())) return false;
+    return TestTrue(TEXT("Projector distinguishes creation from deletion"), ObservedDeletions.Num() == 2 &&
+        ObservedDeletions[0].IsEmpty() && ObservedDeletions[1].Num() == 1 && ObservedDeletions[1].Contains(Empty.InventoryId));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInventoryAbilitySourceAdmissionTest,
@@ -1621,6 +1687,7 @@ bool FInventoryNetworkBoundsTest::RunTest(const FString& Parameters)
     Request.TargetInventories = { FGuid::NewGuid(), FGuid::NewGuid() };
     Request.bAutomatic = true;
     Request.Quantity = 19;
+    Request.PlacementYaw = 37.5f;
     TArray<uint8> Bytes;
     bool bSuccess = false;
     FMemoryWriter Writer(Bytes, true);
@@ -1631,6 +1698,7 @@ bool FInventoryNetworkBoundsTest::RunTest(const FString& Parameters)
     Decoded.NetSerialize(Reader, nullptr, bSuccess);
     TestTrue(TEXT("有界请求可解码"), bSuccess);
     TestTrue(TEXT("批量目标与自动整理语义保留"), Decoded.TargetInventories == Request.TargetInventories && Decoded.bAutomatic && Decoded.Quantity == 19);
+    TestEqual(TEXT("放置方向在网络请求中保留"), Decoded.PlacementYaw, Request.PlacementYaw);
     TArray<uint8> BadName = Bytes;
     BadName[56] = 0xff;
     BadName[57] = 0xff;

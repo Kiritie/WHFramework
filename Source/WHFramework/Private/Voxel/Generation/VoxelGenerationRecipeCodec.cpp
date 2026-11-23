@@ -4,7 +4,7 @@
 namespace
 {
 	constexpr uint32 VoxelRecipeMagic = 0x31524356;
-	constexpr uint32 VoxelRecipeSchemaVersion = 12;
+	constexpr uint32 VoxelRecipeSchemaVersion = 13;
 	constexpr int32 MaxRecipeBytes = 32 * 1024 * 1024;
 	constexpr int32 MaxRecipeArrayCount = 1 << 20;
 
@@ -492,13 +492,6 @@ bool FVoxelGenerationRecipeCodec::Encode(const FVoxelGenerationRecipe& Recipe, T
 				WriteVector(Writer, Connector.Position);
 				Writer.U8(Connector.Yaw);
 			}
-			Writer.U32(Piece.Details.Num());
-			for (const FVoxelStructureDetailRuntimeSocket& Detail : Piece.Details)
-			{
-				WriteName(Writer, Detail.DetailId);
-				WriteVector(Writer, Detail.SourceCorner);
-				Writer.U8(Detail.Yaw);
-			}
 		}
 	}
 
@@ -680,14 +673,6 @@ bool FVoxelGenerationRecipeCodec::Decode(TConstArrayView<uint8> Bytes, FVoxelGen
 				Connector.Type = ReadName(Reader);
 				Connector.Position = ReadVector(Reader);
 				Connector.Yaw = Reader.U8();
-			}
-			if (!ReadCount(Reader, ItemCount)) return false;
-			for (int32 ItemIndex = 0; ItemIndex < ItemCount; ++ItemIndex)
-			{
-				FVoxelStructureDetailRuntimeSocket& Detail = Piece.Details.AddDefaulted_GetRef();
-				Detail.DetailId = ReadName(Reader);
-				Detail.SourceCorner = ReadVector(Reader);
-				Detail.Yaw = Reader.U8();
 			}
 		}
 	}

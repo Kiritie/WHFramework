@@ -44,6 +44,13 @@ struct WHFRAMEWORK_API FVoxelEditIntent
     uint32 ExpectedInventoryGeneration = 1;
     uint64 ExpectedRevision = 0;
 	uint8 PlacementYaw = 0;
+
+	bool HasSamePlacementSource(const FVoxelEditIntent& InOther) const
+	{
+		return ExpectedItemID == InOther.ExpectedItemID && InventorySlot == InOther.InventorySlot &&
+			ExpectedInventoryId == InOther.ExpectedInventoryId && ExpectedInventoryGeneration == InOther.ExpectedInventoryGeneration &&
+			InventoryStoreId == InOther.InventoryStoreId;
+	}
 };
 
 struct WHFRAMEWORK_API FVoxelEditReply
@@ -62,6 +69,7 @@ struct WHFRAMEWORK_API FVoxelInteractionPlan
     FGuid ObjectId;
     FIntVector ObjectAnchor = FIntVector::ZeroValue;
     FName ObjectAction;
+    FPrimaryAssetId ObjectDefinition;
     FGuid InteractionInventoryId;
     FInventorySlotState InteractionItem;
     TArray<FVoxelCellEdit> Cells;

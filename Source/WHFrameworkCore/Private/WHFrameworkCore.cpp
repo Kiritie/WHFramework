@@ -7,6 +7,7 @@
 #include "Interfaces/IPluginManager.h"
 #include "Misc/Paths.h"
 #include "Asset/AssetManager.h"
+#include "AI/AIManager.h"
 #include "Main/MainManager.h"
 #include "Debug/DebugManager.h"
 #include "Input/InputManager.h"
@@ -46,6 +47,7 @@ void FWHFrameworkCoreModule::StartupModule()
 #endif
 	FSceneManager::Register();
 	FWebRequestManager::Register();
+	FAIManager::Register();
 	FZipManager::Register();
 }
 
@@ -62,6 +64,7 @@ void FWHFrameworkCoreModule::ShutdownModule()
 	FLinuxPlatformManager::UnRegister();
 #endif
 	FSceneManager::UnRegister();
+	FAIManager::UnRegister();
 	FWebRequestManager::UnRegister();
 	FZipManager::UnRegister();
 	FAssetManager::UnRegister();

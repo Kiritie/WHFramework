@@ -265,7 +265,7 @@ void UWidgetSceneMarkerPanel::ResolveMapBackground()
 {
 	const USceneModule* Scene = MarkerScene.Get();
 	const bool bUsesCapture = Scene && Scene->GetWorld() == GetWorld() && MarkerChannel == ESceneMarkerChannel::MiniMap &&
-		Scene->GetMiniMapSource() == EWorldMiniMapSource::SceneCapture;
+		Scene->GetMiniMapSource() == ESceneMiniMapSource::SceneCapture;
 	if(bUsesCapture)
 	{
 		ResolveMapContentCanvas();
@@ -289,7 +289,7 @@ void UWidgetSceneMarkerPanel::ResolveMapBackground()
 	UpdateCaptureBackground();
 	const bool bUsesWidget = Scene && Scene->GetWorld() == GetWorld() && Scene->GetMapBackgroundWidgetClass() &&
 		(MarkerChannel == ESceneMarkerChannel::Map ||
-			MarkerChannel == ESceneMarkerChannel::MiniMap && Scene->GetMiniMapSource() == EWorldMiniMapSource::Widget && Scene->GetMiniMapMode() != EWorldMiniMapMode::None);
+			MarkerChannel == ESceneMarkerChannel::MiniMap && Scene->GetMiniMapSource() == ESceneMiniMapSource::Widget && Scene->GetMiniMapMode() != ESceneMiniMapMode::None);
 	if(!bUsesWidget)
 	{
 		if(MapBackground) MapBackground->SetVisibility(ESlateVisibility::Collapsed);
@@ -323,8 +323,8 @@ void UWidgetSceneMarkerPanel::UpdateCaptureBackground()
 	const USceneCaptureComponent2D* Capture = ::IsValid(Actor) ? Actor->GetCapture() : nullptr;
 	UTextureRenderTarget2D* Texture = Capture ? Capture->TextureTarget.Get() : nullptr;
 	const FVector2D PanelSize = MapContentCanvas ? MapContentCanvas->GetCachedGeometry().GetLocalSize() : FVector2D::ZeroVector;
-	const bool bCanPresent = Scene && MarkerChannel == ESceneMarkerChannel::MiniMap && Scene->GetMiniMapSource() == EWorldMiniMapSource::SceneCapture &&
-		Scene->GetMiniMapMode() != EWorldMiniMapMode::None && Capture && Capture->IsVisible() && CaptureMaterial && ::IsValid(Texture) &&
+	const bool bCanPresent = Scene && MarkerChannel == ESceneMarkerChannel::MiniMap && Scene->GetMiniMapSource() == ESceneMiniMapSource::SceneCapture &&
+		Scene->GetMiniMapMode() != ESceneMiniMapMode::None && Capture && Capture->IsVisible() && CaptureMaterial && ::IsValid(Texture) &&
 		Texture->SizeX > 0 && Texture->SizeY > 0 && FMath::IsFinite(MapView.Range) && MapView.Range > UE_SMALL_NUMBER &&
 		PanelSize.X > 0.f && PanelSize.Y > 0.f && !PanelSize.ContainsNaN();
 	if(!bCanPresent)

@@ -16,6 +16,12 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Voxel|Prefab")
     FText DisplayName;
 
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Voxel|Prefab", meta=(MultiLine="true"))
+    FText Description;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Voxel|Prefab", meta=(AllowedClasses="/Script/Engine.Texture,/Script/Engine.MaterialInterface"))
+    TSoftObjectPtr<UObject> Icon;
+
     /** 局部体素格偏移；正 Z 将整座预制体向上移动。各分量必须为有限整数。 */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Voxel|Prefab", meta=(ToolTip="局部体素格偏移；正 Z 将整座预制体向上移动。各分量必须为有限整数。"))
     FVector CenterOffset = FVector::ZeroVector;

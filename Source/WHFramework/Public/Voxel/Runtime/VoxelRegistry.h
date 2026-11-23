@@ -8,12 +8,15 @@ struct WHFRAMEWORK_API FVoxelRegistrySnapshot
     TArray<FVoxelRuntimeDefinition> Definitions;
     TMap<FName,uint16> Names;
     TMap<FPrimaryAssetId,uint16> Assets;
+	/** Bounds of all custom model vertices including their configured offsets, in centimeters. */
+	FBox CustomModelBoundsCm = FBox(ForceInit);
     uint64 Hash=0;
     uint64 SuperflatSupportHash=0;
     const FVoxelRuntimeDefinition* Find(uint16 Type)const;
     const FVoxelRuntimeDefinition* Find(FName Name)const;
     const FVoxelRuntimeDefinition* Find(const FPrimaryAssetId& Asset)const;
     bool IsValid(FVoxelBlockState S)const;
+	bool GetCustomModelPaddingCells(int32 BlockSizeCm, int32& OutPadding, FString& OutError) const;
 };
 class WHFRAMEWORK_API FVoxelRegistry
 {

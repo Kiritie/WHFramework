@@ -13,8 +13,8 @@
 #include "SceneModuleStatics.generated.h"
 
 class AMiniMapCapture;
-class UWorldWeather;
-class UWorldTimer;
+class USceneWeather;
+class USceneTimer;
 class APhysicsVolumeBase;
 class APhysicsVolume;
 class APlayerController;
@@ -42,10 +42,10 @@ public:
 	static AMiniMapCapture* GetMiniMapCapture(const UObject* WorldContextObject, APlayerController* InPlayer);
 
 	UFUNCTION(BlueprintPure, Category = "SceneModuleStatics", meta = (WorldContext = "WorldContextObject"))
-	static EWorldMiniMapMode GetMiniMapMode(const UObject* WorldContextObject);
+	static ESceneMiniMapMode GetMiniMapMode(const UObject* WorldContextObject);
 
 	UFUNCTION(BlueprintCallable, Category = "SceneModuleStatics", meta = (WorldContext = "WorldContextObject"))
-	static void SetMiniMapMode(const UObject* WorldContextObject, EWorldMiniMapMode InMiniMapMode);
+	static void SetMiniMapMode(const UObject* WorldContextObject, ESceneMiniMapMode InMiniMapMode);
 
 	UFUNCTION(BlueprintPure, Category = "SceneModuleStatics", meta = (WorldContext = "WorldContextObject"))
 	static FTransform GetMiniMapPoint(const UObject* WorldContextObject);
@@ -137,11 +137,11 @@ public:
 
 	//////////////////////////////////////////////////////////////////////////
 	UFUNCTION(BlueprintPure, meta = (WorldContext = "WorldContextObject", DeterminesOutputType = "InClass"), Category = "SceneModuleStatics")
-	static UWorldTimer* GetWorldTimer(const UObject* WorldContextObject, TSubclassOf<UWorldTimer> InClass = nullptr);
+	static USceneTimer* GetSceneTimer(const UObject* WorldContextObject, TSubclassOf<USceneTimer> InClass = nullptr);
 
 	//////////////////////////////////////////////////////////////////////////
 	UFUNCTION(BlueprintPure, meta = (WorldContext = "WorldContextObject", DeterminesOutputType = "InClass"), Category = "SceneModuleStatics")
-	static UWorldWeather* GetWorldWeather(const UObject* WorldContextObject, TSubclassOf<UWorldWeather> InClass = nullptr);
+	static USceneWeather* GetSceneWeather(const UObject* WorldContextObject, TSubclassOf<USceneWeather> InClass = nullptr);
 
 	//////////////////////////////////////////////////////////////////////////
 	UFUNCTION(BlueprintPure, meta = (WorldContext = "WorldContextObject"))

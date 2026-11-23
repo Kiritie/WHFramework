@@ -32,56 +32,45 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
     const FString N=BlockName.ToString();
     if(BlockName.IsNone()||!N.Contains(TEXT(":"))||N!=N.ToLower()||N==TEXT("core:air")){E=TEXT("Invalid stable block name");return false;}
     for(TCHAR C:N)if(!((C>='a'&&C<='z')||(C>='0'&&C<='9')||C==':'||C=='_'||C=='/'||C=='.'||C=='-')){E=TEXT("Block name must be lowercase ASCII");return false;}
-    if(uint8(Shape)>uint8(EVoxelShapeKind::ObjectPart)||uint8(RenderGroup)>uint8(EVoxelRenderGroup::Emissive)||
+    if(uint8(Shape)>uint8(EVoxelShapeKind::Custom)||uint8(RenderGroup)>uint8(EVoxelRenderGroup::Emissive)||
        BreakMilliseconds<0||BreakMilliseconds>600000||DropCount<0||DropCount>64||EntityKind<0||EntityKind>65535||EntityVariant<0||EntityVariant>255)
     {E=TEXT("Invalid voxel definition range");return false;}
-    if((Shape==EVoxelShapeKind::CrossPlant||Shape==EVoxelShapeKind::Fluid||Shape==EVoxelShapeKind::Torch||Shape==EVoxelShapeKind::Ladder)&&bSolid)
+    if(Shape==EVoxelShapeKind::Fluid&&bSolid)
     {E=TEXT("This non-cube shape must use bSolid=false");return false;}
     if (EntityKind == 0 && EntityVariant != 0)
     {
         E = TEXT("An entity variant requires a registered entity kind");
         return false;
     }
-    if ((!StateGeometry.IsEmpty() && Shape != EVoxelShapeKind::ObjectPart) || StateGeometry.Num() > VoxelState::MaxObjectParts * 8)
-    {
-        E = TEXT("Object geometry has an invalid shape or state count");
-        return false;
-    }
-    TSet<int32> GeometryStates;
-    for (const FVoxelStateGeometry& Geometry : StateGeometry)
-    {
-        if (Geometry.State < 0 || Geometry.State > MAX_uint16 || (Geometry.State & VoxelState::ObjectLockedMask) ||
-            !FVoxelShapeRegistry::IsValidState(Shape, uint16(Geometry.State)) || GeometryStates.Contains(Geometry.State) ||
-            Geometry.CollisionBoxes.Num() > 128 || Geometry.SelectionBoxes.Num() > 128)
-        {
-            E = TEXT("Object geometry state is duplicated or invalid");
-            return false;
-        }
-        GeometryStates.Add(Geometry.State);
-        for (const TArray<FBox>* Boxes : {&Geometry.CollisionBoxes, &Geometry.SelectionBoxes})
-        {
-            for (const FBox& Box : *Boxes)
-            {
-                if (!Box.IsValid || Box.Min.ContainsNaN() || Box.Max.ContainsNaN() || Box.Min.GetMin() < -UE_SMALL_NUMBER ||
-                    Box.Max.GetMax() > 1.0 + UE_SMALL_NUMBER || Box.GetSize().GetMin() <= 0.)
-                {
-                    E = TEXT("Object geometry must remain inside its owning cell");
-                    return false;
-                }
-            }
-        }
-    }
-    for (int32 State : GeometryStates)
-    {
-        for (uint8 Yaw = 0; Yaw < 4; ++Yaw)
-        {
-            if (!GeometryStates.Contains((State & ~3) | Yaw))
-            {
-                E = TEXT("Object geometry requires all four rotations");
-                return false;
-            }
-        }
-    }
+	for (const FVoxelBakedModelSection& Section : BakedModel)
+	{
+		const int32 VertexCount = Section.PositionsCm.Num();
+		if (VertexCount == 0 || Section.Normals.Num() != VertexCount || Section.UVs.Num() != VertexCount ||
+			Section.VertexColors.Num() != VertexCount ||
+			Section.Indices.IsEmpty() || Section.Indices.Num() % 3 != 0 ||
+			Section.Indices.ContainsByPredicate([VertexCount](int32 Index) { return Index < 0 || Index >= VertexCount; }))
+		{
+			E = TEXT("Published voxel model has invalid vertex or triangle data");
+			return false;
+		}
+		for (int32 Index = 0; Index < VertexCount; ++Index)
+		{
+			const FLinearColor& Color = Section.VertexColors[Index];
+			if (Section.PositionsCm[Index].ContainsNaN() || Section.Normals[Index].ContainsNaN() ||
+				!FMath::IsFinite(Section.UVs[Index].X) || !FMath::IsFinite(Section.UVs[Index].Y) ||
+				!FMath::IsFinite(Color.R) || !FMath::IsFinite(Color.G) || !FMath::IsFinite(Color.B) || !FMath::IsFinite(Color.A))
+			{
+				E = TEXT("Published voxel model contains non-finite vertex data");
+				return false;
+			}
+		}
+	}
+	if ((Shape == EVoxelShapeKind::Custom) != !BakedModel.IsEmpty() ||
+		(Shape == EVoxelShapeKind::Custom && (!BakedModelBuildId.IsValid() || ModelOffsetCm.ContainsNaN())))
+	{
+		E = TEXT("Custom mesh shape requires published voxel model geometry");
+		return false;
+	}
     if (EntityKind != 0)
     {
         FVoxelBlockEntityState Entity;
@@ -92,26 +81,55 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
             return false;
         }
     }
-    for(int32 Half=0;Half<(Shape==EVoxelShapeKind::Door?2:1);++Half)
+    if (Shape != EVoxelShapeKind::Custom)
     {
-        const FVoxelFaceMaterialSet& Set=Half?UpperFaceMaterials:FaceMaterials;
-        for(uint8 Face=0;Face<6;++Face)
+        for (uint8 Face = 0; Face < 6; ++Face)
         {
-            const FVoxelFaceTexture& Material=Set.Get(Face);
-            if(Material.ShadingMode!=EVoxelFaceShadingMode::PaletteColor)continue;
-            const FLinearColor& Color=Material.PaletteColor;
-            if(RenderGroup!=EVoxelRenderGroup::Opaque||Material.FrameCount!=1||Material.FramesPerSecond!=0||
-                !FMath::IsFinite(Color.R)||!FMath::IsFinite(Color.G)||!FMath::IsFinite(Color.B)||
-                Color.R<0.f||Color.R>1.f||Color.G<0.f||Color.G>1.f||Color.B<0.f||Color.B>1.f)
-            {E=TEXT("Palette faces require an opaque static block and finite unit-range color");return false;}
+            const FVoxelFaceTexture& Material = FaceMaterials.Get(Face);
+            if (Material.ShadingMode != EVoxelFaceShadingMode::PaletteColor) continue;
+            const FLinearColor& Color = Material.PaletteColor;
+            if ((RenderGroup != EVoxelRenderGroup::Opaque && RenderGroup != EVoxelRenderGroup::Foliage) ||
+                Material.FrameCount != 1 || Material.FramesPerSecond != 0 ||
+                !FMath::IsFinite(Color.R) || !FMath::IsFinite(Color.G) || !FMath::IsFinite(Color.B) ||
+                Color.R < 0.f || Color.R > 1.f || Color.G < 0.f || Color.G > 1.f || Color.B < 0.f || Color.B > 1.f)
+            {
+                E = TEXT("Palette faces require an opaque or foliage static block and finite unit-range color");
+                return false;
+            }
         }
     }
     if(Render)
     {
-        if(BakeVersion!=3||BakedFaces.Num()!=6||(Shape==EVoxelShapeKind::Door&&BakedUpperFaces.Num()!=6))
+        if(BakeVersion!=3||BakedFaces.Num()!=6)
         {E=TEXT("Missing texture-array bake version 3");return false;}
         FVoxelRuntimeFaceRef R;for(const auto&F:BakedFaces)if(!F.ToRuntime(R)){E=TEXT("Invalid baked face");return false;}
-        for(const auto&F:BakedUpperFaces)if(!F.ToRuntime(R)){E=TEXT("Invalid baked upper face");return false;}
+		if (!BakedModel.IsEmpty() && (BakedModelFaceVersion != 1 || !BakedModelFace.ToRuntime(R) || R.Frames != 1 || R.FPS != 0))
+		{E=TEXT("Missing baked voxel model color slice");return false;}
+		if (Shape == EVoxelShapeKind::Custom)
+		{
+			FVoxelRuntimeFaceRef ModelFace;
+			if (!BakedModelFace.ToRuntime(ModelFace))
+			{
+				E = TEXT("Custom voxel model color slice is invalid");
+				return false;
+			}
+			for (const FVoxelBakedFaceRef& Face : BakedFaces)
+			{
+				FVoxelRuntimeFaceRef ProxyFace;
+				if (!Face.ToRuntime(ProxyFace) || ProxyFace.Bank != ModelFace.Bank || ProxyFace.Layer != ModelFace.Layer ||
+					ProxyFace.Frames != ModelFace.Frames || ProxyFace.FPS != ModelFace.FPS)
+				{
+					E = TEXT("Custom voxel proxy faces must use the baked model color slice");
+					return false;
+				}
+			}
+		}
+		for (const FVoxelBakedModelSection& Section : BakedModel)
+		{
+			if (Section.BakedMaterialBank < 0 || Section.BakedMaterialBank > 65535 ||
+				uint8(Section.BakedRenderGroup) > uint8(EVoxelRenderGroup::Emissive))
+			{E=TEXT("Missing baked voxel model material");return false;}
+		}
     }
     E.Reset();return true;
 }

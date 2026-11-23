@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "Voxel/Chunks/VoxelSectionSnapshot.h"
@@ -24,6 +24,28 @@ enum class EVoxelRuntimeSectionEvent : uint8
 	PinReleased,
 	Committed,
 	Persisted
+};
+
+enum class EVoxelCustomSourceQuery : uint8
+{
+	Ready,
+	NeedsData,
+	Invalid
+};
+
+struct WHFRAMEWORK_API FVoxelCustomSourceResults
+{
+	FVoxelCustomSourceResults() = default;
+	FVoxelCustomSourceResults(const FVoxelCustomSourceResults&) = delete;
+	FVoxelCustomSourceResults& operator=(const FVoxelCustomSourceResults&) = delete;
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+	TArray<FIntVector> Sources;
+
+	void Reset()
+	{
+		Sources.Empty();
+		Lease.Reset();
+	}
 };
 
 struct WHFRAMEWORK_API FVoxelPreparedSection
@@ -113,6 +135,7 @@ public:
 	static bool ValidateSuperflatFoundation(const FVoxelRegistrySnapshot& InRegistry,
 		const FVoxelShapeRegistry& InShapes, const FVoxelBlockState& InState, FString& OutError);
 
+	const FVoxelBlockEntityState* FindEntity(const FIntVector& InCell) const;
 	FVoxelSection* FindSection(const FIntVector& InSection);
 	const FVoxelSection* FindSection(const FIntVector& InSection) const;
 	FVoxelSection* FindOrAllocate(const FIntVector& InSection, uint64 InFrame);
@@ -124,6 +147,10 @@ public:
 	void SetSectionEventCallback(TFunction<void(const FIntVector&, const FVoxelSectionStamp&, EVoxelRuntimeSectionEvent)> InCallback);
 
 	bool TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const;
+	// 仅枚举可能与世界空间包围盒相交的 Custom 来源格；输出为调用方持有的临时内存。
+	EVoxelCustomSourceQuery GatherCustomSources(const FBox& InBounds, double InBlockSize,
+		TConstArrayView<FVoxelCellEdit> InPlannedEdits, const FVoxelPreparedInventoryCommit* InPrepared,
+		FVoxelCustomSourceResults& OutResults, FString& OutError) const;
 	bool PublishBase(
 		const FIntVector& InSection,
 		const FVoxelSectionStamp& InStamp,

@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #pragma once
+#include "GameplayTagContainer.h"
 #include "InputCoreTypes.h"
 #include "ObjectPool/ObjectPoolInterface.h"
 #include "Widget/Pool/PoolWidgetBase.h"
@@ -17,6 +18,17 @@ class USizeBox;
 class UCommonInputSubsystem;
 class UEnhancedInputLocalPlayerSubsystem;
 enum class ECommonInputType : uint8;
+
+struct FInputKeyTipsPresentation
+{
+	FGameplayTag KeyTextStyle;
+	FGameplayTag NameTextStyle;
+	FGameplayTag KeyBorderStyle;
+	FVector2D IconMaxSize = FVector2D(24.f, 24.f);
+	FVector2D KeyMinSize = FVector2D(24.f, 24.f);
+	float NameSpacing = 6.f;
+	float KeySpacing = 4.f;
+};
 
 UCLASS(BlueprintType, meta = (DisplayName = "Input Key Tips"))
 class WHFRAMEWORK_API UWidgetInputKeyTips : public UPoolWidgetBase
@@ -145,6 +157,8 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Input")
 	void SetFixedKeys(const TArray<FKey>& InKeys);
+
+	void SetPresentation(const FInputKeyTipsPresentation& InPresentation);
 
 private:
 	void BuildNativeLayout();

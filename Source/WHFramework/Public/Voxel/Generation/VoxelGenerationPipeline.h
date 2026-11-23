@@ -9,6 +9,7 @@
 class FVoxelGenerationWorkspace;
 class FVoxelGenerationPipeline;
 class FVoxelFineShardSampler;
+enum class EVoxelEcologySourceKind : uint8;
 
 // 单次 Fine 采样任务的自然列 scratch；不改变生成缓存或结果的生命周期。
 class WHFRAMEWORK_API FVoxelGenerationColumnScratch
@@ -113,6 +114,16 @@ public:
 #endif
 
 	bool SampleColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError, const TAtomic<bool>* InCancel = nullptr) const;
+
+	/** Resolve natural ecology ownership and source kind in one bounded query. Project overlays and saved edits are evaluated by the caller. A failing visit may have received a prefix. */
+	bool VisitNaturalEcologyOwners(const FVoxelGenerationBounds& InBounds, TConstArrayView<FIntVector> InPositions,
+		TFunctionRef<bool(const FIntVector&, const FVoxelBlockState&, const FVoxelStableId&, EVoxelEcologySourceKind, FString&)> InVisit,
+		FString& OutError, const TAtomic<bool>* InCancel = nullptr) const;
+
+	/** Apply the project overlay and mark all written cells in caller-owned storage. */
+	bool ApplyOverlayWithWriteMask(const FIntVector& InSection, const FVoxelSectionWindow& InWindow,
+		TArrayView<FVoxelBlockState> InOutBlocks, TArrayView<uint8> OutWritten,
+		FString& OutError, const TAtomic<bool>* InCancel = nullptr) const;
 
 	bool EnumerateTrees(const FVoxelGenerationBounds& InBounds, TFunctionRef<void(const FIntVector&, int32, FVoxelStableId, const FVoxelColumnSample&)> InVisit, FString& OutError,
 		const TAtomic<bool>* InCancel = nullptr) const;

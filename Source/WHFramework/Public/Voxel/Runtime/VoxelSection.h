@@ -124,6 +124,9 @@ struct WHFRAMEWORK_API FVoxelSection
      */
     TArray<FVoxelBlockState> Blocks;
 
+    // 16³ 区段按 4³ 子区标记 Custom 来源；随区段元数据授额。
+    uint64 CustomRegionMask = 0;
+
     /**
      * 只存相对 Natural Base 的差异。
      */

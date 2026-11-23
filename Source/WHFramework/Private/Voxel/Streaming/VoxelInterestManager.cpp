@@ -121,6 +121,32 @@ namespace
 
 }
 
+bool FVoxelInterestManager::InitializeFineResidency(FVoxelFineResidency& InOutResidency,
+	const FVoxelStreamingSource& InSource, const FVoxelWorldManifest& InManifest,
+	const FVoxelViewSettings& InSettings, FString& OutError) const
+{
+	FVoxelFineWindowSettings Window = InSettings.Fine.WindowSettings(InSource.View);
+	const int64 Side = Window.PreferredShardSideCells;
+	const int64 Extra = (int64(CustomModelPaddingCells) + Side - 1) / Side * Side;
+	const int64 Radius = int64(Window.RadiusCells) + Extra;
+	const int64 Vertical = int64(Window.VerticalHalfExtentCells) + Extra;
+	if (Radius > MAX_int32 || Vertical > MAX_int32 ||
+		int64(InSource.View.FineLevel0RadiusCells) + CustomModelPaddingCells > MAX_int32 - 32 ||
+		int64(InSource.View.FineLevel0VerticalHalfExtentCells) + CustomModelPaddingCells > MAX_int32 - 32 ||
+		int64(InSource.View.CollisionGuardRadiusCells) + CustomModelPaddingCells > MAX_int32 - 32)
+	{
+		OutError = TEXT("Oversized: custom model Fine demand");
+		return false;
+	}
+	Window.RadiusCells = int32(Radius);
+	Window.VerticalHalfExtentCells = int32(Vertical);
+	return InOutResidency.Initialize(InSource.Id, Window, InSource.Center,
+		InSource.View.FineLevel0RadiusCells + CustomModelPaddingCells,
+		InSource.View.FineLevel0VerticalHalfExtentCells + CustomModelPaddingCells,
+		InSource.View.CollisionGuardRadiusCells + CustomModelPaddingCells,
+		InManifest.Settings.MinZ, InManifest.Settings.MaxZ, OutError);
+}
+
 FVoxelInterestSet FVoxelInterestManager::Compute(
 	TConstArrayView<FVoxelStreamingSource> InSources,
 	const FVoxelWorldManifest& InManifest,
@@ -149,9 +175,7 @@ FVoxelInterestSet FVoxelInterestManager::Compute(
 		{
 			FVoxelFineMovementDelta Movement;
 			if (!InViewSettings.Fine.Validate(Source.View, Prepared.PlanningError) ||
-				!Residency.Initialize(Source.Id, InViewSettings.Fine.WindowSettings(Source.View), Source.Center,
-				Source.View.FineLevel0RadiusCells, Source.View.FineLevel0VerticalHalfExtentCells,
-				Source.View.CollisionGuardRadiusCells, InManifest.Settings.MinZ, InManifest.Settings.MaxZ, Prepared.PlanningError) ||
+				!InitializeFineResidency(Residency, Source, InManifest, InViewSettings, Prepared.PlanningError) ||
 				!Residency.UpdateMovement(Source.Center, Source.VelocityCellsPerSecond, Source.View.FinePredictionSeconds,
 					Movement, Prepared.PlanningError) ||
 				!BuildFineShardDemand(Source, Residency, Prepared, Prepared.PlanningError) ||
@@ -931,9 +955,15 @@ void FVoxelInterestManager::AddExactSource(
 	}
 	else if (InSource.Has(EVoxelStreamingCapability::Collision) && InSource.CollisionRadius > 0)
 	{
+		const int64 GuardRadius = int64(InSource.CollisionRadius) + CustomModelPaddingCells;
+		if (GuardRadius > MAX_int32)
+		{
+			InOutInterest.PlanningError = TEXT("Oversized: custom model collision demand");
+			return;
+		}
 		const FVector Start(InSource.Center);
 		const FVector End = Start + InSource.VelocityCellsPerSecond * InSource.View.FinePredictionSeconds;
-		if (!FVoxelFineSpatial::GatherSweptGuard(Start, End, InSource.CollisionRadius,
+		if (!FVoxelFineSpatial::GatherSweptGuard(Start, End, int32(GuardRadius),
 			InManifest.Settings.MinZ, InManifest.Settings.MaxZ, 262144, Guard, Error, &GuardCapacity))
 		{
 			InOutInterest.PlanningError = MoveTemp(Error);
@@ -1077,7 +1107,7 @@ void FVoxelInterestManager::AddExactSource(
 			FVoxelExactDemand& Warmup = InOutInterest.Warmup.FindOrAdd(Key);
 			Warmup.bData = true;
 			Warmup.bWarmupData = true;
-			Warmup.bWarmupCollision |= GuardKeys.Contains(Key) || SourceInterest.SimulationSections.Contains(Key);
+			Warmup.bWarmupCollision |= Demand.bWarmupCollision || GuardKeys.Contains(Key) || SourceInterest.SimulationSections.Contains(Key);
 			Warmup.bFineRender |= CoreKeys.Contains(Key);
 		}
 	}
@@ -1109,6 +1139,32 @@ bool FVoxelInterestManager::BuildSimulationDemand(const FVoxelStreamingSource& I
 		Demand.bData = true;
 		Demand.bSimulation = true;
 		Demand.bCollision = true;
+		Demand.bWarmupData |= InSource.Has(EVoxelStreamingCapability::Readiness);
+		Demand.bWarmupCollision |= InSource.Has(EVoxelStreamingCapability::Readiness);
+	}
+	if (CustomModelPaddingCells > 0)
+	{
+		const int64 Radius = int64(InSource.SimulationRadius) + CustomModelPaddingCells;
+		if (Radius > MAX_int32)
+		{
+			OutError = TEXT("Oversized: custom model simulation collision demand");
+			return false;
+		}
+		TSet<FIntVector> CollisionOwners;
+		FVoxelFineSpatialCapacity OwnerCapacity{Resources, Consumer, EVoxelTerrainResourcePool::Working};
+		if (!FVoxelFineSpatial::GatherSweptGuard(FVector(InSource.Center), FVector(InSource.Center), int32(Radius),
+			InManifest.Settings.MinZ, InManifest.Settings.MaxZ, 262144, CollisionOwners, OutError, &OwnerCapacity) ||
+			!ReserveDemands(InOutInterest, SourceInterest, CollisionOwners.Num(), OutError)) return false;
+		for (const FIntVector& Key : CollisionOwners)
+		{
+			SourceInterest.DataSections.Add(Key);
+			SourceInterest.CollisionSections.Add(Key);
+			FVoxelExactDemand& Demand = InOutInterest.Exact.FindOrAdd(Key);
+			Demand.bData = true;
+			Demand.bCollision = true;
+			Demand.bWarmupData |= InSource.Has(EVoxelStreamingCapability::Readiness);
+			Demand.bWarmupCollision |= InSource.Has(EVoxelStreamingCapability::Readiness);
+		}
 	}
 	return true;
 }

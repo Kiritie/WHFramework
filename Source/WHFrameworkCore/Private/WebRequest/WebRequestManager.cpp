@@ -10,6 +10,49 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "WebRequest/FileDownloader/FileDownloaderInterface.h"
+#include "Misc/ScopeLock.h"
+#include "Serialization/Archive.h"
+
+class FWebRequestManager::FResponseBuffer : public FArchive
+{
+public:
+	explicit FResponseBuffer(int32 InLimit) : Limit(InLimit)
+	{
+		SetIsSaving(true);
+	}
+
+	virtual void Serialize(void* Data, int64 Length) override
+	{
+		FScopeLock Lock(&Mutex);
+		if (bTooLarge)
+		{
+			return;
+		}
+		if (Length < 0 || Length > Limit - Bytes.Num())
+		{
+			bTooLarge = true;
+			SetError();
+			return;
+		}
+		if (Length > 0)
+		{
+			Bytes.Append(static_cast<const uint8*>(Data), static_cast<int32>(Length));
+		}
+	}
+
+	void Take(FWebRequestTransferResult& OutResult)
+	{
+		FScopeLock Lock(&Mutex);
+		OutResult.bResponseTooLarge = bTooLarge;
+		OutResult.Body = MoveTemp(Bytes);
+	}
+
+private:
+	FCriticalSection Mutex;
+	int32 Limit;
+	TArray<uint8> Bytes;
+	bool bTooLarge = false;
+};
 
 const FUniqueType FWebRequestManager::Type = FUniqueType(&FManagerBase::Type);
 
@@ -63,6 +106,8 @@ void FWebRequestManager::OnTermination()
     ConnectRequestId.Invalidate();
     auto Requests = MoveTemp(WebRequestMap);
     WebRequestMap.Reset();
+    auto Completions = MoveTemp(BoundedRequestCompletions);
+    BoundedRequestCompletions.Reset();
     for (auto& Entry : Requests)
     {
         if (Entry.Value)
@@ -81,6 +126,14 @@ void FWebRequestManager::OnTermination()
         Downloader->OnDestroy.Clear();
         Downloader->bAutoDestroy = false;
         Downloader->CancelDownload();
+    }
+    for (auto& Entry : Completions)
+    {
+        if (!Entry.Value) continue;
+        FWebRequestTransferResult Result;
+        Result.RequestId = Entry.Key;
+        Result.bManagerTerminated = true;
+        Entry.Value(MoveTemp(Result));
     }
     bConnected = false;
     FManagerBase::OnTermination();
@@ -201,11 +254,95 @@ FGuid FWebRequestManager::SendWebRequest(const FString& InUrl, EWebRequestMethod
 	});
 }
 
+FGuid FWebRequestManager::SendWebRequestWithOptions(const FString& InUrl, EWebRequestMethod InMethod, FParameterMap InHeadMap, const FString& InBody, const FWebRequestOptions& InOptions, TFunction<void(FWebRequestTransferResult)> OnComplete, FGuid InRequestId)
+{
+	if (!IsInGameThread() || bStopping || !Lifetime || !OnComplete)
+	{
+		return FGuid();
+	}
+	if (!FMath::IsFinite(InOptions.TimeoutSeconds) || InOptions.TimeoutSeconds <= 0.0f || InOptions.MaxRequestBytes <= 0 || InOptions.MaxResponseBytes <= 0)
+	{
+		return FGuid();
+	}
+	const FTCHARToUTF8 EncodedBody(*InBody);
+	if (EncodedBody.Length() > InOptions.MaxRequestBytes || (!InUrl.StartsWith(TEXT("https://")) && !InUrl.StartsWith(TEXT("http://"))))
+	{
+		return FGuid();
+	}
+	if (InMethod != EWebRequestMethod::Get && InMethod != EWebRequestMethod::Post)
+	{
+		return FGuid();
+	}
+	const FGuid RequestId = InRequestId.IsValid() ? InRequestId : FGuid::NewGuid();
+	if (WebRequestMap.Contains(RequestId))
+	{
+		return FGuid();
+	}
+
+	const TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
+	const TSharedRef<FResponseBuffer> Buffer = MakeShared<FResponseBuffer>(InOptions.MaxResponseBytes);
+	Request->SetDelegateThreadPolicy(EHttpRequestDelegateThreadPolicy::CompleteOnGameThread);
+	Request->SetURL(InUrl);
+	Request->SetVerb(InMethod == EWebRequestMethod::Post ? TEXT("POST") : TEXT("GET"));
+	Request->SetTimeout(InOptions.TimeoutSeconds);
+	Request->SetHeader(TEXT("Content-Type"), TEXT("application/json; charset=utf-8"));
+	for (const auto& Header : InHeadMap.GetSource())
+	{
+		Request->SetHeader(Header.Key, Header.Value);
+	}
+	Request->SetContentAsString(InBody);
+	if (!Request->SetResponseBodyReceiveStream(Buffer))
+	{
+		return FGuid();
+	}
+
+	const TWeakPtr<uint8> WeakLifetime = Lifetime;
+	Request->OnProcessRequestComplete().BindLambda([this, WeakLifetime, RequestId, Buffer](FHttpRequestPtr CompletedRequest, FHttpResponsePtr Response, bool bSucceeded) mutable
+	{
+		// 收取流只持有自己的缓冲区；回调仅在 Manager 及原请求仍有效时接线。
+		if (!WeakLifetime.IsValid())
+		{
+			return;
+		}
+		const TSharedPtr<IHttpRequest>* OwnedRequest = WebRequestMap.Find(RequestId);
+		if (bStopping || !OwnedRequest || *OwnedRequest != CompletedRequest)
+		{
+			return;
+		}
+		WebRequestMap.Remove(RequestId);
+		TFunction<void(FWebRequestTransferResult)> Completion;
+		if (!BoundedRequestCompletions.RemoveAndCopyValue(RequestId, Completion)) return;
+		FWebRequestTransferResult Result;
+		Result.RequestId = RequestId;
+		Buffer->Take(Result);
+		Result.bTimedOut = CompletedRequest->GetFailureReason() == EHttpFailureReason::TimedOut;
+		if (Response.IsValid())
+		{
+			Result.StatusCode = Response->GetResponseCode();
+			Result.ServerRequestId = Response->GetHeader(TEXT("x-request-id")).Left(256);
+			Result.RetryAfter = Response->GetHeader(TEXT("Retry-After")).Left(256);
+		}
+		Result.bSucceeded = bSucceeded && !Result.bResponseTooLarge && Result.StatusCode >= 200 && Result.StatusCode < 300;
+		if (Completion) Completion(MoveTemp(Result));
+	});
+	WebRequestMap.Add(RequestId, Request);
+	BoundedRequestCompletions.Add(RequestId, MoveTemp(OnComplete));
+	if (!Request->ProcessRequest())
+	{
+		WebRequestMap.Remove(RequestId);
+		BoundedRequestCompletions.Remove(RequestId);
+		Request->OnProcessRequestComplete().Unbind();
+		return FGuid();
+	}
+	return RequestId;
+}
+
 bool FWebRequestManager::CancelWebRequest(const FGuid& RequestId)
 {
     check(IsInGameThread());
     TSharedPtr<IHttpRequest> Request;
     if (!WebRequestMap.RemoveAndCopyValue(RequestId, Request)) return false;
+    BoundedRequestCompletions.Remove(RequestId);
     if (Request)
     {
         Request->OnProcessRequestComplete().Unbind();
@@ -298,3 +435,4 @@ void FWebRequestManager::SetServerURL(const FString& InServerURL)
 	ServerIP = InServerURL.Mid(0, MidIndex);
 	ServerPort = FCString::Atoi(*InServerURL.Mid(MidIndex + 1));
 }
+

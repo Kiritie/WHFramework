@@ -55,7 +55,6 @@
 #include "Voxel/Save/VoxelDeltaCodec.h"
 #include "Voxel/Save/VoxelSceneColumnCodec.h"
 #include "Voxel/Prefabs/Data/VoxelPrefabData.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"

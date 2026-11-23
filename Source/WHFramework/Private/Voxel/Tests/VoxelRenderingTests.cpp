@@ -6,9 +6,9 @@
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Rendering/VoxelHeightfieldMesher.h"
-#include "Voxel/Rendering/DWHeightfieldTransitionBuilder.h"
-#include "Voxel/Rendering/DWVolumeTransitionPlanner.h"
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Rendering/VoxelHeightfieldTransitionBuilder.h"
+#include "Voxel/Rendering/VoxelVolumeTransitionPlanner.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Rendering/VoxelMeshClipper.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelProxyBuilder.h"
@@ -187,6 +187,21 @@ namespace
 		}
 		return MakeShared<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe>(MoveTemp(Registry));
 	}
+
+	bool BuildSurfaceForTest(const FVoxelSurfaceProxyBuilder& Builder, const FVoxelSurfaceTileKey& Key,
+		FVoxelSurfaceTileData& Data, FString& Error, const FVoxelTerrainGeometry& Geometry)
+	{
+		const double Deadline = FPlatformTime::Seconds() + 30.0;
+		do
+		{
+			Error.Reset();
+			if (Builder.Build(Key, Data, Error, nullptr, nullptr, nullptr, Geometry)) return true;
+			if (!Error.StartsWith(TEXT("YieldedImmediate:"))) return false;
+		}
+		while (FPlatformTime::Seconds() < Deadline);
+		Error = FString::Printf(TEXT("Surface test timed out while continuing generation: %s"), *Error);
+		return false;
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -324,6 +339,83 @@ bool FVoxelUnknownBoundaryTest::RunTest(const FString& InParameters)
 	TestEqual(TEXT("Confirmed solid neighbour suppresses the shared face"), CountTriangles(), 0);
 	Snapshot.Blocks[8 + 8 * 16 + 8 * 256] = 0;
 	TestEqual(TEXT("Known internal air cavity still renders its six sides"), CountTriangles(), 12);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelPrefabCustomModelTest, "WHFramework.Voxel.Rendering.PrefabCustomModel", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelPrefabCustomModelTest::RunTest(const FString& InParameters)
+{
+	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
+	FVoxelRuntimeDefinition& Definition = Registry.Definitions[1];
+	Definition.Shape = EVoxelShapeKind::Custom;
+	Definition.ModelOffsetCm = FVector(0, 0, 5);
+	for (int32 Material = 0; Material < 2; ++Material)
+	{
+		FVoxelBakedModelSection& Section = Definition.BakedModel.AddDefaulted_GetRef();
+		Section.BakedMaterialBank = 20 + Material;
+		Section.PositionsCm = {FVector(0, 0, 0), FVector(10, 0, 0), FVector(0, 10, 0)};
+		Section.Normals.Init(FVector::UpVector, 3);
+		Section.UVs.Init(FVector2D::ZeroVector, 3);
+		Section.VertexColors.Init(FLinearColor(0.2f, 0.4f, 0.6f, 0.5f), 3);
+		Section.Indices = {0, 1, 2};
+	}
+	FVoxelShapeRegistry Shapes;
+	Shapes.BuildDefaults();
+	FVoxelSectionSnapshot Snapshot;
+	Snapshot.Blocks.Init(0, 4096);
+	Snapshot.Blocks[0] = FVoxelBlockState(1, 0).Pack();
+	for (int32 Face = 0; Face < 6; ++Face)
+	{
+		Snapshot.Known[Face] = true;
+		Snapshot.Halo[Face].Init(0, 256);
+	}
+	FVoxelSectionMeshResult Mesh;
+	if (!TestTrue(TEXT("Custom prefab model builds"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh,
+		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 20.0))) return false;
+	TestEqual(TEXT("Different material banks remain separate"), Mesh.Batches.Num(), 2);
+	for (const FVoxelRenderBatch& Batch : Mesh.Batches)
+	{
+		TestEqual(TEXT("One authored triangle"), Batch.Mesh.Triangles.Num(), 3);
+		if (Batch.Mesh.Vertices.Num() == 3)
+		{
+			TestTrue(TEXT("Model offset is expressed in world centimeters"), Batch.Mesh.Vertices[0].Equals(FVector(0.5, 0.5, 0.25)));
+			TestEqual(TEXT("Authored alpha survives meshing"), Batch.Mesh.Colors[0].A, 0.5f);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCoarseCustomSampleTest, "WHFramework.Voxel.Rendering.CoarseCustomSample", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCoarseCustomSampleTest::RunTest(const FString& InParameters)
+{
+	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
+	Registry.Definitions[1].Shape = EVoxelShapeKind::Custom;
+	Registry.Definitions[1].bSolid = true;
+	Registry.Definitions[1].bOccludes = true;
+	FVoxelShapeRegistry Shapes;
+	Shapes.BuildDefaults();
+	FVoxelSectionSnapshot Snapshot;
+	Snapshot.Blocks.Init(0, 4096);
+	Snapshot.Blocks[0] = FVoxelBlockState(1, 0).Pack();
+	Snapshot.Blocks[1] = FVoxelBlockState(1, 0).Pack();
+	for (int32 Face = 0; Face < 6; ++Face)
+	{
+		Snapshot.Known[Face] = true;
+		Snapshot.Halo[Face].Init(0, 256);
+	}
+	FVoxelSectionMeshResult Mesh;
+	if (!TestTrue(TEXT("Coarse samples build"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh,
+		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
+	int32 Triangles = 0;
+	for (const FVoxelRenderBatch& Batch : Mesh.Batches) Triangles += Batch.Mesh.Triangles.Num() / 3;
+	TestEqual(TEXT("Solid coarse samples merge into one outer box"), Triangles, 12);
+	Registry.Definitions[1].bSolid = false;
+	FVoxelSectionMeshResult Decoration;
+	if (!TestTrue(TEXT("Non-solid coarse samples build"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Decoration,
+		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
+	TestEqual(TEXT("Non-solid decoration does not become an opaque coarse cube"), Decoration.TriangleCount, uint64(0));
 	return true;
 }
 
@@ -1034,6 +1126,15 @@ bool FVoxelProxyTreeSilhouetteTest::RunTest(const FString& InParameters)
 	if (!TestTrue(TEXT("Tree test query creates"),
 		FVoxelGenerationQuery::Create(Config, Cache, Query, Error))) return false;
 	const FVoxelEcologyGenerator Ecology(Config->Recipe.ToSharedRef());
+	int32 EmittedBeforeStop = 0;
+	const bool bFinishedEmission = Ecology.EmitTree(FIntVector(0, 0, 0), 8, 2, FVoxelTreeSpecies(), FVoxelStableId(),
+		[&EmittedBeforeStop](const FVoxelEcologyPlanWrite&)
+		{
+			++EmittedBeforeStop;
+			return false;
+		});
+	TestFalse(TEXT("Tree emission reports a stopped visitor"), bFinishedEmission);
+	TestEqual(TEXT("Stopped tree emission does not continue producing cells"), EmittedBeforeStop, 1);
 	auto SampleColumn = [&Query, &Error](const FIntVector& Position,
 		FVoxelColumnSample& Column)
 	{
@@ -1068,6 +1169,52 @@ bool FVoxelProxyTreeSilhouetteTest::RunTest(const FString& InParameters)
 			}
 		}, Candidates, Accepted);
 	if (!TestTrue(TEXT("Tree planner accepts candidates"), Accepted > 0)) return false;
+	const FVoxelGenerationBounds OwnershipBounds{
+		FirstAnchor, FirstAnchor + FIntVector(1, 1, 8)
+	};
+	if (!TestTrue(TEXT("Tree ownership query prepares"), Query.Prepare(OwnershipBounds, Error))) return false;
+	const FVoxelGenerationPipeline OwnershipPipeline(Config, Cache);
+	TArray<FIntVector> OwnershipPositions;
+	for (int32 Z = 0; Z < 8; ++Z) OwnershipPositions.Add(FirstAnchor + FIntVector(0, 0, Z));
+	TMap<FIntVector, FVoxelStableId> BatchOwners;
+	TMap<FIntVector, FVoxelBlockState> BatchBlocks;
+	if (!TestTrue(TEXT("Tree ownership batch resolves"), OwnershipPipeline.VisitNaturalEcologyOwners(
+		OwnershipBounds, OwnershipPositions,
+		[&BatchOwners, &BatchBlocks](const FIntVector& Position, const FVoxelBlockState& Block, const FVoxelStableId& Owner, EVoxelEcologySourceKind, FString&)
+		{
+			BatchOwners.Add(Position, Owner);
+			BatchBlocks.Add(Position, Block);
+			return true;
+		}, Error))) return false;
+	bool bFoundOwnedCell = false;
+	for (int32 Z = 0; Z < 8; ++Z)
+	{
+		const FIntVector Position = FirstAnchor + FIntVector(0, 0, Z);
+		uint32 Symbol = 0;
+		uint32 TracedSymbol = 0;
+		bool bOwned = false;
+		if (!TestTrue(TEXT("Natural symbol samples"), Query.SampleSymbol(Position, Symbol, Error)) ||
+			!TestTrue(TEXT("Natural ownership samples"), Query.SampleEcologyOwnership(Position, FirstTreeId, TracedSymbol, bOwned, Error))) return false;
+		TestEqual(TEXT("Ownership query preserves the generated symbol"), TracedSymbol, Symbol);
+		FVoxelStableId ResolvedOwner;
+		EVoxelEcologySourceKind SourceKind = EVoxelEcologySourceKind::None;
+		uint32 ResolvedSymbol = 0;
+		if (!TestTrue(TEXT("Natural owner resolves without a candidate"), Query.SampleEcologyOwner(Position, ResolvedSymbol, ResolvedOwner, Error, &SourceKind))) return false;
+		if (bOwned) TestTrue(TEXT("Tree ownership is distinguished from other ecology"), SourceKind == EVoxelEcologySourceKind::Tree);
+		TestEqual(TEXT("Resolved owner preserves the generated symbol"), ResolvedSymbol, Symbol);
+		TestTrue(TEXT("Owner resolution agrees with the identity query"), (ResolvedOwner == FirstTreeId) == bOwned);
+		FVoxelBlockState ExpectedBlock;
+		if (!TestTrue(TEXT("Natural symbol converts to a runtime block"), Config->ToRuntime(Symbol, ExpectedBlock))) return false;
+		TestTrue(TEXT("Batch preserves natural owner and state"), BatchOwners.FindChecked(Position) == ResolvedOwner &&
+			BatchBlocks.FindChecked(Position) == ExpectedBlock);
+		bFoundOwnedCell |= bOwned;
+		bool bWrongOwner = true;
+		FVoxelStableId WrongId = FirstTreeId;
+		WrongId.Low ^= 1;
+		if (!TestTrue(TEXT("Other owner samples"), Query.SampleEcologyOwnership(Position, WrongId, TracedSymbol, bWrongOwner, Error))) return false;
+		TestFalse(TEXT("A different identity cannot own this tree cell"), bWrongOwner);
+	}
+	TestTrue(TEXT("Generated tree has an owned trunk cell"), bFoundOwnedCell);
 	const TSharedRef<FVoxelGenerationPipeline, ESPMode::ThreadSafe> SurfaceGenerator =
 		MakeShared<FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache);
 	FVoxelTestOverlaySource NoSurfaceEdits;
@@ -1187,18 +1334,18 @@ bool FVoxelSurfaceDistantEditsTest::RunTest(const FString& InParameters)
 	const FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::Surface, FIntVector::ZeroValue, Key.Level}, 16, Settings.MinZ, Settings.MaxZ, 17, 23};
 	FString Error;
 	FVoxelSurfaceTileData Natural;
-	if (!TestTrue(TEXT("Coarse surface builds"), Builder.Build(Key, Natural, Error, nullptr, nullptr, nullptr, Geometry))) return false;
+	if (!BuildSurfaceForTest(Builder, Key, Natural, Error, Geometry)) { AddError(FString::Printf(TEXT("Coarse surface build failed: %s"), *Error)); return false; }
 	const int32 BaseZ = (VoxelGeneration::FloorDivide(Natural.GroundZ[0] + 31, 16) + 1) * 16;
 	Overlay.Set(FIntVector(0, 0, BaseZ), FVoxelBlockState(1, 0));
 	FVoxelSurfaceTileData Tiny;
-	if (!TestTrue(TEXT("Small player edit builds"), Builder.Build(Key, Tiny, Error, nullptr, nullptr, nullptr, Geometry))) return false;
+	if (!TestTrue(TEXT("Small player edit builds"), BuildSurfaceForTest(Builder, Key, Tiny, Error, Geometry))) return false;
 	TestEqual(TEXT("Subcell edit does not create a distant block"), Tiny.DistantCells.Num(), Natural.DistantCells.Num());
 	for (int32 Z = 1; Z < 16; ++Z)
 	{
 		Overlay.Set(FIntVector(0, 0, BaseZ + Z), FVoxelBlockState(1, 0));
 	}
 	FVoxelSurfaceTileData Built;
-	if (!TestTrue(TEXT("Visible player construction builds"), Builder.Build(Key, Built, Error, nullptr, nullptr, nullptr, Geometry))) return false;
+	if (!TestTrue(TEXT("Visible player construction builds"), BuildSurfaceForTest(Builder, Key, Built, Error, Geometry))) return false;
 	bool bFound = false;
 	for (const FVoxelDistantCell& Cell : Built.DistantCells)
 	{
@@ -1212,7 +1359,7 @@ bool FVoxelSurfaceDistantEditsTest::RunTest(const FString& InParameters)
 	}
 	FVoxelSurfaceTileData CrossBoundary;
 	if (!TestTrue(TEXT("Cross-boundary construction builds"),
-		Builder.Build(Key, CrossBoundary, Error, nullptr, nullptr, nullptr, Geometry))) return false;
+		BuildSurfaceForTest(Builder, Key, CrossBoundary, Error, Geometry))) return false;
 	bool bShowsShortEdge = false;
 	for (const FVoxelDistantCell& Cell : CrossBoundary.DistantCells)
 	{
@@ -1229,7 +1376,7 @@ bool FVoxelSurfaceDistantEditsTest::RunTest(const FString& InParameters)
 	}
 	FVoxelSurfaceTileData Removed;
 	if (!TestTrue(TEXT("Destroyed construction builds"),
-		Builder.Build(Key, Removed, Error, nullptr, nullptr, nullptr, Geometry))) return false;
+		BuildSurfaceForTest(Builder, Key, Removed, Error, Geometry))) return false;
 	bool bRetainsDestroyedColumn = false;
 	for (const FVoxelDistantCell& Cell : Removed.DistantCells)
 	{
@@ -1259,11 +1406,11 @@ bool FVoxelSurfaceProxyOverlayTest::RunTest(const FString& InParameters)
 	const FVoxelSurfaceTileKey Key{ FIntPoint::ZeroValue, 0 };
 	FVoxelSurfaceTileData Natural;
 	FString Error;
-	TestTrue(TEXT("Natural surface builds without exact runtime"), Builder.Build(Key, Natural, Error, nullptr, nullptr, nullptr, FixtureGeometry(Key, 1)));
+	if (!BuildSurfaceForTest(Builder, Key, Natural, Error, FixtureGeometry(Key, 1))) { AddError(FString::Printf(TEXT("Natural surface build failed: %s"), *Error)); return false; }
 	const int32 NaturalGround = Natural.GroundZ[0];
 	Overlay.Set(FIntVector(-1, 0, NaturalGround + 1), FVoxelBlockState());
 	FVoxelSurfaceTileData BorderEdit;
-	TestTrue(TEXT("Border edit surface builds"), Builder.Build(Key, BorderEdit, Error, nullptr, nullptr, nullptr, FixtureGeometry(Key, 1)));
+	TestTrue(TEXT("Border edit surface builds"), BuildSurfaceForTest(Builder, Key, BorderEdit, Error, FixtureGeometry(Key, 1)));
 	TestTrue(TEXT("Adjacent edit revision is captured for distant silhouettes"),
 		BorderEdit.Revision > Natural.Revision);
 	TestEqual(TEXT("Adjacent edit leaves sampled ground unchanged"),
@@ -1271,12 +1418,12 @@ bool FVoxelSurfaceProxyOverlayTest::RunTest(const FString& InParameters)
 
 	Overlay.Set(FIntVector(0, 0, NaturalGround - 20), FVoxelBlockState());
 	FVoxelSurfaceTileData UndergroundEdit;
-	TestTrue(TEXT("Underground overlay surface builds"), Builder.Build(Key, UndergroundEdit, Error, nullptr, nullptr, nullptr, FixtureGeometry(Key, 1)));
+	TestTrue(TEXT("Underground overlay surface builds"), BuildSurfaceForTest(Builder, Key, UndergroundEdit, Error, FixtureGeometry(Key, 1)));
 	TestEqual(TEXT("Underground edit does not change surface"), UndergroundEdit.GroundZ[0], NaturalGround);
 
 	Overlay.Set(FIntVector(0, 0, NaturalGround), FVoxelBlockState());
 	FVoxelSurfaceTileData SurfaceEdit;
-	TestTrue(TEXT("Surface overlay builds"), Builder.Build(Key, SurfaceEdit, Error, nullptr, nullptr, nullptr, FixtureGeometry(Key, 1)));
+	TestTrue(TEXT("Surface overlay builds"), BuildSurfaceForTest(Builder, Key, SurfaceEdit, Error, FixtureGeometry(Key, 1)));
 	TestTrue(
 		FString::Printf(
 			TEXT("Surface removal lowers the visible ground (natural=%d, edited=%d)"),
@@ -1296,8 +1443,54 @@ bool FVoxelSurfaceProxyOverlayTest::RunTest(const FString& InParameters)
 		SurfaceSettings,
 		MaterialOverlay, MakeSurfaceRegistry());
 	FVoxelSurfaceTileData MaterialEdit;
-	TestTrue(TEXT("Remapped material overlay builds"), RemappedBuilder.Build(Key, MaterialEdit, Error, nullptr, nullptr, nullptr, FixtureGeometry(Key, 1)));
+	TestTrue(TEXT("Remapped material overlay builds"), BuildSurfaceForTest(RemappedBuilder, Key, MaterialEdit, Error, FixtureGeometry(Key, 1)));
 	TestEqual(TEXT("Overlay material retains runtime identity"), MaterialEdit.SurfaceStates[0].Pack(), uint32(1));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FVoxelSurfaceNonSolidCustomTest,
+	"WHFramework.Voxel.Rendering.SurfaceNonSolidCustom",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelSurfaceNonSolidCustomTest::RunTest(const FString& InParameters)
+{
+	const auto Config = VoxelTest::MakeGenerationConfig();
+	const auto Generator = VoxelTest::MakeGenerator();
+	FVoxelGenerationSettings Settings = Config->Recipe->Settings;
+	Settings.MaxZ = 512;
+	FVoxelRegistrySnapshot Registry = *MakeSurfaceRegistry();
+	FVoxelRuntimeDefinition Custom;
+	Custom.TypeId = uint16(Registry.Definitions.Num());
+	Custom.Shape = EVoxelShapeKind::Custom;
+	Custom.bSolid = false;
+	Registry.Definitions.Add(Custom);
+	const auto SharedRegistry = MakeShared<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe>(MoveTemp(Registry));
+	FVoxelTestOverlaySource Overlay;
+	const FVoxelSurfaceProxyBuilder Builder(Generator, Config, Settings, Overlay, SharedRegistry);
+	const FVoxelSurfaceTileKey Key{FIntPoint::ZeroValue, 5};
+	const FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::Surface, FIntVector::ZeroValue, Key.Level}, 16, Settings.MinZ, Settings.MaxZ, 17, 23};
+	FString Error;
+	FVoxelSurfaceTileData Natural;
+	if (!BuildSurfaceForTest(Builder, Key, Natural, Error, Geometry)) { AddError(FString::Printf(TEXT("Natural surface build failed: %s"), *Error)); return false; }
+	const int32 BaseZ = (VoxelGeneration::FloorDivide(Natural.GroundZ[0] + 31, 16) + 1) * 16;
+	for (int32 Z = 0; Z < 16; ++Z)
+	{
+		Overlay.Set(FIntVector(0, 0, BaseZ + Z), FVoxelBlockState(Custom.TypeId, 0));
+	}
+	FVoxelSurfaceTileData WithObject;
+	if (!TestTrue(TEXT("Surface with non-solid custom voxels builds"), BuildSurfaceForTest(Builder, Key, WithObject, Error, Geometry))) return false;
+	TestEqual(TEXT("Non-solid custom voxels do not replace terrain height"), WithObject.GroundZ[0], Natural.GroundZ[0]);
+	TestEqual(TEXT("Non-solid custom voxels do not replace terrain material"), WithObject.SurfaceStates[0].Pack(), Natural.SurfaceStates[0].Pack());
+	for (const FVoxelDistantCell& Cell : WithObject.DistantCells)
+	{
+		TestNotEqual(TEXT("Non-solid custom voxels do not become distant solid boxes"), Cell.State.TypeId, Custom.TypeId);
+	}
+	Overlay.Set(FIntVector(0, 0, BaseZ + 16), FVoxelBlockState(1, 0));
+	FVoxelSurfaceTileData WithBlock;
+	if (!TestTrue(TEXT("Ordinary block above non-solid voxels builds"), BuildSurfaceForTest(Builder, Key, WithBlock, Error, Geometry))) return false;
+	TestEqual(TEXT("Ordinary blocks still update terrain height"), WithBlock.GroundZ[0], BaseZ + 16);
+	TestEqual(TEXT("Ordinary blocks retain their material"), WithBlock.SurfaceStates[0].TypeId, uint16(1));
 	return true;
 }
 

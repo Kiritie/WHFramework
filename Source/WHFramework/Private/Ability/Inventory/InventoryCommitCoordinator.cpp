@@ -255,6 +255,10 @@ FInventoryCommandResult FInventoryCommitCoordinator::Commit(FInventoryPlan InPla
             return Result;
         }
     }
+    for(FName Name : PreparedNames)
+    {
+        World.Adapters.FindChecked(Name)->FinalizeCommitted(Record.TransactionId);
+    }
     for(const FInventorySnapshot& Before : InPlan.Before)
     {
         for(const FInventorySlotState& Slot : Before.Slots)

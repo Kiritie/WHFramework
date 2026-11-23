@@ -43,6 +43,8 @@ protected:
 	void OnLevelViewportClientListChanged();
 
 private:
+	void RegisterVoxelSceneToolset();
+
 	TArray<FClassPickerDefaults> DefaultClassPickers;
 
 	TSharedPtr<class FUICommandList> PluginCommands;
@@ -56,5 +58,6 @@ private:
 	FDelegateHandle MenuStartupHandle;
 	FDelegateHandle BlueprintCompiledHandle;
 	FDelegateHandle ViewportListChangedHandle;
+	FDelegateHandle VoxelSceneToolsetRegistrationHandle;
 	FTSTicker::FDelegateHandle EndPIEResetHandle;
 };

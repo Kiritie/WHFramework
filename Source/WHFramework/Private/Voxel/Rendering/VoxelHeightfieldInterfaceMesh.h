@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Voxel/Rendering/DWHeightfieldTransitionBuilder.h"
+#include "Voxel/Rendering/VoxelHeightfieldTransitionBuilder.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 
 // 每次仅准备一个冻结边缘的小区间；Count 和 Build 使用相同断点、材质及水面规则。

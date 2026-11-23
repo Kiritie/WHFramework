@@ -478,4 +478,38 @@ bool FVoxelFinePageCoverageTest::RunTest(const FString& InParameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCustomModelStreamingMarginTest,
+	"WHFramework.Voxel.Streaming.CustomModelMargin",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelCustomModelStreamingMarginTest::RunTest(const FString& InParameters)
+{
+	(void)InParameters;
+	FVoxelWorldManifest Manifest;
+	Manifest.Settings.MinZ = -256;
+	Manifest.Settings.MaxZ = 256;
+	FVoxelViewSettings Settings;
+	FVoxelStreamingSource Source;
+	Source.Id = FGuid::NewGuid();
+	FVoxelInterestManager Manager;
+	FVoxelFineResidency Baseline;
+	FString Error;
+	if (!TestTrue(TEXT("Baseline Fine residency initializes"),
+		Manager.InitializeFineResidency(Baseline, Source, Manifest, Settings, Error))) return false;
+	Manager.SetCustomModelPaddingCells(1);
+	FVoxelFineResidency Expanded;
+	if (!TestTrue(TEXT("Custom model margin initializes"),
+		Manager.InitializeFineResidency(Expanded, Source, Manifest, Settings, Error))) return false;
+	const int32 Side = Settings.Fine.ShardSideCells;
+	TestEqual(TEXT("Owner margin expands the Fine window by whole shards"),
+		Expanded.GetCurrent().Bounds.Max.X - Baseline.GetCurrent().Bounds.Max.X, Side);
+	TestTrue(TEXT("The expanded window retains every baseline shard"),
+		Expanded.GetResidentShards().Includes(Baseline.GetResidentShards()));
+	Settings.Fine.MaximumWindowShards = Baseline.GetCurrent().Shards.Num();
+	FVoxelFineResidency Oversized;
+	TestFalse(TEXT("Insufficient window budget rejects instead of shrinking the owner margin"),
+		Manager.InitializeFineResidency(Oversized, Source, Manifest, Settings, Error));
+	return true;
+}
+
 #endif

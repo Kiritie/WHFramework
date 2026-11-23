@@ -374,7 +374,7 @@ namespace VoxelFineRefactorTest
     {
     public:
         virtual bool ApplySectionWindow(const FIntVector& InSectionCoordinate, const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> InOutBlocks,
-            FString& OutError, const TAtomic<bool>* InCancel) const override
+            FString& OutError, const TAtomic<bool>* InCancel, TArrayView<uint8> InOutWritten = {}) const override
         {
             if (InCancel && InCancel->Load())
             {
@@ -385,7 +385,12 @@ namespace VoxelFineRefactorTest
             {
                 for (const FIntVector& Cell : {FIntVector(0, 0, 1), FIntVector(1, 0, 1)})
                 {
-                    if (InWindow.Contains(Cell)) InOutBlocks[InWindow.Index(Cell)] = FVoxelBlockState(9, 0);
+                    if (InWindow.Contains(Cell))
+                    {
+                        const int32 Index = InWindow.Index(Cell);
+                        InOutBlocks[Index] = FVoxelBlockState(9, 0);
+                        if (!InOutWritten.IsEmpty()) InOutWritten[Index] = 1;
+                    }
                 }
             }
             OutError.Reset();
@@ -405,6 +410,15 @@ bool FVoxelFineExactSamplingTest::RunTest(const FString& InParameters)
     const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
     const auto Authored = MakeShared<VoxelFineRefactorTest::FAuthoredOverlay, ESPMode::ThreadSafe>();
     const auto Generator = MakeShared<FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache, Authored, false);
+	FVoxelSectionWindow MaskWindow;
+	TArray<FVoxelBlockState> MaskBlocks;
+	MaskBlocks.Init(FVoxelBlockState(9, 0), MaskWindow.Num());
+	TArray<uint8> Written;
+	Written.Init(0, MaskWindow.Num());
+	if (!TestTrue(TEXT("Authored write mask builds"), Generator->ApplyOverlayWithWriteMask(
+		FIntVector(0, 0, 2), MaskWindow, MaskBlocks, Written, Error))) return false;
+	TestEqual(TEXT("A same-value authored write remains visible"), Written[MaskWindow.Index(FIntVector(0, 0, 1))], uint8(1));
+	TestEqual(TEXT("An untouched cell remains unmarked"), Written[MaskWindow.Index(FIntVector(2, 0, 1))], uint8(0));
     auto Overlay = MakeShared<FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe>();
     FVoxelOverlaySnapshot Erased;
     Erased.Section = FIntVector(0, 0, 2);

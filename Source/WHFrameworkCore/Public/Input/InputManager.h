@@ -44,7 +44,7 @@ public:
 public:
 	virtual void UpdateInputMode();
 
-	virtual void RequestInputMode(const void* InOwner, EInputMode InInputMode, int32 InPriority = 0);
+	virtual void RequestInputMode(const void* InOwner, EInputMode InInputMode, int32 InPriority = 0, bool bInYieldToCommonUI = false);
 
 	virtual void ReleaseInputMode(const void* InOwner);
 
@@ -57,6 +57,7 @@ protected:
 	{
 		EInputMode InputMode = EInputMode::None;
 		int32 Priority = 0;
+		bool bYieldToCommonUI = false;
 	};
 
 	EInputMode DefaultInputMode;

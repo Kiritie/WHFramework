@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
 #include "Voxel/Rendering/VoxelProxyPageMesh.h"
 

@@ -3,6 +3,8 @@
 #include "Asset/AssetManagerBase.h"
 
 #include "Debug/DebugModuleTypes.h"
+#include "Interfaces/IPluginManager.h"
+#include "Scene/Object/SceneObjectData.h"
 
 UAssetManagerBase::UAssetManagerBase()
 {
@@ -19,6 +21,28 @@ UAssetManagerBase& UAssetManagerBase::Get()
 void UAssetManagerBase::StartInitialLoading()
 {
 	Super::StartInitialLoading();
+
+	const FPrimaryAssetType SceneObjectType(TEXT("SceneObject"));
+	FPrimaryAssetTypeInfo ExistingType;
+	const bool bHasConfiguredType = GetPrimaryAssetTypeInfo(SceneObjectType, ExistingType);
+	if (bHasConfiguredType && (ExistingType.AssetBaseClassLoaded != USceneObjectData::StaticClass() ||
+		ExistingType.bHasBlueprintClasses || ExistingType.bIsEditorOnly))
+	{
+		UE_LOG(LogTemp, Error, TEXT("SceneObject primary asset type has incompatible scan settings."));
+		return;
+	}
+	TArray<FString> Paths{TEXT("/Game")};
+	for (const TSharedRef<IPlugin>& Plugin : IPluginManager::Get().GetEnabledPluginsWithContent())
+	{
+		Paths.AddUnique(Plugin->GetMountedAssetPath());
+	}
+	ScanPathsForPrimaryAssets(SceneObjectType, Paths, USceneObjectData::StaticClass(), false, false, false);
+	if (!bHasConfiguredType)
+	{
+		FPrimaryAssetRules Rules;
+		Rules.CookRule = EPrimaryAssetCookRule::AlwaysCook;
+		SetPrimaryAssetTypeRules(SceneObjectType, Rules);
+	}
 }
 
 void UAssetManagerBase::ReleaseRuntimeData()

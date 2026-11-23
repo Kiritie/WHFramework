@@ -31,6 +31,7 @@ struct FVoxelViewManager::FF0FineWorker
 	TSharedRef<const FVoxelShapeRegistry, ESPMode::ThreadSafe> Shapes;
 	FVoxelGenerationConsumerKey Consumer;
 	FVoxelFineStreamingPolicy Policy;
+	double BlockSizeCm = 0.0;
 	FVoxelSectionStamp SectionStamp;
 	uint64 Revision = 0;
 	bool bSnapshotCaptured = false;
@@ -81,7 +82,7 @@ struct FVoxelViewManager::FF0FineWorker
 		BeforeCapacityBuild = Resources->ReleaseVersionExcludingOwner(Consumer);
 		if (!Mesher)
 		{
-			auto Candidate = MakeUnique<FVoxelFineShardMeshing>(Samples.ToSharedRef(), Registry, Shapes, Resources, Consumer);
+			auto Candidate = MakeUnique<FVoxelFineShardMeshing>(Samples.ToSharedRef(), Registry, Shapes, Resources, Consumer, BlockSizeCm);
 			if (!Candidate->Initialize(uint64(Policy.MaximumMeshPieceMegabytes) * 1024 * 1024,
 				uint64(Policy.MaximumShardGeometryMegabytes) * 1024 * 1024, Result.Error))
 			{
@@ -151,6 +152,7 @@ struct FVoxelViewManager::FFineShardWorker
 	FVoxelGenerationConsumerKey Consumer;
 	FVoxelFineBuildAttempt Attempt;
 	FVoxelFineStreamingPolicy Policy;
+	double BlockSizeCm = 0.0;
 	uint64 RecipeHash = 0;
 	int32 WorldMinZ = 0;
 	int32 WorldMaxZ = 0;
@@ -275,7 +277,7 @@ struct FVoxelViewManager::FFineShardWorker
 			}
 			if (!Samples) { Result.Error = TEXT("Fine Shard采样结果不完整"); return Result; }
 			if (SamplesReady) SamplesReady->Store(true);
-			auto Candidate = MakeUnique<FVoxelFineShardMeshing>(Samples.ToSharedRef(), Registry, Shapes, Resources, Consumer);
+			auto Candidate = MakeUnique<FVoxelFineShardMeshing>(Samples.ToSharedRef(), Registry, Shapes, Resources, Consumer, BlockSizeCm);
 			if (!Candidate->Initialize(uint64(Policy.MaximumMeshPieceMegabytes) * 1024 * 1024,
 				uint64(Policy.MaximumShardGeometryMegabytes) * 1024 * 1024, Result.Error))
 			{
@@ -957,6 +959,7 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey)
 	Worker->RegistrationLease = Slot->RegistrationLease;
 	Worker->Consumer = Consumer;
 	Worker->Policy = Module.GetViewSettings().Fine;
+	Worker->BlockSizeCm = Module.BlockSize();
 	Worker->RecipeHash = Module.GetManifest().RecipeHash;
 	Worker->WorldMinZ = Module.GetManifest().Settings.MinZ;
 	Worker->WorldMaxZ = Module.GetManifest().Settings.MaxZ;
@@ -1203,6 +1206,7 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 		Worker->Samples = MoveTemp(Samples);
 		Worker->Consumer = Consumer;
 		Worker->Policy = Module.GetViewSettings().Fine;
+		Worker->BlockSizeCm = Module.BlockSize();
 		Worker->SectionStamp = Section->Stamp;
 		Worker->Revision = InRevision;
 		Slot->PendingF0Worker = MoveTemp(Worker);

@@ -9,6 +9,48 @@
 #include "Voxel/Task/VoxelTerrainResources.h"
 #include "Voxel/Streaming/VoxelInterest.h"
 #include "Voxel/Streaming/VoxelStreamingSource.h"
+#include "Voxel/Rendering/VoxelViewLod.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainFineSurfaceTest,
+	"WHFramework.Voxel.Rendering.Plan.FineSurfaceWithoutProxy", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainFineSurfaceTest::RunTest(const FString& InParameters)
+{
+	(void)InParameters;
+	FVoxelStreamingSource Source;
+	Source.Id = FGuid::NewGuid();
+	Source.Capabilities = EVoxelStreamingCapability::FineVisual | EVoxelStreamingCapability::WorldVisual;
+	Source.View.FineRadiusCells = 32;
+	Source.View.VoxelProxyRadiusCells = 512;
+	Source.View.SurfaceRadiusCells = 96;
+	Source.View.MacroRadiusCells = 128;
+	const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
+	TestEqual(TEXT("Proxy range collapses to Fine despite the configured legacy radius"), Ranges.Proxy, 32);
+	TestEqual(TEXT("Surface range is independent of the configured Proxy radius"), Ranges.Surface, 96);
+
+	FVoxelInterestSet Interest;
+	Interest.FinePagePlan = MakeShared<FVoxelFinePagePlan, ESPMode::ThreadSafe>();
+	Interest.Sources.Add(Source.Id).Source = Source;
+	FVoxelWorldManifest Manifest;
+	Manifest.Settings.MinZ = -32;
+	Manifest.Settings.MaxZ = 64;
+	Manifest.BaseSampleHash = 17;
+	Manifest.RegistryHash = 23;
+	FVoxelViewSettings Settings;
+	FString Error;
+	if (!FVoxelTerrainDomainPlanner::Build(MakeArrayView(&Source, 1), Manifest, Settings, Interest, Error))
+	{
+		AddError(FString::Printf(TEXT("Fine to Surface planning failed: %s"), *Error));
+		return false;
+	}
+	TestTrue(TEXT("No VoxelProxy pages are scheduled"), Interest.VoxelProxy.IsEmpty());
+	TestFalse(TEXT("Surface pages are scheduled"), Interest.Surface.IsEmpty());
+	for (const auto& Pair : Interest.Geometry)
+	{
+		TestNotEqual(TEXT("Geometry excludes VoxelProxy"), Pair.Key.Representation, EVoxelTerrainRepresentation::VoxelProxy);
+	}
+	return true;
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainScreenErrorSymmetryTest, "WHFramework.Voxel.Rendering.Plan.ScreenErrorSymmetry", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

@@ -84,8 +84,7 @@ namespace
 			{
 				if (!AddFrozenGenerationBytes(OutBytes, FrozenGenerationArrayBytes(Piece.Writes, bInClone)) ||
 					!AddFrozenGenerationBytes(OutBytes, FrozenGenerationArrayBytes(Piece.ClearVolumes, bInClone)) ||
-					!AddFrozenGenerationBytes(OutBytes, FrozenGenerationArrayBytes(Piece.Connectors, bInClone)) ||
-					!AddFrozenGenerationBytes(OutBytes, FrozenGenerationArrayBytes(Piece.Details, bInClone))) return false;
+					!AddFrozenGenerationBytes(OutBytes, FrozenGenerationArrayBytes(Piece.Connectors, bInClone))) return false;
 			}
 		}
 		for (const auto& Rules : InRecipe.SurfaceRules)

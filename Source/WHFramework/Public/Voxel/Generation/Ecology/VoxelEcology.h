@@ -7,11 +7,21 @@ class FVoxelTerrainResourceLease;
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
 #include "Voxel/Generation/VoxelGenerationTypes.h"
 
+enum class EVoxelEcologySourceKind : uint8
+{
+	None,
+	Tree,
+	Grass,
+	Flower,
+	CaveDecoration
+};
+
 struct WHFRAMEWORK_API FVoxelEcologyPlanWrite
 {
 	FIntVector Position = FIntVector::ZeroValue;
 	uint32 Value = 0;
 	uint8 Priority = 0;
+	EVoxelEcologySourceKind SourceKind = EVoxelEcologySourceKind::None;
 	FVoxelStableId OwnerId;
 };
 
@@ -84,6 +94,8 @@ struct WHFRAMEWORK_API FVoxelEcologyPlan
 	bool Reserve(int32 InWriteCount, FString& OutError);
 	bool Finalize(FString* OutError = nullptr);
 	bool Sample(const FIntVector& InPosition, uint32& OutValue) const;
+	/** Read this plan's winning write; other plans and later stages may still replace it. */
+	const FVoxelEcologyPlanWrite* FindWrite(const FIntVector& InPosition) const;
 	/** 仅持有的 native heap backing；root、共享控制器与退休任务由 Cache 构建路径授予。 */
 	uint64 GetAllocatedBytes() const;
 
@@ -107,6 +119,10 @@ public:
 	static bool ContainsCrown(const FIntVector& InOffset, int32 InRadius, const FVoxelStableId& InTreeId, EVoxelTreeForm InForm = EVoxelTreeForm::Broadleaf);
 	FVoxelTreeSpecies SelectTreeSpecies(const FVoxelColumnSample& InColumn, const FVoxelStableId& InTreeId) const;
 	static uint16 SelectLeaf(const FVoxelTreeSpecies& InSpecies, int32 InZ, int32 InRadius);
+	/** Emit one tree's voxel writes; false from the visitor stops emission. */
+	bool EmitTree(const FIntVector& InAnchor, int32 InHeight, int32 InCrownRadius, const FVoxelTreeSpecies& InSpecies,
+		const FVoxelStableId& InOwnerId, TFunctionRef<bool(const FVoxelEcologyPlanWrite&)> InEmit,
+		const TAtomic<bool>* InCancel = nullptr) const;
 
 	bool BuildPlan(
 		const FVoxelGenerationBounds& InBounds,
@@ -135,6 +151,7 @@ private:
 		const FInt64Vector& InPosition,
 		uint32 InValue,
 		uint8 InPriority,
+		EVoxelEcologySourceKind InSourceKind,
 		const FVoxelStableId& InOwnerId);
 
 	void BuildTrees(

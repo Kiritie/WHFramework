@@ -48,8 +48,6 @@ namespace
 		Piece.Bounds = {FIntVector::ZeroValue, FIntVector(3, 1, 1)};
 		Piece.Writes.Add({FIntVector::ZeroValue, 3, 1});
 		Piece.ClearVolumes.Add(Piece.Bounds);
-		Piece.Details.Add({TEXT("test:inside"), FIntVector::ZeroValue, 0});
-		Piece.Details.Add({TEXT("test:outside"), FIntVector(1, 0, 0), 0});
 		Definition.Pieces.Add(MoveTemp(Piece));
 		return Definition;
 	}
@@ -197,7 +195,6 @@ bool FVoxelStructureWorldBoundsTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("Clipped structure retains requested identity"), Instance.Id == Placement.Id);
 	TestEqual(TEXT("Clipped structure retains exact anchor"), Instance.Anchor, Placement.Anchor);
 	TestEqual(TEXT("Only in-domain native write is emitted"), Instance.Writes.Num(), 1);
-	TestEqual(TEXT("Outside detail is skipped"), Instance.Details.Num(), 1);
 	TestEqual(TEXT("Cross-boundary clear volume survives clipping"), Instance.ClearVolumes.Num(), 1);
 	if (!Instance.ClearVolumes.IsEmpty())
 	{
@@ -295,14 +292,12 @@ bool FVoxelStructureWideOriginTest::RunTest(const FString& InParameters)
 		return false;
 	}
 	if (!TestEqual(TEXT("Wide layout retains placement metadata"), Instance.Pieces.Num(), 1) ||
-		!TestEqual(TEXT("Wide layout has actual native writes"), Instance.Writes.Num(), 3) ||
-		!TestEqual(TEXT("Wide layout has actual native details"), Instance.Details.Num(), 2))
+		!TestEqual(TEXT("Wide layout has actual native writes"), Instance.Writes.Num(), 3))
 	{
 		return false;
 	}
 	TestEqual(TEXT("Rotated metadata records exact local origin"), Instance.Pieces[0].Origin.X, int64(MAX_int32) + 1);
 	TestEqual(TEXT("Final native world write is not clamped"), Instance.Writes[0].Position, FIntVector(-1, 0, 0));
-	TestEqual(TEXT("Final native detail uses corner transform"), Instance.Details[0].Position, FIntVector::ZeroValue);
 	TestTrue(TEXT("Wide transform retains logical identity"), Instance.Id == Placement.Id);
 	return true;
 }

@@ -23,6 +23,8 @@ class WHFRAMEWORK_API UVoxelCollisionComponent : public UPrimitiveComponent
 
 public:
 	UVoxelCollisionComponent();
+	void SetTerrainCollision() { bTerrainCollision = true; }
+	bool IsTerrainCollision() const { return bTerrainCollision; }
 	bool Apply(const TArray<FBox>& InBoxes, double InBlockSize);
 	static uint64 PreparedReclaimBytes();
 	bool BeginPrepare(int32 InBoxCount, double InBlockSize,
@@ -63,6 +65,7 @@ private:
 	int32 ExpectedBoxes = 0;
 	int32 ExpectedTriangles = 0;
 	bool bPreparing = false;
+	bool bTerrainCollision = false;
 	bool bInstalled = false;
 	bool bTriangleMode = false;
 	bool bNativeCapacityBlocked = false;

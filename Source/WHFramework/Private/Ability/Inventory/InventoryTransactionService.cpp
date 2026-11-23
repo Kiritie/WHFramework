@@ -306,6 +306,7 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
             }
         }
     }
+    Plan.DeletedInventories = Deleted;
     for(const FInventorySnapshot& Snapshot : States)
     {
         FInventorySnapshot* After = Plan.After.FindByPredicate([&Snapshot](const FInventorySnapshot& Candidate)

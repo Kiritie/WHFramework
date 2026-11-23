@@ -49,6 +49,10 @@ public:
 	UPROPERTY()
 	bool bDestroyed = false;
 
+	// Allows Scene Objects to persist when general Scene Actor saving is disabled.
+	UPROPERTY()
+	bool bSceneObject = false;
+
 	UPROPERTY()
 	FParameter Data;
 };

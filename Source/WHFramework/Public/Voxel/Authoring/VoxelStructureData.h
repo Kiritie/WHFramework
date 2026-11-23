@@ -7,7 +7,6 @@
 
 class UVoxelData;
 class UVoxelPrefabData;
-class UVoxelDetailData;
 
 USTRUCT(BlueprintType)
 struct WHFRAMEWORK_API FVoxelGridBox
@@ -31,21 +30,6 @@ struct WHFRAMEWORK_API FVoxelStaticBlockMapping
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	TSoftObjectPtr<UVoxelData> SolidReplacement;
-};
-
-USTRUCT(BlueprintType)
-struct WHFRAMEWORK_API FVoxelStructureDetailSocket
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite)
-	TSoftObjectPtr<UVoxelDetailData> Detail;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite)
-	FIntVector SourceCorner = FIntVector::ZeroValue;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "0", ClampMax = "3"))
-	uint8 Yaw = 0;
 };
 
 UCLASS(BlueprintType)
@@ -96,6 +80,4 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Voxel|Source")
 	TArray<FVoxelStructureConnectorData> Connectors;
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Voxel|Source")
-	TArray<FVoxelStructureDetailSocket> Details;
 };

@@ -22,6 +22,16 @@
 namespace
 {
 	constexpr int32 VoxelGenerationPlanTileSide = 256;
+	constexpr EVoxelGenerationStage SymbolStages[] =
+	{
+		EVoxelGenerationStage::TerrainDensity, EVoxelGenerationStage::Aquifer,
+		EVoxelGenerationStage::Surface, EVoxelGenerationStage::Carving,
+		EVoxelGenerationStage::HydrologyRaster, EVoxelGenerationStage::BaseEcology,
+		EVoxelGenerationStage::UndergroundStructures, EVoxelGenerationStage::SurfaceStructures,
+		EVoxelGenerationStage::UndergroundOres, EVoxelGenerationStage::UndergroundDecoration,
+		EVoxelGenerationStage::FluidFeatures, EVoxelGenerationStage::Vegetation,
+		EVoxelGenerationStage::SurfaceDecoration, EVoxelGenerationStage::TopLayer
+	};
 
 	void EnumerateQueryRequiredSources(const void* InContext, FVoxelGenerationRequiredSourceScope::FVisit InVisit)
 	{
@@ -1712,6 +1722,97 @@ bool FVoxelGenerationQuery::SampleSymbol(
 	return ResolveSymbol(InPosition, Column, OutValue, OutError);
 }
 
+bool FVoxelGenerationQuery::SampleEcologyOwnership(const FIntVector& InPosition, const FVoxelStableId& InOwner,
+	uint32& OutValue, bool& bOutOwned, FString& OutError) const
+{
+	bOutOwned = false;
+	FVoxelStableId Owner;
+	if (!SampleEcologyOwner(InPosition, OutValue, Owner, OutError)) return false;
+	bOutOwned = InOwner.IsValid() && Owner == InOwner;
+	return true;
+}
+
+bool FVoxelGenerationQuery::SampleEcologyOwner(const FIntVector& InPosition, uint32& OutValue,
+	FVoxelStableId& OutOwner, FString& OutError, EVoxelEcologySourceKind* OutSourceKind) const
+{
+	OutOwner = {};
+	if (OutSourceKind) *OutSourceKind = EVoxelEcologySourceKind::None;
+	EVoxelEcologySourceKind SourceKind = EVoxelEcologySourceKind::None;
+	bool bOwned = false;
+	if (!Prepared.bSymbolsPrepared || !Prepared.Bounds.Contains(InPosition))
+	{
+		OutError = TEXT("Voxel generation position is outside prepared symbol bounds");
+		return false;
+	}
+	FVoxelColumnSample Column;
+	if (!SampleEnvironmentColumn(InPosition.X, InPosition.Y, Column, OutError, Prepared.Cancel)) return false;
+	if (Config->TerrainType == EVoxelTerrainType::Superflat)
+		return ResolveSymbol(InPosition, Column, OutValue, OutError);
+
+	uint32 Value = Config->Recipe->Palette.Air;
+	for (const EVoxelGenerationStage Stage : SymbolStages)
+	{
+		if (Stage == EVoxelGenerationStage::BaseEcology && uint16(Value) == Config->Recipe->Palette.Air)
+		{
+			const bool bCarved = Prepared.Caves.ContainsByPredicate([&](const FVoxelCavePlanPtr& Plan)
+				{ return Plan && Plan->Carves(InPosition); });
+			if (!bCarved)
+			{
+				for (const FVoxelEcologyPlanPtr& Plan : Prepared.Ecology)
+				{
+					const FVoxelEcologyPlanWrite* Write = Plan ? Plan->FindWrite(InPosition) : nullptr;
+					if (!Write) continue;
+					OutOwner = Write->OwnerId;
+					SourceKind = Write->SourceKind;
+					bOwned = OutOwner.IsValid();
+					break;
+				}
+			}
+		}
+		else if (bOwned && (Stage == EVoxelGenerationStage::UndergroundStructures || Stage == EVoxelGenerationStage::SurfaceStructures))
+		{
+			for (const FVoxelStructurePlanPtr& Plan : Prepared.Structures)
+			{
+				uint32 PlannedValue = 0;
+				if (Plan && (Plan->IsCleared(InPosition, Stage) || Plan->Sample(InPosition, Stage, PlannedValue)))
+				{
+					bOwned = false;
+					break;
+				}
+			}
+		}
+		else if (bOwned && Stage > EVoxelGenerationStage::SurfaceStructures)
+		{
+			for (const FVoxelFeaturePlanPtr& Plan : Prepared.Features)
+			{
+				uint32 PlannedValue = 0;
+				if (Plan && Plan->Sample(InPosition, Stage, PlannedValue) &&
+					!((Stage == EVoxelGenerationStage::Vegetation || Stage == EVoxelGenerationStage::SurfaceDecoration) &&
+						uint16(Value) != Config->Recipe->Palette.Air))
+				{
+					bOwned = false;
+					break;
+				}
+			}
+		}
+		const uint32 Previous = Value;
+		bool bNaturalDecoration = false;
+		if (!ApplyStage(Stage, InPosition, Column, Value, OutError, &bNaturalDecoration)) return false;
+		if (bOwned && Stage > EVoxelGenerationStage::BaseEcology && Value != Previous) bOwned = false;
+		if (bNaturalDecoration && uint16(Previous) == Config->Recipe->Palette.Air)
+		{
+			OutOwner = VoxelGeneration::MakeStableId(Config->Recipe->Settings.Seed, InPosition, 0x434156454445434Full);
+			SourceKind = EVoxelEcologySourceKind::CaveDecoration;
+			bOwned = OutOwner.IsValid();
+		}
+	}
+	if (!bOwned) OutOwner = {};
+	if (OutSourceKind && bOwned) *OutSourceKind = SourceKind;
+	OutValue = Value;
+	OutError.Reset();
+	return true;
+}
+
 bool FVoxelGenerationQuery::SampleColumnSymbols(
 	const FIntPoint& InColumn,
 	const int32 InMinZ,
@@ -1835,26 +1936,8 @@ bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, FVoxelCo
 		Config->Recipe->
 			Palette.Air;
 
-	static constexpr EVoxelGenerationStage Stages[] =
-	{
-		EVoxelGenerationStage::TerrainDensity,
-		EVoxelGenerationStage::Aquifer,
-		EVoxelGenerationStage::Surface,
-		EVoxelGenerationStage::Carving,
-		EVoxelGenerationStage::HydrologyRaster,
-		EVoxelGenerationStage::BaseEcology,
-		EVoxelGenerationStage::UndergroundStructures,
-		EVoxelGenerationStage::SurfaceStructures,
-		EVoxelGenerationStage::UndergroundOres,
-		EVoxelGenerationStage::UndergroundDecoration,
-		EVoxelGenerationStage::FluidFeatures,
-		EVoxelGenerationStage::Vegetation,
-		EVoxelGenerationStage::SurfaceDecoration,
-		EVoxelGenerationStage::TopLayer
-	};
-
 	for (const EVoxelGenerationStage Stage :
-		Stages)
+		SymbolStages)
 	{
 		if (!ApplyStage(
 			Stage,
@@ -1879,8 +1962,10 @@ bool FVoxelGenerationQuery::ApplyStage(
 	const FIntVector& InPosition,
 	FVoxelColumnSample& InOutColumn,
 	uint32& InOutValue,
-	FString& OutError) const
+	FString& OutError,
+	bool* OutNaturalDecoration) const
 {
+	if (OutNaturalDecoration) *OutNaturalDecoration = false;
 	const FVoxelGenerationPalette& Palette =
 		Config->Recipe->Palette;
 	if (InStage == EVoxelGenerationStage::UndergroundDecoration)
@@ -1903,7 +1988,9 @@ bool FVoxelGenerationQuery::ApplyStage(
 			}
 			return false;
 		};
+		const uint32 Previous = InOutValue;
 		InOutValue = FVoxelNaturalDecoration::Resolve(*Config->Recipe, InOutColumn, InPosition, InOutValue, Cavity, Protected);
+		if (OutNaturalDecoration) *OutNaturalDecoration = InOutValue != Previous;
 	}
 
 	switch (InStage)
@@ -2080,6 +2167,7 @@ bool FVoxelGenerationQuery::ApplyStage(
 			}
 
 			InOutValue = PlannedValue;
+			if (OutNaturalDecoration) *OutNaturalDecoration = false;
 		}
 		break;
 	}

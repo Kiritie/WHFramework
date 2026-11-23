@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AbilitySystemInterface.h"
+#include "GameplayEffectTypes.h"
 
 #include "AbilityActorInterface.generated.h"
 

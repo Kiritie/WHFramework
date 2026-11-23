@@ -58,8 +58,8 @@ int32 UVoxelValidateCommandlet::Main(const FString& Params)
             if (!Texture || !Texture->Source.IsValid() || Texture->Source.GetSizeX() <= 0 ||
                 Texture->Source.GetSizeX() != Texture->Source.GetSizeY() || !Texture->SRGB)
                 Issue(SetPath, TEXT("TextureArray"), FString::Printf(TEXT("Invalid source data in group %d bank %d"), int32(Bank.Group), Bank.Bank));
-            if (!MIC || UMaterialEditingLibrary::GetMaterialInstanceTextureParameterValue(MIC, TEXT("VoxelArray"),
-                    EMaterialParameterAssociation::GlobalParameter) != Texture)
+            if (!Bank.bModelMaterial && (!MIC || UMaterialEditingLibrary::GetMaterialInstanceTextureParameterValue(MIC, TEXT("VoxelArray"),
+                    EMaterialParameterAssociation::GlobalParameter) != Texture))
                 Issue(SetPath, TEXT("MaterialBinding"), FString::Printf(TEXT("VoxelArray binding differs in group %d bank %d"), int32(Bank.Group), Bank.Bank));
         }
     }
@@ -90,13 +90,12 @@ int32 UVoxelValidateCommandlet::Main(const FString& Params)
             Issue(Path, TEXT("PrimaryAssetId"), TEXT("Invalid or duplicate item/voxel identity"));
         if (Names.Contains(A->BlockName)) Issue(Path, TEXT("BlockName"), TEXT("Duplicate stable name"));
         Names.Add(A->BlockName); IDs.Add(A->GetPrimaryAssetId());
-        for (int32 Half = 0; Half < (A->Shape == EVoxelShapeKind::Door ? 2 : 1); ++Half)
+        for (uint8 Face = 0; Face < 6; ++Face)
         {
-            const auto& Source = Half ? A->UpperFaceMaterials : A->FaceMaterials;
-            const auto& Baked = Half ? A->BakedUpperFaces : A->BakedFaces;
-            for (uint8 Face = 0; Face < 6; ++Face)
+            const bool bCustomModel = A->Shape == EVoxelShapeKind::Custom;
+            const FVoxelFaceTexture& FaceTexture = A->FaceMaterials.Get(Face);
+            if (!bCustomModel)
             {
-                const FVoxelFaceTexture& FaceTexture = Source.Get(Face);
                 UTexture2D* Texture = FaceTexture.ShadingMode == EVoxelFaceShadingMode::Textured ?
                     FaceTexture.Texture.LoadSynchronous() : nullptr;
                 if (FaceTexture.ShadingMode == EVoxelFaceShadingMode::Textured &&
@@ -106,22 +105,42 @@ int32 UVoxelValidateCommandlet::Main(const FString& Params)
                     Texture->Source.GetSizeX() > 4096 ||
                     int64(Texture->Source.GetSizeY()) != int64(Texture->Source.GetSizeX()) * FaceTexture.FrameCount))
                 {
-                    Issue(Path, TEXT("SourceFrames"), FString::Printf(TEXT("Invalid texture/frame strip at half %d face %d"), Half, Face));
-                }
-                FVoxelRuntimeFaceRef Ref;
-                if (!Baked.IsValidIndex(Face) || !Baked[Face].ToRuntime(Ref))
-                {
-                    Issue(Path, TEXT("BakedFace"), FString::Printf(TEXT("Invalid baked half %d face %d"), Half, Face));
-                    continue;
-                }
-                const FVoxelMaterialBank* Bank = Set.IsValid() ? Set->FindBank(A->RenderGroup, Ref.Bank) : nullptr;
-                if (!Bank || uint32(Ref.Layer) + Ref.Frames > uint32(Bank->SliceCount) ||
-                    Ref.Frames != FaceTexture.FrameCount || Ref.FPS != FaceTexture.FramesPerSecond)
-                {
-                    Issue(Path, TEXT("LayerRange"), FString::Printf(TEXT("Bank/layer/animation mismatch at half %d face %d"), Half, Face));
+                    Issue(Path, TEXT("SourceFrames"), FString::Printf(TEXT("Invalid texture/frame strip at face %d"), Face));
                 }
             }
+            FVoxelRuntimeFaceRef Ref;
+            if (!A->BakedFaces.IsValidIndex(Face) || !A->BakedFaces[Face].ToRuntime(Ref))
+            {
+                Issue(Path, TEXT("BakedFace"), FString::Printf(TEXT("Invalid baked face %d"), Face));
+                continue;
+            }
+            const FVoxelMaterialBank* Bank = Set.IsValid() ? Set->FindBank(A->RenderGroup, Ref.Bank) : nullptr;
+            const bool bInvalidAnimation = bCustomModel ? (Ref.Frames != 1 || Ref.FPS != 0) :
+                (Ref.Frames != FaceTexture.FrameCount || Ref.FPS != FaceTexture.FramesPerSecond);
+            if (!Bank || uint32(Ref.Layer) + Ref.Frames > uint32(Bank->SliceCount) || bInvalidAnimation)
+            {
+                Issue(Path, TEXT("LayerRange"), FString::Printf(TEXT("Bank/layer/animation mismatch at face %d"), Face));
+            }
         }
+		if (!A->BakedModel.IsEmpty())
+		{
+			FVoxelRuntimeFaceRef Ref;
+			const bool bValidRef = A->BakedModelFaceVersion == 1 && A->BakedModelFace.ToRuntime(Ref);
+			const FVoxelMaterialBank* Bank = bValidRef && Set.IsValid() ? Set->FindBank(A->RenderGroup, Ref.Bank) : nullptr;
+			if (!Bank || Ref.Frames != 1 || Ref.FPS != 0 || uint32(Ref.Layer) >= uint32(Bank->SliceCount))
+			{
+				Issue(Path, TEXT("ModelColorLayer"), TEXT("Voxel model color slice is missing or outside its material bank"));
+			}
+			for (const FVoxelBakedModelSection& Section : A->BakedModel)
+			{
+				const FVoxelMaterialBank* ModelBank = Set.IsValid() && Section.BakedMaterialBank >= 0 && Section.BakedMaterialBank <= 65535 ?
+					Set->FindBank(Section.BakedRenderGroup, uint16(Section.BakedMaterialBank)) : nullptr;
+				if (!ModelBank || !ModelBank->Material || !ModelBank->bModelMaterial)
+				{
+					Issue(Path, TEXT("ModelMaterial"), TEXT("Voxel model material bank is missing"));
+				}
+			}
+		}
         Assets.Add(A);
         Pinned.Add(MoveTemp(Asset));
     }

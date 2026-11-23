@@ -124,7 +124,8 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
             }
         }
         FVoxelSectionMeshResult Result;
-        if (!FVoxelSectionMesher::Build(Snapshot, *Registry, *Shapes, Result))
+        if (!FVoxelSectionMesher::Build(Snapshot, *Registry, *Shapes, Result, nullptr, 1.0,
+            nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, Size))
         {
             Error = TEXT("Prefab meshing failed");
             return false;
@@ -155,8 +156,8 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
         for (const FVoxelRenderBatch& Batch : Result.Batches)
         {
             if (Batch.Mesh.Triangles.IsEmpty()) continue;
-            const FVoxelMaterialBank* Bank = Materials->FindBank(Batch.Group, Batch.Bank);
-            if (!Bank || !Bank->Material)
+            UMaterialInterface* Material = Materials->FindMaterial(Batch.Group, Batch.Bank, Batch.MaterialVariant);
+            if (!Material)
             {
                 Error = TEXT("Prefab material bank is missing");
                 Rollback();
@@ -174,7 +175,7 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
             Mesh->SetupAttachment(GetRootComponent());
             Mesh->SetVisibility(false, true);
             Mesh->SetRelativeLocation(FVector(Result.Stamp.Section * 16) * Size);
-            if (!Mesh->Apply(Batch.Mesh, Size, Bank->Material))
+            if (!Mesh->Apply(Batch.Mesh, Size, Material))
             {
                 Error = TEXT("Prefab mesh submission failed");
                 Rollback();

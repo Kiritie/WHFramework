@@ -134,6 +134,5 @@ uint64 FVoxelStructurePlan::GetAllocatedBytes() const
 	return
 		VoxelGenerationAllocation::AllocatedBytes(Clears) +
 		VoxelGenerationAllocation::AllocatedBytes(Writes) +
-		VoxelGenerationAllocation::AllocatedBytes(Details) +
 		VoxelGenerationAllocation::AllocatedBytes(ResolvedWrites);
 }

@@ -65,7 +65,6 @@ struct WHFRAMEWORK_API FVoxelStructurePlan
 
 	TArray<FVoxelStructurePlanClear> Clears;
 	TArray<FVoxelStructurePlanWrite> Writes;
-	TArray<FVoxelStructureDetailPlacement> Details;
 
 	// 生成所属瓦片不等于内容范围，跨瓦片树冠、结构和洞穴必须计入实际影响范围。
 	bool AffectsBounds(const FVoxelGenerationBounds& InBounds) const

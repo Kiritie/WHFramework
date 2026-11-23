@@ -31,6 +31,13 @@
 #include "Physics/Experimental/PhysScene_Chaos.h"
 #include "Voxel/Navigation/VoxelNavigationPresenter.h"
 #include "Scene/Actor/SceneActorInterface.h"
+#include "Scene/Object/SceneObjectPlacement.h"
+#include "Scene/Object/SceneObjectActor.h"
+#include "Scene/Object/SceneObjectRecord.h"
+#include "Scene/SceneModule.h"
+#include "Scene/Object/SceneTimer.h"
+#include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
+#include "Voxel/Interaction/VoxelEditTransaction.h"
 #include "SaveGame/SaveGameModule.h"
 #include "SaveGame/SaveGameStorage.h"
 #include "Voxel/Generation/VoxelGenerationBinding.h"
@@ -53,7 +60,6 @@
 #include "Voxel/Save/VoxelDeltaCodec.h"
 #include "Voxel/Save/VoxelSceneColumnCodec.h"
 #include "Voxel/Prefabs/Data/VoxelPrefabData.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
@@ -61,6 +67,7 @@
 #include "Voxel/Rendering/VoxelFineSafety.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
+#include "Voxel/Runtime/VoxelFineOverlayRead.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
 #include "Voxel/Scene/VoxelSceneRegion.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
@@ -91,7 +98,15 @@ FVoxelTraceResult UVoxelModule::Trace(
 		InStart,
 		InDirection,
 		InDistance,
-		BlockSize());
+		BlockSize(),
+		EVoxelTraceGeometry::Selection);
+}
+
+FVoxelTraceResult UVoxelModule::TraceCollision(const FVector& InStart, const FVector& InDirection, double InDistance) const
+{
+	if (!IsReady()) return {};
+	return FVoxelRaycast::Trace(*Runtime, *Registry.GetSnapshot(), *Shapes, InStart, InDirection, InDistance,
+		BlockSize(), EVoxelTraceGeometry::Collision);
 }
 
 bool UVoxelModule::IsActorRayClear(
@@ -134,7 +149,11 @@ bool UVoxelModule::VerifyView(
 	FVector Eye;
 	FRotator Rotation;
 	InAuthorizedObserver->GetActorEyesViewPoint(Eye, Rotation);
-	if (InController && InController->GetPawn() == InAuthorizedObserver)
+	if (InController && InAuthorizedObserver == InController && GetWorld()->GetNetMode() == NM_Standalone)
+	{
+		InController->GetPlayerViewPoint(Eye, Rotation);
+	}
+	else if (InController && InController->GetPawn() == InAuthorizedObserver)
 	{
 		Rotation = InController->GetControlRotation();
 	}
@@ -186,13 +205,8 @@ bool UVoxelModule::PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan) 
 		const FVoxelResolvedShape& Shape = Definition->GetShape(*Shapes, Edit.Value.State);
 		for (const FBox& Box : Shape.CollisionBoxes)
 		{
-			const FVector Center = (FVector(Edit.Position) + Box.GetCenter()) * BlockSize();
-			const FVector HalfExtent = Box.GetExtent() * BlockSize() - FVector(0.1);
-			if (HalfExtent.GetMin() > 0.0 && GetWorld()->OverlapAnyTestByObjectType(
-				Center,
-				FQuat::Identity,
-				Objects,
-				FCollisionShape::MakeBox(HalfExtent)))
+			const FTransform Placement(FQuat::Identity, FVector(Edit.Position) * BlockSize(), FVector(BlockSize()));
+			if (FSceneObjectPlacement::QueryActors(*GetWorld(), Box, Placement, Objects) != ESceneObjectPlacementOverlap::Clear)
 			{
 				return true;
 			}
@@ -303,20 +317,32 @@ FVoxelEditReply UVoxelModule::ExecuteIntent(
 		}
 	}
 
+    const UVoxelAgentComponent* Agent = InSource->FindComponentByClass<UVoxelAgentComponent>();
+    bTrustedStandaloneCreative = bTrustedStandaloneCreative && GetWorld()->GetNetMode() == NM_Standalone && Agent && Agent->bCreativeInStandalone;
     UAbilityInventoryBase* Inventory = ResolveInventory(InController, InSource);
-    if(!System || !System->IsReady() || !Inventory || !InventoryBridge || !InventoryContribution)
+    if ((!Inventory && !bTrustedStandaloneCreative) || !InventoryBridge || !InventoryContribution)
     {
         Reply.Reason = TEXT("Inventory.WorldNotReady");
         return Reply;
     }
-    const FInventorySnapshot Snapshot = Inventory->MakeSnapshot();
-    const UVoxelAgentComponent* Agent = InSource->FindComponentByClass<UVoxelAgentComponent>();
-    bTrustedStandaloneCreative = bTrustedStandaloneCreative && GetWorld()->GetNetMode() == NM_Standalone && Agent && Agent->bCreativeInStandalone;
+    FInventorySnapshot Snapshot;
+    if (Inventory) Snapshot = Inventory->MakeSnapshot();
+    else Snapshot.OwnerId = System->GetWorldId();
     uint16 PlaceType = 0;
     const FInventorySlotState* Slot = nullptr;
     if(InIntent.Action == EVoxelEditAction::Place)
     {
         FPrimaryAssetId VoxelId = InIntent.ExpectedItemID;
+		if (bTrustedStandaloneCreative)
+		{
+			const FInventoryItemDefinition* ItemDefinition = System->GetRegistry().Find(InIntent.ExpectedItemID);
+			if (!ItemDefinition || !ItemDefinition->PlaceableVoxelId.IsValid())
+			{
+				Reply.Reason = TEXT("Inventory.ItemNotPlaceable");
+				return Reply;
+			}
+			VoxelId = ItemDefinition->PlaceableVoxelId;
+		}
         if(!bTrustedStandaloneCreative)
         {
             const IAbilityInventoryAgentInterface* InventoryAgent = Cast<IAbilityInventoryAgentInterface>(InSource);
@@ -454,6 +480,24 @@ bool UVoxelModule::ValidateInteractionPlan(FVoxelInteractionPlan& InOutPlan, FSt
 	return FVoxelEditTransaction::ValidateBatch(*Runtime, *Registry.GetSnapshot(), *Shapes, InOutPlan.Cells, OutError);
 }
 
+bool UVoxelModule::AppendPrefabObjects(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+	FInventoryBatchRequest& InOutRequest, FString& OutError)
+{
+	if (InPrefab.Objects.IsEmpty()) return true;
+	OutError = TEXT("Prefab scene object placement is unavailable for this world");
+	return false;
+}
+
+bool UVoxelModule::GatherPrefabTransientObjects(TArray<FSceneObjectRecord>& OutRecords, FString& OutError) const
+{
+	return true;
+}
+
+double UVoxelModule::GetPrefabCaptureSeconds() const
+{
+	return GetWorld()->GetTimeSeconds();
+}
+
 bool UVoxelModule::ApplyPrefab(
 	const FVoxelPrefabSaveData& InPrefab,
 	const FIntVector& InOrigin,
@@ -470,7 +514,7 @@ bool UVoxelModule::ApplyPrefab(
 	FString& OutError)
 {
 	OutResult = FInventoryCommandResult();
-	if (!IsAuthority() || !IsReady() || IsWorldSaveSuspended() || bMutating || InPrefab.Cells.IsEmpty())
+	if (!IsAuthority() || !IsReady() || Manifest.TerrainType != EVoxelTerrainType::Superflat || IsWorldSaveSuspended() || bMutating || (InPrefab.Cells.IsEmpty() && InPrefab.Objects.IsEmpty()))
 	{
 		OutError = TEXT("Invalid prefab operation");
 		return false;
@@ -486,7 +530,7 @@ bool UVoxelModule::ApplyPrefab(
 		const int64 X = static_cast<int64>(InOrigin.X) + Cell.Offset.X;
 		const int64 Y = static_cast<int64>(InOrigin.Y) + Cell.Offset.Y;
 		const int64 Z = static_cast<int64>(InOrigin.Z) + Cell.Offset.Z;
-		if (FMath::Abs(X) >= VoxelBlock::MaxAbsCoordinate ||
+		if (Z < 0 || FMath::Abs(X) >= VoxelBlock::MaxAbsCoordinate ||
 			FMath::Abs(Y) >= VoxelBlock::MaxAbsCoordinate ||
 			FMath::Abs(Z) >= VoxelBlock::MaxAbsCoordinate)
 		{
@@ -530,75 +574,128 @@ bool UVoxelModule::ApplyPrefab(
         return false;
     }
     FInventoryBatchRequest Request;
+    if (!AppendPrefabObjects(InPrefab, InOrigin, Request, OutError)) return false;
     return ExecuteInventoryWorldEdit(Plan, nullptr, Request, System->MakeServerAuthority(System->GetWorldId(), TEXT("World.ApplyPrefab")), OutResult, OutError);
 }
 
 
-bool UVoxelModule::ExportPrefab(
-	const FIntVector& InMin,
-	const FIntVector& InMax,
-	FVoxelPrefabSaveData& OutPrefab,
-	FString& OutError) const
+bool UVoxelModule::BuildPrefabFromEdits(const TArray<FVoxelCellEdit>& Edits, const FVoxelOverlaySnapshotSet& Snapshot,
+	FVoxelPrefabSaveData& OutPrefab, FString& OutError) const
 {
-	if (!IsReady())
-	{
-		OutError = TEXT("Voxel world is not running");
-		return false;
-	}
-	const int64 SizeX = static_cast<int64>(InMax.X) - InMin.X;
-	const int64 SizeY = static_cast<int64>(InMax.Y) - InMin.Y;
-	const int64 SizeZ = static_cast<int64>(InMax.Z) - InMin.Z;
-	if (SizeX <= 0 || SizeY <= 0 || SizeZ <= 0)
-	{
-		OutError = TEXT("Prefab bounds are empty");
-		return false;
-	}
-	const FIntVector Center(
-		static_cast<int32>(static_cast<int64>(InMin.X) + SizeX / 2),
-		static_cast<int32>(static_cast<int64>(InMin.Y) + SizeY / 2),
-		static_cast<int32>(static_cast<int64>(InMin.Z) + SizeZ / 2));
+	check(IsInGameThread());
 	FVoxelPrefabSaveData Prefab;
-	for (int32 Z = InMin.Z; Z < InMax.Z; ++Z)
+	UInventoryModule* Store = UInventoryModule::GetPtr(GetWorld());
+	if (!Store || !Store->IsReady() || Store->IsArchiveFrozen())
 	{
-		for (int32 Y = InMin.Y; Y < InMax.Y; ++Y)
+		OutError = TEXT("Prefab scene object store is unavailable");
+		return false;
+	}
+	TArray<FInventoryDomainRecord> Records;
+	Store->GetRecords().Enumerate(TEXT("Scene.Object"), Records);
+	TArray<FSceneObjectRecord> Objects;
+	TArray<FSceneObjectRecord> TransientObjects;
+	if (!GatherPrefabTransientObjects(TransientObjects, OutError)) return false;
+	const USceneModule* Scene = USceneModule::GetPtr(GetWorld());
+	const USceneTimer* Timer = Scene ? Scene->GetSceneTimer() : nullptr;
+	const int64 CapturedWorldTicks = Timer ? Timer->GetDateTime().GetTicks() : 0;
+	for (const FInventoryDomainRecord& Record : Records)
+	{
+		if (Record.bDeleted) continue;
+		FSceneObjectRecord Object;
+		if (!FSceneObjectRecordCodec::Decode(Record.Bytes, Object, OutError) || Object.Id != Record.Key.EntityId)
 		{
-			for (int32 X = InMin.X; X < InMax.X; ++X)
+			if (OutError.IsEmpty()) OutError = TEXT("Prefab scene object record identity is invalid");
+			return false;
+		}
+		if (const ASceneObjectActor* Actor = Cast<ASceneObjectActor>(FindSceneActor(Object.Id)))
+		{
+			if (!Actor->GetActorTransform().Equals(Object.Transform, 0.001))
 			{
-				const FIntVector Position(X, Y, Z);
-				FVoxelBlockState State;
-				if (!Runtime->TryGetBlock(Position, State))
-				{
-					OutError = TEXT("Prefab selection is not fully loaded");
-					return false;
-				}
-				if (State.IsAir())
-				{
-					continue;
-				}
-				const FVoxelRuntimeDefinition* Definition = Registry.GetSnapshot()->Find(State.TypeId);
-				if (Definition && Definition->EntityKind)
-				{
-					const FVoxelSection* Section = Runtime->FindSection(VoxelModuleToSection(Position));
-					const FVoxelBlockEntityState* Entity = Section ? Section->Entities.Find(VoxelModuleToCellIndex(Position)) : nullptr;
-					FVoxelBlockEntityState Default;
-					if (!Entity ||
-						!FVoxelBlockEntityCodec::MakeDefault(Definition->EntityKind, Default, Definition->EntityVariant) ||
-						!(*Entity == Default))
-					{
-						OutError = TEXT("Prefab export requires default block entity state");
-						return false;
-					}
-				}
-				FVoxelPrefabCell Cell;
-				Cell.Offset = Position - Center;
-				if (!FVoxelItemBridge::ToItem(*Registry.GetSnapshot(), State, 1, Cell.Item))
-				{
-					return false;
-				}
-				Prefab.Cells.Add(MoveTemp(Cell));
+				OutError = TEXT("Prefab scene object changed while being captured");
+				return false;
 			}
+			Object.MotionAlpha = Actor->GetSceneObjectMotionAlpha();
+		}
+		if (Object.bVoxelGrid && Object.VoxelAnchor.Z >= 0) Objects.Add(MoveTemp(Object));
+	}
+	for (FSceneObjectRecord& Object : TransientObjects)
+	{
+		if (Object.bVoxelGrid && Object.VoxelAnchor.Z >= 0) Objects.Add(MoveTemp(Object));
+	}
+	Objects.Sort([](const FSceneObjectRecord& A, const FSceneObjectRecord& B) { return A.Id < B.Id; });
+	if (Edits.IsEmpty() && Objects.IsEmpty())
+	{
+		OutPrefab = MoveTemp(Prefab);
+		OutError.Reset();
+		return true;
+	}
+	FIntVector Min = Edits.IsEmpty() ? Objects[0].VoxelAnchor : Edits[0].Position;
+	FIntVector Max = Min;
+	for (const FVoxelCellEdit& Edit : Edits)
+	{
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			Min[Axis] = FMath::Min(Min[Axis], Edit.Position[Axis]);
+			Max[Axis] = FMath::Max(Max[Axis], Edit.Position[Axis]);
 		}
 	}
+	for (const FSceneObjectRecord& Object : Objects)
+	{
+		Min = Min.ComponentMin(Object.VoxelAnchor);
+		Max = Max.ComponentMax(Object.VoxelAnchor);
+	}
+	const FIntVector Center(
+		int32(int64(Min.X) + (int64(Max.X) - Min.X + 1) / 2),
+		int32(int64(Min.Y) + (int64(Max.Y) - Min.Y + 1) / 2),
+		Min.Z);
+	for (const FVoxelCellEdit& Edit : Edits)
+	{
+		const FVoxelRuntimeDefinition* Definition = Registry.GetSnapshot()->Find(Edit.Value.TypeId);
+		if (!Edit.Value.IsAir() && (!Definition || !Registry.GetSnapshot()->IsValid(Edit.Value)))
+		{
+			OutError = TEXT("A prefab edit contains an unregistered or invalid block.");
+			return false;
+		}
+		if (Definition && Definition->EntityKind)
+		{
+			const FVoxelSectionKey Key = VoxelCoord::Section(Edit.Position);
+			const FVoxelOverlaySnapshot* Overlay = Snapshot.Find(FIntVector(Key.X, Key.Y, Key.Z));
+			const FVoxelBlockEntityState* Entity = Overlay ? Overlay->Entities.Find(VoxelCoord::Linear(VoxelCoord::Local(Edit.Position))) : nullptr;
+			FVoxelBlockEntityState Default;
+			if (!Entity || !FVoxelBlockEntityCodec::MakeDefault(Definition->EntityKind, Default, Definition->EntityVariant) || !(*Entity == Default))
+			{
+				OutError = TEXT("Prefab export requires default block entity state.");
+				return false;
+			}
+		}
+		FVoxelPrefabCell& Cell = Prefab.Cells.AddDefaulted_GetRef();
+		Cell.Offset = Edit.Position - Center;
+		Cell.bClear = Edit.Value.IsAir();
+		if (!Cell.bClear && !FVoxelItemBridge::ToItem(*Registry.GetSnapshot(), Edit.Value, 1, Cell.Item))
+		{
+			OutError = TEXT("A prefab block could not be converted to an item.");
+			return false;
+		}
+	}
+	for (const FSceneObjectRecord& Object : Objects)
+	{
+		FVoxelPrefabObject& Target = Prefab.Objects.AddDefaulted_GetRef();
+		Target.Definition = Object.ObjectData;
+		Target.SourceId = Object.Id;
+		Target.Offset = Object.VoxelAnchor - Center;
+		Target.RelativeTransform = Object.Transform;
+		Target.RelativeTransform.AddToTranslation(-FVector(Object.VoxelAnchor) * BlockSize());
+		Target.Yaw = uint8(FMath::RoundToInt(Object.Transform.Rotator().Yaw / 90.0)) & 3;
+		Target.State = Object.State;
+		Target.CapturedWorldTicks = CapturedWorldTicks;
+		Target.CapturedWorldSeconds = GetPrefabCaptureSeconds();
+		Target.bActive = Object.bActive;
+		Target.bLocked = Object.bLocked;
+		Target.bCollisionEnabled = Object.bCollisionEnabled;
+		Target.bLightVisible = Object.bLightVisible;
+		Target.MotionAlpha = Object.MotionAlpha;
+	}
+	if (!UVoxelPrefabData::ValidateCells(Prefab, *Registry.GetSnapshot(), OutError)) return false;
 	OutPrefab = MoveTemp(Prefab);
 	OutError.Reset();
 	return true;

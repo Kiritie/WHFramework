@@ -10,7 +10,6 @@ class UVoxelBiomeData;
 class UVoxelFeatureData;
 class UVoxelStructureData;
 class UVoxelSurfaceRuleSet;
-class UVoxelDetailData;
 class UVoxelViewProfile;
 
 USTRUCT(BlueprintType)
@@ -108,9 +107,6 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Voxel|Generation")
 	TArray<TSoftObjectPtr<UVoxelSurfaceRuleSet>> SurfaceRuleSets;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Voxel|Generation")
-	TArray<TSoftObjectPtr<UVoxelDetailData>> Details;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Voxel|Generation|Ecology")
 	TArray<FVoxelWeightedPlantReference> FlowerPalette;

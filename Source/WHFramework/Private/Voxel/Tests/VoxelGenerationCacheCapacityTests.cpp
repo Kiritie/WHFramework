@@ -900,8 +900,7 @@ namespace
 				}
 				if constexpr (std::is_same_v<PlanType, FVoxelStructurePlan>)
 				{
-					if (InExpected.Details.Num() != InActual.Details.Num() ||
-						InExpected.Clears.Num() != InActual.Clears.Num()) return false;
+					if (InExpected.Clears.Num() != InActual.Clears.Num()) return false;
 					for (int32 Index = 0; Index < InExpected.Clears.Num(); ++Index)
 					{
 						const auto& Expected = InExpected.Clears[Index];
@@ -909,13 +908,6 @@ namespace
 						if (Expected.Bounds.Min != Actual.Bounds.Min || Expected.Bounds.Max != Actual.Bounds.Max ||
 							Expected.Stage != Actual.Stage || !(Expected.OwnerId == Actual.OwnerId) ||
 							!InActual.IsCleared(Expected.Bounds.Min, Expected.Stage)) return false;
-					}
-					for (int32 Index = 0; Index < InExpected.Details.Num(); ++Index)
-					{
-						const auto& Expected = InExpected.Details[Index];
-						const auto& Actual = InActual.Details[Index];
-						if (Expected.DetailId != Actual.DetailId || Expected.Position != Actual.Position ||
-							Expected.Yaw != Actual.Yaw || !(Expected.OwnerId == Actual.OwnerId)) return false;
 					}
 				}
 			}
@@ -967,7 +959,6 @@ namespace
 			Piece.Bounds = {FIntVector(-4), FIntVector(5)};
 			Piece.Writes.Add({FIntVector::ZeroValue, 3, 1});
 			Piece.ClearVolumes.Add(Piece.Bounds);
-			Piece.Details.Add({TEXT("test:native_capacity_detail"), FIntVector::ZeroValue, 0});
 			Structure.Pieces.Add(MoveTemp(Piece));
 			Recipe.Structures = {MoveTemp(Structure)};
 			Recipe.Biomes[0].StructureIndices = {0};

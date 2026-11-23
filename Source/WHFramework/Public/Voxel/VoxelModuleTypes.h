@@ -42,10 +42,60 @@ USTRUCT(BlueprintType)
       UPROPERTY(EditAnywhere,BlueprintReadWrite) bool bClear=false;
   };
 USTRUCT(BlueprintType)
-struct WHFRAMEWORK_API FVoxelPrefabSaveData:public FSaveData
+struct WHFRAMEWORK_API FVoxelPrefabObject
 {
     GENERATED_BODY()
-    UPROPERTY(EditAnywhere,BlueprintReadWrite) TArray<FVoxelPrefabCell> Cells;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    FPrimaryAssetId Definition;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    FGuid SourceId;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    FIntVector Offset = FIntVector::ZeroValue;
+
+    /** 相对于锚点的完整物体变换；平移以厘米计。 */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    FTransform RelativeTransform = FTransform::Identity;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, meta=(ClampMin="0", ClampMax="3"))
+    uint8 Yaw = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    TArray<uint8> State;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    int64 CapturedWorldTicks = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    double CapturedWorldSeconds = 0.0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    bool bActive = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    bool bLocked = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    bool bCollisionEnabled = true;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    bool bLightVisible = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    float MotionAlpha = 0.f;
+};
+
+USTRUCT(BlueprintType)
+struct WHFRAMEWORK_API FVoxelPrefabSaveData : public FSaveData
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    TArray<FVoxelPrefabCell> Cells;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    TArray<FVoxelPrefabObject> Objects;
 };
 USTRUCT(BlueprintType)
 struct WHFRAMEWORK_API FVoxelWorldSaveData :

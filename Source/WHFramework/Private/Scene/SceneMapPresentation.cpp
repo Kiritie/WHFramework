@@ -4,6 +4,7 @@
 #include "Scene/SceneMapTypes.h"
 #include "Scene/SceneAreaTypes.h"
 #include "Scene/SceneMarkerTypes.h"
+#include "Scene/Widget/WidgetSceneMapBase.h"
 
 #include "Camera/CameraModuleStatics.h"
 #include "Common/CommonModuleStatics.h"
@@ -29,7 +30,7 @@ void USceneModule::RefreshMiniMapCapture()
 	UWorld* World = GetWorld();
 	UGameInstance* GameInstance = World ? World->GetGameInstance() : nullptr;
 	if (bSceneRuntimeClosing || !World || World->bIsTearingDown || !World->IsGameWorld() || World->GetNetMode() == NM_DedicatedServer ||
-		MiniMapSource != EWorldMiniMapSource::SceneCapture || !::IsValid(MiniMapTexture) ||
+		MiniMapSource != ESceneMiniMapSource::SceneCapture || !::IsValid(MiniMapTexture) ||
 		MiniMapTexture->SizeX <= 0 || MiniMapTexture->SizeY <= 0 || !GameInstance)
 	{
 		ClearMiniMapCaptures();
@@ -115,7 +116,7 @@ AMiniMapCapture* USceneModule::GetMiniMapCapture(APlayerController* InPlayer) co
 		? MiniMapCaptures.FindRef(InPlayer->GetLocalPlayer()) : nullptr;
 }
 
-void USceneModule::SetMiniMapSource(EWorldMiniMapSource InMiniMapSource)
+void USceneModule::SetMiniMapSource(ESceneMiniMapSource InMiniMapSource)
 {
 	if (!IsBusinessAdmissionOpen()) return;
 	const bool bChanged = MiniMapSource != InMiniMapSource;
@@ -133,7 +134,7 @@ void USceneModule::SetMapBackgroundWidgetClass(TSubclassOf<UWidgetSceneMapBase> 
 	OnMapPresentationChanged.Broadcast();
 }
 
-void USceneModule::SetMiniMapMode(EWorldMiniMapMode InMiniMapMode)
+void USceneModule::SetMiniMapMode(ESceneMiniMapMode InMiniMapMode)
 {
 	if (!IsBusinessAdmissionOpen()) return;
 	const bool bChanged = MiniMapMode != InMiniMapMode;
@@ -198,9 +199,9 @@ FSceneMapView USceneModule::ResolveMiniMapView(APlayerController* InPlayer, FVec
 {
 	FSceneMapView View;
 	if(OutLocation) *OutLocation = FVector::ZeroVector;
-	if(!InPlayer || InPlayer->GetWorld() != GetWorld() || !InPlayer->IsLocalController() || MiniMapSource == EWorldMiniMapSource::None || MiniMapMode == EWorldMiniMapMode::None ||
+	if(!InPlayer || InPlayer->GetWorld() != GetWorld() || !InPlayer->IsLocalController() || MiniMapSource == ESceneMiniMapSource::None || MiniMapMode == ESceneMiniMapMode::None ||
 		!FMath::IsFinite(MiniMapRange) || MiniMapRange <= UE_SMALL_NUMBER) return View;
-	if(MiniMapSource == EWorldMiniMapSource::SceneCapture &&
+	if(MiniMapSource == ESceneMiniMapSource::SceneCapture &&
 		(!::IsValid(MiniMapTexture) || MiniMapTexture->SizeX <= 0 || MiniMapTexture->SizeY <= 0 ||
 		!FMath::IsFinite(MiniMapRange * FMath::Max(1.f, static_cast<float>(MiniMapTexture->SizeX) / MiniMapTexture->SizeY)))) return View;
 
@@ -208,7 +209,7 @@ FSceneMapView USceneModule::ResolveMiniMapView(APlayerController* InPlayer, FVec
 	float Yaw = MiniMapPoint.Rotator().Yaw;
 	switch(MiniMapMode)
 	{
-		case EWorldMiniMapMode::ViewPoint:
+		case ESceneMiniMapMode::ViewPoint:
 		{
 			if(const APlayerController* PlayerController = InPlayer)
 			{
@@ -220,7 +221,7 @@ FSceneMapView USceneModule::ResolveMiniMapView(APlayerController* InPlayer, FVec
 			}
 			break;
 		}
-		case EWorldMiniMapMode::CameraPoint:
+		case ESceneMiniMapMode::CameraPoint:
 		{
 			FRotator Rotation;
 			InPlayer->GetPlayerViewPoint(Location, Rotation);

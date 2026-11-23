@@ -5,6 +5,7 @@
 #include "Styling/SlateStyleRegistry.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Interfaces/IPluginManager.h"
+#include "Styling/AppStyle.h"
 #include "Styling/CoreStyle.h"
 #include "Styling/SlateStyleMacros.h"
 
@@ -70,4 +71,6 @@ void FWHFrameworkEditorStyle::FStyle::Initialize()
 	Set("TaskEditor.OpenTaskEditorWindow", new IMAGE_BRUSH(TEXT("Icon_TaskEditor_40"), Icon40x40));
 
 	Set("AssetModifierEditor.OpenAssetModifierEditorWindow", new IMAGE_BRUSH_SVG(TEXT("Icon_AssetModifierEditor_40"), Icon40x40));
+	Set("AssetModifierEditor.OpenAssetCreatorWindow", new IMAGE_BRUSH_SVG(TEXT("Icon_AssetCreator_40"), Icon40x40));
+	Set("AssetModifierEditor.OpenAssetReferencesWindow", new IMAGE_BRUSH_SVG(TEXT("Icon_AssetReferences_40"), Icon40x40));
 }

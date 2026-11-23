@@ -10,6 +10,10 @@ class UAssetSourceEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** 预检或删除指定发布记录及其独占产物。 */
+	UFUNCTION(meta = (AICallable))
+	static FString DeletePublication(const FString& PublicationId, bool bApply);
+
 	/** 检查或修复指定重定向器，拒绝白名单以外的引用包。 */
 	UFUNCTION(meta = (AICallable))
 	static FString FixupRedirectorPackages(const TArray<FString>& PackageNames, const TArray<FString>& ExpectedReferencers, bool bApply);

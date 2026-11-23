@@ -18,6 +18,7 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
+#include "Templates/UnrealTemplate.h"
 
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Network/VoxelModuleNetworkComponent.h"
@@ -228,7 +229,8 @@ FGuid UVoxelAgentComponent::GetInventoryStoreId() const
 
 bool UVoxelAgentComponent::MakeIntent(
 	const EVoxelEditAction InAction,
-	FVoxelEditIntent& OutIntent) const
+	FVoxelEditIntent& OutIntent,
+	FPrimaryAssetId InCreativeItem) const
 {
 	OutIntent.InventoryStoreId = GetInventoryStoreId();
 	if (!OutIntent.InventoryStoreId.IsValid()) return false;
@@ -321,18 +323,23 @@ bool UVoxelAgentComponent::MakeIntent(
             if(const FInventorySlotState* Slot = View->FindSlot(OutIntent.InventorySlot))
             {
                 OutIntent.ExpectedItemID = Slot->Item.ItemId;
-                const UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
-                const FInventoryItemDefinition* Item = System ? System->GetRegistry().Find(Slot->Item.ItemId) : nullptr;
-                const FVoxelRuntimeDefinition* Placed = Item ? VoxelModule->GetRegistry()->Find(Item->PlaceableVoxelId) : nullptr;
-                if (HitDefinition && Placed && HitDefinition->Shape == EVoxelShapeKind::Slab && Placed->Shape == EVoxelShapeKind::Slab &&
-                    Hit.State.TypeId == Placed->TypeId && !(Hit.State.State & 0x800) &&
-                    ((!(Hit.State.State & 8) && Hit.Normal.Z > .5) || ((Hit.State.State & 8) && Hit.Normal.Z < -.5)))
-                {
-                    OutIntent.ExpectedPlacementAnchor = Hit.Index;
-                }
             }
         }
     }
+	if (InAction == EVoxelEditAction::Place && bCreativeInStandalone && GetWorld()->GetNetMode() == NM_Standalone)
+	{
+		const FPrimaryAssetId Item = InCreativeItem.IsValid() ? InCreativeItem : CreativeSelection;
+		if (Item.IsValid()) OutIntent.ExpectedItemID = Item;
+	}
+	const UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
+	const FInventoryItemDefinition* Item = System ? System->GetRegistry().Find(OutIntent.ExpectedItemID) : nullptr;
+	const FVoxelRuntimeDefinition* Placed = Item ? VoxelModule->GetRegistry()->Find(Item->PlaceableVoxelId) : nullptr;
+	if (HitDefinition && Placed && HitDefinition->Shape == EVoxelShapeKind::Slab && Placed->Shape == EVoxelShapeKind::Slab &&
+		Hit.State.TypeId == Placed->TypeId && !(Hit.State.State & 0x800) &&
+		((!(Hit.State.State & 8) && Hit.Normal.Z > .5) || ((Hit.State.State & 8) && Hit.Normal.Z < -.5)))
+	{
+		OutIntent.ExpectedPlacementAnchor = Hit.Index;
+	}
 
 	return true;
 }
@@ -455,46 +462,77 @@ bool UVoxelAgentComponent::PlaceSelected()
 			Intent);
 }
 
+bool UVoxelAgentComponent::PlaceCreativeItem(FPrimaryAssetId InItemId)
+{
+	if (!InItemId.IsValid() || !GetWorld() || GetWorld()->GetNetMode() != NM_Standalone || !IsCreativeItemAvailable(InItemId)) return false;
+	TGuardValue<bool> CreativeGuard(bCreativeInStandalone, true);
+	FVoxelEditIntent Intent;
+	return MakeIntent(EVoxelEditAction::Place, Intent, InItemId) && Send(Intent);
+}
+
 bool UVoxelAgentComponent::CanRotateSelected() const
 {
-	const IAbilityInventoryAgentInterface* InventoryAgent = Cast<IAbilityInventoryAgentInterface>(GetOwner());
 	const UVoxelModule* VoxelModule = Module.Get();
-	if (!InventoryAgent || !VoxelModule || !VoxelModule->IsReady())
+	if (!VoxelModule || !VoxelModule->IsReady()) return false;
+	FPrimaryAssetId ItemId = GetCreativeSelection();
+	if (!ItemId.IsValid())
 	{
-		return false;
-	}
-	FInventorySnapshot Snapshot;
-	if (GetOwner()->HasAuthority())
-	{
-		const UAbilityInventoryBase* Inventory = InventoryAgent->GetInventory();
-		if (!Inventory)
+		const IAbilityInventoryAgentInterface* InventoryAgent = Cast<IAbilityInventoryAgentInterface>(GetOwner());
+		if (!InventoryAgent) return false;
+		FInventorySnapshot Snapshot;
+		if (GetOwner()->HasAuthority())
 		{
-			return false;
+			const UAbilityInventoryBase* Inventory = InventoryAgent->GetInventory();
+			if (!Inventory) return false;
+			Snapshot = Inventory->MakeSnapshot();
 		}
-		Snapshot = Inventory->MakeSnapshot();
-	}
-	else
-	{
-		const UInventoryNetworkComponent* InventoryNetwork = BoundController.IsValid() ? BoundController->FindComponentByClass<UInventoryNetworkComponent>() : nullptr;
-		const FInventorySnapshot* View = InventoryNetwork ? InventoryNetwork->FindView(InventoryNetwork->GetOwnerInventoryId()) : nullptr;
-		if (!View)
+		else
 		{
-			return false;
+			const UInventoryNetworkComponent* NetworkComponent = BoundController.IsValid() ? BoundController->FindComponentByClass<UInventoryNetworkComponent>() : nullptr;
+			const FInventorySnapshot* View = NetworkComponent ? NetworkComponent->FindView(NetworkComponent->GetOwnerInventoryId()) : nullptr;
+			if (!View) return false;
+			Snapshot = *View;
 		}
-		Snapshot = *View;
+		const FInventorySlotState* Slot = Snapshot.FindSlot(InventoryAgent->GetSelectedInventorySlot());
+		if (!Slot || Slot->bLocked || Slot->Item.IsEmpty()) return false;
+		ItemId = Slot->Item.ItemId;
 	}
-	const FInventorySlotState* Slot = Snapshot.FindSlot(InventoryAgent->GetSelectedInventorySlot());
 	const UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
-	const FInventoryItemDefinition* Item = Slot && !Slot->bLocked && !Slot->Item.IsEmpty() && System ? System->GetRegistry().Find(Slot->Item.ItemId) : nullptr;
+	const FInventoryItemDefinition* Item = System ? System->GetRegistry().Find(ItemId) : nullptr;
 	const FVoxelRuntimeDefinition* Definition = Item && VoxelModule->GetRegistry() ? VoxelModule->GetRegistry()->Find(Item->PlaceableVoxelId) : nullptr;
-	return Definition && (Definition->Shape == EVoxelShapeKind::FullCube || Definition->Shape == EVoxelShapeKind::Stair ||
-		Definition->Shape == EVoxelShapeKind::Door || Definition->Shape == EVoxelShapeKind::Trapdoor || Definition->Shape == EVoxelShapeKind::ObjectPart);
+	return Definition && (Definition->Shape == EVoxelShapeKind::FullCube || Definition->Shape == EVoxelShapeKind::Stair);
 }
 
 bool UVoxelAgentComponent::CapturePlacement(FVoxelEditIntent& OutIntent) const
 {
 	OutIntent = {};
 	return MakeIntent(EVoxelEditAction::Place, OutIntent) && OutIntent.ExpectedItemID.IsValid();
+}
+
+bool UVoxelAgentComponent::IsCreativeItemAvailable(const FPrimaryAssetId& InItemId) const
+{
+	const UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
+	const FInventoryItemDefinition* Item = System ? System->GetRegistry().Find(InItemId) : nullptr;
+	const UVoxelModule* VoxelModule = Module.Get();
+	return Item && Item->PlaceableVoxelId.IsValid() && VoxelModule && VoxelModule->GetRegistry() &&
+		VoxelModule->GetRegistry()->Find(Item->PlaceableVoxelId);
+}
+
+bool UVoxelAgentComponent::SetCreativeSelection(FPrimaryAssetId InItemId)
+{
+	if (!bCreativeInStandalone || !GetWorld() || GetWorld()->GetNetMode() != NM_Standalone) return false;
+	if (InItemId.IsValid() && !IsCreativeItemAvailable(InItemId)) return false;
+	if (CreativeSelection != InItemId)
+	{
+		CreativeSelection = InItemId;
+		OnPlacementChanged.Broadcast();
+	}
+	return true;
+}
+
+FPrimaryAssetId UVoxelAgentComponent::GetCreativeSelection() const
+{
+	return bCreativeInStandalone && GetWorld() && GetWorld()->GetNetMode() == NM_Standalone ? CreativeSelection : FPrimaryAssetId();
 }
 
 bool UVoxelAgentComponent::SubmitPlacement(const FVoxelEditIntent& InIntent)
@@ -636,8 +674,7 @@ bool UVoxelAgentComponent::BuildStreamingSource(const bool bInLocalView, FVoxelS
 			ViewOrigin,
 			ViewDirection) ||
 		!VoxelCoord::FromWorld(
-			GetOwner()->
-				GetActorLocation(),
+			Cast<APlayerController>(GetOwner()) ? ViewOrigin : GetOwner()->GetActorLocation(),
 			VoxelModule->BlockSize(),
 			Source.Center))
 	{

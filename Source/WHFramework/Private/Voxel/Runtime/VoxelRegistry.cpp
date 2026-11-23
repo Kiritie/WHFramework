@@ -11,8 +11,36 @@ const FVoxelRuntimeDefinition* FVoxelRegistrySnapshot::Find(const FPrimaryAssetI
 bool FVoxelRegistrySnapshot::IsValid(FVoxelBlockState S)const
 {
     if(S.TypeId==0)return S.State==0;const auto*D=Find(S.TypeId);
-    return D&&FVoxelShapeRegistry::IsValidState(D->Shape,S.State)&&
-        (D->StateGeometry.IsEmpty()||D->StateGeometry.Contains(uint16(S.State&~VoxelState::ObjectLockedMask)));
+    return D&&FVoxelShapeRegistry::IsValidState(D->Shape,S.State);
+}
+bool FVoxelRegistrySnapshot::GetCustomModelPaddingCells(const int32 BlockSizeCm, int32& OutPadding, FString& OutError) const
+{
+	OutPadding = 0;
+	OutError.Reset();
+	if (!CustomModelBoundsCm.IsValid) return true;
+	if (BlockSizeCm <= 0)
+	{
+		OutError = TEXT("InvalidRequest: block size for custom model streaming bounds");
+		return false;
+	}
+	const FVector Origin(0.5, 0.5, 0.0);
+	const FVector Minimum = Origin + CustomModelBoundsCm.Min / BlockSizeCm;
+	const FVector Maximum = Origin + CustomModelBoundsCm.Max / BlockSizeCm;
+	double Padding = 0.0;
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		Padding = FMath::Max3(Padding, -Minimum[Axis], Maximum[Axis] - 1.0);
+	}
+	// 保护区使用球形或圆柱形距离；三个轴的最远越界可以同时发生。
+	Padding *= FMath::Sqrt(3.0);
+	if (!FMath::IsFinite(Padding) || Padding > MAX_int32 / 4)
+	{
+		OutError = TEXT("Oversized: custom model streaming bounds");
+		return false;
+	}
+	OutPadding = FMath::CeilToInt(Padding);
+	OutError.Reset();
+	return true;
 }
 bool FVoxelRegistry::Build(const TArray<UVoxelData*>&In,bool Render,FString&E)
 {
@@ -23,84 +51,66 @@ bool FVoxelRegistry::Build(const TArray<UVoxelData*>&In,bool Render,FString&E)
     auto R=MakeShared<FVoxelRegistrySnapshot,ESPMode::ThreadSafe>();
     FVoxelRuntimeDefinition Air;Air.BlockName=TEXT("core:air");Air.bReplaceable=true;Air.bBreakable=false;Air.DropCount=0;
     R->Definitions.Add(Air);R->Names.Add(Air.BlockName,0);
-    FVoxelByteWriter W(32*1024*1024);W.U32(3);W.U32(uint32(Sorted.Num()));
-    // RegistryHash 的盒坐标有 1e-6 量化；地基的精确支撑结果另建只供超平坦使用的身份。
-    uint64 SuperflatSupportHash = VoxelBinary::Mix64(0x53464C4F4F523031ull);
+    FVoxelByteWriter W(32*1024*1024);W.U32(4);W.U32(uint32(Sorted.Num()));
+    const uint64 SuperflatSupportHash = VoxelBinary::Mix64(0x53464C4F4F523031ull);
     for(UVoxelData*A:Sorted)
     {
         if(R->Names.Contains(A->BlockName)||R->Assets.Contains(A->GetPrimaryAssetId())){E=TEXT("Duplicate name or asset");return false;}
         FVoxelRuntimeDefinition D;D.TypeId=uint16(R->Definitions.Num());D.BlockName=A->BlockName;D.AssetID=A->GetPrimaryAssetId();
         D.DropAssetID=A->DropAssetID.IsValid()?A->DropAssetID:D.AssetID;D.DropCount=A->DropCount;D.EntityKind=uint16(A->EntityKind);D.EntityVariant=uint8(A->EntityVariant);
         D.Shape=A->Shape;D.RenderGroup=A->RenderGroup;D.bSolid=A->bSolid;D.bOccludes=A->bOccludes;D.bReplaceable=A->bReplaceable;
+		D.bRequiresFloorSupport = A->bRequiresFloorSupport;
         D.bBreakable=A->bBreakable;D.BreakMilliseconds=A->BreakMilliseconds;
-        for (const FVoxelStateGeometry& Geometry : A->StateGeometry)
-        {
-            FVoxelResolvedShape& Resolved = D.StateGeometry.Add(uint16(Geometry.State));
-            Resolved.CollisionBoxes = Geometry.CollisionBoxes;
-            Resolved.SelectionBoxes = Geometry.SelectionBoxes;
-            Resolved.bCollisionCoversTop = FVoxelShapeRegistry::HasFullCollisionTop(Resolved.CollisionBoxes);
-            for (uint8 Face = 0; Face < 6; ++Face)
-            {
-                const int32 Axis = Face / 2;
-                const int32 U = (Axis + 1) % 3;
-                const int32 V = (Axis + 2) % 3;
-                int32 Covered = 0;
-                for (int32 Y = 0; Y < 16; ++Y) for (int32 X = 0; X < 16; ++X)
-                {
-                    // Cover the whole sample tile; thin openings must not become solid support.
-                    const bool bCovered = Resolved.CollisionBoxes.ContainsByPredicate([&](const FBox& Box)
-                    {
-                        const bool bBoundary = (Face & 1) ? Box.Min[Axis] <= 0.0 : Box.Max[Axis] >= 1.0;
-                        return bBoundary && Box.Min[U] <= double(X) / 16.0 && Box.Max[U] >= double(X + 1) / 16.0
-                            && Box.Min[V] <= double(Y) / 16.0 && Box.Max[V] >= double(Y + 1) / 16.0;
-                    });
-                    if (!bCovered) continue;
-                    const int32 Index = X + Y * 16;
-                    Resolved.Coverage[Face][Index / 64] |= uint64(1) << (Index % 64);
-                    ++Covered;
-                }
-                if (Covered == 256) Resolved.OcclusionMask |= uint8(1u << Face);
-            }
-        }
-        if(Render)for(uint8 F=0;F<6;++F){if(!A->BakedFaces[F].ToRuntime(D.Faces[F]))return false;
-            const FVoxelFaceTexture& Source=A->FaceMaterials.Get(F);
-            D.Faces[F].Tint=Source.ShadingMode==EVoxelFaceShadingMode::PaletteColor?Source.PaletteColor:FLinearColor::White;
-            D.UpperFaces[F]=D.Faces[F];
-            if(D.Shape==EVoxelShapeKind::Door)
-            {
-                if(!A->BakedUpperFaces[F].ToRuntime(D.UpperFaces[F]))return false;
-                const FVoxelFaceTexture& Upper=A->UpperFaceMaterials.Get(F);
-                D.UpperFaces[F].Tint=Upper.ShadingMode==EVoxelFaceShadingMode::PaletteColor?Upper.PaletteColor:FLinearColor::White;
-            }}
+		D.BakedModel = A->BakedModel;
+		D.ModelOffsetCm = A->ModelOffsetCm;
+		for (const FVoxelBakedModelSection& Section : D.BakedModel)
+		{
+			for (const FVector& Position : Section.PositionsCm) D.ModelBoundsCm += Position + D.ModelOffsetCm;
+		}
+		if (D.ModelBoundsCm.IsValid) R->CustomModelBoundsCm += D.ModelBoundsCm;
+		if (Render)
+		{
+			if (!D.BakedModel.IsEmpty() && !A->BakedModelFace.ToRuntime(D.ModelFace)) return false;
+		}
+		if (Render)
+		{
+			for (uint8 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)
+			{
+				if (!A->BakedFaces[FaceIndex].ToRuntime(D.Faces[FaceIndex])) return false;
+				if (A->Shape != EVoxelShapeKind::Custom)
+				{
+					const FVoxelFaceTexture& Source = A->FaceMaterials.Get(FaceIndex);
+					D.Faces[FaceIndex].Tint = Source.ShadingMode == EVoxelFaceShadingMode::PaletteColor ?
+						Source.PaletteColor : FLinearColor::White;
+				}
+			}
+		}
         R->Definitions.Add(D);R->Names.Add(D.BlockName,D.TypeId);R->Assets.Add(D.AssetID,D.TypeId);
         W.U16(D.TypeId);W.String(D.BlockName.ToString());W.String(D.AssetID.ToString());W.String(D.DropAssetID.ToString());
         W.U8(uint8(D.Shape));W.U8(uint8(D.RenderGroup));W.U8(D.bSolid);W.U8(D.bOccludes);W.U8(D.bReplaceable);W.U8(D.bBreakable);
+		W.U8(D.bRequiresFloorSupport);
+		if (D.Shape == EVoxelShapeKind::Custom)
+		{
+			W.Guid(A->BakedModelBuildId);
+			for (int32 Axis = 0; Axis < 3; ++Axis)
+			{
+				uint64 Bits = 0;
+				const double Offset = D.ModelOffsetCm[Axis];
+				FMemory::Memcpy(&Bits, &Offset, sizeof(Bits));
+				W.U64(Bits);
+			}
+		}
         W.I32(D.BreakMilliseconds);W.I32(D.DropCount);W.U16(D.EntityKind);W.U8(D.EntityVariant);
-        TArray<uint16> GeometryStates;
-        D.StateGeometry.GetKeys(GeometryStates);
-        GeometryStates.Sort();
-        W.U32(uint32(GeometryStates.Num()));
-        for (uint16 State : GeometryStates)
+    }
+    for (const FVoxelRuntimeDefinition& Definition : R->Definitions)
+    {
+        if (Definition.DropCount > 0 && Definition.DropAssetID.PrimaryAssetType == FPrimaryAssetType(TEXT("Voxel")) &&
+            !R->Assets.Contains(Definition.DropAssetID))
         {
-            W.U16(State);
-            const FVoxelResolvedShape& Geometry = D.StateGeometry.FindChecked(State);
-            const uint64 SupportKey = (uint64(D.TypeId) << 17) | (uint64(State) << 1) | uint64(Geometry.bCollisionCoversTop);
-            SuperflatSupportHash = VoxelBinary::Mix64(SuperflatSupportHash ^ VoxelBinary::Mix64(SupportKey));
-            for (const TArray<FBox>* Boxes : {&Geometry.CollisionBoxes, &Geometry.SelectionBoxes})
-            {
-                W.U32(uint32(Boxes->Num()));
-                for (const FBox& Box : *Boxes)
-                {
-                    for (int32 Axis = 0; Axis < 3; ++Axis)
-                    {
-                        W.I32(FMath::RoundToInt(Box.Min[Axis] * 1000000.));
-                        W.I32(FMath::RoundToInt(Box.Max[Axis] * 1000000.));
-                    }
-                }
-            }
+            E = TEXT("Voxel drops require a registered voxel asset");
+            return false;
         }
     }
-    for(const auto&D:R->Definitions)if(D.DropCount>0&&!R->Assets.Contains(D.DropAssetID)){E=TEXT("Voxel drops require a registered voxel asset");return false;}
     TArray<uint8>B;if(!W.Finish(B)){E=TEXT("Registry canonical size exceeded");return false;}R->Hash=VoxelBinary::Hash(B);
     R->SuperflatSupportHash = SuperflatSupportHash == 0 ? 1 : SuperflatSupportHash;
     Published=R;E.Reset();return true;

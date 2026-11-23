@@ -55,7 +55,6 @@
 #include "Voxel/Save/VoxelDeltaCodec.h"
 #include "Voxel/Save/VoxelSceneColumnCodec.h"
 #include "Voxel/Prefabs/Data/VoxelPrefabData.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
@@ -566,16 +565,6 @@ bool UVoxelModule::StartWorld(
 	{
 		NavigationPresenter = MakeUnique<FVoxelNavigationPresenter>(*this, *Scheduler);
 	}
-	if (Manifest.TerrainType != EVoxelTerrainType::Superflat)
-	{
-		DetailView = MakeUnique<FVoxelDetailView>(*this, *Scheduler, Epoch);
-		if (!DetailView->Initialize(OutError))
-		{
-			WorldState = EVoxelWorldState::Failed;
-			return false;
-		}
-	}
-
 	SessionId = IsAuthority() ? FGuid::NewGuid() : FGuid();
 	Sources.Reset();
 	CurrentInterest = MakeShared<FVoxelInterestSet, ESPMode::ThreadSafe>();

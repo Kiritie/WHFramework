@@ -842,6 +842,14 @@ bool USettingModule::PrepareLocalProfileLoad(FName InProfileName)
 	return true;
 }
 
+bool USettingModule::InitializeEmptyLocalProfile(FName InProfileName)
+{
+	if (!PrepareLocalProfileLoad(InProfileName)) return false;
+	UInputModule* Input = UInputModule::GetPtr(GetWorld());
+	Input->InitializeEmptyLocalProfiles();
+	return CanSaveLocalProfile(InProfileName);
+}
+
 bool USettingModule::IsLocalProfileDataSupported(const FParameter& InData) const
 {
 	const FSettingModuleSaveData* Data = InData.GetPtr<FSettingModuleSaveData>();

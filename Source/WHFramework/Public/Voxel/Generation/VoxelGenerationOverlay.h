@@ -109,12 +109,14 @@ public:
 		return ApplySectionWindow(InSectionCoordinate, FVoxelSectionWindow(), InOutBlocks, OutError, InCancel);
 	}
 
+	/** Optional write mask records every authored write, including writes equal to the input. */
 	virtual bool ApplySectionWindow(
 		const FIntVector& InSectionCoordinate,
 		const FVoxelSectionWindow& InWindow,
 		TArrayView<FVoxelBlockState> InOutBlocks,
 		FString& OutError,
-		const TAtomic<bool>* InCancel) const = 0;
+		const TAtomic<bool>* InCancel,
+		TArrayView<uint8> InOutWritten = {}) const = 0;
 
 	virtual bool BuildCoarse(
 		const FIntVector&,

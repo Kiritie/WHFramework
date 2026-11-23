@@ -1,4 +1,5 @@
 #include "Dialogue/Interaction/InteractionAction_Dialogue.h"
+#include "Dialogue/Base/DialogueAsset.h"
 #include "Common/InteractionTypes.h"
 
 #include "Dialogue/DialogueModule.h"

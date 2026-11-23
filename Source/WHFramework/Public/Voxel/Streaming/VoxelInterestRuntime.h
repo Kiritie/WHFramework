@@ -91,6 +91,7 @@ public:
 	bool NeedsCoverageFeedback() const;
 	bool GetCoarsePlanningPending() const { return CoarsePlanner.HasPendingWork(); }
 	const FString& GetPlanningError() const { return LastPlanningError; }
+	void SetCustomModelPaddingCells(int32 InPadding) { CustomModelPaddingCells = InPadding; }
 	void BindPlanningResources(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
 		const FVoxelGenerationConsumerKey& InConsumer, const double InFirstQueuedSeconds = 0.0)
 	{
@@ -135,6 +136,8 @@ private:
 	FString LastPlanningError;
 	TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> LatestInterest;
 	FVoxelViewSettings LatestSettings;
+	int32 CustomModelPaddingCells = 0;
+	int32 LatestCustomModelPaddingCells = 0;
 	bool bHasSettings = false;
 	uint64 PublicationSerial = 0;
 	uint64 DemandSerial = 0;

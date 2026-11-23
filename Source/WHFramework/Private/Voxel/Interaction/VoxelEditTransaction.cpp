@@ -27,30 +27,14 @@ bool FVoxelEditTransaction::Build(const FVoxelWorldRuntime&W,const FVoxelRegistr
     if(Action==EVoxelEditAction::BreakPulse)
     {
         if(!HitDef->bBreakable){Error=TEXT("Block is not breakable");return false;}
-        if(HitDef->Shape==EVoxelShapeKind::Door)
-        {
-            FIntVector Lower=Target-FIntVector(0,0,(H.State.State&8)?1:0),Upper=Lower+FIntVector(0,0,1);
-            FVoxelBlockState A,B;if(!Read(Lower,A)||!Read(Upper,B)||A.TypeId!=H.State.TypeId||B.TypeId!=A.TypeId||
-                (A.State&8)||(B.State&8)==0||(A.State^B.State)!=8){Error=TEXT("Door pair is incomplete");return false;}
-            if(!Write(Lower,{})||!Write(Upper,{}))return false;
-        }
-        else if(!Write(Target,{}))return false;
+        if(!Write(Target,{}))return false;
         P.DropID=HitDef->DropAssetID;P.DropCount=HitDef->DropCount;
         if(HitDef->Shape==EVoxelShapeKind::Slab&&(H.State.State&0x800))P.DropCount*=2;
         // 容器内容的搬移、拒绝或掉落由统一库存世界贡献器在提交前决定。
     }
     else if(Action==EVoxelEditAction::Use)
     {
-        if(HitDef->Shape==EVoxelShapeKind::Door)
-        {
-            FIntVector Lower=Target-FIntVector(0,0,(H.State.State&8)?1:0),Upper=Lower+FIntVector(0,0,1);FVoxelBlockState A,B;
-            if(!Read(Lower,A)||!Read(Upper,B)||A.TypeId!=B.TypeId||A.TypeId!=H.State.TypeId||(A.State^B.State)!=8||(A.State&8))
-            {Error=TEXT("Door pair is incomplete");return false;}
-            A.State^=16;B.State^=16;if(!Write(Lower,A)||!Write(Upper,B))return false;
-        }
-        else if(HitDef->Shape==EVoxelShapeKind::Trapdoor)
-        {auto S=H.State;S.State^=16;if(!Write(Target,S))return false;}
-        else if(HitDef->EntityKind==2)
+        if(HitDef->EntityKind==2)
         {
             const FVoxelSectionKey Key=VoxelCoord::Section(Target);const auto*S=W.FindSection(FIntVector(Key.X,Key.Y,Key.Z));const auto*B=S->Entities.Find(VoxelCoord::Linear(VoxelCoord::Local(Target)));
             FVoxelEntityEdit E;E.Position=Target;if(!B||!FVoxelBlockEntityCodec::IncrementCounter(*B,E.Value))return false;P.Entities.Add(E);
@@ -62,8 +46,6 @@ bool FVoxelEditTransaction::Build(const FVoxelWorldRuntime&W,const FVoxelRegistr
     else if(Action==EVoxelEditAction::Place)
     {
         const auto*D=R.Find(PlaceType);if(!D||PlaceType==0){Error=TEXT("Unknown placeable block");return false;}
-        // Object parts may only be placed through their registered whole-object transaction.
-        if(D->Shape==EVoxelShapeKind::ObjectPart){Error=TEXT("World object parts require registered object placement");return false;}
         Target=HitDef->bReplaceable?H.Index:H.PlacementIndex;FVoxelBlockState State{PlaceType,0};
         bool MergeSlab=HitDef->Shape==EVoxelShapeKind::Slab&&D->Shape==EVoxelShapeKind::Slab&&PlaceType==H.State.TypeId&&
             !(H.State.State&0x800)&&((!(H.State.State&8)&&H.Normal.Z>.5)||((H.State.State&8)&&H.Normal.Z<-.5));
@@ -74,33 +56,13 @@ bool FVoxelEditTransaction::Build(const FVoxelWorldRuntime&W,const FVoxelRegistr
             double Fraction=H.Point.Z/Size-FMath::FloorToDouble(H.Point.Z/Size);
             switch(D->Shape)
             {
-                case EVoxelShapeKind::FullCube:case EVoxelShapeKind::Stair:case EVoxelShapeKind::Door:
-                case EVoxelShapeKind::Trapdoor:State.State=Yaw;break;
+                case EVoxelShapeKind::FullCube:case EVoxelShapeKind::Stair:State.State=Yaw;break;
                 default:break;
             }
-            if(D->Shape==EVoxelShapeKind::Slab||D->Shape==EVoxelShapeKind::Stair||D->Shape==EVoxelShapeKind::Trapdoor)
+            if(D->Shape==EVoxelShapeKind::Slab||D->Shape==EVoxelShapeKind::Stair)
                 State.State|=(H.Normal.Z<-.5||(FMath::Abs(H.Normal.Z)<.5&&Fraction>.5))?8:0;
-            if(D->Shape==EVoxelShapeKind::Door)
-            {
-                if(!Supports(Target-FIntVector(0,0,1),4)||!Replaceable(Target+FIntVector(0,0,1)))
-                {Error=TEXT("Door needs a full support and two free cells");return false;}
-                State.State&=~8;FVoxelBlockState Upper=State;Upper.State|=8;
-                if(!Write(Target+FIntVector(0,0,1),Upper))return false;
-            }
-            if(D->Shape==EVoxelShapeKind::Ladder||D->Shape==EVoxelShapeKind::Torch)
-            {
-                if(H.Normal.Z>.5&&D->Shape==EVoxelShapeKind::Torch)
-                {State.State=4;if(!Supports(Target-FIntVector(0,0,1),4))return false;}
-                else
-                {
-                    uint8 Face=H.Normal.X>.5?0:H.Normal.X<-.5?1:H.Normal.Y>.5?2:H.Normal.Y<-.5?3:255;
-                    if(Face==255||!Supports(Target-VoxelCoord::Direction(Face),Face))
-                    {Error=TEXT("Wall attachment needs a full supporting face");return false;}
-                    State.State=Face==0?0:Face==2?1:Face==1?2:3;
-                }
-            }
-            if(D->Shape==EVoxelShapeKind::CrossPlant&&!Supports(Target-FIntVector(0,0,1),4))
-            {Error=TEXT("Plant needs a solid supporting block");return false;}
+            if(D->bRequiresFloorSupport&&!Supports(Target-FIntVector(0,0,1),4))
+            {Error=TEXT("Block requires a solid supporting face below");return false;}
         }
         if(!Write(Target,State))return false;P.Cost=1;P.ObjectAnchor=Target;
     }
@@ -112,7 +74,7 @@ bool FVoxelEditTransaction::Build(const FVoxelWorldRuntime&W,const FVoxelRegistr
         const FIntVector Above=Center+FIntVector(0,0,1);FVoxelBlockState Plant;
         if(!Read(Above,Plant)){Error=TEXT("Load the adjacent section before removing its plant support");return false;}
         const auto*Definition=R.Find(Plant.TypeId);
-        if(!Definition||Plant.IsAir()||Definition->Shape!=EVoxelShapeKind::CrossPlant||Definition->DropCount!=0||Definition->EntityKind!=0||Supports(Center,4))continue;
+        if(!Definition||Plant.IsAir()||!Definition->bRequiresFloorSupport||Definition->DropCount!=0||Definition->EntityKind!=0||Supports(Center,4))continue;
         if(P.Cells.Num()>=8192||!Write(Above,{})){Error=TEXT("Plant support cleanup exceeds the bounded edit plan");return false;}
     }
     Map.GetKeys(Changed);
@@ -121,10 +83,7 @@ bool FVoxelEditTransaction::Build(const FVoxelWorldRuntime&W,const FVoxelRegistr
         FIntVector Q=Center+VoxelCoord::Direction(F);FVoxelBlockState B;
         if(!Read(Q,B)){Error=TEXT("Neighbor section is not ready");return false;}
         if(B.IsAir())continue;const auto*D=R.Find(B.TypeId);FIntVector Support;uint8 SupportFace=4;bool Check=false;
-        if(D->Shape==EVoxelShapeKind::CrossPlant||(D->Shape==EVoxelShapeKind::Door&&!(B.State&8))||
-            (D->Shape==EVoxelShapeKind::Torch&&(B.State&7)==4)){Support=Q-FIntVector(0,0,1);Check=true;}
-        else if(D->Shape==EVoxelShapeKind::Ladder||D->Shape==EVoxelShapeKind::Torch)
-        {SupportFace=FVoxelShapeRegistry::RotateFace(0,uint8(B.State&7));Support=Q-VoxelCoord::Direction(SupportFace);Check=true;}
+        if(D->bRequiresFloorSupport){Support=Q-FIntVector(0,0,1);Check=true;}
         if(Check&&!Supports(Support,SupportFace)){Error=TEXT("Remove attached block before its support");return false;}
     }
     // Pane 派生连接只由服务器根据最终候选世界计算。相邻 Pane 的连接也包含在同一事务。
@@ -158,13 +117,8 @@ bool FVoxelEditTransaction::ValidateBatch(const FVoxelWorldRuntime&W,const FVoxe
     for(const auto&P:Inspect)
     {
         FVoxelBlockState B;if(!Read(P,B)){Error=TEXT("Batch dependency section is unavailable");return false;}if(B.IsAir())continue;const auto*D=R.Find(B.TypeId);
-        if(D->Shape==EVoxelShapeKind::Door)
-        {FIntVector Q=P+FIntVector(0,0,(B.State&8)?-1:1);FVoxelBlockState Other;
-            if(!Read(Q,Other)||Other.TypeId!=B.TypeId||(Other.State^B.State)!=8){Error=TEXT("Batch has an incomplete door");return false;}}
-        if(D->Shape==EVoxelShapeKind::CrossPlant||(D->Shape==EVoxelShapeKind::Door&&!(B.State&8))||(D->Shape==EVoxelShapeKind::Torch&&(B.State&7)==4))
+        if(D->bRequiresFloorSupport)
         {if(!Supports(P-FIntVector(0,0,1),4)){Error=TEXT("Batch removes required floor support");return false;}}
-        else if(D->Shape==EVoxelShapeKind::Ladder||D->Shape==EVoxelShapeKind::Torch)
-        {uint8 F=FVoxelShapeRegistry::RotateFace(0,uint8(B.State&7));if(!Supports(P-VoxelCoord::Direction(F),F)){Error=TEXT("Batch removes required wall support");return false;}}
         if(D->Shape==EVoxelShapeKind::Pane)
         {
             uint8 Mask=0;for(uint8 F=0;F<4;++F){FVoxelBlockState N;if(!Read(P+VoxelCoord::Direction(F),N))return false;const auto*ND=R.Find(N.TypeId);

@@ -117,7 +117,9 @@ public:
     virtual bool Prepare(const FGuid& InTransactionId, TConstArrayView<FInventoryDomainRedo> InChanges, FString& OutError) = 0;
     virtual bool ValidatePrepared(const FGuid& InTransactionId, FString& OutError) const = 0;
     virtual bool ApplyCommitted(const FGuid& InTransactionId, const FInventoryDomainRedo& InRedo, FString& OutError) = 0;
+    virtual void FinalizeCommitted(const FGuid& InTransactionId) {}
     virtual bool Restore(const FInventoryDomainRecord& InRecord, FString& OutError) = 0;
+    virtual bool FlushPersistentState(FString& OutError) { return true; }
     virtual void Publish(const FGuid& InTransactionId) = 0;
     virtual void Cancel(const FGuid& InTransactionId) = 0;
 };

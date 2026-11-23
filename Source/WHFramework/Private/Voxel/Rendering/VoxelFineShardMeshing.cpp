@@ -1,7 +1,7 @@
 #include "Voxel/Rendering/VoxelFineShardBuild.h"
 
 #include "Voxel/Chunks/VoxelSectionKey.h"
-#include "Voxel/Geometry/DWVoxelFaceVisibility.h"
+#include "Voxel/Geometry/VoxelFaceVisibility.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "HAL/ThreadSafeCounter64.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -45,7 +45,8 @@ namespace
 	{
 		if (InDefinition.bSolid) return EVoxelMeshCollisionMode::Blocking;
 		if (InDefinition.Shape == EVoxelShapeKind::Fluid) return EVoxelMeshCollisionMode::WaterOverlap;
-		if (InDefinition.Shape == EVoxelShapeKind::CrossPlant) return EVoxelMeshCollisionMode::FoliageOverlap;
+		if (InDefinition.Shape == EVoxelShapeKind::Custom && InDefinition.RenderGroup == EVoxelRenderGroup::Foliage)
+			return EVoxelMeshCollisionMode::FoliageOverlap;
 		return EVoxelMeshCollisionMode::None;
 	}
 
@@ -54,8 +55,7 @@ namespace
 		if (InBlock.IsAir()) return true;
 		const auto* Definition = InRegistry.Find(InBlock.TypeId);
 		if (!Definition) return false;
-		return Definition->bSolid ? Definition->bOccludes && Definition->Shape == EVoxelShapeKind::FullCube &&
-			Definition->StateGeometry.IsEmpty() : !Definition->bOccludes;
+		return Definition->bSolid ? Definition->bOccludes && Definition->Shape == EVoxelShapeKind::FullCube : !Definition->bOccludes;
 	}
 
 	int32 LowerBound(const TArray<FBatchPlan>& InPlans, const uint32 InKey)
@@ -139,7 +139,12 @@ namespace
 					if (!Shape) return false;
 					bClosedCubes &= Definition->Shape == EVoxelShapeKind::FullCube && Definition->bOccludes &&
 						(Shape->OcclusionMask & 0x3f) == 0x3f;
-					Count += Definition->Shape == EVoxelShapeKind::FullCube ? 6 : Shape->Quads.Num();
+					if (Definition->Shape == EVoxelShapeKind::Custom)
+					{
+						for (const FVoxelBakedModelSection& Section : Definition->BakedModel)
+							Count += Section.Indices.Num() / 3;
+					}
+					else Count += Definition->Shape == EVoxelShapeKind::FullCube ? 6 : Shape->Quads.Num();
 					if (Count > MAX_int32) return false;
 				}
 			}
@@ -177,6 +182,38 @@ namespace
 			}
 		}
 		OutKnownEmpty = true;
+		return true;
+	}
+
+	// Authored triangles remain owned by their source cell and use the same count/build traversal.
+	template<typename EmitterType>
+	bool VisitCustomTriangles(const FVoxelSectionSnapshot& InSource, const FIntVector& InOffset,
+		const int32 InSide, const FVoxelRegistrySnapshot& InRegistry, const TAtomic<bool>& InCancel,
+		EmitterType&& InEmit)
+	{
+		for (int32 Z = 0; Z < InSide; ++Z)
+		{
+			if (InCancel.Load()) return false;
+			for (int32 Y = 0; Y < InSide; ++Y)
+			{
+				for (int32 X = 0; X < InSide; ++X)
+				{
+					const FIntVector Cell(X, Y, Z);
+					FVoxelBlockState Block;
+					if (!InSource.TrySample(InOffset + Cell, Block)) return false;
+					const FVoxelRuntimeDefinition* Definition = InRegistry.Find(Block.TypeId);
+					if (!Definition || Definition->Shape != EVoxelShapeKind::Custom) continue;
+					for (const FVoxelBakedModelSection& Section : Definition->BakedModel)
+					{
+						for (int32 Index = 0; Index < Section.Indices.Num(); Index += 3)
+						{
+							if ((Index % 768) == 0 && InCancel.Load()) return false;
+							if (!InEmit(*Definition, Section, Index, Cell)) return false;
+						}
+					}
+				}
+			}
+		}
 		return true;
 	}
 
@@ -340,7 +377,7 @@ namespace
 							continue;
 						}
 						if (!InEmit(Definition->RenderGroup, CollisionMode(*Definition), Definition->Face(Block.State, Quad.MaterialFace),
-							Quad.Vertices, Quad.UV, FVector(Cell), Definition->Shape == EVoxelShapeKind::CrossPlant))
+							Quad.Vertices, Quad.UV, FVector(Cell), false))
 						{
 							return false;
 						}
@@ -357,9 +394,9 @@ FVoxelFineShardMeshing::FVoxelFineShardMeshing(
 	TSharedRef<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> InRegistry,
 	TSharedRef<const FVoxelShapeRegistry, ESPMode::ThreadSafe> InShapes,
 	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer, const double InTextureRepeatsPerCell)
+	const FVoxelGenerationConsumerKey& InConsumer, const double InBlockSizeCm, const double InTextureRepeatsPerCell)
 	: Samples(InSamples), Registry(InRegistry), Shapes(InShapes), Resources(InResources),
-	Consumer(InConsumer), TextureRepeatsPerCell(InTextureRepeatsPerCell)
+	Consumer(InConsumer), TextureRepeatsPerCell(InTextureRepeatsPerCell), BlockSizeCm(InBlockSizeCm)
 {
 }
 
@@ -406,6 +443,7 @@ bool FVoxelFineShardMeshing::Initialize(const uint64 InMaximumPieceBytes,
 {
 	if (State != EVoxelFineBuildProgress::None || !Samples || InMaximumPieceBytes == 0 ||
 		InMaximumTotalGeometryBytes == 0 || !FMath::IsFinite(TextureRepeatsPerCell) || TextureRepeatsPerCell <= 0.0 ||
+		!FMath::IsFinite(BlockSizeCm) || BlockSizeCm <= 0.0 ||
 		!Consumer.IsValid() || (Consumer.Kind != EVoxelGenerationConsumerKind::FineShard &&
 			Consumer.Kind != EVoxelGenerationConsumerKind::F0Section) ||
 		Consumer.WorldEpoch != Samples->Attempt.Input.WorldEpoch || Consumer.OwnerIncarnation != Samples->Attempt.Input.Incarnation ||
@@ -467,7 +505,11 @@ bool FVoxelFineShardMeshing::Initialize(const uint64 InMaximumPieceBytes,
 		for (int32 Face = 0; Face < 6; ++Face)
 		{
 			MaximumBank = FMath::Max(MaximumBank, uint32(Definition.Faces[Face].Bank));
-			MaximumBank = FMath::Max(MaximumBank, uint32(Definition.UpperFaces[Face].Bank));
+		}
+		for (const FVoxelBakedModelSection& Section : Definition.BakedModel)
+		{
+			MaximumGroup = FMath::Max(MaximumGroup, uint32(Section.BakedRenderGroup));
+			MaximumBank = FMath::Max(MaximumBank, uint32(Section.BakedMaterialBank));
 		}
 	}
 	MaximumBatchCount = Registry->Definitions.IsEmpty() ? 0 : int32(4 * (MaximumGroup + 1) * (MaximumBank + 1));
@@ -766,9 +808,14 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 		return State;
 	}
 	const int32 PrimitiveCount = Bound;
-	// 每个定义最多提供六个普通面和六个上半面。
+	// Each definition may reference six face materials and multiple authored materials.
+	int64 DefinitionBatchBound = 0;
+	for (const FVoxelRuntimeDefinition& Definition : Registry->Definitions)
+	{
+		DefinitionBatchBound += 6 + Definition.BakedModel.Num();
+	}
 	Bound = bKnownEmpty ? 0 : FMath::Min(MaximumBatchCount,
-		int32(FMath::Min<int64>(Bound, 12ll * Registry->Definitions.Num())));
+		int32(FMath::Min<int64>(Bound, DefinitionBatchBound)));
 	using namespace VoxelBoundedAllocation;
 	FVoxelFineMeshEstimate Minimum = MinimumPieceMemory(Key.SideCells, Bound);
 	const int32 MaskCells = bKnownEmpty ? 0 : Key.SideCells * Key.SideCells;
@@ -867,6 +914,31 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 		TextureRepeatsPerCell, *Registry, *Shapes, Mask, InCancel, bCollisionMeshCompatible, CountEmitter))
 	{
 		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: Fine count traversal");
+		Abort();
+		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
+		return State;
+	}
+	const auto CountCustom = [&](const FVoxelRuntimeDefinition& Definition, const FVoxelBakedModelSection& Section,
+		int32, const FIntVector&)
+	{
+		const uint32 Id = BatchKey(Section.BakedRenderGroup, uint16(Section.BakedMaterialBank), CollisionMode(Definition));
+		const int32 Index = LowerBound(Plan.Batches, Id);
+		if (!Plan.Batches.IsValidIndex(Index) || Plan.Batches[Index].Key != Id)
+		{
+			if (Plan.Batches.Num() >= Bound) return false;
+			Plan.Batches.Insert({Id, 0, 0}, Index);
+		}
+		FBatchPlan& Batch = Plan.Batches[Index];
+		if (Batch.Vertices > MAX_int32 - 3 || Batch.Indices > MAX_int32 - 3) return false;
+		Batch.Vertices += 3;
+		Batch.Indices += 3;
+		Plan.Estimate.MaximumVertices += 3;
+		Plan.Estimate.MaximumIndices += 3;
+		return true;
+	};
+	if (!bKnownEmpty && !VisitCustomTriangles(Samples->Snapshot, Offset, Key.SideCells, *Registry, InCancel, CountCustom))
+	{
+		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: custom mesh count traversal");
 		Abort();
 		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
 		return State;
@@ -983,7 +1055,8 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 			Mesh.UV1.Add({double(Texture.Layer), double(Texture.Frames)});
 			Mesh.UV2.Add({double(Texture.FPS), 0.0});
 			const float Wind = bPlant && Group == EVoxelRenderGroup::Foliage ? float(FMath::Clamp(Vertices[Vertex].Z, 0.0, 1.0)) : 0.0f;
-			Mesh.Colors.Add(Group == EVoxelRenderGroup::Opaque ? Texture.Tint : FLinearColor(Wind, 0, 1, 1));
+			Mesh.Colors.Add(Group == EVoxelRenderGroup::Opaque ? Texture.Tint :
+				Group == EVoxelRenderGroup::Foliage ? FLinearColor(Texture.Tint.R, Texture.Tint.G, Texture.Tint.B, Wind) : FLinearColor(Wind, 0, 1, 1));
 			Mesh.Tangents.Add(FProcMeshTangent(Tangent, false));
 		}
 		const int32 Indices[] = {Base, Base + 2, Base + 1, Base, Base + 3, Base + 2};
@@ -994,6 +1067,44 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 		TextureRepeatsPerCell, *Registry, *Shapes, Mask, InCancel, bCollisionMeshCompatible, BuildEmitter))
 	{
 		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: Fine bounded build");
+		Abort();
+		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
+		return State;
+	}
+	const auto BuildCustom = [&](const FVoxelRuntimeDefinition& Definition, const FVoxelBakedModelSection& Section,
+		const int32 Triangle, const FIntVector& Cell)
+	{
+		const FVoxelRuntimeFaceRef& Texture = Definition.ModelFace;
+		const uint32 Id = BatchKey(Section.BakedRenderGroup, uint16(Section.BakedMaterialBank), CollisionMode(Definition));
+		const int32 BatchIndex = LowerBound(Plan.Batches, Id);
+		if (!Plan.Batches.IsValidIndex(BatchIndex) || Plan.Batches[BatchIndex].Key != Id) return false;
+		FVoxelMeshBuffers& Mesh = Candidate->Batches[BatchIndex].Mesh;
+		const FBatchPlan& Batch = Plan.Batches[BatchIndex];
+		const int32 Base = Mesh.Vertices.Num();
+		if (Base > Batch.Vertices - 3 || Mesh.Triangles.Num() > Batch.Indices - 3) return false;
+		const FVector Tangent = (Section.PositionsCm[Section.Indices[Triangle + 1]] -
+			Section.PositionsCm[Section.Indices[Triangle]]).GetSafeNormal();
+		for (int32 Corner = 0; Corner < 3; ++Corner)
+		{
+			const int32 SourceIndex = Section.Indices[Triangle + Corner];
+			const FVector Local = (Section.PositionsCm[SourceIndex] + Definition.ModelOffsetCm) / BlockSizeCm + FVector(0.5, 0.5, 0.0);
+			Mesh.Vertices.Add(FVector(Cell) + Local);
+			Mesh.Normals.Add(Section.Normals[SourceIndex]);
+			Mesh.UV0.Add(Section.UVs[SourceIndex]);
+			Mesh.UV1.Add({double(Texture.Layer), double(Texture.Frames)});
+			const double Height = Definition.ModelBoundsCm.Max.Z - Definition.ModelBoundsCm.Min.Z;
+			const double Wind = Height > UE_SMALL_NUMBER ? FMath::Clamp(
+				(Section.PositionsCm[SourceIndex].Z + Definition.ModelOffsetCm.Z - Definition.ModelBoundsCm.Min.Z) / Height, 0.0, 1.0) : 0.0;
+			Mesh.UV2.Add({double(Texture.FPS), Wind});
+			Mesh.Colors.Add(Section.VertexColors[SourceIndex]);
+			Mesh.Tangents.Add(FProcMeshTangent(Tangent, false));
+			Mesh.Triangles.Add(Base + Corner);
+		}
+		return true;
+	};
+	if (!bKnownEmpty && !VisitCustomTriangles(Samples->Snapshot, Offset, Key.SideCells, *Registry, InCancel, BuildCustom))
+	{
+		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: custom mesh build traversal");
 		Abort();
 		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
 		return State;

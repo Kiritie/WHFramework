@@ -43,7 +43,7 @@ bool FVoxelAssetMigrationTool::ApplyPlan(const FString& Path,bool Write,TArray<U
         TStrongObjectPtr<UVoxelData> Copy(DuplicateObject<UVoxelData>(A,GetTransientPackage()));
         if(!FJsonObjectConverter::JsonObjectToUStruct((*Def).ToSharedRef(),Copy->GetClass(),Copy.Get(),0,0)||!Copy->ValidateDefinition(false,Error)||(Copy->bRegisterBlock&&Names.Contains(Copy->BlockName)))
         {Error=AssetPath+TEXT(": invalid migrated definition: ")+Error;return false;}
-        Copy->BakeVersion=0;Copy->BakedFaces.Reset();Copy->BakedUpperFaces.Reset();
+        Copy->BakeVersion=0;Copy->BakedFaces.Reset();
         Paths.Add(AssetPath);if(Copy->bRegisterBlock)Names.Add(Copy->BlockName);Original.Add(A);Staged.Add(MoveTemp(Copy));
     }
     if(!Write){Out=Original;return true;}
@@ -54,8 +54,8 @@ bool FVoxelAssetMigrationTool::ApplyPlan(const FString& Path,bool Write,TArray<U
         A.bRegisterBlock=B.bRegisterBlock;A.BlockName=B.BlockName;A.Shape=B.Shape;A.RenderGroup=B.RenderGroup;A.bSolid=B.bSolid;A.bOccludes=B.bOccludes;
         A.bReplaceable=B.bReplaceable;A.bBreakable=B.bBreakable;A.BreakMilliseconds=B.BreakMilliseconds;
         A.DropAssetID=B.DropAssetID;A.DropCount=B.DropCount;A.EntityKind=B.EntityKind;A.EntityVariant=B.EntityVariant;
-        A.FaceMaterials=B.FaceMaterials;A.UpperFaceMaterials=B.UpperFaceMaterials;A.Sounds=B.Sounds;
-        A.BakeVersion=0;A.BakedFaces.Reset();A.BakedUpperFaces.Reset();
+        A.FaceMaterials=B.FaceMaterials;A.Sounds=B.Sounds;
+        A.BakeVersion=0;A.BakedFaces.Reset();
         if(!FVoxelEditorAssetIO::Save(&A,Error))return false;
     }
     Out=Original;return true;

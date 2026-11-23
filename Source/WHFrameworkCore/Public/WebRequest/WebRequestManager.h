@@ -16,6 +16,10 @@ class WHFRAMEWORKCORE_API FWebRequestManager : public FManagerBase
 {
 	GENERATED_MANAGER(FWebRequestManager)
 
+private:
+	friend class FWebRequestManagerTerminationTest;
+	class FResponseBuffer;
+
 public:	
 	// ParamSets default values for this actor's properties
 	FWebRequestManager();
@@ -43,6 +47,9 @@ public:
 
 	virtual FGuid SendWebRequest(const FString& InUrl, EWebRequestMethod InMethod, FParameterMap InHeadMap, FWebContent InContent, FOnWebRequestComplete_WithJson OnComplete);
 
+	// 需要有界响应和独立超时的调用使用此入口；不记录请求头或正文。
+	FGuid SendWebRequestWithOptions(const FString& InUrl, EWebRequestMethod InMethod, FParameterMap InHeadMap, const FString& InBody, const FWebRequestOptions& InOptions, TFunction<void(FWebRequestTransferResult)> OnComplete, FGuid InRequestId = FGuid());
+
 	virtual bool CancelWebRequest(const FGuid& RequestId);
 
 	virtual TSharedPtr<IHttpRequest> GetWebRequest(const FGuid& RequestId) const;
@@ -65,6 +72,7 @@ protected:
 	bool bConnected;
 
 	TMap<FGuid, TSharedPtr<IHttpRequest>> WebRequestMap;
+	TMap<FGuid, TFunction<void(FWebRequestTransferResult)>> BoundedRequestCompletions;
 	TSharedPtr<uint8> Lifetime;
 	FGuid ConnectRequestId;
 	bool bStopping = false;
@@ -106,3 +114,4 @@ public:
 		return ReturnValues;
 	}
 };
+

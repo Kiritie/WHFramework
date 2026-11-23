@@ -214,13 +214,6 @@ struct WHFRAMEWORK_API FVoxelStructureRun
 	bool Validate(int32 InBlockCount, FString& OutError) const;
 };
 
-struct WHFRAMEWORK_API FVoxelStructureDetailRuntimeSocket
-{
-	FName DetailId;
-	FIntVector SourceCorner = FIntVector::ZeroValue;
-	uint8 Yaw = 0;
-};
-
 struct WHFRAMEWORK_API FVoxelStructurePieceTemplate
 {
 	FName StableId;
@@ -231,7 +224,6 @@ struct WHFRAMEWORK_API FVoxelStructurePieceTemplate
 	TArray<FVoxelStructureRun> Writes;
 	TArray<FVoxelGenerationBounds> ClearVolumes;
 	TArray<FVoxelStructureConnectorData> Connectors;
-	TArray<FVoxelStructureDetailRuntimeSocket> Details;
 
 	bool Validate(int32 InBlockCount, FString& OutError) const;
 };
@@ -252,7 +244,7 @@ struct WHFRAMEWORK_API FVoxelStructureRuntimeDefinition
 
 struct WHFRAMEWORK_API FVoxelGenerationRecipe
 {
-	static constexpr uint32 CurrentAlgorithmVersion = 19;
+	static constexpr uint32 CurrentAlgorithmVersion = 20;
 
 	static constexpr bool IsSupportedAlgorithmVersion(const uint32 InVersion)
 	{

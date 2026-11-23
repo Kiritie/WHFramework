@@ -176,7 +176,7 @@ public:
 		TSharedRef<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> InRegistry,
 		TSharedRef<const FVoxelShapeRegistry, ESPMode::ThreadSafe> InShapes,
 		TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-		const FVoxelGenerationConsumerKey& InConsumer, double InTextureRepeatsPerCell = 1.0);
+		const FVoxelGenerationConsumerKey& InConsumer, double InBlockSizeCm, double InTextureRepeatsPerCell = 1.0);
 	bool Initialize(uint64 InMaximumPieceBytes, uint64 InMaximumTotalGeometryBytes, FString& OutError);
 	EVoxelFineBuildProgress Advance(const TAtomic<bool>& InCancel, FString& OutError);
 	// InCapacityVersion 是原 Consumer 排除自身退款后的外部释放版本。
@@ -214,6 +214,7 @@ private:
 	int32 BlockedPieceCount = 0;
 	int32 MaximumBatchCount = 0;
 	double TextureRepeatsPerCell = 1.0;
+	double BlockSizeCm = 0.0;
 	EVoxelFineBuildProgress State = EVoxelFineBuildProgress::None;
 	EVoxelFineCapacityReason CapacityReason = EVoxelFineCapacityReason::None;
 	uint64 RequiredWorkingBytes = 0;

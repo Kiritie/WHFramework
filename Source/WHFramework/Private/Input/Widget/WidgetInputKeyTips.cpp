@@ -177,7 +177,7 @@ void UWidgetInputKeyTips::RefreshPresentation()
 	UClass* BrushClass = FWidgetThemeResolver::ResolveClass(this, KeyBorderStyleTag, EWidgetStyleKind::Brush);
 	const UCommonBrushStyle* BrushStyle = BrushClass ? BrushClass->GetDefaultObject<UCommonBrushStyle>() : nullptr;
 	FSlateBrush BorderBrush = BrushStyle ? BrushStyle->Brush : FSlateBrush();
-	if (!bShowKeyBorder)
+	if (!bShowKeyBorder || !BrushStyle)
 	{
 		BorderBrush.DrawAs = ESlateBrushDrawType::NoDrawType;
 	}
@@ -436,5 +436,18 @@ void UWidgetInputKeyTips::SetKeyMappingNames(const TArray<FName>& InMappingNames
 void UWidgetInputKeyTips::SetFixedKeys(const TArray<FKey>& InKeys)
 {
 	FixedKeys = InKeys;
+	RefreshData();
+}
+
+void UWidgetInputKeyTips::SetPresentation(const FInputKeyTipsPresentation& InPresentation)
+{
+	KeyTextStyleTag = InPresentation.KeyTextStyle;
+	NameTextStyleTag = InPresentation.NameTextStyle;
+	KeyBorderStyleTag = InPresentation.KeyBorderStyle;
+	KeyIconMaxSize = InPresentation.IconMaxSize;
+	KeyCodeMinSize = InPresentation.KeyMinSize;
+	KeyNameSpacing = InPresentation.NameSpacing;
+	KeySpacing = InPresentation.KeySpacing;
+	RefreshPresentation();
 	RefreshData();
 }

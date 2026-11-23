@@ -277,7 +277,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		return OutputMetadataLease ? VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestSet>(OutputMetadataLease, MoveTemp(Value)) :
 			MakeShared<FVoxelInterestSet, ESPMode::ThreadSafe>(MoveTemp(Value));
 	};
-	const bool bPolicyChanged = !bHasSettings || !(LatestSettings.Lod == InSettings.Lod) ||
+	const bool bPolicyChanged = !bHasSettings || LatestCustomModelPaddingCells != CustomModelPaddingCells || !(LatestSettings.Lod == InSettings.Lod) ||
 		!(LatestSettings.Fine == InSettings.Fine) || !(LatestSettings.Readiness == InSettings.Readiness) ||
 		!(LatestSettings.Planning == InSettings.Planning);
 	static const TMap<FGuid, TSharedPtr<const FSourceState, ESPMode::ThreadSafe>> EmptyStates;
@@ -367,6 +367,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		}
 	}
 	FVoxelInterestManager Manager;
+	Manager.SetCustomModelPaddingCells(CustomModelPaddingCells);
 	if (PlanningResources) Manager.BindResources(PlanningResources.ToSharedRef(), PlanningConsumer);
 	for (const FVoxelStreamingSource& Source : InSources)
 	{
@@ -403,9 +404,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			FVoxelFineMovementDelta Movement;
 			if (bPolicyChanged || !State.bHasFineResidency || EnumHasAnyFlags(Change, EVoxelSourceChange::FineResidency))
 			{
-				if (!State.FineResidency.Initialize(Source.Id, InSettings.Fine.WindowSettings(Source.View), Source.Center,
-					Source.View.FineLevel0RadiusCells, Source.View.FineLevel0VerticalHalfExtentCells,
-					Source.View.CollisionGuardRadiusCells, InManifest.Settings.MinZ, InManifest.Settings.MaxZ, ConfigurationError))
+				if (!Manager.InitializeFineResidency(State.FineResidency, Source, InManifest, InSettings, ConfigurationError))
 				{
 					OutInterest.Reset();
 					return false;
@@ -861,6 +860,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	OutDelta.bRuntimeDemandChanged = bDemandChanged;
 	bChanged |= bDemandChanged || bResidencyChanged || bLayoutChanged;
 	LatestSettings = InSettings;
+	LatestCustomModelPaddingCells = CustomModelPaddingCells;
 	bHasSettings = true;
 	SourceRoot = CandidateRoot;
 	if (CandidateLeases) FineLeases = MoveTemp(CandidateLeases);

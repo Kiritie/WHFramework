@@ -44,13 +44,20 @@ public:
 		const FVoxelRegistrySnapshot& InRegistry,
 		const FVoxelShapeRegistry& InShapes,
 		FVoxelSectionCollisionResult& OutResult,
-		const TAtomic<bool>* InCancel = nullptr);
+		const TAtomic<bool>* InCancel = nullptr,
+		double InBlockSizeCm = 0.0);
 
 private:
 	static bool VisitQuads(
 		const FVoxelSectionSnapshot& InSnapshot,
 		const FVoxelRegistrySnapshot& InRegistry,
 		const FVoxelShapeRegistry& InShapes,
+		TFunctionRef<bool(const FVector*)> InVisit,
+		const TAtomic<bool>* InCancel);
+	static bool VisitCustomTriangles(
+		const FVoxelSectionSnapshot& InSnapshot,
+		const FVoxelRegistrySnapshot& InRegistry,
+		double InBlockSizeCm,
 		TFunctionRef<bool(const FVector*)> InVisit,
 		const TAtomic<bool>* InCancel);
 };

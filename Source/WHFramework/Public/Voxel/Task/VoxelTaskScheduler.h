@@ -18,7 +18,6 @@ struct FVoxelSurfaceTileData;
 struct FVoxelWaterSurfaceTileData;
 struct FVoxelMacroTileData;
 struct FVoxelPersistentSection;
-struct FVoxelDetailPlan;
 struct FVoxelFineOverlayReadResult;
 class FVoxelTerrainFrameContext;
 
@@ -49,7 +48,6 @@ enum class EVoxelTaskKind : uint8
 	BuildViewTransition,
 	BuildVolumeTransition,
 	BuildViewCoverage,
-	BuildDetails,
 	DecodeOverlay,
 	EncodeRegion,
 	NetworkRepresentation,
@@ -204,7 +202,6 @@ struct WHFRAMEWORK_API FVoxelTaskResult
 	TSharedPtr<FVoxelSurfaceTileData, ESPMode::ThreadSafe> Surface;
 	TSharedPtr<FVoxelWaterSurfaceTileData, ESPMode::ThreadSafe> Water;
 	TSharedPtr<FVoxelMacroTileData, ESPMode::ThreadSafe> Macro;
-	TSharedPtr<FVoxelDetailPlan, ESPMode::ThreadSafe> Details;
 	TSharedPtr<FVoxelPersistentSection, ESPMode::ThreadSafe> PersistentSection;
 	TSharedPtr<const FVoxelFineOverlayReadResult, ESPMode::ThreadSafe> OverlayReadResult;
 

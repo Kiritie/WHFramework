@@ -28,13 +28,15 @@ class ATargetPoint;
 class AMiniMapCapture;
 class ULocalPlayer;
 struct FEventSetDataLayerRuntimeState;
-class UWorldWeather;
-class UWorldTimer;
+class USceneWeather;
+class USceneTimer;
 class UWidgetSceneWorldMarker;
 class UWidgetSceneMapBase;
 class ACameraStreamingBridge;
 class ULevel;
 class UPrimitiveComponent;
+
+DECLARE_MULTICAST_DELEGATE_OneParam(FSceneActorRegistered, AActor*);
 
 USTRUCT()
 struct FScenePlayerWorldMarkers
@@ -139,6 +141,9 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly)
 	bool bSaveActorDatas;
 
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Persistence")
+	bool bSaveSceneObjects;
+
 	//////////////////////////////////////////////////////////////////////////
 protected:
 	UPROPERTY(EditAnywhere, Category = "Coordinate")
@@ -176,15 +181,15 @@ protected:
 	bool bMiniMapRotatable;
 
 	UPROPERTY(EditAnywhere, Category = "MiniMap")
-	EWorldMiniMapSource MiniMapSource;
+	ESceneMiniMapSource MiniMapSource;
 
-	UPROPERTY(EditAnywhere, meta = (EditConditionHides, EditCondition = "MiniMapSource == EWorldMiniMapSource::Widget"), Category = "MiniMap")
+	UPROPERTY(EditAnywhere, meta = (EditConditionHides, EditCondition = "MiniMapSource == ESceneMiniMapSource::Widget"), Category = "MiniMap")
 	TSubclassOf<UWidgetSceneMapBase> MapBackgroundWidgetClass;
 
 	UPROPERTY(EditAnywhere, Category = "MiniMap")
-	EWorldMiniMapMode MiniMapMode;
+	ESceneMiniMapMode MiniMapMode;
 
-	UPROPERTY(EditAnywhere, meta = (EditConditionHides, EditCondition = "MiniMapMode == EWorldMiniMapMode::FixedPoint"), Category = "MiniMap")
+	UPROPERTY(EditAnywhere, meta = (EditConditionHides, EditCondition = "MiniMapMode == ESceneMiniMapMode::FixedPoint"), Category = "MiniMap")
 	FTransform MiniMapPoint;
 
 	UPROPERTY(EditAnywhere, Category = "MiniMap")
@@ -206,10 +211,10 @@ public:
 	AMiniMapCapture* GetMiniMapCapture(APlayerController* InPlayer) const;
 
 	UFUNCTION(BlueprintPure)
-	EWorldMiniMapSource GetMiniMapSource() const { return MiniMapSource; }
+	ESceneMiniMapSource GetMiniMapSource() const { return MiniMapSource; }
 
 	UFUNCTION(BlueprintCallable)
-	void SetMiniMapSource(EWorldMiniMapSource InMiniMapSource);
+	void SetMiniMapSource(ESceneMiniMapSource InMiniMapSource);
 
 	UFUNCTION(BlueprintPure)
 	TSubclassOf<UWidgetSceneMapBase> GetMapBackgroundWidgetClass() const { return MapBackgroundWidgetClass; }
@@ -218,10 +223,10 @@ public:
 	void SetMapBackgroundWidgetClass(TSubclassOf<UWidgetSceneMapBase> InClass);
 
 	UFUNCTION(BlueprintPure)
-	EWorldMiniMapMode GetMiniMapMode() const { return MiniMapMode; }
+	ESceneMiniMapMode GetMiniMapMode() const { return MiniMapMode; }
 
 	UFUNCTION(BlueprintCallable)
-	void SetMiniMapMode(EWorldMiniMapMode InMiniMapMode);
+	void SetMiniMapMode(ESceneMiniMapMode InMiniMapMode);
 
 	UFUNCTION(BlueprintPure)
 	FTransform GetMiniMapPoint() const { return MiniMapPoint; }
@@ -250,16 +255,16 @@ public:
 	//////////////////////////////////////////////////////////////////////////
 	/// 世界地图
 protected:
-	UPROPERTY(EditAnywhere, Category = "WorldMap")
+	UPROPERTY(EditAnywhere, Category = "SceneMap")
 	FVector2D WorldMapCenter;
 
-	UPROPERTY(EditAnywhere, Category = "WorldMap")
+	UPROPERTY(EditAnywhere, Category = "SceneMap")
 	float WorldMapRange;
 
-	UPROPERTY(EditAnywhere, Category = "WorldMap")
+	UPROPERTY(EditAnywhere, Category = "SceneMap")
 	float WorldMapMinRange;
 
-	UPROPERTY(EditAnywhere, Category = "WorldMap")
+	UPROPERTY(EditAnywhere, Category = "SceneMap")
 	float WorldMapMaxRange;
 
 	TMap<TWeakObjectPtr<ULocalPlayer>, FSceneMapView> PlayerWorldMapViews;
@@ -394,23 +399,23 @@ private:
 	void ClearWorldMarkerWidgets();
 	//////////////////////////////////////////////////////////////////////////
 protected:
-	UPROPERTY(EditAnywhere, Instanced, Category = "WorldTimer")
-	UWorldTimer* WorldTimer;
+	UPROPERTY(EditAnywhere, Instanced, Category = "SceneTimer")
+	USceneTimer* SceneTimer;
 
 public:
 	UFUNCTION(BlueprintPure, meta = (DeterminesOutputType = "InClass"))
-	UWorldTimer* GetWorldTimer(TSubclassOf<UWorldTimer> InClass = nullptr) const;
+	USceneTimer* GetSceneTimer(TSubclassOf<USceneTimer> InClass = nullptr) const;
 
 	static int64 GetWorldTicks(UWorld* InWorld);
 
 	//////////////////////////////////////////////////////////////////////////
 protected:
-	UPROPERTY(EditAnywhere, Instanced, Category = "WorldWeather")
-	UWorldWeather* WorldWeather;
+	UPROPERTY(EditAnywhere, Instanced, Category = "SceneWeather")
+	USceneWeather* SceneWeather;
 	
 public:
 	UFUNCTION(BlueprintPure, meta = (DeterminesOutputType = "InClass"))
-	UWorldWeather* GetWorldWeather(TSubclassOf<UWorldWeather> InClass = nullptr) const;
+	USceneWeather* GetSceneWeather(TSubclassOf<USceneWeather> InClass = nullptr) const;
 
 	//////////////////////////////////////////////////////////////////////////
 protected:
@@ -507,7 +512,12 @@ protected:
 	UPROPERTY(Transient)
 	TSet<FGuid> DestroyedSceneActorIds;
 
+	UPROPERTY(Transient)
+	TSet<FGuid> DestroyedSceneObjectIds;
+
 public:
+	FSceneActorRegistered OnSceneActorRegistered;
+
 	UFUNCTION(BlueprintPure)
 	virtual bool HasSceneActor(const FString& InID, bool bEnsured = true) const override;
 

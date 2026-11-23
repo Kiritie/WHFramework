@@ -7,6 +7,7 @@
 #include "ISettingsSection.h"
 #include "WHFrameworkSlateStatics.h"
 #include "Asset/AssetEditorTypes.h"
+#include "Asset/Creator/AssetCreator.h"
 #include "Asset/AssetSourceEditorToolset.h"
 #include "Asset/Slate/SAssetModifierEditorWidget.h"
 #include "Misc/CoreDelegates.h"
@@ -90,6 +91,12 @@ void FAssetEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comm
 		FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow,
 		FExecuteAction::CreateRaw(this, &FAssetEditorModule::OpenAssetModifierEditor),
 		FCanExecuteAction());
+	Commands->MapAction(
+		FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow,
+		FExecuteAction::CreateLambda([] { FAssetCreator::OpenWindow(); }));
+	Commands->MapAction(
+		FAssetModifierEditorCommands::Get().OpenAssetReferencesWindow,
+		FExecuteAction::CreateLambda([] { FAssetCreator::OpenReferencesWindow(); }));
 }
 
 void FAssetEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
@@ -97,6 +104,8 @@ void FAssetEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Command
 	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands);
 	
 	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands);
+	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow, Commands);
+	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetReferencesWindow, Commands);
 }
 
 void FAssetEditorModule::RegisterAssetTypeAction(IAssetTools& AssetTools, EAssetTypeCategories::Type AssetCategory, TArray<TSharedPtr<IAssetTypeActions>>& AssetTypeActions)

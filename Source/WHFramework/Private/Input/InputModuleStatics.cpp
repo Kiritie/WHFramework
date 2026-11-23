@@ -1,5 +1,6 @@
 #include "Input/InputModuleStatics.h"
 
+#include "CommonInputTypeEnum.h"
 #include "EnhancedInputSubsystems.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"

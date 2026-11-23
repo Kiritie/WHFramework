@@ -2,8 +2,15 @@
 #include "CoreMinimal.h"
 #include "VoxelShapeTypes.generated.h"
 UENUM(BlueprintType)
-enum class EVoxelShapeKind:uint8
-{ FullCube,Slab,Stair,Ladder,CrossPlant,Pane,Door,Trapdoor,Torch,Fluid,ObjectPart };
+enum class EVoxelShapeKind : uint8
+{
+    FullCube,
+    Slab,
+    Stair,
+    Pane,
+    Fluid,
+    Custom
+};
 struct WHFRAMEWORK_API FVoxelShapeQuad
 {
     FVector Vertices[4];

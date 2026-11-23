@@ -114,6 +114,16 @@ UMaterial* FVoxelMaterialBuilder::BuildMaster(const FString& Path,EVoxelRenderGr
         AddInput(Stylized,TEXT("P"),Pos);
         BaseColor=Stylized;
     }
+	if (Group == EVoxelRenderGroup::Foliage)
+	{
+		auto* Tinted = Node<UMaterialExpressionCustom>(M, -100, 0);
+		Tinted->OutputType = CMOT_Float3;
+		Tinted->Description = TEXT("Voxel foliage palette tint");
+		Tinted->Code = TEXT("return Tex.rgb * Tint.rgb;");
+		AddInput(Tinted, TEXT("Tex"), Sample);
+		AddInput(Tinted, TEXT("Tint"), Color);
+		BaseColor = Tinted;
+	}
     bool OK=UMaterialEditingLibrary::ConnectMaterialProperty(BaseColor,TEXT(""),MP_BaseColor);
     auto* Rough=Node<UMaterialExpressionConstant>(M,-300,360);Rough->R=Trans?0.12f:0.9f;
     OK&=UMaterialEditingLibrary::ConnectMaterialProperty(Rough,TEXT(""),MP_Roughness);
@@ -160,7 +170,7 @@ UMaterial* FVoxelMaterialBuilder::BuildMaster(const FString& Path,EVoxelRenderGr
         Wind->Code=Group==EVoxelRenderGroup::Foliage?
             TEXT("float a=sin(T*Frequency+P.x*0.008+P.y*0.006)*Mask*Strength;return float3(a,a*0.3,0);"):
             TEXT("return float3(0,0,sin(T*1.5+P.x*0.012)*sin(T*0.8+P.y*0.011)*Wave);");
-        AddInput(Wind,TEXT("P"),Pos);AddInput(Wind,TEXT("T"),Time);AddInput(Wind,TEXT("Mask"),Color,1);
+        AddInput(Wind,TEXT("P"),Pos);AddInput(Wind,TEXT("T"),Time);AddInput(Wind,TEXT("Mask"),Color,Group==EVoxelRenderGroup::Foliage?4:1);
 		AddInput(Wind, TEXT("Strength"), WindStrength);
 		AddInput(Wind, TEXT("Frequency"), WindFrequency);
 		AddInput(Wind, TEXT("Wave"), WaveScale);

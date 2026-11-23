@@ -500,6 +500,8 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 
 		for (const FVoxelStreamingSource& InputSource : InSources)
 		{
+			// 保留空阶段以清理已有计划和覆盖前驱；暂不调度任何 VoxelProxy。
+			if (Representation == EVoxelTerrainRepresentation::VoxelProxy) continue;
 			FVoxelStreamingSource Source = InputSource;
 			const int32 StageIndex = static_cast<int32>(Representation) - 2;
 
@@ -542,9 +544,7 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 								: Representation == EVoxelTerrainRepresentation::Surface ? Ranges.Surface
 																						 : Ranges.Macro;
 
-			const int32 PreviousOuter = Source.View.SurfaceRadiusCells > 0		? Ranges.Surface
-										: Source.View.VoxelProxyRadiusCells > 0 ? Ranges.Proxy
-																				: Ranges.Fine;
+			const int32 PreviousOuter = Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface : Ranges.Fine;
 
 			const int32 Inner = Representation == EVoxelTerrainRepresentation::Macro ? PreviousOuter : 0;
 
@@ -555,8 +555,7 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 
 			int32 SamplingFloor = 0;
 			if (Representation == EVoxelTerrainRepresentation::Surface)
-				SamplingFloor = Source.View.VoxelProxyRadiusCells > 0 ? Ranges.Proxy :
-					Source.Has(EVoxelStreamingCapability::FineVisual) ? Ranges.Fine : 0;
+				SamplingFloor = Source.Has(EVoxelStreamingCapability::FineVisual) ? Ranges.Fine : 0;
 			else if (Representation == EVoxelTerrainRepresentation::Macro) SamplingFloor = PreviousOuter;
 			Sources.Add({Source, Outer,
 				Representation == EVoxelTerrainRepresentation::VoxelProxy ? Source.View.VoxelProxyVerticalHalfExtentCells : (MAX_int32 / 2),

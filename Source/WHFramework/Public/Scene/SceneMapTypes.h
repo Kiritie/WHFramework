@@ -5,7 +5,7 @@
 #include "SceneMapTypes.generated.h"
 
 UENUM(BlueprintType)
-enum class EWorldMiniMapMode : uint8
+enum class ESceneMiniMapMode : uint8
 {
 	// 无
 	None,
@@ -18,7 +18,7 @@ enum class EWorldMiniMapMode : uint8
 };
 
 UENUM(BlueprintType)
-enum class EWorldMiniMapSource : uint8
+enum class ESceneMiniMapSource : uint8
 {
 	None,
 	SceneCapture,

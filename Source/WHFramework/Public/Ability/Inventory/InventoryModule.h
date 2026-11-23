@@ -62,7 +62,7 @@ public:
     // closing it, then destroy the world rather than attempting to reuse its adapters or projections.
     bool OpenTransientStore(const FGuid& InWorldId, const FGuid& InStoreId, FString& OutError);
     bool IsTransientStore() const;
-    bool CaptureArchiveSnapshot(FInventoryArchiveSnapshot& OutSnapshot, FString& OutError) const;
+    bool CaptureArchiveSnapshot(FInventoryArchiveSnapshot& OutSnapshot, FString& OutError);
     bool FreezeArchive(const FGuid& InOperationId, FInventoryArchiveSnapshot& OutSnapshot, FString& OutError);
     bool ReleaseArchive(const FGuid& InOperationId, FString& OutError);
     bool AdoptArchive(const FGuid& InOperationId, FInventoryPreparedStore& InPrepared, FString& OutError);
@@ -169,6 +169,7 @@ private:
     bool ValidateInstances(TConstArrayView<FInventorySnapshot> InBefore, TConstArrayView<FInventorySnapshot> InAfter, FString& OutError) const;
     bool RebuildInstanceIndex(FString& OutError);
     bool CaptureCheckpoint(FInventoryCheckpoint& OutCheckpoint, FString& OutError) const;
+    bool FlushDomainState(FString& OutError);
     bool OpenStoreInternal(const FGuid& InWorldId, const FGuid& InStoreId, const FString& InDirectory,
         bool bInCreateNew, bool bInTransient, FString& OutError);
     void Quarantine(const FString& InReason);

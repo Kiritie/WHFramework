@@ -2,6 +2,7 @@
 
 
 #include "Input/InputModule.h"
+#include "Debug/DebugTypes.h"
 #include "Common/CommonTypes.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Common/LifecycleTypes.h"

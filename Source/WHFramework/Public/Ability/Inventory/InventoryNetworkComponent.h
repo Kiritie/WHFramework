@@ -95,6 +95,9 @@ struct WHFRAMEWORK_API FInventoryClientRequest
     UPROPERTY(BlueprintReadWrite)
     FVector TargetLocation = FVector::ZeroVector;
 
+    UPROPERTY(BlueprintReadWrite)
+    float PlacementYaw = 0.f;
+
     UPROPERTY()
     FInventoryStackSignature ExpectedSignature;
 

@@ -7,6 +7,7 @@
 #include "Ability/Inventory/InventoryModule.h"
 #include "Misc/Crc.h"
 #include "Misc/SecureHash.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Save/InventoryVoxelEntityCodec.h"
 #include "Voxel/Save/VoxelBlockEntityCodec.h"
@@ -266,6 +267,7 @@ void FVoxelInventoryDomainBridge::DetachRuntime()
     {
         for(auto& Pair : Pending)
         {
+            if(PreparedCompletion) PreparedCompletion(Pair.Key, false);
             Runtime->CancelInventorySections(Pair.Value->Prepared);
         }
     }
@@ -527,7 +529,102 @@ bool FVoxelInventoryDomainBridge::Prepare(const FGuid& InTransactionId, TConstAr
 bool FVoxelInventoryDomainBridge::ValidatePrepared(const FGuid& InTransactionId, FString& OutError) const
 {
     const auto* Found = Pending.Find(InTransactionId);
-    return Runtime && Found && Found->IsValid() && Runtime->ValidateInventorySections((*Found)->Prepared, OutError);
+    return Runtime && Found && Found->IsValid() && Runtime->ValidateInventorySections((*Found)->Prepared, OutError) &&
+        (!PreparedValidator || PreparedValidator(InTransactionId, (*Found)->Prepared, OutError));
+}
+
+void FVoxelInventoryDomainBridge::SetPreparedValidator(TFunction<bool(const FGuid&, const FVoxelPreparedInventoryCommit&, FString&)> InValidator)
+{
+    PreparedValidator = MoveTemp(InValidator);
+}
+
+void FVoxelInventoryDomainBridge::SetPreparedCompletion(TFunction<void(const FGuid&, bool)> InCompletion)
+{
+    PreparedCompletion = MoveTemp(InCompletion);
+}
+
+void FVoxelInventoryDomainBridge::FinalizeCommitted(const FGuid& InTransactionId)
+{
+    if(PreparedCompletion) PreparedCompletion(InTransactionId, true);
+}
+
+bool FVoxelInventoryDomainBridge::ReadPreparedBlock(const FGuid& InTransactionId, const FIntVector& InPosition, FVoxelBlockState& OutState) const
+{
+    if (!Runtime) return false;
+    const TSharedPtr<FPending>* Found = Pending.Find(InTransactionId);
+    if (Found && Found->IsValid())
+    {
+        const FVoxelSectionKey Key = VoxelCoord::Section(InPosition);
+        const FIntVector Section(Key.X, Key.Y, Key.Z);
+        for (const FVoxelPreparedInventorySection& Prepared : (*Found)->Prepared.Sections)
+        {
+            if (Prepared.Section != Section) continue;
+            const int32 Index = VoxelCoord::Linear(VoxelCoord::Local(InPosition));
+            if (!Prepared.bLoaded || !Prepared.Data.Blocks.IsValidIndex(Index)) return false;
+            OutState = Prepared.Data.Blocks[Index];
+            return true;
+        }
+    }
+    return Runtime->TryGetBlock(InPosition, OutState);
+}
+
+bool FVoxelInventoryDomainBridge::PrepareProjection(TConstArrayView<FInventoryDomainRedo> InChanges,
+    FVoxelPreparedInventoryCommit& OutPrepared, FString& OutError) const
+{
+    if(!Runtime) { OutError = TEXT("Inventory.VoxelBridgeUnavailable"); return false; }
+    TArray<FVoxelInventorySectionTarget> Targets;
+    for(const FInventoryDomainRedo& Change : InChanges)
+    {
+        if(Change.Domain != GetDomain()) continue;
+        FVoxelInventorySectionTarget Target;
+        if(Change.bDelete || !InventoryVoxelRecord::Decode(Change.AfterBytes, Target, OutError) ||
+            Change.EntityId != SectionId(Target.After.Section)) return false;
+        Targets.Add(MoveTemp(Target));
+    }
+    return Runtime->PrepareInventorySections(Targets, FGuid::NewGuid(), false, OutPrepared, OutError);
+}
+
+void FVoxelInventoryDomainBridge::CancelProjection(FVoxelPreparedInventoryCommit& InPrepared) const
+{
+    if(Runtime) Runtime->CancelInventorySections(InPrepared);
+}
+
+bool FVoxelInventoryDomainBridge::ReadProjectedBlock(const FVoxelPreparedInventoryCommit& InPrepared,
+    const FIntVector& InPosition, FVoxelBlockState& OutState) const
+{
+    if(!Runtime) return false;
+    const FVoxelSectionKey Key = VoxelCoord::Section(InPosition);
+    const FIntVector Section(Key.X, Key.Y, Key.Z);
+    for(const FVoxelPreparedInventorySection& Prepared : InPrepared.Sections)
+    {
+        if(Prepared.Section != Section) continue;
+        const int32 Index = VoxelCoord::Linear(VoxelCoord::Local(InPosition));
+        if(!Prepared.bLoaded || !Prepared.Data.Blocks.IsValidIndex(Index)) return false;
+        OutState = Prepared.Data.Blocks[Index];
+        return true;
+    }
+    return Runtime->TryGetBlock(InPosition, OutState);
+}
+
+EVoxelCustomSourceQuery FVoxelInventoryDomainBridge::GatherProjectedCustomSources(const FVoxelPreparedInventoryCommit& InPrepared,
+    const FBox& InBounds, double InBlockSize, FVoxelCustomSourceResults& OutResults, FString& OutError) const
+{
+    if(!Runtime) { OutError = TEXT("Inventory.VoxelBridgeUnavailable"); return EVoxelCustomSourceQuery::Invalid; }
+    return Runtime->GatherCustomSources(InBounds, InBlockSize, {}, InPrepared.bPrepared ? &InPrepared : nullptr, OutResults, OutError);
+}
+
+EVoxelCustomSourceQuery FVoxelInventoryDomainBridge::GatherPreparedCustomSources(const FGuid& InTransactionId,
+    const FBox& InBounds, double InBlockSize, FVoxelCustomSourceResults& OutResults, FString& OutError) const
+{
+    if (!Runtime)
+    {
+        OutResults.Reset();
+        OutError = TEXT("Voxel runtime is not attached");
+        return EVoxelCustomSourceQuery::Invalid;
+    }
+    const TSharedPtr<FPending>* Found = Pending.Find(InTransactionId);
+    const FVoxelPreparedInventoryCommit* Prepared = Found && Found->IsValid() ? &(*Found)->Prepared : nullptr;
+    return Runtime->GatherCustomSources(InBounds, InBlockSize, {}, Prepared, OutResults, OutError);
 }
 
 bool FVoxelInventoryDomainBridge::ApplyCommitted(const FGuid& InTransactionId, const FInventoryDomainRedo& InRedo, FString& OutError)
@@ -627,6 +724,7 @@ void FVoxelInventoryDomainBridge::Publish(const FGuid& InTransactionId)
 
 void FVoxelInventoryDomainBridge::Cancel(const FGuid& InTransactionId)
 {
+    if(PreparedCompletion) PreparedCompletion(InTransactionId, false);
     TSharedPtr<FPending> Transaction;
     if(Pending.RemoveAndCopyValue(InTransactionId, Transaction) && Runtime)
     {

@@ -29,14 +29,6 @@ struct WHFRAMEWORK_API FVoxelStructureClearVolume
 	FVoxelGenerationBounds Bounds;
 };
 
-struct WHFRAMEWORK_API FVoxelStructureDetailPlacement
-{
-	FName DetailId;
-	FIntVector Position = FIntVector::ZeroValue;
-	uint8 Yaw = 0;
-	FVoxelStableId OwnerId;
-};
-
 struct WHFRAMEWORK_API FVoxelStructureInstance
 {
 	FVoxelStableId Id;
@@ -49,7 +41,6 @@ struct WHFRAMEWORK_API FVoxelStructureInstance
 	TArray<FVoxelStructurePiecePlacement> Pieces;
 	TArray<FVoxelStructureCellWrite> Writes;
 	TArray<FVoxelStructureClearVolume> ClearVolumes;
-	TArray<FVoxelStructureDetailPlacement> Details;
 
 	uint64 GetAllocatedBytes() const;
 };

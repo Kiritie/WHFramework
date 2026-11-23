@@ -8,6 +8,7 @@
 #include "LevelEditor.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "ToolMenus.h"
+#include "ToolsetRegistry/UToolsetRegistry.h"
 #include "UnrealEdGlobals.h"
 #include "WHFrameworkCoreActions.h"
 #include "WHFrameworkEditorActions.h"
@@ -17,6 +18,8 @@
 #include "Ability/AbilityLevelValueCustomization.h"
 #include "Ability/InventoryMeshDataCustomization.h"
 #include "Asset/AssetEditor.h"
+#include "Asset/Creator/AssetCreator.h"
+#include "Asset/Creator/AssetCreationPlan.h"
 #include "Camera/CameraEditor.h"
 #include "Character/Base/CharacterBase.h"
 #include "Editor/UnrealEdEngine.h"
@@ -34,6 +37,9 @@
 #include "Dialogue/DialogueEditor.h"
 #include "Widget/WidgetEditor.h"
 #include "Voxel/VoxelModuleCustomization.h"
+#include "Voxel/VoxelSceneEditorToolset.h"
+#include "Voxel/Authoring/VoxelAssetToolkit.h"
+#include "Voxel/Voxels/Data/VoxelData.h"
 
 #define LOCTEXT_NAMESPACE "FWHFrameworkEditorModule"
 
@@ -53,6 +59,20 @@ void FWHFrameworkEditorModule::StartupModule()
 
 	// Startup modules
 	StartupEditorModules();
+	FAssetCreator::RegisterVoxelTemplate();
+	RegisterVoxelAssetEditor();
+	if (!IsRunningCommandlet())
+	{
+		FAssetCreator::RegisterWindow();
+		if (UToolsetRegistry::IsAvailable())
+		{
+			RegisterVoxelSceneToolset();
+		}
+		else
+		{
+			VoxelSceneToolsetRegistrationHandle = FCoreDelegates::OnAllModuleLoadingPhasesComplete.AddRaw(this, &FWHFrameworkEditorModule::RegisterVoxelSceneToolset);
+		}
+	}
 
 	// Register menus
 	MenuStartupHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FWHFrameworkEditorModule::RegisterMenus));
@@ -60,6 +80,12 @@ void FWHFrameworkEditorModule::StartupModule()
 
 void FWHFrameworkEditorModule::ShutdownModule()
 {
+	UVoxelSceneEditorToolset::CloseAllSceneReads();
+	FCoreDelegates::OnAllModuleLoadingPhasesComplete.Remove(VoxelSceneToolsetRegistrationHandle);
+	if (UToolsetRegistry::IsAvailable())
+	{
+		UToolsetRegistry::UnregisterToolsetClass(UVoxelSceneEditorToolset::StaticClass());
+	}
 	FEditorDelegates::PostPIEStarted.Remove(BeginPIEDelegateHandle);
 	FEditorDelegates::EndPIE.Remove(EndPIEDelegateHandle);
 	FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitDelegateHandle);
@@ -80,7 +106,20 @@ void FWHFrameworkEditorModule::ShutdownModule()
 
 	FWHFrameworkEditorCommands::Unregister();
 
+	if (!IsRunningCommandlet()) FAssetCreator::UnregisterWindow();
+	FAssetCreator::UnregisterTargetAdapter(UVoxelData::StaticClass());
+	FAssetCreationPlan::Unregister(TEXT("Voxel"));
+	FAssetCreationPlan::Unregister(TEXT("Generic"));
+	UnregisterVoxelAssetEditor();
 	ShutdownEditorModules();
+}
+
+void FWHFrameworkEditorModule::RegisterVoxelSceneToolset()
+{
+	if (UToolsetRegistry::IsAvailable())
+	{
+		UToolsetRegistry::RegisterToolsetClass(UVoxelSceneEditorToolset::StaticClass());
+	}
 }
 
 void FWHFrameworkEditorModule::StartupEditorModules()
@@ -180,6 +219,12 @@ void FWHFrameworkEditorModule::RegisterMenus()
 	UToolMenu* WindowMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
 	{
 		FToolMenuSection& Section1 = WindowMenu->FindOrAddSection("Level Editor");
+		Section1.AddMenuEntry(TEXT("OpenAssetCreator"), LOCTEXT("AssetCreator", "Asset Creator"),
+			LOCTEXT("CreateDefinitions", "Create and update asset definitions"), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateLambda([]() { FAssetCreator::OpenWindow(); })));
+		Section1.AddMenuEntry(TEXT("OpenAssetReferences"), LOCTEXT("AssetReferences", "Asset References"),
+			LOCTEXT("BrowsePublishedAssets", "Browse published assets"), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateLambda([]() { FAssetCreator::OpenReferencesWindow(); })));
 		{
 			Section1.AddSubMenu(
 				"WHFramework",
@@ -277,6 +322,7 @@ void FWHFrameworkEditorModule::OnBeginPIE(bool bIsSimulating)
 
 void FWHFrameworkEditorModule::OnEndPIE(bool bIsSimulating)
 {
+	UVoxelSceneEditorToolset::CloseAllSceneReads();
 	FTSTicker::GetCoreTicker().RemoveTicker(EndPIEResetHandle);
 	EndPIEResetHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float InDeltaTime)
 	{

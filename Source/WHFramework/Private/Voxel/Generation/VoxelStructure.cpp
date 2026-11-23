@@ -101,7 +101,6 @@ namespace
 		FreeStructureArray(InInstance.Pieces, InWorkspace);
 		FreeStructureArray(InInstance.Writes, InWorkspace);
 		FreeStructureArray(InInstance.ClearVolumes, InWorkspace);
-		FreeStructureArray(InInstance.Details, InWorkspace);
 	}
 
 	void FreeStructureInstances(
@@ -224,8 +223,7 @@ uint64 FVoxelStructureInstance::GetAllocatedBytes() const
 {
 	return VoxelGenerationAllocation::AllocatedBytes(Pieces) +
 		VoxelGenerationAllocation::AllocatedBytes(Writes) +
-		VoxelGenerationAllocation::AllocatedBytes(ClearVolumes) +
-		VoxelGenerationAllocation::AllocatedBytes(Details);
+		VoxelGenerationAllocation::AllocatedBytes(ClearVolumes);
 }
 
 bool FVoxelStructureLayoutContext::ReservePieces(
@@ -370,7 +368,6 @@ bool FVoxelStructurePlanner::BuildPlan(
 	BuiltPlan.Bounds = InBounds;
 	int64 ClearCount = 0;
 	int64 WriteCount = 0;
-	int64 DetailCount = 0;
 	for (const FVoxelStructureInstance& Instance : Instances)
 	{
 		if (!CheckStructureCancel(InCancel, OutError))
@@ -384,15 +381,13 @@ bool FVoxelStructurePlanner::BuildPlan(
 		}
 		ClearCount += Instance.ClearVolumes.Num();
 		WriteCount += Instance.Writes.Num();
-		DetailCount += Instance.Details.Num();
-		if (ClearCount > MAX_int32 || WriteCount > MAX_int32 || DetailCount > MAX_int32)
+		if (ClearCount > MAX_int32 || WriteCount > MAX_int32)
 		{
 			return FailStructureAllocation(TEXT("Oversized: structure plan count exceeds native capacity"), OutError);
 		}
 	}
 	if (!VoxelGenerationAllocation::RetainArray(BuiltPlan.Clears, int32(ClearCount), OutError) ||
-		!VoxelGenerationAllocation::RetainArray(BuiltPlan.Writes, int32(WriteCount), OutError) ||
-		!VoxelGenerationAllocation::RetainArray(BuiltPlan.Details, int32(DetailCount), OutError))
+		!VoxelGenerationAllocation::RetainArray(BuiltPlan.Writes, int32(WriteCount), OutError))
 	{
 		return false;
 	}
@@ -424,7 +419,6 @@ bool FVoxelStructurePlanner::BuildPlan(
 			}
 			BuiltPlan.Writes.Add({Write.Position, Write.Value, Stage, Instance.Id});
 		}
-		BuiltPlan.Details.Append(Instance.Details);
 	}
 	// 两份 backing 的复制峰值已授予；正文索引重建前先释放临时 instances。
 	FreeStructureInstances(Instances, &Workspace);
@@ -959,49 +953,6 @@ bool FVoxelStructurePlanner::BuildInstance(
 			InCancel))
 		{
 			return false;
-		}
-
-		const FVoxelStructurePieceTemplate& Piece =
-			InDefinition.Pieces[Placement.PieceIndex];
-		const FInt64Vector PieceOrigin =
-			FInt64Vector(InCandidate) + Placement.Origin - RotateCorner(FInt64Vector(Piece.Entrance), Placement.Yaw);
-		int64 DetailCount = Instance.Details.Num();
-		for (const FVoxelStructureDetailRuntimeSocket& Socket : Piece.Details)
-		{
-			if (!CheckStructureCancel(InCancel, OutError))
-			{
-				return false;
-			}
-			FIntVector Position;
-			if (VoxelGeneration::TryWorldCell(PieceOrigin + RotateCorner(FInt64Vector(Socket.SourceCorner), Placement.Yaw), Position))
-			{
-				if (++DetailCount > MAX_int32)
-				{
-					return FailStructureAllocation(TEXT("Oversized: structure detail count exceeds native capacity"),
-						OutError, InOutputWorkspace);
-				}
-			}
-		}
-		if (!ReserveStructureArray(Instance.Details, int32(DetailCount), OutError, InOutputWorkspace))
-		{
-			return false;
-		}
-		for (const FVoxelStructureDetailRuntimeSocket& Socket : Piece.Details)
-		{
-			if (!CheckStructureCancel(InCancel, OutError))
-			{
-				return false;
-			}
-			FVoxelStructureDetailPlacement Detail;
-			Detail.DetailId = Socket.DetailId;
-			if (!VoxelGeneration::TryWorldCell(PieceOrigin + RotateCorner(FInt64Vector(Socket.SourceCorner), Placement.Yaw),
-				Detail.Position))
-			{
-				continue;
-			}
-			Detail.Yaw = (Socket.Yaw + Placement.Yaw) & 3;
-			Detail.OwnerId = Instance.Id;
-			Instance.Details.Add(MoveTemp(Detail));
 		}
 	}
 

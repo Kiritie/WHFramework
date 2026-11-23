@@ -1,6 +1,7 @@
 #include "Voxel/Generation/VoxelGenerationPipeline.h"
 
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
@@ -930,6 +931,79 @@ bool FVoxelGenerationPipeline::SampleColumn(
 		InY,
 		OutColumn,
 		OutError);
+}
+
+bool FVoxelGenerationPipeline::VisitNaturalEcologyOwners(const FVoxelGenerationBounds& InBounds,
+	TConstArrayView<FIntVector> InPositions,
+	TFunctionRef<bool(const FIntVector&, const FVoxelBlockState&, const FVoxelStableId&, EVoxelEcologySourceKind, FString&)> InVisit,
+	FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	if (!InBounds.IsValid() || !VoxelCoord::IsValid(InBounds.Min) ||
+		!VoxelCoord::IsValid(InBounds.Max - FIntVector(1)))
+	{
+		OutError = TEXT("Invalid natural ecology ownership bounds");
+		return false;
+	}
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		if (int64(InBounds.Max[Axis]) - InBounds.Min[Axis] > VoxelBlock::Size)
+		{
+			OutError = TEXT("Natural ecology ownership query exceeds one section per axis");
+			return false;
+		}
+	}
+	for (const FIntVector& Position : InPositions)
+	{
+		if (!InBounds.Contains(Position))
+		{
+			OutError = TEXT("Natural ecology ownership position is outside the query bounds");
+			return false;
+		}
+	}
+	FVoxelGenerationRequiredSourceScope RootSources(Cache->GetResources().Get(), this, EnumeratePipelineRootSources);
+	FVoxelGenerationQuery Query;
+	FVoxelGenerationRequiredSourceScope QuerySources(Cache->GetResources().Get(), &Query, EnumeratePipelineQuerySources);
+	if (!FVoxelGenerationQuery::Create(Config, Cache, Query, OutError, !bRequirePlanPreflight,
+		false, bRequirePlanPreflight) || !Query.Prepare(InBounds, OutError, InCancel)) return false;
+	for (const FIntVector& Position : InPositions)
+	{
+		if (InCancel && InCancel->Load())
+		{
+			OutError = TEXT("Canceled");
+			return false;
+		}
+		uint32 Symbol = 0;
+		FVoxelStableId Owner;
+		EVoxelEcologySourceKind SourceKind = EVoxelEcologySourceKind::None;
+		FVoxelBlockState Block;
+		if (!Query.SampleEcologyOwner(Position, Symbol, Owner, OutError, &SourceKind) || !Config->ToRuntime(Symbol, Block))
+		{
+			if (OutError.IsEmpty()) OutError = TEXT("Natural ecology symbol is not registered");
+			return false;
+		}
+		if (!InVisit(Position, Block, Owner, SourceKind, OutError)) return false;
+	}
+	OutError.Reset();
+	return true;
+}
+
+bool FVoxelGenerationPipeline::ApplyOverlayWithWriteMask(const FIntVector& InSection,
+	const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> InOutBlocks,
+	TArrayView<uint8> OutWritten, FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	if (!InWindow.IsValid() || InOutBlocks.Num() != InWindow.Num() || OutWritten.Num() != InWindow.Num())
+	{
+		OutError = TEXT("Overlay write query requires exact section window buffers");
+		return false;
+	}
+	FMemory::Memzero(OutWritten.GetData(), OutWritten.Num());
+	if (!Overlay)
+	{
+		OutError.Reset();
+		return true;
+	}
+	FVoxelGenerationRequiredSourceScope RootSources(Cache->GetResources().Get(), this, EnumeratePipelineRootSources);
+	return Overlay->ApplySectionWindow(InSection, InWindow, InOutBlocks, OutError, InCancel, OutWritten);
 }
 
 bool FVoxelGenerationPipeline::EnumerateTrees(

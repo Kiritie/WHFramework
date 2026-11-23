@@ -225,7 +225,6 @@ bool FVoxelStructureBuildAtTest::RunTest(const FString& InParameters)
 	Piece.Bounds = { FIntVector::ZeroValue, FIntVector(2, 1, 1) };
 	Piece.Writes.Add({ FIntVector::ZeroValue, 2, 1 });
 	Piece.ClearVolumes.Add(Piece.Bounds);
-	Piece.Details.Add({ TEXT("test:door"), FIntVector(1, 0, 0), 0 });
 	Definition.Pieces.Add(Piece);
 	Recipe.Structures.Add(Definition);
 	FString Error;
@@ -252,8 +251,6 @@ bool FVoxelStructureBuildAtTest::RunTest(const FString& InParameters)
 	TestEqual(TEXT("First cell rotates"), Instance.Writes[0].Position, FIntVector(49, -20, 17));
 	TestEqual(TEXT("Second cell rotates"), Instance.Writes[1].Position, FIntVector(49, -19, 17));
 	TestEqual(TEXT("Clear volume rotates"), Instance.ClearVolumes[0].Bounds.Min, FIntVector(49, -20, 17));
-	TestEqual(TEXT("Detail rotates"), Instance.Details[0].Position, FIntVector(50, -19, 17));
-	TestTrue(TEXT("Detail shares world fact identity"), Instance.Details[0].OwnerId == Placement.Id);
 	Placement.Yaw = 4;
 	TestFalse(TEXT("Invalid yaw is rejected"), Planner.BuildAt(Placement, Instance, Error));
 	return true;

@@ -3,8 +3,14 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#elif PLATFORM_UNIX
+#include <cstdio>
+#endif
 UObject* FVoxelEditorAssetIO::LoadOrCreate(UClass* Class,const FString& PackageName,FString& Error)
 {
     if(!Class||!FPackageName::IsValidLongPackageName(PackageName)){Error=TEXT("Invalid asset package path");return nullptr;}
@@ -32,5 +38,41 @@ bool FVoxelEditorAssetIO::Save(UObject* Asset,FString& Error)
     FSavePackageArgs Args;Args.TopLevelFlags=RF_Public|RF_Standalone;Args.SaveFlags=SAVE_NoError;
     Asset->MarkPackageDirty();
     if(!UPackage::SavePackage(Package,Asset,*File,Args)){Error=TEXT("Package save failed: ")+File;return false;}
+    return true;
+}
+
+bool FVoxelEditorAssetIO::SaveTextAtomically(const FString& Text, const FString& Filename, FString& Error)
+{
+    FTCHARToUTF8 Utf8(*Text);
+    return SaveBytesAtomically(MakeArrayView(reinterpret_cast<const uint8*>(Utf8.Get()), static_cast<int64>(Utf8.Length())), Filename, Error);
+}
+
+bool FVoxelEditorAssetIO::SaveBytesAtomically(TArrayView64<const uint8> Bytes, const FString& Filename, FString& Error)
+{
+    const FString Destination = FPaths::ConvertRelativePathToFull(Filename);
+    const FString StagingDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("Automation/VoxelAsset/Staging"));
+    const FString StagingFile = StagingDirectory / (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".tmp"));
+    if (Filename.IsEmpty() || !IFileManager::Get().MakeDirectory(*FPaths::GetPath(Destination), true) ||
+        !IFileManager::Get().MakeDirectory(*StagingDirectory, true) ||
+        !FFileHelper::SaveArrayToFile(Bytes, *StagingFile))
+    {
+        IFileManager::Get().Delete(*StagingFile);
+        Error = TEXT("Could not write the staged file: ") + Filename;
+        return false;
+    }
+#if PLATFORM_WINDOWS
+    const bool bMoved = ::MoveFileExW(*StagingFile, *Destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#elif PLATFORM_UNIX
+    const bool bMoved = std::rename(TCHAR_TO_UTF8(*StagingFile), TCHAR_TO_UTF8(*Destination)) == 0;
+#else
+    const bool bMoved = false;
+#endif
+    if (!bMoved)
+    {
+        IFileManager::Get().Delete(*StagingFile);
+        Error = TEXT("Could not atomically replace the file; ensure Saved and the destination are on the same filesystem: ") + Filename;
+        return false;
+    }
+    Error.Reset();
     return true;
 }

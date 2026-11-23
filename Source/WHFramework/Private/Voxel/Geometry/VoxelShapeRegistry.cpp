@@ -101,13 +101,8 @@ bool FVoxelShapeRegistry::IsValidState(EVoxelShapeKind K,uint16 S)
         case EVoxelShapeKind::FullCube:Allowed=7;if(F>3)return false;break;
         case EVoxelShapeKind::Slab:Allowed=8|0x800;if((S&0x800)&&(S&8))return false;break;
         case EVoxelShapeKind::Stair:Allowed=7|8;if(F>3)return false;break;
-        case EVoxelShapeKind::Ladder:Allowed=7;if(F>3)return false;break;
         case EVoxelShapeKind::Pane:Allowed=uint16(15u<<11);break;
-        case EVoxelShapeKind::Door:Allowed=7|8|16|32;if(F>3)return false;break;
-        case EVoxelShapeKind::Trapdoor:Allowed=7|8|16;if(F>3)return false;break;
-        case EVoxelShapeKind::Torch:Allowed=7;if(F>4)return false;break;
-        case EVoxelShapeKind::CrossPlant:case EVoxelShapeKind::Fluid:Allowed=0;break;
-		case EVoxelShapeKind::ObjectPart:Allowed=uint16(VoxelState::ObjectPartMask | 3 | VoxelState::OpenMask | VoxelState::ObjectLockedMask);if(F>3 && !(S&VoxelState::ObjectLockedMask))return false;break;
+        case EVoxelShapeKind::Fluid:case EVoxelShapeKind::Custom:Allowed=0;break;
         default:return false;
     }
     return (S&~Allowed)==0;
@@ -168,59 +163,33 @@ FVoxelResolvedShape FVoxelShapeRegistry::Build(EVoxelShapeKind K,uint16 S)
     auto Box=[&](double X0,double Y0,double Z0,double X1,double Y1,double Z1){B.Add(FBox(FVector(X0,Y0,Z0),FVector(X1,Y1,Z1)));};
     switch(K)
     {
-		case EVoxelShapeKind::ObjectPart:
-		{
-			O.SelectionBoxes.Add(FBox(FVector::ZeroVector, FVector::OneVector));
-			if (!(S & VoxelState::OpenMask))
-			{
-				O.CollisionBoxes = O.SelectionBoxes;
-			}
-			O.bCollisionCoversTop = HasFullCollisionTop(O.CollisionBoxes);
+		case EVoxelShapeKind::Custom:
 			return O;
-		}
         case EVoxelShapeKind::FullCube:Box(0,0,0,1,1,1);break;
         case EVoxelShapeKind::Slab:Y=0;if(S&0x800)Box(0,0,0,1,1,1);else if(S&8)Box(0,0,.5,1,1,1);else Box(0,0,0,1,1,.5);break;
         case EVoxelShapeKind::Stair:
             if(S&8){Box(0,0,.5,1,1,1);Box(.5,0,0,1,1,.5);}else{Box(0,0,0,1,1,.5);Box(.5,0,.5,1,1,1);}break;
-        case EVoxelShapeKind::Ladder:Box(0,0,0,T,1,1);break;
         case EVoxelShapeKind::Pane:
         {
             Y=0;Box(7*T,7*T,0,9*T,9*T,1);uint8 C=VoxelState::GetConnections(S);
             if(C&1)Box(9*T,7*T,0,1,9*T,1);if(C&2)Box(0,7*T,0,7*T,9*T,1);
             if(C&4)Box(7*T,9*T,0,9*T,1,1);if(C&8)Box(7*T,0,0,9*T,7*T,1);break;
         }
-        case EVoxelShapeKind::Door:
-            if(!(S&16))Box(0,0,0,3*T,1,1);
-            else if(S&32)Box(0,13*T,0,1,1,1);else Box(0,0,0,1,3*T,1);break;
-        case EVoxelShapeKind::Trapdoor:
-            if(S&16)Box(0,0,0,3*T,1,1);else if(S&8)Box(0,0,13*T,1,1,1);else Box(0,0,0,1,1,3*T);break;
-        case EVoxelShapeKind::Torch:
-            if(Y==4){Y=0;Box(7*T,7*T,0,9*T,9*T,10*T);}else Box(0,7*T,6*T,8*T,9*T,9*T);break;
         case EVoxelShapeKind::Fluid:Y=0;Box(0,0,0,1,1,1);break;
-        case EVoxelShapeKind::CrossPlant:
-        {
-            for(int32 I=0;I<2;++I)
-            {
-                FVoxelShapeQuad Q;Q.Face=0;Q.MaterialFace=0;Q.bTwoSided=true;
-                Q.Vertices[0]=FVector(0,I?1:0,0);Q.Vertices[1]=FVector(1,I?0:1,0);
-                Q.Vertices[2]=FVector(1,I?0:1,1);Q.Vertices[3]=FVector(0,I?1:0,1);
-                Q.UV[0]={0,1};Q.UV[1]={1,1};Q.UV[2]={1,0};Q.UV[3]={0,0};O.Quads.Add(Q);O.SelectionQuads.Add(Q);
-            }return O;
-        }
         default:checkNoEntry();return O;
     }
     UnionQuads(B,O.Quads);
     for(auto&Q:O.Quads){for(auto&P:Q.Vertices)P=RotatePoint(P,Y);Q.Face=RotateFace(Q.Face,Y);}
     for(auto&X:B)X=RotateBox(X,Y);O.SelectionBoxes=B;O.CollisionBoxes=B;
-    if(K==EVoxelShapeKind::Ladder||K==EVoxelShapeKind::Torch||K==EVoxelShapeKind::Fluid)O.CollisionBoxes.Reset();
+    if(K==EVoxelShapeKind::Fluid)O.CollisionBoxes.Reset();
 	O.bCollisionCoversTop = HasFullCollisionTop(O.CollisionBoxes);
     FillCoverage(O);return O;
 }
 void FVoxelShapeRegistry::BuildDefaults()
 {
     Templates.Reset();
-    for(uint8 K=0;K<=uint8(EVoxelShapeKind::ObjectPart);++K)
-    for(uint32 S=0;S<(K == uint8(EVoxelShapeKind::ObjectPart) ? 64u : 65536u);++S)if(IsValidState(EVoxelShapeKind(K),uint16(S)))
+    for(uint8 K=0;K<=uint8(EVoxelShapeKind::Custom);++K)
+    for(uint32 S=0;S<65536u;++S)if(IsValidState(EVoxelShapeKind(K),uint16(S)))
         Templates.Add(Key(EVoxelShapeKind(K),uint16(S)),Build(EVoxelShapeKind(K),uint16(S)));
 	// 规范键顺序及逐字段内容签名，不把注册表版本借作 Shape 版本。
 	TArray<uint32> Keys;
@@ -301,7 +270,7 @@ uint64 FVoxelShapeRegistry::GetCollisionTopHash() const
 	return CollisionTopHash;
 }
 const FVoxelResolvedShape* FVoxelShapeRegistry::Find(EVoxelShapeKind K,uint16 S)const
-{return Templates.Find(Key(K,K == EVoxelShapeKind::ObjectPart ? uint16(S & ~VoxelState::ObjectPartMask) : S));}
+{return Templates.Find(Key(K,S));}
 const FVoxelResolvedShape& FVoxelShapeRegistry::Get(EVoxelShapeKind K,uint16 S)const
 {const auto*V=Find(K,S);check(V);return *V;}
 

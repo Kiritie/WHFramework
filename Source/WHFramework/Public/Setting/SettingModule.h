@@ -87,6 +87,7 @@ public:
 	bool RetryHostTerminationRecovery();
 	bool HasUncommittedAppliedSettings() const { return !AppliedUncommittedSettings.IsEmpty(); }
 	bool PrepareLocalProfileLoad(FName InProfileName);
+	bool InitializeEmptyLocalProfile(FName InProfileName);
 	virtual bool IsLocalProfileDataSupported(const FParameter& InData) const;
 	bool LoadLocalProfilePhase(const FParameter& InData, EPhase InPhase);
 	void AbortLocalProfileLoad();

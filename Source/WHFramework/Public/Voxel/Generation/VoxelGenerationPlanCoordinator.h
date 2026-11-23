@@ -359,4 +359,5 @@ private:
 	uint64 NextSubscriptionId = 0;
 	uint64 NextAttemptId = 0;
 	double NextStorageDiagnosticSeconds = 0.0;
+	bool bDependencyStorageLogged = false;
 };

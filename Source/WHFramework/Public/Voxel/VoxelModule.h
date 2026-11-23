@@ -15,7 +15,6 @@
 #include "Voxel/Map/VoxelMapTileCache.h"
 #include "Voxel/Generation/VoxelWorldManifest.h"
 #include "Voxel/Collision/VoxelCollisionPresenter.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
@@ -43,7 +42,6 @@ struct FVoxelOverlayCommitNotification;
 class FVoxelCollisionPresenter;
 class FVoxelPhysicsRetirement;
 class FVoxelNavigationPresenter;
-class FVoxelDetailView;
 class FVoxelEmergeManager;
 class FVoxelGenerationPipeline;
 class FVoxelGenerationPlanCache;
@@ -67,6 +65,9 @@ class UVoxelSceneRegion;
 class UVoxelWorldGenerationProfile;
 struct FVoxelGenerationRuntimeConfig;
 struct FVoxelPrefabSaveData;
+struct FVoxelCellEdit;
+struct FVoxelOverlaySnapshotSet;
+struct FSceneObjectRecord;
 struct FVoxelTaskResult;
 enum class EVoxelSectionChangeState : uint8;
 
@@ -91,6 +92,10 @@ enum class EVoxelRetirementStatus : uint8
 	ExplicitlyDiscarded,
 };
 
+
+struct FVoxelSceneObjectDataRuntime;
+class FVoxelSceneObjectRegistry;
+class UVoxelSceneObjectData;
 
 UCLASS()
 class WHFRAMEWORK_API UVoxelModule : public UModuleBase
@@ -309,6 +314,7 @@ public:
 	TSharedPtr<FVoxelSaveSuspension, ESPMode::ThreadSafe> GetWorldSaveSuspension() const { return WorldSaveSuspension; }
 	void PublishProjectEdit(const FVoxelEditBatch& InBatch);
 	bool BindInventoryBridge(TSharedRef<FVoxelInventoryDomainBridge> InBridge, FInventoryVoxelContribution InContribution);
+	TSharedPtr<FVoxelInventoryDomainBridge> GetInventoryBridge() const { return InventoryBridge; }
 	bool UnbindInventoryBridge(const TSharedPtr<FVoxelInventoryDomainBridge>& InBridge);
 	bool ExecuteInventoryWorldEdit(FVoxelInteractionPlan& InOutPlan, AActor* InSource, FInventoryBatchRequest& InOutRequest, const FInventoryAuthorityContext& InAuthority, FInventoryCommandResult& OutResult, FString& OutError);
 	bool IsProjectSceneSimulationEnabled() const;
@@ -318,7 +324,11 @@ public:
 	UVoxelSceneRegion* GetSceneRegionForActor(AActor* InActor, const FIntVector& InSection);
 
 	FVoxelTraceResult Trace(const FVector& InStart, const FVector& InDirection, double InDistance = 600.0) const;
+	FVoxelTraceResult TraceCollision(const FVector& InStart, const FVector& InDirection, double InDistance = 600.0) const;
 	EVoxelEditCode PreviewPlacement(const FVoxelEditIntent& InIntent, AActor* InSource, FVoxelInteractionPlan& OutPlan, FString& OutError);
+	const FVoxelSceneObjectDataRuntime* FindSceneObjectDefinition(const FPrimaryAssetId& InAssetId) const;
+	virtual const FVoxelSceneObjectRegistry* GetSceneObjectRegistry() const;
+	bool ConfigureSceneObjectDefinitions(const TArray<UVoxelSceneObjectData*>& InDefinitions, FString& OutError);
 	bool VerifyView(
 		APlayerController* InController,
 		AActor* InAuthorizedObserver,
@@ -333,11 +343,12 @@ public:
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin, FString& OutError);
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
 		FInventoryCommandResult& OutResult, FString& OutError);
-	bool ExportPrefab(
-		const FIntVector& InMin,
-		const FIntVector& InMax,
-		FVoxelPrefabSaveData& OutPrefab,
-		FString& OutError) const;
+	virtual bool AppendPrefabObjects(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+		FInventoryBatchRequest& InOutRequest, FString& OutError);
+	virtual bool GatherPrefabTransientObjects(TArray<FSceneObjectRecord>& OutRecords, FString& OutError) const;
+	virtual double GetPrefabCaptureSeconds() const;
+	bool BuildPrefabFromEdits(const TArray<FVoxelCellEdit>& InCells, const FVoxelOverlaySnapshotSet& InSnapshot,
+		FVoxelPrefabSaveData& OutPrefab, FString& OutError) const;
 
 	virtual TUniquePtr<FVoxelWorldSaveData> NewWorldData(const FParameter& InBasic = FParameter()) const;
 	const FVoxelWorldSaveData& GetWorldData() const;
@@ -416,6 +427,9 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category = "Voxel|Generation", meta = (ToolTip = "新建或自动生成世界时使用的默认配方、种子和地形类型。"))
 	FVoxelWorldSaveData DefaultData;
+
+	UPROPERTY(EditAnywhere, Category = "Voxel|Scene Objects")
+	TArray<TObjectPtr<UVoxelSceneObjectData>> SceneObjectDefinitions;
 
 	UPROPERTY(Transient)
 	TSoftObjectPtr<UVoxelWorldGenerationProfile> ActiveGenerationProfileAsset;
@@ -503,7 +517,6 @@ private:
 	FVoxelGameThreadContinuation VerifyPlayerClaimSteps(FVoxelPlayerClaimToken InToken,
 		TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> InInterest);
 	TArray<FVector> CollectLocalViewObservers() const;
-	TArray<FVector> CollectDetailObservers() const;
 	bool IsActorRayClear(const FVector& InStart, const FVector& InEnd, AActor* InIgnore) const;
 	bool PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan) const;
 	bool ApplyGenerationProfileFromSave(
@@ -515,6 +528,7 @@ private:
 	FVoxelStreamingSourceView ResolveSourceView(const FVoxelStreamingSource& InSource) const;
 
 	FVoxelRegistry Registry;
+	TSharedPtr<FVoxelSceneObjectRegistry> SceneObjectRegistry;
 	TSharedPtr<const FVoxelShapeRegistry, ESPMode::ThreadSafe> Shapes;
 	TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> GenerationConfig;
 	TSharedPtr<FVoxelGenerationPlanCache, ESPMode::ThreadSafe> GenerationCache;
@@ -551,7 +565,6 @@ private:
 	TUniquePtr<FVoxelCollisionPresenter> CollisionPresenter;
 	TSharedPtr<FVoxelPhysicsRetirement, ESPMode::ThreadSafe> PhysicsRetirement;
 	TUniquePtr<FVoxelNavigationPresenter> NavigationPresenter;
-	TUniquePtr<FVoxelDetailView> DetailView;
 	FVoxelRegionStore RegionStore;
 	FVoxelWorldSaveAdapter SaveAdapter;
 	FVoxelWorldManifest Manifest;

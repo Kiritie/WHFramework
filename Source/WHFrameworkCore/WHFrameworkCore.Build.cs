@@ -15,6 +15,7 @@ public class WHFrameworkCore : ModuleRules
 			new string[] {
 				"Core",
 				"CoreUObject",
+				"DeveloperSettings",
 				"HTTP",
 				"Json",
 				"StructUtils",

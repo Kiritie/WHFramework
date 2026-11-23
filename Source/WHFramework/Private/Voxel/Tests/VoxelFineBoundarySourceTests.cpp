@@ -1,5 +1,5 @@
 #include "Misc/AutomationTest.h"
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Rendering/VoxelFineShardBuild.h"
 
 #if WITH_DEV_AUTOMATION_TESTS

@@ -61,6 +61,13 @@ FBox UVoxelPrefabData::GetVoxelBounds() const
     FIntVector Offset;
     FString Error;
     if (!GetPlacementOffset(Offset, Error)) return Bounds;
+    for (const FVoxelPrefabObject& Object : Data.Objects)
+    {
+        FIntVector Position;
+        if (!OffsetPrefabCell(Object.Offset, Offset, Position)) return FBox(ForceInit);
+        Bounds += FVector(Position);
+        Bounds += FVector(Position) + FVector(1.0);
+    }
     if (!PackedCells.IsEmpty())
     {
         if (PackedCells.Num() < 4 ||
@@ -132,6 +139,16 @@ bool UVoxelPrefabData::DecodePlacementCells(FVoxelPrefabSaveData& OutData, FStri
         }
         Cell.Offset = Position;
     }
+    for (FVoxelPrefabObject& Object : Result.Objects)
+    {
+        FIntVector Position;
+        if (!OffsetPrefabCell(Object.Offset, Offset, Position))
+        {
+            Error = FString::Printf(TEXT("Prefab object offset exceeds voxel coordinate bounds at %s"), *Object.Offset.ToString());
+            return false;
+        }
+        Object.Offset = Position;
+    }
     OutData = MoveTemp(Result);
     Error.Reset();
     return true;
@@ -141,9 +158,9 @@ bool UVoxelPrefabData::SetPackedData(const FVoxelPrefabSaveData& Value, FString&
 {
     Error.Reset();
     const int64 ByteCount = 4ll + static_cast<int64>(Value.Cells.Num()) * 16ll;
-    if (Value.Cells.IsEmpty() || ByteCount > MAX_int32)
+    if ((Value.Cells.IsEmpty() && Value.Objects.IsEmpty()) || ByteCount > MAX_int32)
     {
-        Error = TEXT("Prefab has no cells or exceeds the byte-array address range");
+        Error = TEXT("Prefab is empty or exceeds the byte-array address range");
         return false;
     }
     TArray<FPrimaryAssetId> Palette;
@@ -189,6 +206,7 @@ bool UVoxelPrefabData::SetPackedData(const FVoxelPrefabSaveData& Value, FString&
     PackedPalette = MoveTemp(Palette);
     PackedCells = MoveTemp(Encoded);
     Data.Cells.Reset();
+    Data.Objects = Value.Objects;
     return true;
 }
 
@@ -206,13 +224,14 @@ bool UVoxelPrefabData::DecodeCells(FVoxelPrefabSaveData& OutData, FString& Error
         return false;
     }
     const uint32 Count = ReadU32(PackedCells.GetData());
-    if (Count == 0 || 4ull + static_cast<uint64>(Count) * 16ull !=
+    if ((Count == 0 && Data.Objects.IsEmpty()) || 4ull + static_cast<uint64>(Count) * 16ull !=
         static_cast<uint64>(PackedCells.Num()))
     {
         Error = TEXT("Packed prefab cell length is invalid");
         return false;
     }
     FVoxelPrefabSaveData Result;
+    Result.Objects = Data.Objects;
     Result.Cells.SetNum(static_cast<int32>(Count));
     for (uint32 Index = 0; Index < Count; ++Index)
     {
@@ -252,6 +271,20 @@ bool UVoxelPrefabData::ValidateCells(const FVoxelPrefabSaveData& Value,
     const FVoxelRegistrySnapshot& Registry, FString& Error)
 {
     Error.Reset();
+    TSet<FGuid> ObjectIds;
+    for (const FVoxelPrefabObject& Object : Value.Objects)
+    {
+        if (!Object.Definition.IsValid() || !Object.SourceId.IsValid() || ObjectIds.Contains(Object.SourceId) ||
+            !VoxelCoord::IsValid(Object.Offset) || Object.Yaw > 3 || !Object.RelativeTransform.IsValid() ||
+            !FMath::IsFinite(Object.MotionAlpha) || Object.MotionAlpha < 0.f || Object.MotionAlpha > 1.f ||
+            Object.CapturedWorldTicks < 0 || Object.CapturedWorldTicks > FDateTime::MaxValue().GetTicks() ||
+            !FMath::IsFinite(Object.CapturedWorldSeconds) || Object.CapturedWorldSeconds < 0.0)
+        {
+            Error = TEXT("Prefab contains an invalid scene object identity, definition, or transform");
+            return false;
+        }
+        ObjectIds.Add(Object.SourceId);
+    }
     TMap<FIntVector, FVoxelBlockState> Blocks;
     Blocks.Reserve(Value.Cells.Num());
     for (const FVoxelPrefabCell& Cell : Value.Cells)
@@ -267,33 +300,6 @@ bool UVoxelPrefabData::ValidateCells(const FVoxelPrefabSaveData& Value,
             return false;
         }
         Blocks.Add(Cell.Offset, Cell.bClear ? FVoxelBlockState() : State);
-    }
-    for (const auto& Pair : Blocks)
-    {
-        if (Pair.Value.IsAir())
-        {
-            continue;
-        }
-        const FVoxelRuntimeDefinition* Definition = Registry.Find(Pair.Value.TypeId);
-        if (!Definition)
-        {
-            Error = TEXT("Prefab references an unregistered block");
-            return false;
-        }
-        if (Definition->Shape != EVoxelShapeKind::Door)
-        {
-            continue;
-        }
-        const bool bUpper = (Pair.Value.State & VoxelState::HalfMask) != 0;
-        const FIntVector OtherPosition = Pair.Key + FIntVector(0, 0, bUpper ? -1 : 1);
-        const FVoxelBlockState* Other = Blocks.Find(OtherPosition);
-        const uint16 OtherState = Pair.Value.State ^ VoxelState::HalfMask;
-        if (!Other || Other->TypeId != Pair.Value.TypeId || Other->State != OtherState)
-        {
-            Error = FString::Printf(TEXT("Door halves are missing or inconsistent at %s"),
-                *Pair.Key.ToString());
-            return false;
-        }
     }
     // Empty means an explicitly empty asset/preview. World placement rejects an empty edit.
     return true;

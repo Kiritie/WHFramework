@@ -238,3 +238,23 @@ public:
 		return TEXT("");
 	}
 };
+
+struct WHFRAMEWORKCORE_API FWebRequestOptions
+{
+	float TimeoutSeconds = 180.0f;
+	int32 MaxRequestBytes = 2 * 1024 * 1024;
+	int32 MaxResponseBytes = 4 * 1024 * 1024;
+};
+
+struct WHFRAMEWORKCORE_API FWebRequestTransferResult
+{
+	FGuid RequestId;
+	bool bSucceeded = false;
+	bool bTimedOut = false;
+	bool bResponseTooLarge = false;
+	bool bManagerTerminated = false;
+	int32 StatusCode = 0;
+	FString ServerRequestId;
+	FString RetryAfter;
+	TArray<uint8> Body;
+};

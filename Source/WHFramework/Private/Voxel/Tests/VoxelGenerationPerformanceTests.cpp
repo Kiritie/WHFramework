@@ -42,7 +42,7 @@ bool FVoxelGenerationInfluenceBoundsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Clear-only structures retain influence"), Structure.AffectsBounds(Neighbor));
 	TestFalse(TEXT("Clear-only structures do not affect distant sections"), Structure.AffectsBounds(Far));
 	FVoxelEcologyPlan Ecology;
-	Ecology.Writes.Add({ FIntVector(-1, 2, 3), 2, 1, {} });
+	Ecology.Writes.Add({ FIntVector(-1, 2, 3), 2, 1, EVoxelEcologySourceKind::Grass, {} });
 	Ecology.Finalize();
 	TestTrue(TEXT("Tree crowns and grass outside ownership bounds remain visible"), Ecology.AffectsBounds(Neighbor));
 	Ecology.Writes.Reset();

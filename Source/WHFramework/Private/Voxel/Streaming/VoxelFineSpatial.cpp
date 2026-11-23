@@ -38,8 +38,8 @@ bool FVoxelFineWindowSettings::Validate(const int32 InCoreRadiusCells, const int
 		VerticalHalfExtentCells <= 0 || VerticalHalfExtentCells % PreferredShardSideCells != 0 ||
 		GuardMarginCells < 0 || MaximumShardCount <= 0 || InCoreRadiusCells < 0 ||
 		InGuardRadiusCells <= InCoreRadiusCells ||
-		RadiusCells <= InGuardRadiusCells + 14 + GuardMarginCells + ShiftStepCells ||
-		VerticalHalfExtentCells <= InGuardRadiusCells + 14 + GuardMarginCells + VerticalShiftStepCells ||
+		int64(RadiusCells) <= int64(InGuardRadiusCells) + 14 + GuardMarginCells + ShiftStepCells ||
+		int64(VerticalHalfExtentCells) <= int64(InGuardRadiusCells) + 14 + GuardMarginCells + VerticalShiftStepCells ||
 		!FMath::IsFinite(MinimumPreparationSeconds) || !FMath::IsFinite(MaximumPreparationSeconds) ||
 		MinimumPreparationSeconds <= 0.0 || MaximumPreparationSeconds < MinimumPreparationSeconds)
 	{

@@ -59,12 +59,23 @@ public class WHFrameworkEditor : ModuleRules
 				"Json",
 				"JsonUtilities",
 				"ImageCore",
+				"ImageWrapper",
 				"MaterialEditor",
 				"MeshDescription",
 				"StaticMeshDescription",
 				"MeshUtilities",
+				"GeometryCore",
+				"DynamicMesh",
 				"RenderCore",
-				"AnimGraph"
+				"RHI",
+				"AnimGraph",
+				"AdvancedPreviewScene",
+				"ProceduralMeshComponent",
+				"AnimationCore",
+				"IKRig",
+				"IKRigEditor",
+				"SkeletalMeshDescription",
+				"SkeletalMeshUtilitiesCommon"
 			});
 	}
 }

@@ -314,7 +314,7 @@ bool FVoxelNavigationSurfaceBuilder::Build(const FVoxelSectionSnapshot& InSectio
 						continue;
 					}
 					const FVoxelRuntimeDefinition* Block = InRegistry.Find(State.TypeId);
-					if (!Block || !Block->bSolid || Block->Shape == EVoxelShapeKind::Fluid || Block->Shape == EVoxelShapeKind::Door)
+					if (!Block || !Block->bSolid || Block->Shape == EVoxelShapeKind::Fluid)
 					{
 						continue;
 					}

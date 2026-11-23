@@ -159,8 +159,6 @@ public:
 
 	virtual void OnAfterLoadData(bool bSuccess) { }
 
-	virtual bool MigrateSaveData(int32 FromVersion, FParameter& InOutData) { return FromVersion == GetSaveDataVersion(); }
-
 	bool BuildSaveFile(TArray<uint8>& OutBytes);
 
 public:

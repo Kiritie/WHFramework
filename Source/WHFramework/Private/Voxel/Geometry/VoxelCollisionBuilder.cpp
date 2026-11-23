@@ -60,7 +60,8 @@ bool FVoxelCollisionBuilder::Build(
 	const FVoxelRegistrySnapshot& InRegistry,
 	const FVoxelShapeRegistry& InShapes,
 	FVoxelSectionCollisionResult& OutResult,
-	const TAtomic<bool>* InCancel)
+	const TAtomic<bool>* InCancel,
+	const double InBlockSizeCm)
 {
 	int32 QuadCount = 0;
 	if (!VisitQuads(InSnapshot, InRegistry, InShapes, [&QuadCount](const FVector*)
@@ -69,8 +70,18 @@ bool FVoxelCollisionBuilder::Build(
 		return true;
 	}, InCancel)) return false;
 
-	const uint64 VertexBytes = VoxelBoundedAllocation::ArrayBytes<FVector3f>(QuadCount * 4);
-	const uint64 IndexBytes = VoxelBoundedAllocation::ArrayBytes<int32>(QuadCount * 6);
+	int32 TriangleCount = 0;
+	if (!VisitCustomTriangles(InSnapshot, InRegistry, InBlockSizeCm, [&TriangleCount](const FVector*)
+	{
+		if (TriangleCount >= MaximumQuads * 4 / 3) return false;
+		++TriangleCount;
+		return true;
+	}, InCancel) || int64(QuadCount) * 4 + int64(TriangleCount) * 3 > int64(MaximumQuads) * 4 ||
+		int64(QuadCount) * 6 + int64(TriangleCount) * 3 > int64(MaximumQuads) * 6) return false;
+	const int32 VertexCount = QuadCount * 4 + TriangleCount * 3;
+	const int32 IndexCount = QuadCount * 6 + TriangleCount * 3;
+	const uint64 VertexBytes = VoxelBoundedAllocation::ArrayBytes<FVector3f>(VertexCount);
+	const uint64 IndexBytes = VoxelBoundedAllocation::ArrayBytes<int32>(IndexCount);
 	const uint64 PeakBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionCollisionResult>() +
 		OutResult.Vertices.GetAllocatedSize() + OutResult.Triangles.GetAllocatedSize() + VertexBytes + IndexBytes;
 	if (OutResult.ResourceLease && OutResult.ResourceLease->Bytes() < PeakBytes) return false;
@@ -111,8 +122,8 @@ bool FVoxelCollisionBuilder::Build(
 			}
 		}
 	}
-	Candidate.Vertices.Reserve(QuadCount * 4);
-	Candidate.Triangles.Reserve(QuadCount * 6);
+	Candidate.Vertices.Reserve(VertexCount);
+	Candidate.Triangles.Reserve(IndexCount);
 	check(uint64(Candidate.Vertices.GetAllocatedSize()) <= VertexBytes);
 	check(uint64(Candidate.Triangles.GetAllocatedSize()) <= IndexBytes);
 	if (!VisitQuads(InSnapshot, InRegistry, InShapes, [&Candidate, QuadCount](const FVector* Points)
@@ -128,10 +139,53 @@ bool FVoxelCollisionBuilder::Build(
 		// 顶点顺序与 Fine 可视表面相同；Chaos 物理三角形使用外向绕序。
 		Candidate.Triangles.Append({Base, Base + 1, Base + 2, Base, Base + 2, Base + 3});
 		return true;
-	}, InCancel) || Candidate.Vertices.Num() != QuadCount * 4 ||
-		Candidate.Triangles.Num() != QuadCount * 6 || (InCancel && InCancel->Load())) return false;
+	}, InCancel) || Candidate.Vertices.Num() != QuadCount * 4 || Candidate.Triangles.Num() != QuadCount * 6) return false;
+	if (!VisitCustomTriangles(InSnapshot, InRegistry, InBlockSizeCm, [&Candidate, VertexCount, IndexCount](const FVector* Points)
+	{
+		if (Candidate.Vertices.Num() > VertexCount - 3 || Candidate.Triangles.Num() > IndexCount - 3) return false;
+		const int32 Base = Candidate.Vertices.Num();
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			if (Points[Index].ContainsNaN()) return false;
+			Candidate.Vertices.Add(FVector3f(Points[Index]));
+			Candidate.LocalBounds += Points[Index];
+		}
+		// Authored indices use render winding; the independent Chaos input uses the opposite winding.
+		Candidate.Triangles.Append({Base, Base + 2, Base + 1});
+		return true;
+	}, InCancel) || Candidate.Vertices.Num() != VertexCount || Candidate.Triangles.Num() != IndexCount ||
+		(InCancel && InCancel->Load())) return false;
 	OutResult = MoveTemp(Candidate);
 	if (OutResult.ResourceLease) verify(OutResult.ResourceLease->Resize(OutResult.Bytes()));
+	return true;
+}
+
+bool FVoxelCollisionBuilder::VisitCustomTriangles(
+	const FVoxelSectionSnapshot& InSnapshot, const FVoxelRegistrySnapshot& InRegistry,
+	const double InBlockSizeCm, TFunctionRef<bool(const FVector*)> InVisit, const TAtomic<bool>* InCancel)
+{
+	if (InSnapshot.GridSide != VoxelBlock::Size || InSnapshot.Blocks.Num() != VoxelBlock::Volume) return false;
+	for (int32 Index = 0; Index < InSnapshot.Blocks.Num(); ++Index)
+	{
+		if ((Index & 63) == 0 && InCancel && InCancel->Load()) return false;
+		const FVoxelBlockState State = FVoxelBlockState::Unpack(InSnapshot.Blocks[Index]);
+		const FVoxelRuntimeDefinition* Definition = State.IsAir() ? nullptr : InRegistry.Find(State.TypeId);
+		if (!Definition || !Definition->bSolid || Definition->Shape != EVoxelShapeKind::Custom) continue;
+		if (!FMath::IsFinite(InBlockSizeCm) || InBlockSizeCm <= 0.0) return false;
+		const FVector Origin = FVector(VoxelCoord::Unlinear(uint16(Index))) + FVector(0.5, 0.5, 0.0) +
+			Definition->ModelOffsetCm / InBlockSizeCm;
+		for (const FVoxelBakedModelSection& Section : Definition->BakedModel)
+		{
+			for (int32 Triangle = 0; Triangle < Section.Indices.Num(); Triangle += 3)
+			{
+				if ((Triangle % 768) == 0 && InCancel && InCancel->Load()) return false;
+				FVector Points[3];
+				for (int32 Corner = 0; Corner < 3; ++Corner)
+					Points[Corner] = Origin + Section.PositionsCm[Section.Indices[Triangle + Corner]] / InBlockSizeCm;
+				if (!InVisit(Points)) return false;
+			}
+		}
+	}
 	return true;
 }
 
@@ -158,7 +212,7 @@ bool FVoxelCollisionBuilder::VisitQuads(
 		if (State.IsAir()) return 0;
 		const auto* Definition = InRegistry.Find(State.TypeId);
 		if (!Definition->bSolid) return 0;
-		if (Definition->Shape == EVoxelShapeKind::FullCube && Definition->StateGeometry.IsEmpty()) return 1;
+		if (Definition->Shape == EVoxelShapeKind::FullCube) return 1;
 		const auto* Shape = Definition->FindShape(InShapes, State.State);
 		if (!Shape) { bInvalidNeighbor = true; return 0; }
 		if (Shape->CollisionBoxes.IsEmpty()) return 0;
@@ -233,10 +287,10 @@ bool FVoxelCollisionBuilder::VisitQuads(
 				const bool bEarlierCoplanar = bSelf && BoxIndex < SelfIndex &&
 					((Face & 1) ? MinAxis == Plane : MaxAxis == Plane);
 				if (!bAcross && !bEarlierCoplanar) continue;
-				const double CutU0 = FMath::Max(U0, Box.Min[UAxis] + Offset[UAxis]);
-				const double CutU1 = FMath::Min(U1, Box.Max[UAxis] + Offset[UAxis]);
-				const double CutV0 = FMath::Max(V0, Box.Min[VAxis] + Offset[VAxis]);
-				const double CutV1 = FMath::Min(V1, Box.Max[VAxis] + Offset[VAxis]);
+				const double CutU0 = FMath::Max(U0, double(float(Box.Min[UAxis] + Offset[UAxis])));
+				const double CutU1 = FMath::Min(U1, double(float(Box.Max[UAxis] + Offset[UAxis])));
+				const double CutV0 = FMath::Max(V0, double(float(Box.Min[VAxis] + Offset[VAxis])));
+				const double CutV1 = FMath::Min(V1, double(float(Box.Max[VAxis] + Offset[VAxis])));
 				if (CutU0 >= CutU1 || CutV0 >= CutV1) continue;
 				return (U0 >= CutU0 || Recurse(Recurse, U0, CutU0, V0, V1, Index + 1)) &&
 					(CutU1 >= U1 || Recurse(Recurse, CutU1, U1, V0, V1, Index + 1)) &&
@@ -245,7 +299,13 @@ bool FVoxelCollisionBuilder::VisitQuads(
 			}
 			return EmitRectangle(Face, Plane, U0, U1, V0, V1);
 		};
-		return Partition(Partition, UMin, UMax, VMin, VMax, 0);
+		// 输出顶点使用 FVector3f；切分时先对齐相同精度，避免双精度边界形成无法表示的零宽面。
+		const double FloatUMin = float(UMin);
+		const double FloatUMax = float(UMax);
+		const double FloatVMin = float(VMin);
+		const double FloatVMax = float(VMax);
+		if (FloatUMin >= FloatUMax || FloatVMin >= FloatVMax) return true;
+		return Partition(Partition, FloatUMin, FloatUMax, FloatVMin, FloatVMax, 0);
 	};
 	uint8 Mask[VoxelBlock::Size * VoxelBlock::Size] = {};
 	for (uint8 Face = 0; Face < 6; ++Face)

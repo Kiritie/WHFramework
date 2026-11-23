@@ -30,7 +30,7 @@
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Rendering/VoxelHeightfieldWaterTriangles.h"
 #include "Voxel/Generation/VoxelGenerationBinding.h"
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelCoalescedSubmissionMailbox.h"

@@ -9,8 +9,8 @@
 
 class UProcedureAsset;
 
-UCLASS(abstract, MinimalAPI)
-class UAssetFactoryBase : public UFactory
+UCLASS(abstract)
+class WHFRAMEWORKEDITOR_API UAssetFactoryBase : public UFactory
 {
 	GENERATED_BODY()
 

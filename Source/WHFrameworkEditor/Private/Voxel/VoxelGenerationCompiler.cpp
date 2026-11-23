@@ -16,18 +16,17 @@
 #include "Voxel/Generation/VoxelStructure.h"
 
 #include "Voxel/Prefabs/Data/VoxelPrefabData.h"
-#include "Voxel/Rendering/VoxelDetailData.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 #include "Voxel/Voxels/Data/VoxelData.h"
 
 namespace
 {
 	const FSoftObjectPath DefaultTreeTrunkPath(
-		TEXT("/WHFramework/DataAssets/Voxel/Blocks/DA_Oak.DA_Oak"));
+		TEXT("/WHFramework/DataAssets/Voxel/Block/DA_Oak.DA_Oak"));
 	const FSoftObjectPath DefaultTreeLeavesPath(
-		TEXT("/WHFramework/DataAssets/Voxel/Blocks/DA_Oak_Leaves.DA_Oak_Leaves"));
+		TEXT("/WHFramework/DataAssets/Voxel/Block/DA_Oak_Leaves.DA_Oak_Leaves"));
 	const FSoftObjectPath DefaultGrassPlantPath(
-		TEXT("/WHFramework/DataAssets/Voxel/Blocks/DA_Tall_Grass.DA_Tall_Grass"));
+		TEXT("/WHFramework/DataAssets/Voxel/Block/DA_Tall_Grass.DA_Tall_Grass"));
 
 	UVoxelData* LoadBuiltinEcologyVoxel(const FSoftObjectPath& InPath)
 	{
@@ -1667,39 +1666,6 @@ bool FVoxelGenerationCompiler::CompileStructurePiece(
 			return false;
 		}
 		Connector.Position = Position;
-	}
-
-	for (const FVoxelStructureDetailSocket& Detail :
-		InStructure.Details)
-	{
-		UVoxelDetailData* DetailData =
-			Detail.Detail.LoadSynchronous();
-
-		if (!DetailData)
-		{
-			OutError = FString::Printf(
-				TEXT("Structure %s contains an invalid detail socket"),
-				*InStructure.StableId.ToString());
-
-			return false;
-		}
-
-		FVoxelStructureDetailRuntimeSocket RuntimeDetail;
-
-		RuntimeDetail.DetailId =
-			DetailData->StableKey;
-
-		if (!OffsetAndScaleStructurePosition(Detail.SourceCorner, PrefabOffset, Scale, RuntimeDetail.SourceCorner))
-		{
-			OutError = TEXT("Structure detail exceeds the supported range");
-			return false;
-		}
-
-		RuntimeDetail.Yaw =
-			Detail.Yaw;
-
-		Piece.Details.Add(
-			MoveTemp(RuntimeDetail));
 	}
 
 	if (!CompileCellsToRuns(

@@ -89,6 +89,12 @@ struct WHFRAMEWORK_API FInventoryItemDefinition
     FPrimaryAssetId PlaceableVoxelId;
 
     UPROPERTY(EditAnywhere, BlueprintReadOnly)
+    FPrimaryAssetId PlaceableSceneObject;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly)
+    FSoftClassPath SceneObjectClass;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly)
     int32 ConsumableCount = 1;
 
     UPROPERTY(EditAnywhere, BlueprintReadOnly)

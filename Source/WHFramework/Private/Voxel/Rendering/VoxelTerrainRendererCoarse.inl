@@ -1,4 +1,4 @@
-﻿#include "DWHeightfieldTransitionBuilder.h"
+#include "VoxelHeightfieldTransitionBuilder.h"
 #include "Voxel/Runtime/VoxelChangeHierarchy.h"
 
 namespace

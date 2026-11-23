@@ -730,6 +730,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 		AActor* Owner = Module.GetTypedOuter<AActor>();
 		if (!Owner) return;
 		auto* Component = NewObject<UVoxelCollisionComponent>(Owner);
+		Component->SetTerrainCollision();
 		InBody.PreparingComponent.Reset(Component);
 		Component->SetWorldLocation(FVector(InSection * 16) * Module.BlockSize());
 		Component->RegisterComponent();
@@ -994,14 +995,14 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	const auto Snapshot = Body->AdmissionSnapshot;
 	const auto InputLease = Body->AdmissionInputLease;
 	const auto OutputLease = Body->AdmissionOutputLease;
-	auto Execute = [Snapshot, Registry = Module.GetRegistry(), Shapes = Module.GetShapes(), InputLease, OutputLease, Stamp]
+	auto Execute = [Snapshot, Registry = Module.GetRegistry(), Shapes = Module.GetShapes(), BlockSizeCm = Module.BlockSize(), InputLease, OutputLease, Stamp]
 		(const TAtomic<bool>& InCancel)
 	{
 		FVoxelTaskResult Result;
 		Result.Collision = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionCollisionResult>(OutputLease);
 		Result.Collision->ResourceLease = OutputLease;
 		Result.Collision->Stamp = Stamp;
-		Result.bSuccess = Registry && Shapes && FVoxelCollisionBuilder::Build(*Snapshot, *Registry, *Shapes, *Result.Collision, &InCancel);
+		Result.bSuccess = Registry && Shapes && FVoxelCollisionBuilder::Build(*Snapshot, *Registry, *Shapes, *Result.Collision, &InCancel, BlockSizeCm);
 		return Result;
 	};
 	FString BindingError;

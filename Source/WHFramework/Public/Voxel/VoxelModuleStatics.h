@@ -26,7 +26,6 @@ public:
     UFUNCTION(BlueprintCallable,meta=(WorldContext="Context")) static bool TraceVoxel(const UObject* Context,FVector Start,FVector Direction,float Distance,FVoxelHitResult& Out);
     UFUNCTION(BlueprintCallable,meta=(WorldContext="Context")) static bool ImportVoxelPrefab(const UObject* Context,const FVoxelPrefabSaveData& Prefab,FIntVector Origin,FString& Error);
     UFUNCTION(BlueprintCallable,meta=(WorldContext="Context")) static bool ImportVoxelPrefabAsset(const UObject* Context,const UVoxelPrefabData* Prefab,FIntVector Origin,FString& Error);
-    UFUNCTION(BlueprintCallable,meta=(WorldContext="Context")) static bool ExportVoxelPrefab(const UObject* Context,FIntVector Min,FIntVector Max,FVoxelPrefabSaveData& Out,FString& Error);
     static bool AreCollisionsReady(UVoxelModule& Module,const FBox& Bounds);
     // Game-thread query; Failed reports a terminal collision failure for the current section input.
     static EVoxelCollisionRangeStatus QueryCollisionReadiness(UVoxelModule& Module, const FBox& Bounds, FIntVector& OutFailedSection);

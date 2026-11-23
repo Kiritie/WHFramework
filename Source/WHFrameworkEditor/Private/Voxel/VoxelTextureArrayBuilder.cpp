@@ -1,6 +1,7 @@
 #include "Voxel/VoxelTextureArrayBuilder.h"
 #include "Voxel/VoxelEditorAssetIO.h"
 #include "Voxel/VoxelMaterialBuilder.h"
+#include "Voxel/Authoring/VoxelAssetBaker.h"
 #include "Voxel/Voxels/Data/VoxelData.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
@@ -8,15 +9,65 @@
 #include "Engine/Texture2DArray.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionTextureCoordinate.h"
+#include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
+#include "MaterialEditingLibrary.h"
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "ImageCore.h"
 #include "Misc/PackageName.h"
 namespace
 {
+	void AddModelFoliageWind(UMaterial& Material)
+	{
+		auto* UV = CastChecked<UMaterialExpressionTextureCoordinate>(UMaterialEditingLibrary::CreateMaterialExpression(&Material, UMaterialExpressionTextureCoordinate::StaticClass()));
+		UV->CoordinateIndex = 2;
+		auto* Time = CastChecked<UMaterialExpressionTime>(UMaterialEditingLibrary::CreateMaterialExpression(&Material, UMaterialExpressionTime::StaticClass()));
+		auto* Position = CastChecked<UMaterialExpressionWorldPosition>(UMaterialEditingLibrary::CreateMaterialExpression(&Material, UMaterialExpressionWorldPosition::StaticClass()));
+		auto* Wind = CastChecked<UMaterialExpressionCustom>(UMaterialEditingLibrary::CreateMaterialExpression(&Material, UMaterialExpressionCustom::StaticClass()));
+		Wind->OutputType = CMOT_Float3;
+		Wind->Description = TEXT("Voxel model foliage wind");
+		Wind->Code = TEXT("float a=sin(T*1.8+P.x*0.008+P.y*0.006)*UV.y*3.0; return float3(a,a*0.3,0);");
+		FCustomInput& UVInput = Wind->Inputs.AddDefaulted_GetRef();
+		UVInput.InputName = TEXT("UV");
+		UVInput.Input.Connect(0, UV);
+		FCustomInput& TimeInput = Wind->Inputs.AddDefaulted_GetRef();
+		TimeInput.InputName = TEXT("T");
+		TimeInput.Input.Connect(0, Time);
+		FCustomInput& PositionInput = Wind->Inputs.AddDefaulted_GetRef();
+		PositionInput.InputName = TEXT("P");
+		PositionInput.Input.Connect(0, Position);
+		UMaterialEditingLibrary::ConnectMaterialProperty(Wind, TEXT(""), MP_WorldPositionOffset);
+		Material.TwoSided = true;
+		Material.PostEditChange();
+	}
     struct FSource
     {
         FString Key;FVoxelFaceTexture Face;EVoxelRenderGroup Group;
         TArray<uint8> Pixels;FVoxelBakedFaceRef Baked;
     };
+	struct FModelMaterial
+	{
+		EVoxelRenderGroup Group = EVoxelRenderGroup::Opaque;
+		FVoxelAssetPalette Palette;
+		bool bFoliageWind = false;
+		int32 Bank = -1;
+	};
+	struct FModelMaterialRef
+	{
+		EVoxelRenderGroup Group = EVoxelRenderGroup::Opaque;
+		int32 Bank = -1;
+	};
+	bool SameModelMaterial(const FModelMaterial& Entry, const EVoxelRenderGroup Group, const FVoxelAssetPalette& Palette, const bool bFoliageWind)
+	{
+		if (Entry.Group != Group) return false;
+		if (!Entry.Palette.Material.IsNull() || !Palette.Material.IsNull())
+			return !Entry.Palette.Material.IsNull() && Entry.Palette.Material == Palette.Material;
+		if (Entry.bFoliageWind != bFoliageWind) return false;
+		return Entry.Palette.Surface == Palette.Surface && Entry.Palette.Roughness == Palette.Roughness &&
+			Entry.Palette.Metallic == Palette.Metallic && Entry.Palette.Emissive == Palette.Emissive;
+	}
     FString KeyOf(EVoxelRenderGroup Group,const FVoxelFaceTexture& F)
     {return F.ShadingMode==EVoxelFaceShadingMode::PaletteColor?
         FString::Printf(TEXT("%u|palette-white"),uint8(Group)):
@@ -64,12 +115,41 @@ bool FVoxelTextureArrayBuilder::Build(const TArray<UVoxelData*>& Assets,UVoxelMa
         if(!A||!A->ValidateDefinition(false,Error)||Names.Contains(A->BlockName))
         {if(Error.IsEmpty())Error=TEXT("Duplicate or invalid block asset");return false;}
         Names.Add(A->BlockName);
-        for(int32 H=0;H<(A->Shape==EVoxelShapeKind::Door?2:1);++H)for(uint8 F=0;F<6;++F)
-        {
-            const auto& Face=(H?A->UpperFaceMaterials:A->FaceMaterials).Get(F);const FString K=KeyOf(A->RenderGroup,Face);
-            if(Face.FrameCount>O.MaxSlicesPerBank){Error=TEXT("Animation exceeds bank slice limit: ")+K;return false;}
-            if(!Lookup.Contains(K)){FSource S;S.Key=K;S.Face=Face;S.Group=A->RenderGroup;Lookup.Add(K,Sources.Add(MoveTemp(S)));}
-        }
+		if (A->Shape != EVoxelShapeKind::Custom)
+		{
+			for (uint8 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)
+			{
+				const FVoxelFaceTexture& Face = A->FaceMaterials.Get(FaceIndex);
+				const FString Key = KeyOf(A->RenderGroup, Face);
+				if (Face.FrameCount > O.MaxSlicesPerBank)
+				{
+					Error = TEXT("Animation exceeds bank slice limit: ") + Key;
+					return false;
+				}
+				if (!Lookup.Contains(Key))
+				{
+					FSource Source;
+					Source.Key = Key;
+					Source.Face = Face;
+					Source.Group = A->RenderGroup;
+					Lookup.Add(Key, Sources.Add(MoveTemp(Source)));
+				}
+			}
+		}
+		if (!A->BakedModel.IsEmpty())
+		{
+			FVoxelFaceTexture White;
+			White.ShadingMode = EVoxelFaceShadingMode::PaletteColor;
+			const FString Key = KeyOf(A->RenderGroup, White);
+			if (!Lookup.Contains(Key))
+			{
+				FSource Source;
+				Source.Key = Key;
+				Source.Face = White;
+				Source.Group = A->RenderGroup;
+				Lookup.Add(Key, Sources.Add(MoveTemp(Source)));
+			}
+		}
     }
     Sources.Sort([](const FSource&A,const FSource&B){return A.Key<B.Key;});Lookup.Reset();
     uint64 TotalNormalizedBytes=0;
@@ -114,15 +194,117 @@ bool FVoxelTextureArrayBuilder::Build(const TArray<UVoxelData*>& Assets,UVoxelMa
             FVoxelMaterialBank B;B.Group=G;B.Bank=Bank++;B.SliceCount=Count;B.Textures=Array;B.Material=MI;Banks.Add(B);
         }
     }
+	// Authored model sections use their own palette material semantics. Banks share
+	// equal materials across all definitions, while vertex colors retain palette color.
+	TArray<FModelMaterial> ModelMaterials;
+	TMap<UVoxelData*, TArray<FModelMaterialRef>> ModelRefs;
+	for (UVoxelData* Asset : Assets)
+	{
+		TArray<FModelMaterialRef>& Refs = ModelRefs.Add(Asset);
+		Refs.Reserve(Asset->BakedModel.Num());
+		for (const FVoxelBakedModelSection& Section : Asset->BakedModel)
+		{
+			FVoxelAssetPalette Palette;
+			Palette.Surface = static_cast<EVoxelAssetSurface>(Section.Surface);
+			Palette.Roughness = Section.Roughness;
+			Palette.Metallic = Section.Metallic;
+			Palette.Emissive = Section.Emissive;
+			Palette.Material = Section.Material;
+			if (Section.Surface > uint8(EVoxelAssetSurface::Translucent) || !FMath::IsFinite(Palette.Roughness) ||
+				!FMath::IsFinite(Palette.Metallic) || !FMath::IsFinite(Palette.Emissive))
+			{ Error = TEXT("Invalid authored voxel material parameters"); return false; }
+			UMaterialInterface* Existing = Palette.Material.IsNull() ? nullptr : Palette.Material.LoadSynchronous();
+			if (!Palette.Material.IsNull() && (!Existing || Existing->GetOutermost()->IsDirty()))
+			{ Error = TEXT("An authored voxel material is missing or has unsaved changes"); return false; }
+			EVoxelRenderGroup Group = Asset->RenderGroup;
+			if ((!Existing && Palette.Surface == EVoxelAssetSurface::Translucent) || (Existing &&
+				(Existing->GetBlendMode() == BLEND_Translucent || Existing->GetBlendMode() == BLEND_Additive ||
+				 Existing->GetBlendMode() == BLEND_Modulate || Existing->GetBlendMode() == BLEND_AlphaComposite)))
+				Group = EVoxelRenderGroup::Translucent;
+			else if (Existing && Existing->GetBlendMode() == BLEND_Masked && Group != EVoxelRenderGroup::Foliage)
+				Group = EVoxelRenderGroup::Masked;
+			const bool bFoliageWind = Asset->RenderGroup == EVoxelRenderGroup::Foliage;
+			FModelMaterial* Match = ModelMaterials.FindByPredicate([&](const FModelMaterial& Entry)
+				{ return SameModelMaterial(Entry, Group, Palette, bFoliageWind); });
+			if (!Match)
+			{
+				int32 NextBank = 0;
+				for (const FVoxelMaterialBank& Bank : Banks)
+					if (Bank.Group == Group) NextBank = FMath::Max(NextBank, Bank.Bank + 1);
+				if (NextBank > 65535) { Error = TEXT("Voxel model material banks exceed the limit"); return false; }
+				UMaterialInterface* Material = Existing;
+				if (!Material)
+				{
+					const FString Name = FString::Printf(TEXT("M_Model_%d"), ModelMaterials.Num());
+					UPackage* Package = CreatePackage(*(MaterialBuildRoot + TEXT("/") + Name));
+					if (!Package) { Error = TEXT("Cannot create a voxel model material package"); return false; }
+					Material = FVoxelAssetBaker::CreateMaterial(Palette, Package, FName(*Name), true, Error);
+					if (!Material) return false;
+					if (bFoliageWind) AddModelFoliageWind(*CastChecked<UMaterial>(Material));
+					FAssetRegistryModule::AssetCreated(Material);
+					Material->MarkPackageDirty();
+					if (!FVoxelEditorAssetIO::Save(Material, Error)) return false;
+				}
+				FVoxelFaceTexture White;
+				White.ShadingMode = EVoxelFaceShadingMode::PaletteColor;
+				const FVoxelBakedFaceRef& WhiteRef = Sources[Lookup.FindChecked(KeyOf(Asset->RenderGroup, White))].Baked;
+				const FVoxelMaterialBank* WhiteBank = Banks.FindByPredicate([&](const FVoxelMaterialBank& Bank)
+					{ return Bank.Group == Asset->RenderGroup && Bank.Bank == WhiteRef.Bank; });
+				if (!WhiteBank) { Error = TEXT("Missing voxel model texture bank"); return false; }
+				FVoxelMaterialBank NewBank;
+				NewBank.Group = Group;
+				NewBank.Bank = NextBank;
+				NewBank.SliceCount = WhiteBank->SliceCount;
+				NewBank.Textures = WhiteBank->Textures;
+				NewBank.Material = Material;
+				NewBank.bModelMaterial = true;
+				Banks.Add(NewBank);
+				FModelMaterial& Added = ModelMaterials.AddDefaulted_GetRef();
+				Added.Group = Group;
+				Added.Palette = Palette;
+				Added.bFoliageWind = bFoliageWind;
+				Added.Bank = NextBank;
+				Match = &Added;
+			}
+			Refs.Add({Match->Group, Match->Bank});
+		}
+	}
     // Resource generation is complete. The following saves form a source-control batch, not an OS transaction.
     for(UVoxelData* A:Assets)
     {
-        A->Modify();A->BakedFaces.Reset();A->BakedUpperFaces.Reset();
-        for(int32 H=0;H<(A->Shape==EVoxelShapeKind::Door?2:1);++H)for(uint8 F=0;F<6;++F)
-        {
-            const auto& Face=(H?A->UpperFaceMaterials:A->FaceMaterials).Get(F);
-            (H?A->BakedUpperFaces:A->BakedFaces).Add(Sources[Lookup.FindChecked(KeyOf(A->RenderGroup,Face))].Baked);
-        }
+		A->Modify();A->BakedFaces.Reset();
+		if (A->Shape == EVoxelShapeKind::Custom)
+		{
+			FVoxelFaceTexture White;
+			White.ShadingMode = EVoxelFaceShadingMode::PaletteColor;
+			const FVoxelBakedFaceRef& ProxyFace = Sources[Lookup.FindChecked(KeyOf(A->RenderGroup, White))].Baked;
+			for (uint8 FaceIndex = 0; FaceIndex < 6; ++FaceIndex) A->BakedFaces.Add(ProxyFace);
+		}
+		else
+		{
+			for (uint8 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)
+			{
+				const FVoxelFaceTexture& Face = A->FaceMaterials.Get(FaceIndex);
+				A->BakedFaces.Add(Sources[Lookup.FindChecked(KeyOf(A->RenderGroup, Face))].Baked);
+			}
+		}
+		if (!A->BakedModel.IsEmpty())
+		{
+			const TArray<FModelMaterialRef>& Refs = ModelRefs.FindChecked(A);
+			for (int32 Index = 0; Index < A->BakedModel.Num(); ++Index)
+			{
+				A->BakedModel[Index].BakedRenderGroup = Refs[Index].Group;
+				A->BakedModel[Index].BakedMaterialBank = Refs[Index].Bank;
+			}
+			FVoxelFaceTexture White;
+			White.ShadingMode = EVoxelFaceShadingMode::PaletteColor;
+			A->BakedModelFace = Sources[Lookup.FindChecked(KeyOf(A->RenderGroup, White))].Baked;
+			A->BakedModelFaceVersion = 1;
+		}
+		else
+		{
+			A->BakedModelFaceVersion = 0;
+		}
         A->BakeVersion=3;
     }
     Set.Modify();Set.Banks=MoveTemp(Banks);Set.BakeVersion=3;

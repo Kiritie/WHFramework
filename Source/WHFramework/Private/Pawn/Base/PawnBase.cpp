@@ -1,6 +1,7 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "Pawn/Base/PawnBase.h"
+#include "Math/MathTypes.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Scene/Actor/SceneActorIdentity.h"
 #include "Scene/SceneModule.h"

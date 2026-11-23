@@ -32,8 +32,8 @@ FVoxelResolvedViewRanges VoxelViewLod::ResolveViewRanges(const FVoxelStreamingSo
 {
 	FVoxelResolvedViewRanges Result;
 	Result.Fine = FMath::Max(0, InSource.View.FineRadiusCells);
-	Result.Proxy = FMath::Max(Result.Fine, InSource.View.VoxelProxyRadiusCells);
-	Result.Surface = FMath::Max(Result.Proxy, InSource.View.SurfaceRadiusCells);
+	Result.Proxy = Result.Fine;
+	Result.Surface = FMath::Max(Result.Fine, InSource.View.SurfaceRadiusCells);
 	Result.Macro = FMath::Max(Result.Surface, InSource.View.MacroRadiusCells);
 	return Result;
 }

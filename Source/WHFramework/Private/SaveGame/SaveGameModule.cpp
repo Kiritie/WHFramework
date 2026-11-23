@@ -95,18 +95,8 @@ void USaveGameModule::RestoreLastActiveSave()
 		return;
 	}
 
-	// Migrate installs created before last_active.txt existed. Only complete,
-	// committed saves are exposed by GetSaveSlotSummaries().
 	Storage->ClearLastActiveSave();
-	const TArray<FSaveSlotSummary> Saves = GetSaveSlotSummaries();
-	if(!Saves.IsEmpty())
-	{
-		ActiveSaveId = Saves[0].SaveId;
-		if(!Storage->WriteLastActiveSave(ActiveSaveId))
-		{
-			UE_LOG(LogTemp, Warning, TEXT("Could not persist the recovered last active save."));
-		}
-	}
+	ActiveSaveId.Invalidate();
 }
 
 void USaveGameModule::LockSessionPolicy()
@@ -908,7 +898,7 @@ FSaveOperationResult USaveGameModule::LoadModulesFromGeneration(const FGuid& Sav
 		{
 			return FSaveOperationResult::Failed(ESaveResultCode::CorruptData, FText::FromName(Module->GetModuleName()));
 		}
-		if (Item.Header.ModuleVersion != Module->GetSaveDataVersion() && !Module->MigrateSaveData(Item.Header.ModuleVersion, Item.Data))
+		if (Item.Header.ModuleVersion != Module->GetSaveDataVersion())
 		{
 			return FSaveOperationResult::Failed(ESaveResultCode::VersionMismatch, FText::FromName(Module->GetModuleName()));
 		}
@@ -1369,8 +1359,7 @@ FSaveOperationResult USaveGameModule::LoadProfile(FName ProfileName)
 	FSaveOperationResult Result;
 	{
 		TGuardValue<bool> Applying(bApplyingSaveCallbacks, true);
-		const bool bMigrated = Header.ModuleVersion == Setting->GetSaveDataVersion() || Setting->MigrateSaveData(Header.ModuleVersion, Data);
-		if (!bMigrated)
+		if (Header.ModuleVersion != Setting->GetSaveDataVersion())
 		{
 			Result = FSaveOperationResult::Failed(ESaveResultCode::VersionMismatch, FText::FromString(TEXT("Profile version mismatch.")));
 		}

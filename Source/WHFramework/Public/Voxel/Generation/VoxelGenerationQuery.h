@@ -14,6 +14,7 @@ class FVoxelHydrologyGenerator;
 using FVoxelHydrologyPlanner = FVoxelHydrologyGenerator;
 class FVoxelSurfaceGenerator;
 class FVoxelTerrainGenerator;
+enum class EVoxelEcologySourceKind : uint8;
 
 #if WITH_DEV_AUTOMATION_TESTS
 struct WHFRAMEWORK_API FVoxelGenerationPlanKeys
@@ -175,6 +176,14 @@ public:
 		uint32& OutValue,
 		FString& OutError) const;
 
+	/** Check whether a prepared natural cell still belongs to an ecology owner after all generation stages.
+	 *  Saved and runtime edits must be checked separately by the caller. */
+	bool SampleEcologyOwnership(const FIntVector& InPosition, const FVoxelStableId& InOwner,
+		uint32& OutValue, bool& bOutOwned, FString& OutError) const;
+	/** Resolve the surviving natural ecology owner without enumerating candidate trees. */
+	bool SampleEcologyOwner(const FIntVector& InPosition, uint32& OutValue,
+		FVoxelStableId& OutOwner, FString& OutError, EVoxelEcologySourceKind* OutSourceKind = nullptr) const;
+
 	// 输出由调用者持有；失败可能已写入前缀，调用者应在整体成功后发布。
 	bool SampleColumnSymbols(
 		const FIntPoint& InColumn,
@@ -287,7 +296,8 @@ private:
 		const FIntVector& InPosition,
 		FVoxelColumnSample& InOutColumn,
 		uint32& InOutValue,
-		FString& OutError) const;
+		FString& OutError,
+		bool* OutNaturalDecoration = nullptr) const;
 
 private:
 	TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config;

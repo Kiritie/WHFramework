@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintAsyncActionBase.h"
+#include "WHFrameworkCoreTypes.h"
 #include "AsyncAction_ExecuteWithTransition.generated.h"
 
 class UAnimationModule;

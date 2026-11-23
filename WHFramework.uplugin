@@ -50,6 +50,12 @@
 		}
 	],
 	"Plugins": [
+		{"Name": "IKRig", "Enabled": true, "TargetAllowList": ["Editor"]},
+		{
+			"Name": "GeometryProcessing",
+			"Enabled": true,
+			"TargetAllowList": ["Editor"]
+		},
 		{
 			"Name": "ToolsetRegistry",
 			"Enabled": true,

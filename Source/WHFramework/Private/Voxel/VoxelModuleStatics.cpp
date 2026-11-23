@@ -92,8 +92,6 @@ bool UVoxelModuleStatics::ImportVoxelPrefabAsset(const UObject* Context,
     FVoxelPrefabSaveData Cells;
     return Prefab->DecodePlacementCells(Cells, Error) && Module->ApplyPrefab(Cells, Origin, Error);
 }
-bool UVoxelModuleStatics::ExportVoxelPrefab(const UObject*C,FIntVector A,FIntVector B,FVoxelPrefabSaveData&O,FString&E)
-{auto*M=GetVoxelModule(C);if(!M){E=TEXT("No voxel module");return false;}return M->ExportPrefab(A,B,O,E);}
 bool UVoxelModuleStatics::AreCollisionsReady(UVoxelModule&M,const FBox&B)
 {
     FIntVector UnusedFailedSection;

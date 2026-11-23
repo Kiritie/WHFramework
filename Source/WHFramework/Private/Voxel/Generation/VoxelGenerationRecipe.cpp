@@ -364,15 +364,6 @@ bool FVoxelStructurePieceTemplate::Validate(int32 InBlockCount, FString& OutErro
 			return false;
 		}
 	}
-	for (const FVoxelStructureDetailRuntimeSocket& Detail : Details)
-	{
-		if (Detail.DetailId.IsNone() || Detail.Yaw > 3)
-		{
-			OutError = TEXT("Voxel structure detail socket is invalid");
-			return false;
-		}
-	}
-
 	OutError.Reset();
 	return true;
 }

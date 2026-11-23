@@ -1,5 +1,6 @@
-﻿#include "Voxel/Runtime/VoxelWorldRuntime.h"
+#include "Voxel/Runtime/VoxelWorldRuntime.h"
 
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Geometry/VoxelShapeRegistry.h"
@@ -17,6 +18,38 @@ namespace VoxelWorldRuntimePrivate
 	constexpr int32 RuntimeSectionSide = 16;
 	constexpr int32 SectionVolume = RuntimeSectionSide * RuntimeSectionSide * RuntimeSectionSide;
 	constexpr uint64 EntityCodecScratchBytes = 64 * 1024;
+
+	uint64 CustomRegionBit(const int32 InIndex)
+	{
+		const FIntVector Local = VoxelCoord::Unlinear(uint16(InIndex));
+		return uint64(1) << ((Local.X >> 2) | ((Local.Y >> 2) << 2) | ((Local.Z >> 2) << 4));
+	}
+
+	void RefreshCustomRegions(FVoxelSection& InSection, const FVoxelSectionPatch& InPatch,
+		const FVoxelRegistrySnapshot& InRegistry)
+	{
+		uint64 Changed = 0;
+		for (const FVoxelSectionCellEdit& Edit : InPatch.Edits) Changed |= CustomRegionBit(Edit.CellIndex);
+		InSection.CustomRegionMask &= ~Changed;
+		for (int32 Region = 0; Region < 64; ++Region)
+		{
+			const uint64 Bit = uint64(1) << Region;
+			if (!(Changed & Bit)) continue;
+			const FIntVector Base((Region & 3) * 4, ((Region >> 2) & 3) * 4, (Region >> 4) * 4);
+			for (int32 Z = 0; Z < 4 && !(InSection.CustomRegionMask & Bit); ++Z)
+			for (int32 Y = 0; Y < 4 && !(InSection.CustomRegionMask & Bit); ++Y)
+			for (int32 X = 0; X < 4; ++X)
+			{
+				const FVoxelBlockState& State = InSection.Blocks[VoxelCoord::Linear(Base + FIntVector(X, Y, Z))];
+				const FVoxelRuntimeDefinition* Definition = InRegistry.Find(State.TypeId);
+				if (Definition && Definition->Shape == EVoxelShapeKind::Custom)
+				{
+					InSection.CustomRegionMask |= Bit;
+					break;
+				}
+			}
+		}
+	}
 
 	uint64 EntityCopyBytes(const TMap<int32, FVoxelBlockEntityState>& InEntities)
 	{
@@ -350,11 +383,13 @@ bool FVoxelWorldRuntime::PublishFinal(
 		}
 	}
 	int32 DefaultCount = 0;
+	uint64 CustomRegionMask = 0;
 	for (int32 Index = 0; Index < SectionVolume; ++Index)
 	{
 		const auto* Override = InOverlay.Find(Index);
 		const auto& State = Override ? *Override : (*Section->BaseBlocks)[Index];
 		const auto* Definition = Registry->Find(State.TypeId);
+		if (Definition && Definition->Shape == EVoxelShapeKind::Custom) CustomRegionMask |= CustomRegionBit(Index);
 		DefaultCount += Definition && Definition->EntityKind && !Override && !InEntities.Contains(Index) ? 1 : 0;
 	}
 	const int32 EntityCapacity = FMath::Min(SectionVolume, InEntities.Num() + DefaultCount);
@@ -427,6 +462,7 @@ bool FVoxelWorldRuntime::PublishFinal(
 	if (!ChangeIndex.SetModified(InSection, bModified, OutError)) return false;
 	RetireRuntimeData(*Section);
 	Section->Blocks = MoveTemp(Candidate);
+	Section->CustomRegionMask = CustomRegionMask;
 	Section->Overlay = MoveTemp(Overlay);
 	Section->Entities = MoveTemp(Entities);
 	FinishRuntimeData(*Section, InSection, MoveTemp(DataLease));
@@ -1318,7 +1354,7 @@ bool FVoxelWorldRuntime::ValidateSuperflatFoundation(const FVoxelRegistrySnapsho
 			static_cast<uint32>(InState.TypeId), static_cast<uint32>(InState.State));
 		return false;
 	}
-	if (Definition->Shape == EVoxelShapeKind::FullCube && Definition->StateGeometry.IsEmpty())
+	if (Definition->Shape == EVoxelShapeKind::FullCube)
 	{
 		return true;
 	}
@@ -1531,6 +1567,7 @@ void FVoxelWorldRuntime::PublishPatchCandidate(
 {
 	RetireRuntimeData(InSection);
 	InSection.Blocks = MoveTemp(InBlocks);
+	RefreshCustomRegions(InSection, InPatch, *Registry);
 	InSection.Overlay = MoveTemp(InOverlay);
 	InSection.Entities = MoveTemp(InEntities);
 	FinishRuntimeData(InSection, InPatch.Section, MoveTemp(InDataLease));
@@ -1957,6 +1994,7 @@ bool FVoxelWorldRuntime::CommitInventorySections(FVoxelPreparedInventoryCommit& 
                 FVoxelSection& Section = *FindSection(Key);
                 RetireRuntimeData(Section);
                 Section.Blocks = MoveTemp(Prepared.Data.Blocks);
+				RefreshCustomRegions(Section, Prepared.Data.Patch, *Registry);
                 Section.Overlay = MoveTemp(Prepared.Data.Overlay);
                 Section.Entities = MoveTemp(Prepared.Data.Entities);
                 FinishRuntimeData(Section, Key, MoveTemp(Prepared.Data.DataLease));
@@ -2033,4 +2071,11 @@ void FVoxelWorldRuntime::PublishInventorySections(const FVoxelEditBatch& InBatch
     {
         NotifySectionEvent(Patch.Section, EVoxelRuntimeSectionEvent::Committed);
     }
+}
+
+const FVoxelBlockEntityState* FVoxelWorldRuntime::FindEntity(const FIntVector& InCell) const
+{
+	const FVoxelSectionKey Key = VoxelCoord::Section(InCell);
+	const FVoxelSection* Section = FindSection(FIntVector(Key.X, Key.Y, Key.Z));
+	return Section && Section->Status == EVoxelSectionStatus::DataReady ? Section->Entities.Find(VoxelCoord::Linear(VoxelCoord::Local(InCell))) : nullptr;
 }

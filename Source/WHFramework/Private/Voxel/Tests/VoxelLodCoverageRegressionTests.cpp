@@ -11,7 +11,7 @@
 #include "Voxel/Rendering/VoxelProxyPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Tests/VoxelTestUtilities.h"
-#include "Voxel/Geometry/DWVoxelBoundaryTransition.h"
+#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/VoxelModule.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelActualSamplingLodTest,

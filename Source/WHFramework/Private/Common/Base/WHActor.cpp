@@ -57,6 +57,7 @@ void AWHActor::PostEditImport()
 
 bool AWHActor::SetActorID_Implementation(FGuid InID)
 {
+	if (InID.IsValid() && ActorID == InID) return true;
 	if ((Container || bSceneIdentityCommitted) && ActorID != InID) return false;
 	return SceneActorIdentity::Assign(*this, ActorID, InID);
 }

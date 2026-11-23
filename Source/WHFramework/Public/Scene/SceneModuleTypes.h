@@ -5,8 +5,8 @@
 #include "Scene/SceneAreaTypes.h"
 #include "Scene/SceneMarkerTypes.h"
 #include "Scene/SceneActorSaveTypes.h"
-#include "Scene/WorldTimerTypes.h"
-#include "Scene/WorldWeatherTypes.h"
+#include "Scene/SceneTimerTypes.h"
+#include "Scene/SceneWeatherTypes.h"
 
 #include "SceneModuleTypes.generated.h"
 
@@ -67,8 +67,8 @@ public:
 		WorldMapCenter = FVector2D::ZeroVector;
 		WorldMapRange = 4096.f;
 		SceneAreas = TArray<FSceneArea>();
-		TimerData = FWorldTimerSaveData();
-		WeatherData = FWorldWeatherSaveData();
+		TimerData = FSceneTimerSaveData();
+		WeatherData = FSceneWeatherSaveData();
 		ActorSaveRecords = TArray<FSceneActorSaveRecord>();
 	}
 
@@ -92,10 +92,10 @@ public:
 	TArray<FSceneArea> SceneAreas;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
-	FWorldTimerSaveData TimerData;
+	FSceneTimerSaveData TimerData;
 		
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
-	FWorldWeatherSaveData WeatherData;
+	FSceneWeatherSaveData WeatherData;
 		
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	TArray<FSceneActorSaveRecord> ActorSaveRecords;

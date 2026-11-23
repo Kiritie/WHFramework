@@ -64,7 +64,7 @@ bool FInventoryItemRegistry::ValidateDefinition(const FInventoryItemDefinition& 
         OutError = TEXT("唯一实例物品的堆叠上限必须为一。");
         return false;
     }
-    if (static_cast<uint8>(InDefinition.UsePolicy) > static_cast<uint8>(EInventoryUsePolicy::QuestKey)
+    if (static_cast<uint8>(InDefinition.UsePolicy) > static_cast<uint8>(EInventoryUsePolicy::PlaceSceneObject)
         || static_cast<uint8>(InDefinition.HandPolicy) > static_cast<uint8>(EInventoryHandPolicy::TwoHand)
         || InDefinition.ConsumableCount < 1 || InDefinition.PropertyRules.Num() > 16)
     {
@@ -79,6 +79,13 @@ bool FInventoryItemRegistry::ValidateDefinition(const FInventoryItemDefinition& 
     if (InDefinition.UsePolicy == EInventoryUsePolicy::PlaceVoxel && !InDefinition.PlaceableVoxelId.IsValid())
     {
         OutError = TEXT("可放置物品必须配置体素定义身份。");
+        return false;
+    }
+    if (InDefinition.UsePolicy == EInventoryUsePolicy::PlaceSceneObject &&
+        (!InDefinition.PlaceableSceneObject.IsValid() || InDefinition.PlaceableSceneObject.PrimaryAssetType != FPrimaryAssetType(TEXT("SceneObject")) ||
+         !InDefinition.SceneObjectClass.IsValid() || !InDefinition.SceneObjectClass.IsAsset()))
+    {
+        OutError = TEXT("可放置场景对象必须配置对象数据和 Actor 类。");
         return false;
     }
     TSet<FName> PropertyKeys;

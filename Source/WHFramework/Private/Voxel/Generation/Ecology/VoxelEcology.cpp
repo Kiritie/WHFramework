@@ -72,6 +72,11 @@ bool FVoxelEcologyPlan::Sample(const FIntVector& InPosition, uint32& OutValue) c
 	return true;
 }
 
+const FVoxelEcologyPlanWrite* FVoxelEcologyPlan::FindWrite(const FIntVector& InPosition) const
+{
+	return ResolvedWrites.Find(InPosition);
+}
+
 uint64 FVoxelEcologyPlan::GetAllocatedBytes() const
 {
 	return VoxelGenerationAllocation::AllocatedBytes(Writes) +
@@ -405,6 +410,7 @@ bool FVoxelEcologyGenerator::AppendWorldWrite(
 	const FInt64Vector& InPosition,
 	const uint32 InValue,
 	const uint8 InPriority,
+	const EVoxelEcologySourceKind InSourceKind,
 	const FVoxelStableId& InOwnerId)
 {
 	FIntVector Position;
@@ -412,7 +418,80 @@ bool FVoxelEcologyGenerator::AppendWorldWrite(
 	{
 		return false;
 	}
-	return InEmit({Position, InValue, InPriority, InOwnerId});
+	return InEmit({Position, InValue, InPriority, InSourceKind, InOwnerId});
+}
+
+bool FVoxelEcologyGenerator::EmitTree(const FIntVector& Anchor, const int32 Height, const int32 CrownRadius, const FVoxelTreeSpecies& Species,
+	const FVoxelStableId& OwnerId, TFunctionRef<bool(const FVoxelEcologyPlanWrite&)> InEmit, const TAtomic<bool>* InCancel) const
+{
+	const FInt64Vector WideAnchor(Anchor);
+	const auto Emit = [&](const FInt64Vector& InPosition, uint32 InValue, uint8 InPriority)
+	{
+		FIntVector Position;
+		return !(InCancel && InCancel->Load()) &&
+			(!VoxelGeneration::TryWorldCell(InPosition, Position) || InEmit({Position, InValue, InPriority, EVoxelEcologySourceKind::Tree, OwnerId}));
+	};
+	const int64 TrunkTop = static_cast<int64>(Anchor.Z) + Height;
+	const int64 VisibleTrunkHeight = FMath::Min<int64>(Height, VoxelGeneration::WorldCellMaxExclusive - Anchor.Z);
+	for (int64 Z = 0; Z < VisibleTrunkHeight; ++Z)
+	{
+		const FIntRect Section = TrunkSection(Height, int32(Z), CrownRadius, OwnerId, Species.Form);
+		for (int32 Y = Section.Min.Y; Y < Section.Max.Y; ++Y)
+			for (int32 X = Section.Min.X; X < Section.Max.X; ++X)
+				if (!Emit(WideAnchor + FInt64Vector(X, Y, Z), Species.Trunk, TrunkPriority)) return false;
+	}
+	if (!Recipe->Ecology.TreeSpecies.IsEmpty())
+	{
+		for (const FIntVector Direction : { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0) })
+		{
+			if (Height >= 20)
+			{
+				if (!Emit(WideAnchor + FInt64Vector(Direction), Species.Trunk, TrunkPriority)) return false;
+			}
+			if (Species.Form != EVoxelTreeForm::Conifer)
+			{
+				for (int32 Branch = 1; Branch <= 2; ++Branch)
+				{
+					if (!Emit(WideAnchor + FInt64Vector(Direction) * Branch +
+						FInt64Vector(0, 0, static_cast<int64>(Height) - 5 + Branch),
+						Species.Trunk, TrunkPriority)) return false;
+				}
+			}
+		}
+	}
+	// 树冠中心可暂时域外；逐格检查最终位置以保留合法的边缘冠层。
+	const FInt64Vector CrownCenter = WideAnchor + FInt64Vector(0, 0, static_cast<int64>(Height) - 1);
+	FVoxelGenerationBounds CrownBounds;
+	if (!VoxelGeneration::ClipWorldBounds(CrownCenter - FInt64Vector(CrownRadius),
+		CrownCenter + FInt64Vector(static_cast<int64>(CrownRadius) + 1), CrownBounds))
+	{
+		return true;
+	}
+	for (int64 Z = static_cast<int64>(CrownBounds.Min.Z) - CrownCenter.Z;
+		Z < static_cast<int64>(CrownBounds.Max.Z) - CrownCenter.Z; ++Z)
+	{
+		for (int64 Y = static_cast<int64>(CrownBounds.Min.Y) - CrownCenter.Y;
+			Y < static_cast<int64>(CrownBounds.Max.Y) - CrownCenter.Y; ++Y)
+		{
+			for (int64 X = static_cast<int64>(CrownBounds.Min.X) - CrownCenter.X;
+				X < static_cast<int64>(CrownBounds.Max.X) - CrownCenter.X; ++X)
+			{
+				if (!ContainsCrown(FIntVector(static_cast<int32>(X), static_cast<int32>(Y), static_cast<int32>(Z)),
+					CrownRadius, OwnerId, Species.Form))
+				{
+					continue;
+				}
+				const FInt64Vector Position = CrownCenter + FInt64Vector(X, Y, Z);
+				if (X == 0 && Y == 0 && Position.Z >= Anchor.Z &&
+					Position.Z < TrunkTop)
+				{
+					continue;
+				}
+				if (!Emit(Position, SelectLeaf(Species, static_cast<int32>(Z), CrownRadius), LeafPriority)) return false;
+			}
+		}
+	}
+	return true;
 }
 
 void FVoxelEcologyGenerator::BuildTrees(
@@ -428,74 +507,10 @@ void FVoxelEcologyGenerator::BuildTrees(
 		{
 			return InSampleBaseSymbol(Position, Symbol);
 		},
-		[this, &InEmit](const FIntVector& Anchor, const int32 Height,
+		[this, &InEmit, InCancel](const FIntVector& Anchor, const int32 Height,
 			const FVoxelStableId OwnerId, const FVoxelColumnSample& Column)
 		{
-			const FVoxelTreeSpecies Species = SelectTreeSpecies(Column, OwnerId);
-			const FInt64Vector WideAnchor(Anchor);
-			const int64 TrunkTop = static_cast<int64>(Anchor.Z) + Height;
-			const int64 VisibleTrunkHeight = FMath::Min<int64>(Height, VoxelGeneration::WorldCellMaxExclusive - Anchor.Z);
-			for (int64 Z = 0; Z < VisibleTrunkHeight; ++Z)
-			{
-				const FIntRect Section = TrunkSection(Height, int32(Z), Recipe->Settings.Ecology.Tree.CrownRadius, OwnerId, Species.Form);
-				for (int32 Y = Section.Min.Y; Y < Section.Max.Y; ++Y)
-					for (int32 X = Section.Min.X; X < Section.Max.X; ++X)
-						AppendWorldWrite(InEmit, WideAnchor + FInt64Vector(X, Y, Z), Species.Trunk, TrunkPriority, OwnerId);
-			}
-			if (!Recipe->Ecology.TreeSpecies.IsEmpty())
-			{
-				for (const FIntVector Direction : { FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0) })
-				{
-					if (Height >= 20)
-					{
-						AppendWorldWrite(InEmit, WideAnchor + FInt64Vector(Direction),
-							Species.Trunk, TrunkPriority, OwnerId);
-					}
-					if (Species.Form != EVoxelTreeForm::Conifer)
-					{
-						for (int32 Branch = 1; Branch <= 2; ++Branch)
-						{
-							AppendWorldWrite(InEmit, WideAnchor + FInt64Vector(Direction) * Branch +
-								FInt64Vector(0, 0, static_cast<int64>(Height) - 5 + Branch),
-								Species.Trunk, TrunkPriority, OwnerId);
-						}
-					}
-				}
-			}
-			const int32 CrownRadius = Recipe->Settings.Ecology.Tree.CrownRadius;
-			// 树冠中心可暂时域外；逐格检查最终位置以保留合法的边缘冠层。
-			const FInt64Vector CrownCenter = WideAnchor + FInt64Vector(0, 0, static_cast<int64>(Height) - 1);
-			FVoxelGenerationBounds CrownBounds;
-			if (!VoxelGeneration::ClipWorldBounds(CrownCenter - FInt64Vector(CrownRadius),
-				CrownCenter + FInt64Vector(static_cast<int64>(CrownRadius) + 1), CrownBounds))
-			{
-				return;
-			}
-			for (int64 Z = static_cast<int64>(CrownBounds.Min.Z) - CrownCenter.Z;
-				Z < static_cast<int64>(CrownBounds.Max.Z) - CrownCenter.Z; ++Z)
-			{
-				for (int64 Y = static_cast<int64>(CrownBounds.Min.Y) - CrownCenter.Y;
-					Y < static_cast<int64>(CrownBounds.Max.Y) - CrownCenter.Y; ++Y)
-				{
-					for (int64 X = static_cast<int64>(CrownBounds.Min.X) - CrownCenter.X;
-						X < static_cast<int64>(CrownBounds.Max.X) - CrownCenter.X; ++X)
-					{
-						if (!ContainsCrown(FIntVector(static_cast<int32>(X), static_cast<int32>(Y), static_cast<int32>(Z)),
-							CrownRadius, OwnerId, Species.Form))
-						{
-							continue;
-						}
-						const FInt64Vector Position = CrownCenter + FInt64Vector(X, Y, Z);
-						if (X == 0 && Y == 0 && Position.Z >= Anchor.Z &&
-							Position.Z < TrunkTop)
-						{
-							continue;
-						}
-						AppendWorldWrite(InEmit, Position, SelectLeaf(Species, static_cast<int32>(Z), CrownRadius),
-							LeafPriority, OwnerId);
-					}
-				}
-			}
+			EmitTree(Anchor, Height, Recipe->Settings.Ecology.Tree.CrownRadius, SelectTreeSpecies(Column, OwnerId), OwnerId, InEmit, InCancel);
 		}, InOutPlan.TreeCandidates, InOutPlan.TreesAccepted, InCancel, &InOutPlan.TreeRejects);
 }
 
@@ -738,7 +753,7 @@ void FVoxelEcologyGenerator::BuildGrass(
 							}
 						}
 					}
-					if (AppendWorldWrite(InEmit, FInt64Vector(SurfacePosition), Plant, GrassPriority, OwnerId))
+					if (AppendWorldWrite(InEmit, FInt64Vector(SurfacePosition), Plant, GrassPriority, EVoxelEcologySourceKind::Grass, OwnerId))
 					{
 						++InOutPlan.GrassWrites;
 					}
@@ -899,7 +914,7 @@ void FVoxelEcologyGenerator::BuildFlowers(
 						continue;
 					}
 					const uint16 Symbol = SelectFlowerSymbol(Position, OwnerId);
-					if (AppendWorldWrite(InEmit, FInt64Vector(Position), Symbol, FlowerPriority, OwnerId))
+					if (AppendWorldWrite(InEmit, FInt64Vector(Position), Symbol, FlowerPriority, EVoxelEcologySourceKind::Flower, OwnerId))
 					{
 						++InOutPlan.FlowerWrites;
 					}

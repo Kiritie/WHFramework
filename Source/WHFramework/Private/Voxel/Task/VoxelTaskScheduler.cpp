@@ -6,7 +6,6 @@
 
 #include "Voxel/Geometry/VoxelCollisionBuilder.h"
 #include "Voxel/Geometry/VoxelSectionMesher.h"
-#include "Voxel/Rendering/VoxelDetailView.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
@@ -376,7 +375,6 @@ uint64 FVoxelTaskResult::ResultBytes() const
 			Macro->LargeStructures.GetAllocatedSize() + Macro->DistantCells.GetAllocatedSize();
 	}
 
-	Bytes += Details ? Details->GetAllocatedBytes() : 0;
 	Bytes += OverlayReadResult ? OverlayReadResult->AllocatedBytes() : 0;
 
 	if (PersistentSection)
@@ -2246,7 +2244,6 @@ bool FVoxelTaskResult::HasHeavyApply() const
 	case EVoxelTaskKind::BuildSurface:
 	case EVoxelTaskKind::BuildWater:
 	case EVoxelTaskKind::BuildMacro:
-	case EVoxelTaskKind::BuildDetails:
 		return true;
 
 	default:

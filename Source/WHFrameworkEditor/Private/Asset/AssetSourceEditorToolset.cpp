@@ -1,5 +1,6 @@
 #include "Asset/AssetSourceEditorToolset.h"
 
+#include "Asset/Creator/AssetCreationPlan.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Dom/JsonObject.h"
@@ -21,6 +22,31 @@
 #include "UObject/Package.h"
 #include "UObject/ObjectRedirector.h"
 #include "UObject/UnrealType.h"
+
+FString UAssetSourceEditorToolset::DeletePublication(const FString& PublicationId, bool bApply)
+{
+	FGuid Id;
+	TArray<FString> Paths;
+	FString Error;
+	const bool bSucceeded = FGuid::Parse(PublicationId, Id) && FAssetCreationPlan::DeletePublication(Id, bApply, Paths, Error);
+	if (!Id.IsValid())
+	{
+		Error = TEXT("Invalid publication GUID.");
+	}
+	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("success"), bSucceeded);
+	Result->SetBoolField(TEXT("applied"), bSucceeded && bApply);
+	Result->SetStringField(TEXT("error"), Error);
+	TArray<TSharedPtr<FJsonValue>> OutputPaths;
+	for (const FString& Path : Paths)
+	{
+		OutputPaths.Add(MakeShared<FJsonValueString>(Path));
+	}
+	Result->SetArrayField(TEXT("paths"), OutputPaths);
+	FString Json;
+	FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json));
+	return Json;
+}
 
 namespace
 {
