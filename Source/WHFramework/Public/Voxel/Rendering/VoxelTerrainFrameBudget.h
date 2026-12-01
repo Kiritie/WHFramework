@@ -45,7 +45,6 @@ struct WHFRAMEWORK_API FVoxelTerrainFrameAllocation
 	double NearMinimumMilliseconds = 0.0;
 	double BackgroundMinimumMilliseconds = 0.0;
 	double BackgroundScale = 0.0;
-	double ProxyScale = 0.0;
 	double SurfaceScale = 0.0;
 	double MacroScale = 0.0;
 	int32 MaximumWorkers = 1;

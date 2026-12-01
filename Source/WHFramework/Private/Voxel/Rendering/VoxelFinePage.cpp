@@ -53,8 +53,8 @@ uint8 FVoxelFinePagePlanner::ResolveBoundsLevel(const FVoxelGenerationBounds& In
 uint8 FVoxelFinePagePlanner::ResolveDesiredLevel(const FIntVector& InSection,
 	TConstArrayView<FVoxelStreamingSource> InSources, const FVoxelViewSettings& InSettings)
 {
-	const FIntVector Min = InSection * 16;
-	return ResolveBoundsLevel({Min, Min + FIntVector(16)}, InSources, InSettings);
+	const FIntVector Min = InSection * VoxelBlock::Size;
+	return ResolveBoundsLevel({Min, Min + FIntVector(VoxelBlock::Size)}, InSources, InSettings);
 }
 
 bool FVoxelFinePagePlanner::Build(const TSet<FIntVector>& InSections,
@@ -78,15 +78,15 @@ bool FVoxelFinePagePlanner::Build(const TSet<FIntVector>& InSections,
 	{
 		for (int32 Axis = 0; Axis < 3; ++Axis)
 		{
-			if (int64(Section[Axis]) * 16 < MIN_int32 || (int64(Section[Axis]) + 1) * 16 > MAX_int32)
+			if (int64(Section[Axis]) * VoxelBlock::Size < MIN_int32 || (int64(Section[Axis]) + 1) * VoxelBlock::Size > MAX_int32)
 			{
 				OutError = TEXT("Fine section bounds exceed the supported cell coordinate range");
 				return false;
 			}
 		}
-		Leaves.Add({Section, 0}, ResolveDesiredLevel(Section, InSources, InSettings));
+		Leaves.Add(FVoxelFinePageKey::FromSection(Section), ResolveDesiredLevel(Section, InSources, InSettings));
 	}
-	for (uint8 Level = 1; Level <= InSettings.Lod.MaximumFineLevel; ++Level)
+	for (uint8 Level = VoxelStreamingGeometry::FineSectionLevel + 1; Level <= InSettings.Lod.MaximumFineLevel; ++Level)
 	{
 		TSet<FVoxelFinePageKey> Parents;
 		for (const TPair<FVoxelFinePageKey, uint8>& Pair : Leaves)
@@ -162,7 +162,7 @@ bool FVoxelFinePagePlanner::Build(const TSet<FIntVector>& InSections,
 void FVoxelFinePagePlanner::GatherSections(const FVoxelFinePageKey& InPage, TArray<FIntVector>& OutSections)
 {
 	check(InPage.Level <= 4);
-	const int32 Side = 1 << InPage.Level;
+	const int32 Side = InPage.GetSide() / VoxelBlock::Size;
 	const FIntVector Min = InPage.Coordinate * Side;
 	OutSections.Reset();
 	OutSections.Reserve(Side * Side * Side);

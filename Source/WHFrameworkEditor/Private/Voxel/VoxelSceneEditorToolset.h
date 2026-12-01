@@ -26,6 +26,14 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString ApplySceneEdits(const FString& ReadId, const FString& ProposalJson);
 
+	/** Apply an existing prefab to the running scene at an explicit origin. */
+	UFUNCTION(meta = (AICallable))
+	static FString LoadPrefab(int32 Instance, const FString& AssetPath, FIntVector Origin);
+
+	/** Export a current scene read back to an existing prefab; save separately. */
+	UFUNCTION(meta = (AICallable))
+	static FString UpdatePrefab(const FString& ReadId, const FString& AssetPath, FIntVector Origin, bool bApply);
+
 	/** Release or cancel a scene read. */
 	UFUNCTION(meta = (AICallable))
 	static bool CloseSceneRead(const FString& ReadId);

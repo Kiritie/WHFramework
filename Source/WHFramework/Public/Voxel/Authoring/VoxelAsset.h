@@ -19,7 +19,7 @@ public:
 	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
 
 #if WITH_EDITOR
-	virtual void InitializeNewAsset();
+	virtual void InitializeNewAsset(EVoxelAssetRenderMode InRenderMode = EVoxelAssetRenderMode::Pixel);
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& InEvent) override;
 	virtual void PostEditUndo() override;
 	FString GetContentMount() const;
@@ -36,15 +36,11 @@ public:
 	UPROPERTY(VisibleAnywhere)
 	FVoxelAssetData Data;
 
-	UPROPERTY(EditAnywhere, Category = "Asset")
-	EVoxelAssetRenderMode RenderMode = EVoxelAssetRenderMode::Pixel;
+	EVoxelAssetRenderMode GetRenderMode() const { return CreationMode; }
 
-	UPROPERTY(EditAnywhere, Category = "Thumbnail")
+	// 保留序列化字段名以读取已有配置；该配置只用于生成 Icon。
+	UPROPERTY(EditAnywhere, Category = "Icon", meta = (DisplayName = "Icon Framing"))
 	FVoxelAssetThumbnailFraming ThumbnailFraming;
-
-	// 以部件标识保存像素覆盖。全局使用像素时保留这些设置供切回低多边形时使用。
-	UPROPERTY()
-	TSet<FGuid> PixelRenderParts;
 
 	UPROPERTY(VisibleAnywhere)
 	FGuid Revision;
@@ -57,4 +53,9 @@ public:
 
 	UPROPERTY(VisibleAnywhere)
 	TArray<FVoxelAssetGenerationRecord> History;
+
+private:
+	// 独立字段区分新建时选择的几何类型与存量资产的旧渲染偏好。
+	UPROPERTY(VisibleAnywhere, Category = "Asset")
+	EVoxelAssetRenderMode CreationMode = EVoxelAssetRenderMode::Pixel;
 };

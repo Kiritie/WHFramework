@@ -56,7 +56,15 @@ EVoxelPlayerClaimPreparation UVoxelModule::PreparePlayerClaim(const FGuid& InSou
 	FVoxelPlayerClaimState NextClaim = bCandidateChanged ? FVoxelPlayerClaimState() : Source->PlayerClaim;
 	FVoxelWorldReadinessRuntime NextReadiness = ReadinessRuntime;
 	FVoxelPlayerClaimToken Prepared;
-	if (!NextReadiness.PreparePlayerClaim(NextClaim, Identity, InPawn, Prepared) || !UpdateSource(InSource, InDesiredSource))
+	FVoxelStreamingSource Desired = InDesiredSource;
+	if (Desired.bLocalView && Source->Value.bLocalView)
+	{
+		// 玩家物理坐标参与接管检查；启动精度分区继续沿用原来的视觉输入。
+		Desired.InitialLayoutCenter = Source->Value.GetLayoutCenter();
+		Desired.VerticalFovDegrees = Source->Value.VerticalFovDegrees;
+		Desired.ViewportHeightPixels = Source->Value.ViewportHeightPixels;
+	}
+	if (!NextReadiness.PreparePlayerClaim(NextClaim, Identity, InPawn, Prepared) || !UpdateSource(InSource, Desired))
 	{
 		return EVoxelPlayerClaimPreparation::Rejected;
 	}
@@ -159,7 +167,6 @@ FVoxelGameThreadContinuation UVoxelModule::VerifyPlayerClaimSteps(FVoxelPlayerCl
 			Source->ContractRevision == ContractRevision &&
 			Source->ClaimContentRevision == Runtime->GetContentRevision();
 	};
-	const bool bVisual = Interest->Source.Has(EVoxelStreamingCapability::FineVisual);
 	for (const FIntVector& Key : Interest->DataSections)
 	{
 		co_await FVoxelGameThreadContinuation::Yield();
@@ -174,14 +181,9 @@ FVoxelGameThreadContinuation UVoxelModule::VerifyPlayerClaimSteps(FVoxelPlayerCl
 		co_await FVoxelGameThreadContinuation::Yield();
 		if (!IsCurrent() || !IsCollisionReady(Key)) co_return;
 	}
-	for (const FIntVector& Key : Interest->F0CoreSections)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (!IsCurrent() || (bVisual && (!ViewManager || !ViewManager->IsLatestFinePresented(Key)))) co_return;
-	}
 	if (!IsCurrent()) co_return;
 	Sources.FindChecked(InToken.SourceId).PlayerClaim.bSpawnCoreReady = true;
-	// 出生只等待交互核心的真实呈现与模拟驻留；整个缓存窗口和远景继续后台准备。
+	// 出生等待必要的近身碰撞和模拟驻留；其余地形继续后台准备。
 	// 玩家移动仍由 IsTerrainSafeAt 检查目标位置的地形与碰撞，不能提前进入未就绪区域。
 	for (const FIntVector& Key : Interest->SimulationSections)
 	{
@@ -214,7 +216,7 @@ void UVoxelModule::AdvancePlayerClaims()
 #if !UE_BUILD_SHIPPING
 		if (bLogClaim && !Source.PlayerClaim.bPlayerOwned)
 		{
-			int32 MissingData = 0, MissingCollision = 0, MissingFine = 0, MissingSimulation = 0;
+			int32 MissingData = 0, MissingCollision = 0, MissingSimulation = 0;
 			if (const auto* Interest = CurrentInterest->Sources.Find(Pair.Key))
 			{
 				for (const auto& Key : Interest->DataSections)
@@ -223,16 +225,15 @@ void UVoxelModule::AdvancePlayerClaims()
 					MissingData += !Section || Section->Status != EVoxelSectionStatus::DataReady;
 				}
 				for (const auto& Key : Interest->CollisionSections) MissingCollision += !IsCollisionReady(Key);
-				for (const auto& Key : Interest->F0CoreSections) MissingFine += !ViewManager || !ViewManager->IsLatestFinePresented(Key);
 				for (const auto& Key : Interest->SimulationSections) MissingSimulation += !SimulationSections.Contains(Key);
 			}
 			const FVoxelSourceInterest* Accepted = CurrentInterest->Sources.Find(Pair.Key);
 			const FString AcceptedCenter = Accepted ? Accepted->Source.Center.ToString() : TEXT("<none>");
-			UE_LOG(LogTemp, Display, TEXT("Birth claim: token=%d pawn=%d admitted=%d core=%d residency=%d complete=%d contract=%llu/%llu content=%llu/%llu missing=%d/%d/%d/%d source=%s candidate=%s accepted=%s exactAdmitted=%d verificationPending=%d dataRevision=%llu/%llu"),
+			UE_LOG(LogTemp, Display, TEXT("Birth claim: token=%d pawn=%d admitted=%d core=%d residency=%d complete=%d contract=%llu/%llu content=%llu/%llu missingData=%d missingCollision=%d missingSimulation=%d source=%s candidate=%s accepted=%s exactAdmitted=%d verificationPending=%d dataRevision=%llu/%llu"),
 				Source.PlayerClaim.Token.IsValid(), Source.PlayerClaim.Pawn.IsValid(), IsSourceAdmitted(Pair.Key),
 				Source.PlayerClaim.bSpawnCoreReady, Source.PlayerClaim.bResidencyReady, Source.ClaimVerification.IsComplete(),
 				Source.ClaimContractRevision, Source.ContractRevision, Source.ClaimContentRevision, Runtime->GetContentRevision(),
-				MissingData, MissingCollision, MissingFine, MissingSimulation, *Pair.Key.ToString(),
+				MissingData, MissingCollision, MissingSimulation, *Pair.Key.ToString(),
 				*Source.PlayerClaim.Token.CandidateCell.ToString(), *AcceptedCenter, bExactAdmitted,
 				Source.PlayerClaim.bVerificationPending, Source.PlayerClaim.VerificationDataReadyRevision, DataReadyRevision);
 		}

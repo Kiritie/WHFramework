@@ -8,8 +8,8 @@
 class UVoxelModule;
 class UVoxelCollisionComponent;
 struct FVoxelSectionCollisionResult;
+struct FVoxelFineShardGeometry;
 struct FVoxelCollisionEvidenceNode;
-struct FVoxelSectionSnapshot;
 struct FVoxelSection;
 struct FVoxelFineOverlayVersionProof;
 struct FVoxelFineShardKey;
@@ -103,6 +103,7 @@ private:
 		uint64 QueueSerial = 0;
 		double QueuedAt = 0.0;
 		bool bInstalled = false;
+		bool bInstalledFromFineGeometry = false;
 		bool bRetiring = false;
 		bool bHasFailure = false;
 		bool bActive = false;
@@ -110,20 +111,27 @@ private:
 		uint8 RequestedUnknownHaloMask = 0;
 		uint8 InstalledUnknownHaloMask = 0;
 		uint8 OcclusionRefreshMask = 0;
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> AdmissionInputLease;
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> AdmissionOutputLease;
-		TSharedPtr<FVoxelSectionSnapshot, ESPMode::ThreadSafe> AdmissionSnapshot;
-		TOptional<FVoxelTaskRequest> AdmissionRequest;
 		FVoxelGenerationConsumerKey AdmissionConsumer;
 		FVoxelGenerationConsumerKey CapacityConsumer;
 		uint64 CapacityVersion = 0;
 		bool bCapacityBlocked = false;
+		TOptional<FIntVector> GroupAnchor;
+		FGuid RejectedGroupGeometry;
+		bool bGroupInvalidated = false;
 	};
 	FBodyRecord* FindBody(const FIntVector& InSection) const;
 	void QueueReadySection(const FIntVector& InSection);
 	FBodyRecord* FindOrAddBody(const FVoxelGenerationConsumerKey& InConsumer);
 	void RemoveBody(FBodyRecord& InBody);
 	void RequestCollision(const FIntVector& InSection, uint64 InRevision, const FVoxelExactDemand& InDemand);
+	bool TryPrepareGroup(const FIntVector& InSection,
+		const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe>& InGeometry,
+		const FVoxelExactDemand& InDemand);
+	bool IsGroupCurrent(const FBodyRecord& InOwner) const;
+	bool ReserveGroupEvidence(const FBodyRecord& InOwner);
+	void ApplyGroupReceipts(FBodyRecord& InOwner, bool bInCurrent);
+	void ResetGroup(FBodyRecord& InOwner, const FGuid& InRejectedGeometry = {});
+	void SetReceipt(FBodyRecord& InBody, int32 InPhysicsStep);
 	FVoxelTaskStamp CaptureInputStamp(const FIntVector& InSection) const;
 	TSharedPtr<FPhysicsSync, ESPMode::ThreadSafe> PreparePhysicsSync(const FIntVector& InSection);
 	void AdvanceBody(const FIntVector& InSection, FBodyRecord& InBody,

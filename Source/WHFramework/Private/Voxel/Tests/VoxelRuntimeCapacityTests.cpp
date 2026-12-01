@@ -156,7 +156,7 @@ bool FVoxelRuntimePreparedCapacityTransactionTest::RunTest(const FString&)
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Blocker;
 	if (!FillPool(Resources, EVoxelTerrainResourcePool::Working, Blocker)) return false;
 	TestFalse(TEXT("准备阶段在复制前等待工作区"), Runtime.PrepareEdit(Cells, {}, Prepared, Error));
-	TestTrue(TEXT("准备失败保留两个Current"), Runtime.FindSection(A)->Blocks[0].IsAir() && Runtime.FindSection(B)->Blocks[0].IsAir());
+	TestTrue(TEXT("准备失败保留两个Current"), Runtime.FindSection(A)->GetMaterializedBlock(0).IsAir() && Runtime.FindSection(B)->GetMaterializedBlock(0).IsAir());
 	Blocker.Reset();
 	if (!TestTrue(TEXT("完整批次准备"), Runtime.PrepareEdit(Cells, {}, Prepared, Error))) return false;
 	const FGuid Transaction = Prepared.TransactionId;

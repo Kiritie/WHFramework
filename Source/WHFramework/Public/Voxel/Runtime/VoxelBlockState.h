@@ -4,8 +4,10 @@ using FVoxelTypeId = uint16;
 namespace VoxelBlock
 {
     constexpr uint16 Air = 0;
-    constexpr int32 Size = 16;
-    constexpr int32 Volume = 4096;
+    constexpr int32 Size = 32;
+    constexpr int32 FaceArea = Size * Size;
+    constexpr int32 Volume = FaceArea * Size;
+    static_assert(Volume <= MAX_uint16);
     constexpr int32 MaxAbsCoordinate = 1 << 24;
 }
 struct WHFRAMEWORK_API FVoxelBlockState

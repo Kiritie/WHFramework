@@ -46,14 +46,14 @@ EVoxelFineAttemptDisposition FVoxelFineBuildState::Complete(const FVoxelFineBuil
 		return EVoxelFineAttemptDisposition::Canceled;
 	}
 	const bool bValid = InGeometry && InGeometry->Attempt == InAttempt && InGeometry->bCoverageValidated &&
-		!InGeometry->Pieces.IsEmpty() &&
-		InGeometry->Boundary && InGeometry->Boundary->Input == InAttempt.Input && InGeometry->Boundary->Validate();
+		!InGeometry->Pieces.IsEmpty();
 	if (!InError.IsEmpty() || !bValid)
 	{
 		Failure = InError.IsEmpty() ? TEXT("Fine 几何包缺少完整覆盖或空网格证明") : MoveTemp(InError);
 		return EVoxelFineAttemptDisposition::Failed;
 	}
 	Prepared = InAttempt;
+	ReleasedGeometryEvidence.Reset();
 	PreparedGeometry = MoveTemp(InGeometry);
 	bPreparedEmpty = PreparedGeometry->bKnownEmpty;
 	Failure.Reset();
@@ -65,6 +65,7 @@ void FVoxelFineBuildState::InvalidatePrepared()
 	Pending.Reset();
 	Prepared.Reset();
 	PreparedGeometry.Reset();
+	ReleasedGeometryEvidence.Reset();
 	bPreparedEmpty = false;
 	Failure.Reset();
 }
@@ -106,6 +107,13 @@ void FVoxelFineBuildState::NotifyTopologyChanged()
 	++TopologyRevision;
 }
 
+void FVoxelFineBuildState::InvalidateExternalModels()
+{
+	check(Input.MeshRevision < MAX_uint64);
+	++Input.MeshRevision;
+	InvalidatePrepared();
+}
+
 bool FVoxelFineBuildState::IsCurrent(const FVoxelFineBuildAttempt& InAttempt) const
 {
 	return InAttempt.Serial != 0 && InAttempt.Input == Input;
@@ -113,7 +121,7 @@ bool FVoxelFineBuildState::IsCurrent(const FVoxelFineBuildAttempt& InAttempt) co
 
 bool FVoxelFineBuildState::IsMeshReady() const
 {
-	return Prepared.IsSet() && IsCurrent(Prepared.GetValue()) && PreparedGeometry.IsValid();
+	return Prepared.IsSet() && IsCurrent(Prepared.GetValue()) && (PreparedGeometry || ReleasedGeometryEvidence);
 }
 
 bool FVoxelFineBuildState::IsKnownEmpty() const
@@ -139,6 +147,25 @@ const TOptional<FVoxelFineBuildAttempt>& FVoxelFineBuildState::GetPreparedAttemp
 TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FVoxelFineBuildState::GetPreparedGeometry() const
 {
 	return PreparedGeometry;
+}
+
+TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> FVoxelFineBuildState::GetPreparedEvidence() const
+{
+	if (ReleasedGeometryEvidence) return ReleasedGeometryEvidence;
+	return PreparedGeometry;
+}
+
+void FVoxelFineBuildState::ReleasePreparedGeometry(TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> InEvidence)
+{
+	check(PreparedGeometry && InEvidence && InEvidence.Get() != PreparedGeometry.Get() &&
+		InEvidence->Attempt == PreparedGeometry->Attempt && InEvidence->GeometryIdentity == PreparedGeometry->GeometryIdentity);
+	ReleasedGeometryEvidence = MoveTemp(InEvidence);
+	PreparedGeometry.Reset();
+}
+
+void FVoxelFineBuildState::RequestPreparedGeometry()
+{
+	if (ReleasedGeometryEvidence) InvalidatePrepared();
 }
 
 const FString& FVoxelFineBuildState::GetFailure() const

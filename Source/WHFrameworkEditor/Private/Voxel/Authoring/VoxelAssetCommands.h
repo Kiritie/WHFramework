@@ -19,6 +19,7 @@ public:
 	TSharedPtr<FUICommandInfo> Fill;
 	TSharedPtr<FUICommandInfo> Box;
 	TSharedPtr<FUICommandInfo> Line;
+	TSharedPtr<FUICommandInfo> Weight;
 	TSharedPtr<FUICommandInfo> Extrude;
 	TSharedPtr<FUICommandInfo> Connected;
 	TSharedPtr<FUICommandInfo> Mirror;
@@ -33,5 +34,7 @@ public:
 	TSharedPtr<FUICommandInfo> Grid;
 	TSharedPtr<FUICommandInfo> Skeleton;
 	TSharedPtr<FUICommandInfo> Collision;
+	TSharedPtr<FUICommandInfo> SoloSelectedPart;
+	TSharedPtr<FUICommandInfo> ShowWeights;
 	TSharedPtr<FUICommandInfo> Focus;
 };

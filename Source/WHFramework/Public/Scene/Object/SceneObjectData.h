@@ -52,6 +52,32 @@ struct WHFRAMEWORK_API FSceneObjectVisualPart
 	FVector Scale = FVector::OneVector;
 };
 
+/** Identifies a socket on one published visual part. */
+USTRUCT(BlueprintType)
+struct WHFRAMEWORK_API FSceneObjectSocketReference
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly)
+	FGuid PartId;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly)
+	FName SocketName;
+};
+
+/** A semantic interaction target mapped to a socket on a published part. */
+USTRUCT(BlueprintType)
+struct WHFRAMEWORK_API FSceneObjectInteractionSocket
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly)
+	FName Name;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly)
+	FSceneObjectSocketReference Socket;
+};
+
 /** Shared scene-object template; its local bounds do not depend on a voxel grid. */
 UCLASS(BlueprintType)
 class WHFRAMEWORK_API USceneObjectData : public UAbilityItemDataBase
@@ -69,7 +95,10 @@ public:
 	/** Resolve a scene-object identity, reusing an already configured matching asset when available. */
 	static USceneObjectData* ResolveAsset(const FPrimaryAssetId& InAssetId, USceneObjectData* InExisting = nullptr);
 	const FSceneObjectVisualPart* FindVisualPartById(const FGuid& InId) const;
+	const FSceneObjectInteractionSocket* FindInteractionSocket(FName InName) const;
 	virtual bool GetPreviewVisualParts(TArray<FSceneObjectVisualPart>& OutParts) const;
+	bool GetSocketTransform(const FSceneObjectSocketReference& InSocket, const FTransform& InTransform, float InAlpha, FTransform& OutTransform) const;
+	bool GetInteractionSocketTransform(FName InName, const FTransform& InTransform, float InAlpha, FTransform& OutTransform) const;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Scene Object")
 	FText DisplayName;
@@ -105,8 +134,18 @@ public:
 	UPROPERTY(EditAnywhere)
 	FBox LocalBounds = FBox(FVector(-50.0), FVector(50.0));
 
+	/** Local interaction volume; when unset, the object bounds are used. */
+	UPROPERTY(EditAnywhere, Category = "Interaction")
+	FBox InteractionBounds = FBox(ForceInit);
+
+	UPROPERTY(EditAnywhere, Category = "Interaction")
+	bool bAllowConcurrentInteractions = false;
+
 	UPROPERTY(EditAnywhere)
 	TArray<FSceneObjectVisualPart> VisualParts;
+
+	UPROPERTY(EditAnywhere, Category = "Interaction")
+	TArray<FSceneObjectInteractionSocket> InteractionSockets;
 
 	UPROPERTY(EditAnywhere)
 	TArray<TSoftObjectPtr<UMaterialInterface>> MaterialOverrides;

@@ -84,7 +84,7 @@ void FVoxelWorldRuntime::FinishRuntimeData(FVoxelSection& InSection, const FIntV
 	check(InLease);
 	InSection.DataLease = MoveTemp(InLease);
 	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<VoxelRuntimeStorage::FRetiredData>() +
-		VoxelGenerationAllocation::AllocatedBytes(InSection.Blocks) + VoxelGenerationAllocation::AllocatedBytes(InSection.Overlay) +
+		VoxelGenerationAllocation::AllocatedBytes(InSection.Overlay) +
 		VoxelGenerationAllocation::AllocatedBytes(InSection.Entities);
 	for (const auto& Pair : InSection.Entities) Bytes += VoxelGenerationAllocation::AllocatedBytes(Pair.Value.Payload);
 	check(Bytes <= InSection.DataLease->Bytes());
@@ -101,7 +101,6 @@ void FVoxelWorldRuntime::RetireRuntimeData(FVoxelSection& InSection)
 {
 	if (!InSection.DataLease) return;
 	auto Retired = VoxelBoundedAllocation::MakeWorkerShared<VoxelRuntimeStorage::FRetiredData>(InSection.DataLease);
-	Retired->Blocks = MoveTemp(InSection.Blocks);
 	Retired->Overlay = MoveTemp(InSection.Overlay);
 	Retired->Entities = MoveTemp(InSection.Entities);
 	InSection.DataLease.Reset();

@@ -3,6 +3,9 @@
 #include "Voxel/Generation/Hydrology/VoxelRiverCorridor.h"
 #include "Voxel/Generation/Hydrology/VoxelHydrologyRiverDecoration.h"
 
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 
@@ -988,6 +991,7 @@ bool FVoxelHydrologyPlan::BuildSpatialIndex(FString& OutError, const TAtomic<boo
 		}
 		return true;
 	};
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyRiverSegmentIndex);
 	FVoxelGenerationWorkspace Workspace;
 	TMap<FIntPoint, int32> SegmentCounts;
 	int32 SegmentCountCapacity = 0;
@@ -1327,8 +1331,20 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 		RiverSegmentsByHydrologyCell.Find(
 			WorldHydrologyCell);
 
+#if !UE_BUILD_SHIPPING
+	constexpr uint32 DiagnosticInterval = 1024;
+	static const bool bSamplingDiagnostics = FParse::Param(FCommandLine::Get(), TEXT("TerrainSamplingDiagnostics"));
+	static thread_local uint32 DiagnosticSequence = 0;
+	const bool bMeasureSegments = bSamplingDiagnostics && bCompleteRiverIndex && Segments &&
+		++DiagnosticSequence % DiagnosticInterval == 0;
+	int32 OutsideWidth = 0;
+	int32 FailedProjection = 0;
+#endif
 	if (Segments)
 	{
+#if !UE_BUILD_SHIPPING
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_HydrologyRiverProjectionSample, bMeasureSegments);
+#endif
 		const FIntPoint Sample(
 			InWorldX,
 			InWorldY);
@@ -1362,9 +1378,24 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 					Ref.ShapePointIndex];
 
             FVoxelRiverProjection Projection;
-            if (!VoxelHydrology::ProjectRiverSegment(A, B, Sample, Projection) ||
-                Projection.DistanceCells >= BestDistance ||
-                (bCompleteRiverIndex && Projection.DistanceCells > Projection.Shape.WaterHalfWidth+Projection.Shape.BankWidth+Projection.Shape.ShoreWidth))
+            if (!VoxelHydrology::ProjectRiverSegment(A, B, Sample, Projection))
+            {
+#if !UE_BUILD_SHIPPING
+                if (bMeasureSegments) ++FailedProjection;
+#endif
+                continue;
+            }
+            const bool bFarther = Projection.DistanceCells >= BestDistance;
+            const bool bOutsideWidth = bCompleteRiverIndex && (!bFarther
+#if !UE_BUILD_SHIPPING
+                || bMeasureSegments
+#endif
+                ) &&
+                Projection.DistanceCells > Projection.Shape.WaterHalfWidth + Projection.Shape.BankWidth + Projection.Shape.ShoreWidth;
+#if !UE_BUILD_SHIPPING
+            if (bMeasureSegments && bOutsideWidth) ++OutsideWidth;
+#endif
+            if (bFarther || bOutsideWidth)
             {
                 continue;
             }
@@ -1399,6 +1430,13 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 			}
 		}
 	}
+#if !UE_BUILD_SHIPPING
+	if (bMeasureSegments)
+	{
+		UE_LOG(LogTemp, Display, TEXT("Terrain river segment sampling: candidates=%d outsideWidth=%d failedProjection=%d"),
+			Segments->Num(), OutsideWidth, FailedProjection);
+	}
+#endif
 	if (bHasRiver)
 	{
 		Result.RiverId = BestRiverId;

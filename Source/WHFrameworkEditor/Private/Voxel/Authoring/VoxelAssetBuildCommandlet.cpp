@@ -70,15 +70,15 @@ bool UVoxelAssetBuildCommandlet::BuildOne(const TSharedRef<FJsonObject>& InOutEn
 		return false;
 	}
 	const FVoxelAssetData Snapshot = Source->Data;
-	const EVoxelAssetRenderMode RenderMode = Source->RenderMode;
-	const TSet<FGuid> PixelRenderParts = Source->PixelRenderParts;
+	const EVoxelAssetRenderMode RenderMode = Source->GetRenderMode();
+	const FVoxelAssetThumbnailFraming IconFraming = Source->ThumbnailFraming;
 
-	const FString Hash = FVoxelAssetBaker::SourceFingerprint(Snapshot, RenderMode, PixelRenderParts);
+	const FString Hash = FVoxelAssetBaker::SourceFingerprint(Snapshot, RenderMode, IconFraming);
 	const FGuid Revision = Source->Revision;
 	InOutEntry->SetStringField(TEXT("SourceHash"), Hash);
 	FVoxelAssetBuild Result;
 	FString Error;
-	const bool bBuilt = FVoxelAssetBaker::Build(Snapshot, Hash, BuildId, [] { return IsEngineExitRequested(); }, Result, Error, RenderMode, PixelRenderParts);
+	const bool bBuilt = FVoxelAssetBaker::Build(Snapshot, Hash, BuildId, [] { return IsEngineExitRequested(); }, Result, Error, RenderMode, IconFraming);
 	TSharedRef<FJsonObject> BuildObject = MakeShared<FJsonObject>();
 	FJsonObjectConverter::UStructToJsonObject(FVoxelAssetBuild::StaticStruct(), &Result, BuildObject, 0, 0);
 	InOutEntry->SetObjectField(TEXT("Build"), BuildObject);

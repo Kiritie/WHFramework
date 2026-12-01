@@ -1,9 +1,10 @@
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
 
 #include "Async/Async.h"
-#include "Components/SceneComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Containers/Ticker.h"
 #include "DynamicMeshBuilder.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "LocalVertexFactory.h"
@@ -25,19 +26,17 @@
 #include "UObject/StrongObjectPtr.h"
 #include "Voxel/Components/VoxelTerrainPrimitiveComponent.h"
 #include "Voxel/Rendering/VoxelFineShardBuild.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
+#include "Voxel/Geometry/VoxelCollisionBuilder.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Rendering/VoxelHeightfieldWaterTriangles.h"
 #include "Voxel/Generation/VoxelGenerationBinding.h"
-#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelCoalescedSubmissionMailbox.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/VoxelModule.h"
 #include "VoxelPersistentRootMerge.h"
-#include "VoxelSeamPolicy.h"
 
 namespace
 {
@@ -120,6 +119,9 @@ public:
 	int32 FirstSourceTriangle = 0;
 	int32 SourceBatch = INDEX_NONE;
 	int32 SourceTriangleCount = 0;
+#if !UE_BUILD_SHIPPING
+	EVoxelRenderGroup RenderGroup = EVoxelRenderGroup::Opaque;
+#endif
 	FVector3f FirstVertex = FVector3f::ZeroVector;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResidentLease;
 	bool bGPUSceneStreams = false;
@@ -203,16 +205,16 @@ namespace
 				uint64(IndexCount) * sizeof(uint32);
 		}
 
-		static FVoxelRenderChunkCapacity Calculate(const int32 VertexCount)
+		static FVoxelRenderChunkCapacity Calculate(const int32 VertexCount, const int32 IndexCount)
 		{
 			using FTangent = TStaticMeshVertexTangentDatum<FPackedRGBA16N>;
 			using FTexCoord = TStaticMeshVertexUVsDatum<FVector2f>;
 			FVoxelRenderChunkCapacity Capacity;
 			// 授额覆盖上传时的 CPU/GPU 峰值；上传消费数据后按实际索引顶点结算。
-			Capacity.Resident = FinalResidentBytes(VertexCount, VertexCount) +
+			Capacity.Resident = FinalResidentBytes(VertexCount, IndexCount) +
 				VertexStorageBytes<FPositionVertex>(VertexCount) + VertexStorageBytes<FColor>(VertexCount) +
 				VertexStorageBytes<FTangent>(VertexCount) + VertexStorageBytes<FTexCoord>(VertexCount * 3) +
-				VoxelBoundedAllocation::ArrayBytes<uint32>(VertexCount);
+				VoxelBoundedAllocation::ArrayBytes<uint32>(IndexCount);
 			Capacity.Working = VoxelBoundedAllocation::ArrayBytes<FDynamicMeshVertex>(VertexCount) +
 				VoxelBoundedAllocation::ArrayBytes<FIntPoint>(FMath::RoundUpToPowerOfTwo(uint32(VertexCount) * 2)) +
 				VoxelBoundedAllocation::FunctionBytes<FVoxelPrepareRenderChunkCommand>();
@@ -232,8 +234,10 @@ namespace
 		const int32 RemapSlots = int32(FMath::RoundUpToPowerOfTwo(uint32(VertexCount) * 2));
 		Remap.Reserve(RemapSlots);
 		Remap.Init(FIntPoint(INDEX_NONE, INDEX_NONE), RemapSlots);
-		Chunk->IndexBuffer.Indices.Reserve(VertexCount);
-		for (int32 Corner = FirstTriangle * 3; Corner < (FirstTriangle + TriangleCount) * 3; ++Corner)
+		const int32 IndexCount = TriangleCount * 3;
+		const int32 FirstIndex = FirstTriangle * 3;
+		Chunk->IndexBuffer.Indices.Reserve(IndexCount);
+		for (int32 Corner = FirstIndex; Corner < FirstIndex + IndexCount; ++Corner)
 		{
 			const int32 Index = Input.Triangles[Corner];
 			uint32 Slot = GetTypeHash(Index) & uint32(Remap.Num() - 1);
@@ -260,17 +264,16 @@ namespace
 		Chunk->VertexBuffers.StaticMeshVertexBuffer.SetUseHighPrecisionTangentBasis(true);
 		Chunk->VertexBuffers.InitFromDynamicVertex(RHICmdList, &Chunk->VertexFactory, Vertices, 3);
 		Chunk->IndexBuffer.InitResource(RHICmdList);
-		const auto FeatureLevel = Chunk->FeatureLevel;
 		Chunk->bGPUSceneStreams =
-			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(FeatureLevel, EVertexInputStreamType::Default) >= 0 &&
-			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(FeatureLevel, EVertexInputStreamType::PositionOnly) >= 0 &&
-			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(FeatureLevel, EVertexInputStreamType::PositionAndNormalOnly) >= 0;
+			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(EVertexInputStreamType::Default) >= 0 &&
+			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(EVertexInputStreamType::PositionOnly) >= 0 &&
+			Chunk->VertexFactory.GetPrimitiveIdStreamIndex(EVertexInputStreamType::PositionAndNormalOnly) >= 0;
 		// CreateBuffer 已消费上传数组；重建和接口裁切始终使用冻结的 Source，不读取上传副本。
 		Chunk->VertexBuffers.PositionVertexBuffer.CleanUp();
 		Chunk->VertexBuffers.StaticMeshVertexBuffer.CleanUp();
 		Chunk->VertexBuffers.ColorVertexBuffer.CleanUp();
 		Chunk->IndexBuffer.Indices.Empty();
-		verify(Chunk->ResidentLease->TryResize(FVoxelRenderChunkCapacity::FinalResidentBytes(Vertices.Num(), VertexCount)) ==
+		verify(Chunk->ResidentLease->TryResize(FVoxelRenderChunkCapacity::FinalResidentBytes(Vertices.Num(), IndexCount)) ==
 			EVoxelTerrainResourceAdmission::Granted);
 		Chunk->bReady.Store(true);
 	}
@@ -383,13 +386,12 @@ namespace
 		if (InBit < 0)
 		{
 			Node->Atom = InAtom;
-			const FVector Min = FVector(InAtom->Section) * (16.0 * InCellSize);
-			Node->Bounds = FBox(Min, Min + FVector(16.0 * InCellSize));
+			const FVector Min = FVector(InAtom->Section) * (VoxelBlock::Size * InCellSize);
+			Node->Bounds = FBox(Min, Min + FVector(VoxelBlock::Size * InCellSize));
 			Node->FineAtomCount = InAtom->Evidence.Owner.Kind == EVoxelFineOwnerKind::F0 ||
 				InAtom->Evidence.Owner.Kind == EVoxelFineOwnerKind::F1Plus ? 1 : 0;
 			Node->OwnerAtomCounts[uint8(InAtom->Evidence.Owner.Kind)] = 1;
 			for (const auto& Chunk : InAtom->Chunks) if (Chunk) Node->MaterialRelevance |= Chunk->Relevance;
-			for (const auto& Range : InAtom->DrawRanges) if (Range.Chunk) Node->MaterialRelevance |= Range.Chunk->Relevance;
 		}
 		else
 		{
@@ -470,7 +472,7 @@ namespace
 		{
 			Node->Item = Item;
 			Node->CellBounds = Item->OwnershipBounds;
-			if (!Item->bBoundaryOnly) Node->OwnerCounts[uint8(Item->Evidence.Owner.Kind)] = 1;
+			Node->OwnerCounts[uint8(Item->Evidence.Owner.Kind)] = 1;
 			for (const auto& Chunk : Item->SourceChunks) if (Chunk) Node->MaterialRelevance |= Chunk->Relevance;
 		}
 		else
@@ -497,8 +499,8 @@ namespace
 
 	const FVoxelFineOwnerEvidence* FindCoarseEvidence(const FCoarseNodePtr& Root, const FIntVector& Section)
 	{
-		const FVector Min = FVector(Section) * 16.0;
-		const FBox Box(Min, Min + FVector(16.0));
+		const FVector Min = FVector(Section) * VoxelBlock::Size;
+		const FBox Box(Min, Min + FVector(VoxelBlock::Size));
 		const FVoxelTerrainRenderCoarse* Best = nullptr;
 		const auto Visit = [&](auto&& Self, const FCoarseNodePtr& Node) -> void
 		{
@@ -506,7 +508,7 @@ namespace
 			if (Node->Item)
 			{
 				const auto& Item = *Node->Item;
-				if (!Item.bBoundaryOnly && Item.Owns(Box) &&
+				if (Item.Owns(Box) &&
 					(!Best || FinerCoarse(Item.Geometry->Stamp.GeometryIdentity, Best->Geometry->Stamp.GeometryIdentity))) Best = &Item;
 			}
 			else for (const auto& Child : Node->Children) Self(Self, Child);
@@ -577,31 +579,11 @@ namespace
 			FBox Bounds(ForceInit);
 			for (const auto& Atom : Atoms)
 			{
-				const FVector Min = FVector(Atom->Section) * 16.0;
-				Bounds += FBox(Min, Min + FVector(16.0));
+				const FVector Min = FVector(Atom->Section) * VoxelBlock::Size;
+				Bounds += FBox(Min, Min + FVector(VoxelBlock::Size));
 			}
 			for (const auto& Change : CoarseChanges) Bounds += Change.Item->OwnershipBounds;
 			return Bounds;
-		}
-		bool AffectsFineSection(const FIntVector& Section) const
-		{
-			for (const auto& Atom : Atoms)
-			{
-				if (FMath::Abs(int64(Atom->Section.X) - Section.X) + FMath::Abs(int64(Atom->Section.Y) - Section.Y) +
-					FMath::Abs(int64(Atom->Section.Z) - Section.Z) <= 1) return true;
-			}
-			const auto Overlaps = [](const FBox& A, const FBox& B)
-			{
-				return A.Min.X < B.Max.X && B.Min.X < A.Max.X && A.Min.Y < B.Max.Y && B.Min.Y < A.Max.Y &&
-					A.Min.Z < B.Max.Z && B.Min.Z < A.Max.Z;
-			};
-			for (const auto& Change : CoarseChanges)
-				for (int32 Neighbor = -1; Neighbor < 6; ++Neighbor)
-				{
-					const FVector Min = FVector(Section + (Neighbor < 0 ? FIntVector::ZeroValue : VoxelCoord::Direction(Neighbor))) * 16.0;
-					if (Overlaps(Change.Item->OwnershipBounds, FBox(Min, Min + FVector(16.0)))) return true;
-				}
-			return false;
 		}
 		bool ConflictsWith(const FAtomPublication& Other) const
 		{
@@ -631,11 +613,6 @@ namespace
 				return Change.Item->SourceId == Item.SourceId;
 			})) return true;
 			if (Item.bFinalPartition) return false;
-			if (Item.bBoundaryOnly)
-			{
-				if (Item.Evidence.bKnownEmpty) return false;
-				if (Item.bDrawMetricsAvailable && Item.DrawTriangles == 0 && AddsFineCoverageOnly()) return false;
-			}
 			return true;
 		}
 		bool SharesCoarseOwner(const FAtomPublication& Other, const FCoarseNodePtr& CoarseRoot,
@@ -831,8 +808,12 @@ namespace
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> PathLease;
 	};
 
-#include "VoxelNativeHeightfieldInterface.inl"
-#include "VoxelNativeFineInterface.inl"
+FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
+{
+	const FAtomTreeNode* Node = Root.Get();
+	for (int32 Bit = 31; Bit >= 0 && Node; --Bit) Node = Node->Children[Branch(Section, Bit)].Get();
+	return Node ? Node->Atom : nullptr;
+}
 
 	// 每份局部事务独立准备；提交时与最新根做局部三方合并。
 	struct FRootPreparation
@@ -920,17 +901,6 @@ namespace
 			ON_SCOPE_EXIT
 			{
 				DiagnosticPhase.Store(Phase);
-				DiagnosticFineReused.Store(FineReused);
-				DiagnosticFineSourceRangesReused.Store(FineSourceRangesReused);
-				DiagnosticFinePrepared.Store(FinePrepared);
-				DiagnosticFineCompleted.Store(FineCompleted);
-				DiagnosticHeightfieldTiles.Store(HeightfieldTiles + (FineBuild ? FineBuild->HeightfieldTilesWithGeometry : 0));
-				DiagnosticHeightfieldPieces.Store(HeightfieldPieces + (FineBuild ? FineBuild->HeightfieldPieces : 0));
-				const FIntVector Section = FineBuild && FineBuild->Base ? FineBuild->Base->Section : FIntVector::ZeroValue;
-				DiagnosticFineSectionX.Store(Section.X);
-				DiagnosticFineSectionY.Store(Section.Y);
-				DiagnosticFineSectionZ.Store(Section.Z);
-				DiagnosticFineProgress.Store(FineBuild ? uint32(FineBuild->Phase * 4096 + FineBuild->FaceCursor * 256 + FineBuild->TileCursor) : MAX_uint32);
 				bExecutionComplete.Store(!Result.bContinue);
 				bExecuting.Store(false);
 			};
@@ -945,11 +915,8 @@ namespace
 				const uint32 ErrorHash = GetTypeHash(Result.Error);
 				if (!bHasLoggedCapacityBlock || LastCapacityBlockHash != ErrorHash)
 				{
-					const FIntVector FineSection = FineBuild && FineBuild->Base ? FineBuild->Base->Section : FIntVector::ZeroValue;
-					UE_LOG(LogTemp, Log, TEXT("[TerrainNative] preparation blocked: request=%llu phase=%d atoms=%d/%d coarse=%d/%d fine=(%d,%d,%d) finePhase=%d face=%u tile=%u error=%s"),
-						Consumer.RequestSerial, Phase, AtomCursor, Publication->Atoms.Num(), CoarseCursor, Publication->CoarseChanges.Num(),
-						FineSection.X, FineSection.Y, FineSection.Z, FineBuild ? FineBuild->Phase : INDEX_NONE,
-						FineBuild ? uint32(FineBuild->FaceCursor) : 0u, FineBuild ? uint32(FineBuild->TileCursor) : 0u, *Result.Error);
+					UE_LOG(LogTemp, Log, TEXT("[TerrainNative] preparation blocked: request=%llu phase=%d atoms=%d/%d coarse=%d/%d error=%s"),
+						Consumer.RequestSerial, Phase, AtomCursor, Publication->Atoms.Num(), CoarseCursor, Publication->CoarseChanges.Num(), *Result.Error);
 					LastCapacityBlockHash = ErrorHash;
 					bHasLoggedCapacityBlock = true;
 				}
@@ -969,8 +936,8 @@ namespace
 					{
 						const auto& Atom = Publication->Atoms[AtomCursor++];
 						Root = SetAtom(Root, Atom, 31, PrimaryPathLease, CellSize);
-						const FVector Min = FVector(Atom->Section) * 16.0;
-						ChangedBounds.Add(FBox(Min, Min + FVector(16.0)));
+						const FVector Min = FVector(Atom->Section) * VoxelBlock::Size;
+						ChangedBounds.Add(FBox(Min, Min + FVector(VoxelBlock::Size)));
 						continue;
 					}
 					if (Publication->CoarseChanges.IsValidIndex(CoarseCursor))
@@ -982,62 +949,8 @@ namespace
 						ChangedBounds.Add(Item->OwnershipBounds);
 						continue;
 					}
-					if (Root) InterfaceWalk.Add({Root, 0});
+					if (CoarseRoot) Owners.Add({CoarseRoot, 0});
 					Phase = 1;
-					continue;
-				}
-				if (Phase == 1)
-				{
-					if (InterfaceWalk.IsEmpty()) { FineBuild = FirstFine; Phase = 2; continue; }
-					auto& Frame = InterfaceWalk.Last();
-					const FBox Bounds(Frame.Node->Bounds.Min / CellSize, Frame.Node->Bounds.Max / CellSize);
-					if (!ChangedBounds.ContainsByPredicate([&Bounds](const FBox& Box) { return Box.ExpandBy(16.0).Intersect(Bounds); }))
-					{ InterfaceWalk.Pop(EAllowShrinking::No); continue; }
-					if (!Frame.Node->Atom)
-					{
-						if (Frame.Child == 8) InterfaceWalk.Pop(EAllowShrinking::No);
-						else if (const auto Child = Frame.Node->Children[Frame.Child++]) InterfaceWalk.Add({Child, 0});
-						continue;
-					}
-					if (!Frame.Node->Atom->FineGeometry) { InterfaceWalk.Pop(EAllowShrinking::No); continue; }
-					if (!Publication->AffectsFineSection(Frame.Node->Atom->Section))
-					{ InterfaceWalk.Pop(EAllowShrinking::No); continue; }
-					TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
-					if (!AcquireNative(EVoxelTerrainResourcePool::Input,
-						VoxelBoundedAllocation::WorkerSharedBytes<FPreparedFine>(), Lease, Result.Error)) return Blocked();
-					auto Fine = VoxelBoundedAllocation::MakeWorkerShared<FPreparedFine>(Lease, Resources, Consumer);
-					Fine->Lease = MoveTemp(Lease);
-					Fine->ControlInputLease = ControlInputLease;
-					Fine->PreparationInputLease = InputLease;
-					Fine->PublicationLease = Publication->Lease;
-					Fine->PublicationCallbackLease = Publication->CoarseCallbackLease;
-					Fine->bAllowOverlap = bAllowResidentOverlap;
-					Fine->MaximumTextureStretchCells = MaximumTextureStretchCells;
-					Fine->MeshPieceLimit = MeshPieceLimit;
-					Fine->GeometryLimit = GeometryLimit;
-					if (!Fine->Initialize(Frame.Node->Atom, Root, CoarseRoot, CellSize, Result.Error)) return Result;
-					Fine->bReuseNativeInterfaces = Fine->CanReuseNativeInterfaces(BaseSnapshot);
-					FineReused += Fine->bReuseNativeInterfaces ? 1 : 0;
-					FineSourceRangesReused += !Fine->bReuseNativeInterfaces && Fine->bReuseSourceRanges ? 1 : 0;
-					FinePrepared += Fine->bReuseNativeInterfaces ? 0 : 1;
-					if (LastFine) LastFine->Next = Fine; else FirstFine = Fine;
-					LastFine = MoveTemp(Fine);
-					InterfaceWalk.Pop(EAllowShrinking::No);
-					continue;
-				}
-				if (Phase == 2)
-				{
-					if (!FineBuild) { if (CoarseRoot) Owners.Add({CoarseRoot, 0}); Phase = 3; continue; }
-					const auto Progress = FineBuild->Advance(*Registry, *Shapes, *Config, Cancel, Result.Error);
-					if (Progress == EVoxelFineBuildProgress::CapacityBlocked) return Blocked();
-					if (Progress == EVoxelFineBuildProgress::Working) continue;
-					if (Progress != EVoxelFineBuildProgress::Complete)
-					{ Result.bCanceled = Progress == EVoxelFineBuildProgress::Canceled; return Result; }
-					++FineCompleted;
-					HeightfieldTiles += FineBuild->HeightfieldTilesWithGeometry;
-					HeightfieldPieces += FineBuild->HeightfieldPieces;
-					FineBuild->Upload = FineBuild->FirstPiece;
-					FineBuild = FineBuild->Next;
 					continue;
 				}
 				if (!Current)
@@ -1099,7 +1012,7 @@ namespace
 						else if (const auto Child = Frame.Node->Children[Frame.Child++]) ExclusionWalk.Add({Child, 0});
 						continue;
 					}
-					if (!Frame.Node->Item->bBoundaryOnly && FinerCoarse(Frame.Node->Item->Geometry->Stamp.GeometryIdentity, Current->Geometry->Stamp.GeometryIdentity) &&
+					if (FinerCoarse(Frame.Node->Item->Geometry->Stamp.GeometryIdentity, Current->Geometry->Stamp.GeometryIdentity) &&
 						!AddExclusion(Frame.Node->Item->OwnershipBounds, Result.Error)) return Blocked();
 					ExclusionWalk.Pop(EAllowShrinking::No);
 					continue;
@@ -1143,7 +1056,6 @@ namespace
 				Prepared->Item = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderCoarse>(ItemLease);
 				auto& Item = *Prepared->Item;
 				Item.SourceId = Current->SourceId;
-				Item.bBoundaryOnly = Current->bBoundaryOnly;
 				Item.bFinalPartition = Current->bFinalPartition;
 				Item.CoverageExclusions.Reserve(Current->CoverageExclusions.Num());
 				Item.CoverageExclusions.Append(Current->CoverageExclusions);
@@ -1185,7 +1097,6 @@ namespace
 		TArray<FCoarseWalk, TInlineAllocator<79>> Owners;
 		TArray<FCoarseWalk, TInlineAllocator<79>> ExclusionWalk;
 		TArray<FFineWalk, TInlineAllocator<33>> FineWalk;
-		TArray<FFineWalk, TInlineAllocator<33>> InterfaceWalk;
 		TArray<FDrawWalk, TInlineAllocator<64>> DrawWalk;
 		TArray<FDrawReadinessWalk, TInlineAllocator<64>> ReadinessDrawWalk;
 		FCoarsePtr Current;
@@ -1196,14 +1107,9 @@ namespace
 		TSharedPtr<FPreparedCoarse, ESPMode::ThreadSafe> FirstPrepared;
 		TSharedPtr<FPreparedCoarse, ESPMode::ThreadSafe> LastPrepared;
 		TSharedPtr<FPreparedCoarse, ESPMode::ThreadSafe> Upload;
-		TSharedPtr<FPreparedFine, ESPMode::ThreadSafe> FirstFine, LastFine, FineBuild, FineUpload;
-		TSharedPtr<FPreparedFine, ESPMode::ThreadSafe> ReadinessFine;
 		TSharedPtr<FPreparedCoarse, ESPMode::ThreadSafe> ReadinessCoarse;
 		int32 ReadinessRoot = 0;
 		bool bUploadReadinessStarted = false;
-		TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
-		TSharedPtr<const FVoxelShapeRegistry, ESPMode::ThreadSafe> Shapes;
-		TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config;
 		double CellSize = 1.0;
 		int32 Phase = 0;
 		int32 AtomCursor = 0;
@@ -1217,31 +1123,12 @@ namespace
 		TAtomic<bool> bExecuting{false};
 		TAtomic<bool> bExecutionComplete{false};
 		TAtomic<int32> DiagnosticPhase{0};
-		TAtomic<int32> DiagnosticFineReused{0};
-		TAtomic<int32> DiagnosticFineSourceRangesReused{0};
-		TAtomic<int32> DiagnosticFinePrepared{0};
-		TAtomic<int32> DiagnosticFineCompleted{0};
-		TAtomic<int32> DiagnosticHeightfieldTiles{0};
-		TAtomic<int32> DiagnosticHeightfieldPieces{0};
-		TAtomic<int32> DiagnosticFineSectionX{0};
-		TAtomic<int32> DiagnosticFineSectionY{0};
-		TAtomic<int32> DiagnosticFineSectionZ{0};
-		int32 FineCompleted = 0;
-		int32 HeightfieldTiles = 0;
-		int32 HeightfieldPieces = 0;
-		int32 FineReused = 0;
-		int32 FineSourceRangesReused = 0;
-		int32 FinePrepared = 0;
-		TAtomic<uint32> DiagnosticFineProgress{MAX_uint32};
 		EVoxelTerrainResourceAdmission NativeAdmission = EVoxelTerrainResourceAdmission::Granted;
 		TAtomic<bool> bWaitingCapacity{false};
 		TAtomic<uint64> CapacityVersion{0};
 		uint32 LastCapacityBlockHash = 0;
 		bool bHasLoggedCapacityBlock = false;
 		bool bAllowResidentOverlap = false;
-		double MaximumTextureStretchCells = 8.0;
-		uint64 MeshPieceLimit = 0;
-		uint64 GeometryLimit = 0;
 	};
 
 	struct FRootMerge
@@ -1297,7 +1184,6 @@ namespace
 		void BeginEntry()
 		{
 			const auto& Prepared = *Entries[MergeIndex].Preparation;
-			InputCheck = Prepared.FirstFine;
 			Fine.Begin(Prepared.BaseSnapshot ? Prepared.BaseSnapshot->Root : nullptr, MergedRoot, Prepared.Root);
 			Coarse.Begin(Prepared.BaseSnapshot ? Prepared.BaseSnapshot->CoarseRoot : nullptr, MergedCoarseRoot, Prepared.CoarseRoot);
 			Phase = 0;
@@ -1336,7 +1222,7 @@ namespace
 				return EVoxelPersistentMergeProgress::Conflict;
 			const auto SameGeometry = [](const FCoarsePtr& A, const FCoarsePtr& B)
 			{
-				return A->SourceId == B->SourceId && A->bBoundaryOnly == B->bBoundaryOnly &&
+				return A->SourceId == B->SourceId &&
 					A->bFinalPartition == B->bFinalPartition && A->CoverageExclusions == B->CoverageExclusions &&
 					A->Geometry->GeometryIdentity == B->Geometry->GeometryIdentity && A->Geometry->Stamp == B->Geometry->Stamp;
 			};
@@ -1359,7 +1245,6 @@ namespace
 				MergedItem = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderCoarse>(ItemLease);
 				MergedItem->MetadataLease = MoveTemp(ItemLease);
 				MergedItem->SourceId = Prepared->Item->SourceId;
-				MergedItem->bBoundaryOnly = Prepared->Item->bBoundaryOnly;
 				MergedItem->bFinalPartition = Prepared->Item->bFinalPartition;
 				MergedItem->CoverageExclusions.Reserve(Prepared->Item->CoverageExclusions.Num());
 				MergedItem->CoverageExclusions.Append(Prepared->Item->CoverageExclusions);
@@ -1443,7 +1328,7 @@ namespace
 			if (Node.Item)
 			{
 				Node.CellBounds = Node.Item->OwnershipBounds;
-				if (!Node.Item->bBoundaryOnly) Node.OwnerCounts[uint8(Node.Item->Evidence.Owner.Kind)] = 1;
+				Node.OwnerCounts[uint8(Node.Item->Evidence.Owner.Kind)] = 1;
 				for (const auto& Chunk : Node.Item->SourceChunks) if (Chunk) Node.MaterialRelevance |= Chunk->Relevance;
 			}
 			else for (const auto& Child : Node.Children)
@@ -1465,13 +1350,6 @@ namespace
 			for (int32 Step = 0; Step < 4096 && (Step == 0 || FPlatformTime::Seconds() < WorkDeadline); ++Step)
 			{
 				if (Cancel.Load()) { Result.bCanceled = true; return Result; }
-				if (InputCheck)
-				{
-					if (!InputCheck->InputsMatch(MergedRoot, MergedCoarseRoot, *Entries[MergeIndex].Preparation->Publication))
-					{ Result.Error = TEXT("DependencyNotReady:NativeInterfaceInputsChanged"); return Result; }
-					InputCheck = InputCheck->Next;
-					continue;
-				}
 				EVoxelPersistentMergeProgress Progress;
 				if (Phase == 0)
 				{
@@ -1553,7 +1431,6 @@ namespace
 		FAtomNodePtr MergedRoot;
 		FCoarseNodePtr MergedCoarseRoot;
 		int32 MergeIndex = 0;
-		TSharedPtr<FPreparedFine, ESPMode::ThreadSafe> InputCheck;
 		TVoxelPersistentRootMerge<FAtomTreeNode, 8, 33> Fine;
 		TVoxelPersistentRootMerge<FCoarseTreeNode, 8, 79> Coarse;
 		TVoxelPersistentRootMerge<FVoxelTerrainCoarseDrawNode, 2, 64> Draw;
@@ -1603,6 +1480,24 @@ namespace
 
 struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, ESPMode::ThreadSafe>
 {
+	struct FWorldModelBatchKey
+	{
+		FIntVector Group;
+		uint16 TypeId = 0;
+
+		bool operator==(const FWorldModelBatchKey&) const = default;
+		friend uint32 GetTypeHash(const FWorldModelBatchKey& InKey)
+		{
+			return HashCombine(GetTypeHash(InKey.Group), GetTypeHash(InKey.TypeId));
+		}
+	};
+
+	struct FWorldModelSection
+	{
+		TWeakPtr<const FVoxelTerrainRenderAtom, ESPMode::ThreadSafe> Atom;
+		TMap<uint16, TArray<FPrimitiveInstanceId>> Instances;
+	};
+
 	FVoxelTerrainRendererState(UVoxelModule& InModule, FVoxelTaskScheduler& InScheduler, const uint64 InEpoch,
 		const FVoxelGenerationConsumerKey& InConsumer, TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InLease)
 		: InputLease(MoveTemp(InLease)), ControlConsumer(InConsumer), Module(InModule), Scheduler(InScheduler),
@@ -1632,6 +1527,13 @@ struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, 
 	const FRenderSnapshot* NextRetiringFrame();
 	void RemoveRetiringFrame(const FRenderSnapshot& InSnapshot);
 	void AdvanceFrameReceipt(FRetiringFrame& InFrame, bool bInClosing);
+	void PresentWorldModels(const FIntVector& InSection, const FAtomPtr& InAtom);
+	TMap<FWorldModelBatchKey, TWeakObjectPtr<UInstancedStaticMeshComponent>> WorldModelBatches;
+	TMap<FIntVector, FWorldModelSection> WorldModelSections;
+	int32 WorldModelCount = 0;
+#if !UE_BUILD_SHIPPING
+	double WorldModelLastLog = 0.0;
+#endif
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease;
 	FVoxelGenerationConsumerKey ControlConsumer;
 	EVoxelTerrainResourceAdmission ProxyAdmission = EVoxelTerrainResourceAdmission::None;
@@ -1897,6 +1799,14 @@ namespace
 			for (int32 ViewIndex = 0; ViewIndex < InViews.Num(); ++ViewIndex)
 			{
 				if (!(InVisibilityMap & (1u << ViewIndex))) continue;
+#if !UE_BUILD_SHIPPING
+				const double DiagnosticSeconds = FPlatformTime::Seconds();
+				const bool bSampleView = DiagnosticSeconds - LastDrawDiagnosticSeconds >= 5.0;
+				constexpr int32 TerrainLayerCount = int32(EVoxelTerrainRepresentation::Macro) + 1;
+				int64 LayerTriangles[TerrainLayerCount] = {};
+				int64 LayerFoliageTriangles[TerrainLayerCount] = {};
+				EVoxelTerrainRepresentation Layer = EVoxelTerrainRepresentation::Fine;
+#endif
 				int32 DrawnTriangles = 0;
 				int32 DrawRanges = 0;
 				int32 SubmittedDraws = 0;
@@ -2007,6 +1917,17 @@ namespace
 						if (!InViews[ViewIndex]->ViewFrustum.IntersectBox(Chunk->WorldBounds.GetCenter(), Chunk->WorldBounds.GetExtent())) return;
 					}
 					check(FirstTriangle >= 0 && int64(FirstTriangle) + TriangleCount <= Chunk->SourceTriangleCount);
+#if !UE_BUILD_SHIPPING
+					if (bSampleView)
+					{
+						const int32 LayerIndex = int32(Layer);
+						LayerTriangles[LayerIndex] += TriangleCount;
+						if (Chunk->RenderGroup == EVoxelRenderGroup::Foliage)
+						{
+							LayerFoliageTriangles[LayerIndex] += TriangleCount;
+						}
+					}
+#endif
 					++DrawRanges;
 					if (PendingChunk == Chunk && PendingFirstTriangle + PendingTriangleCount == FirstTriangle)
 					{
@@ -2023,9 +1944,7 @@ namespace
 					if (!Node || !InViews[ViewIndex]->ViewFrustum.IntersectBox(Node->Bounds.GetCenter(), Node->Bounds.GetExtent())) return;
 					if (Node->Atom)
 					{
-						if (Node->Atom->bUseDrawRanges)
-							for (const auto& Range : Node->Atom->DrawRanges) Draw(Range.Chunk.Get(), Range.FirstTriangle, Range.TriangleCount);
-						else for (const auto& Chunk : Node->Atom->Chunks)
+						for (const auto& Chunk : Node->Atom->Chunks)
 							if (Chunk) Draw(Chunk.Get(), 0, Chunk->SourceTriangleCount);
 					}
 					else for (const FAtomNodePtr& Child : Node->Children) Self(Self, Child);
@@ -2042,6 +1961,9 @@ namespace
 						return;
 					}
 					const auto& Item = *Node->Item;
+#if !UE_BUILD_SHIPPING
+					Layer = Item.Geometry->Stamp.GeometryIdentity.Key.Representation;
+#endif
 					const FVoxelTerrainRenderChunk* SourceCursor = nullptr;
 					const auto RangeVisit = [&](auto&& RangeSelf, const int32 RangeIndex,
 						const TSharedPtr<const FVoxelTerrainCoarseDrawNode, ESPMode::ThreadSafe>& Patch) -> void
@@ -2085,14 +2007,19 @@ namespace
 				if (PendingChunk) Submit(PendingChunk, PendingFirstTriangle, PendingTriangleCount);
 				FlushMeshes();
 #if !UE_BUILD_SHIPPING
-				const double Now = FPlatformTime::Seconds();
-				if (Now - LastDrawDiagnosticSeconds >= 5.0)
+				if (bSampleView)
 				{
-					LastDrawDiagnosticSeconds = Now;
+					LastDrawDiagnosticSeconds = DiagnosticSeconds;
 					const FPrimitiveViewRelevance Relevance = GetViewRelevance(InViews[ViewIndex]);
 					UE_LOG(LogTemp, Display, TEXT("Voxel native draw: triangles=%d camera=%s bounds=%s main=%d opaque=%d masked=%d translucent=%d"),
 						DrawnTriangles, *InViews[ViewIndex]->ViewLocation.ToString(), *DrawnBounds.ToString(),
 						Relevance.bRenderInMainPass, Relevance.bOpaque, Relevance.bMasked, Relevance.HasTranslucency());
+					const int32 Fine = int32(EVoxelTerrainRepresentation::Fine);
+					const int32 Surface = int32(EVoxelTerrainRepresentation::Surface);
+					const int32 Macro = int32(EVoxelTerrainRepresentation::Macro);
+					UE_LOG(LogTemp, Display, TEXT("Voxel native view triangles: fine=%lld surface=%lld macro=%lld fineFoliageGroup=%lld surfaceFoliageGroup=%lld macroFoliageGroup=%lld"),
+						LayerTriangles[Fine], LayerTriangles[Surface], LayerTriangles[Macro],
+						LayerFoliageTriangles[Fine], LayerFoliageTriangles[Surface], LayerFoliageTriangles[Macro]);
 					UE_LOG(LogTemp, Display, TEXT("Voxel native draw ranges: requested=%d submitted=%d merged=%d uniforms=%d reused=%d cacheEntries=%d cacheBytes=%llu"),
 						DrawRanges, SubmittedDraws, DrawRanges - SubmittedDraws, UniformBuffers, SubmittedDraws - UniformBuffers,
 						Uniforms.Num(), uint64(Uniforms.GetAllocatedSize()));
@@ -2235,15 +2162,17 @@ FBoxSphereBounds UVoxelTerrainPrimitiveComponent::CalcBounds(const FTransform& I
 bool FVoxelTerrainRenderAtom::HasMatchingFineInputs() const
 {
 	if (Evidence.Owner.Kind != EVoxelFineOwnerKind::F0 && Evidence.Owner.Kind != EVoxelFineOwnerKind::F1Plus) return true;
-	if (!FineGeometry || Evidence.GeometryLease.Get() != FineGeometry.Get() || !FineGeometry->bCoverageValidated ||
-		!FineGeometry->Boundary || Boundaries.Num() != 1 || Boundaries[0] != FineGeometry->Boundary) return false;
-	const auto& Input = FineGeometry->Attempt.Input;
+	const auto Source = StaticCastSharedPtr<const FVoxelFineShardEvidence>(Evidence.GeometryLease);
+	if (!Source || !Source->bCoverageValidated) return false;
+	const auto& Input = Source->Attempt.Input;
 	const auto& Content = Evidence.Content;
-	return FineGeometry->Boundary->Input == Input && Evidence.Owner.Incarnation == Input.Incarnation &&
+	const FIntVector Min = Section * VoxelBlock::Size;
+	return FVoxelFineSpatial::ContainsBounds(Input.Shard.Bounds(), {Min, Min + FIntVector(VoxelBlock::Size)}) &&
+		Evidence.Owner.Incarnation == Input.Incarnation &&
 		Content.WorldEpoch == Input.WorldEpoch && Content.GeneratorIdentity == Input.GeneratorIdentity &&
 		Content.RegistryRevision == Input.RegistryRevision && Content.ShapeRevision == Input.ShapeRevision &&
 		Content.DataRevision == Input.DataRevision && Content.OverlayRevision == Input.OverlayRevision &&
-		Content.MeshRevision == Input.MeshRevision && Content.GeometryIdentity == FineGeometry->GeometryIdentity &&
+		Content.MeshRevision == Input.MeshRevision && Content.GeometryIdentity == Source->GeometryIdentity &&
 		Content.SampleStepCells == 1;
 }
 
@@ -2251,14 +2180,13 @@ bool FVoxelTerrainRenderAtom::IsResourceReady() const
 {
 	if (!Evidence.bGeometryReady || !MetadataLease || !Evidence.GeometryLease || !HasMatchingFineInputs()) return false;
 	for (const auto& Chunk : Chunks) if (!Chunk || !Chunk->bReady.Load()) return false;
-	for (const auto& Range : DrawRanges) if (!Range.Chunk || !Range.Chunk->bReady.Load()) return false;
-	return Evidence.bKnownEmpty || !Chunks.IsEmpty();
+	return Evidence.bKnownEmpty || !Chunks.IsEmpty() || !WorldModelInstances.IsEmpty();
 }
 
 uint64 FVoxelTerrainRenderAtom::GetAllocatedBytes() const
 {
 	return VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderAtom>() + Chunks.GetAllocatedSize() +
-		Boundaries.GetAllocatedSize() + DrawRanges.GetAllocatedSize();
+		WorldModelInstances.GetAllocatedSize();
 }
 
 bool FVoxelTerrainRenderCoarse::IsResourceReady() const
@@ -2324,7 +2252,7 @@ TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe> FVoxelTerrainRen
 	const FVoxelGenerationConsumerKey& InConsumer,
 	TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> InMesh,
 	const int32 InBatch, const FVector& InWorldOrigin, const double InWorldScale,
-	const int32 InFirstTriangle, const int32 InTriangleCount, EVoxelTerrainResourceAdmission* OutAdmission, const bool bInRetainCpuSource)
+	const bool bInInitialLayout, const int32 InFirstTriangle, const int32 InTriangleCount, EVoxelTerrainResourceAdmission* OutAdmission, const bool bInRetainCpuSource)
 {
 	if (OutAdmission) *OutAdmission = EVoxelTerrainResourceAdmission::InvalidRequest;
 	if (!EnsureState())
@@ -2339,19 +2267,19 @@ TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe> FVoxelTerrainRen
 	if (Mesh.Triangles.IsEmpty()) return nullptr;
 	const int32 TriangleCount = InTriangleCount == INDEX_NONE ? Mesh.Triangles.Num() / 3 - InFirstTriangle : InTriangleCount;
 	if (InFirstTriangle < 0 || TriangleCount <= 0 || int64(InFirstTriangle) + TriangleCount > Mesh.Triangles.Num() / 3) return nullptr;
-	const int64 RequiredVertices = int64(TriangleCount) * 3;
-	if (RequiredVertices > MAX_int32 / 4)
+	const int32 IndexCount = TriangleCount * 3;
+	const int32 VertexCount = FMath::Min(IndexCount, Mesh.Vertices.Num());
+	if (VertexCount <= 0 || VertexCount > MAX_int32 / 4)
 	{
 		if (OutAdmission) *OutAdmission = EVoxelTerrainResourceAdmission::CapacityUnachievable;
 		return nullptr;
 	}
-	const int32 VertexCount = int32(RequiredVertices);
 	UMaterialInterface* Material = State->Module.GetMaterialSet()->FindMaterial(Batch.Group, Batch.Bank, Batch.MaterialVariant);
 	if (!Material) return nullptr;
-	const auto Capacity = FVoxelRenderChunkCapacity::Calculate(VertexCount);
+	const auto Capacity = FVoxelRenderChunkCapacity::Calculate(VertexCount, IndexCount);
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResidentLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> WorkingLease;
-	const bool bAllowOverlap = HasPresentedCoverage(FBox(InWorldOrigin / State->CellSize + InMesh->LocalBounds.Min * (InWorldScale / State->CellSize),
+	const bool bAllowOverlap = !bInInitialLayout && HasPresentedCoverage(FBox(InWorldOrigin / State->CellSize + InMesh->LocalBounds.Min * (InWorldScale / State->CellSize),
 		InWorldOrigin / State->CellSize + InMesh->LocalBounds.Max * (InWorldScale / State->CellSize)));
 	FRendererBindingInputFloor Inputs;
 	if (!Inputs.Add(InMesh->ResourceLease, State->Resources.Get()) ||
@@ -2376,6 +2304,9 @@ TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe> FVoxelTerrainRen
 	Chunk->FirstSourceTriangle = InFirstTriangle;
 	Chunk->SourceBatch = InBatch;
 	Chunk->SourceTriangleCount = TriangleCount;
+#if !UE_BUILD_SHIPPING
+	Chunk->RenderGroup = Batch.Group;
+#endif
 	Chunk->ResidentLease = MoveTemp(ResidentLease);
 	Chunk->Material = Material->GetRenderProxy();
 	Chunk->Relevance = Material->GetRelevance_Concurrent(State->Module.GetWorld()->GetFeatureLevel());
@@ -2593,14 +2524,6 @@ bool FVoxelTerrainRendererState::BeginRootPreparation(FReadyTransaction& InTrans
 		InTransaction.Preparation->CoarseRoot = LastSealedSnapshot ? LastSealedSnapshot->CoarseRoot : nullptr;
 		InTransaction.Preparation->CellSize = Module.BlockSize();
 		InTransaction.Preparation->bAllowResidentOverlap = bAllowOverlap;
-		InTransaction.Preparation->MaximumTextureStretchCells = Module.GetViewSettings().MaximumTextureStretchCells;
-		InTransaction.Preparation->MeshPieceLimit = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
-		InTransaction.Preparation->GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
-		InTransaction.Preparation->Registry = Module.GetRegistry();
-		InTransaction.Preparation->Shapes = Module.GetShapes();
-		InTransaction.Preparation->Config = Module.GetGenerationConfig();
-		if (!InTransaction.Preparation->Registry || !InTransaction.Preparation->Shapes || !InTransaction.Preparation->Config)
-		{ TerminateTransaction(InTransaction); return false; }
 	}
 	const auto Work = InTransaction.Preparation;
 	if (Work->bEnqueued) return Work->bUploadComplete;
@@ -2691,7 +2614,6 @@ bool FVoxelTerrainRendererState::BeginRootPreparation(FReadyTransaction& InTrans
 		Work->bDecodeComplete = true;
 		Work->Publication->PreparationReceipt = Result.WorkReceipt;
 		Work->Upload = Work->FirstPrepared;
-		Work->FineUpload = Work->FirstFine;
 	}, CallbackBindingError))
 		{
 			Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
@@ -2804,69 +2726,12 @@ bool FVoxelTerrainRendererState::AdvanceRootUpload(FVoxelTerrainRenderer& Render
 	int32 Step = 0;
 	for (; Step < InMaximumSteps && FPlatformTime::Seconds() < Deadline; ++Step)
 	{
-		if (Work.FineUpload)
-		{
-			auto& Fine = *Work.FineUpload;
-			// Reused sections retain their sealed draw ranges and still participate in merge input validation.
-			if (Fine.bReuseNativeInterfaces) { Work.FineUpload = Fine.Next; continue; }
-			if (Fine.Upload)
-			{
-				const auto Mesh = Fine.Upload->Mesh;
-				if (!Mesh->Batches.IsValidIndex(Fine.UploadBatch))
-				{ Fine.Upload = Fine.Upload->Next; Fine.UploadBatch = Fine.UploadTriangle = 0; continue; }
-				const int32 Triangles = Mesh->Batches[Fine.UploadBatch].Mesh.Triangles.Num() / 3;
-				if (Fine.UploadTriangle == Triangles)
-				{ ++Fine.UploadBatch; Fine.UploadTriangle = 0; continue; }
-				const int32 Required = Fine.Item->DrawRanges.Num() + 1;
-				if (Fine.Item->DrawRanges.Max() < Required)
-				{
-					const int32 Capacity = Required;
-					const uint64 NewBytes = VoxelBoundedAllocation::ArrayBytes<FVoxelTerrainAtomDrawRange>(Capacity);
-					const uint64 Before = Work.Resources->ReleaseVersionExcludingOwner(Work.Consumer);
-					const uint64 RequiredInput = Work.InputLease && Work.InputLease->GetPool() == EVoxelTerrainResourcePool::Input
-						? Work.InputLease->Bytes() : 0;
-					if (!ObserveAdmission(Fine.Item->MetadataLease->TryResize(Fine.Item->GetAllocatedBytes() + NewBytes,
-						RequiredInput, Work.InputLease ? 1 : 0), Before)) return false;
-					Fine.Item->DrawRanges.Reserve(Capacity);
-					check(Fine.Item->DrawRanges.GetAllocatedSize() <= NewBytes);
-					verify(Fine.Item->MetadataLease->Resize(Fine.Item->GetAllocatedBytes()));
-				}
-				if (!Transfer(Mesh->ResourceLease)) return false;
-				const int32 Count = FMath::Min(4096, Triangles - Fine.UploadTriangle);
-				EVoxelTerrainResourceAdmission ChunkAdmission = EVoxelTerrainResourceAdmission::None;
-				const uint64 Before = Work.Resources->ReleaseVersionExcludingOwner(Work.Consumer);
-				auto Chunk = Renderer.PrepareChunk(Work.Consumer, Mesh, Fine.UploadBatch,
-					Fine.Upload->Origin * Work.CellSize, Fine.Upload->Scale * Work.CellSize, Fine.UploadTriangle, Count, &ChunkAdmission, false);
-				if (!Chunk) { ObserveAdmission(ChunkAdmission, Before); return false; }
-				Fine.Item->DrawRanges.Add({MoveTemp(Chunk), 0, Count});
-				Fine.UploadTriangle += Count;
-				continue;
-			}
-			// 先建立尚未封存的局部根；全部真实 chunk 的就绪在末尾统一核对。
-			Fine.Item->DrawTriangles = 0;
-			for (const auto& Range : Fine.Item->DrawRanges) Fine.Item->DrawTriangles += Range.TriangleCount;
-			Fine.Item->bDrawMetricsAvailable = true;
-			if (!Transfer(Fine.Item->MetadataLease)) return false;
-			Work.Root = SetAtom(Work.Root, Fine.Item, 31, Fine.PathLease, Work.CellSize);
-			Work.FineUpload = Fine.Next;
-			continue;
-		}
 		if (!Work.Upload)
 		{
 			if (!Work.bUploadReadinessStarted)
 			{
-				Work.ReadinessFine = Work.FirstFine;
 				Work.ReadinessCoarse = Work.FirstPrepared;
 				Work.bUploadReadinessStarted = true;
-				continue;
-			}
-			if (Work.ReadinessFine)
-			{
-				// 保留原 Fine 身份、边界和每个实际 chunk 的完整门禁。
-				const auto& Fine = *Work.ReadinessFine;
-				const FAtomPtr Atom = Fine.bReuseNativeInterfaces ? Fine.Base : FAtomPtr(Fine.Item);
-				if (!Atom || !Atom->IsResourceReady()) return false;
-				Work.ReadinessFine = Work.ReadinessFine->Next;
 				continue;
 			}
 			if (Work.ReadinessCoarse)
@@ -2963,7 +2828,7 @@ bool FVoxelTerrainRendererState::AdvanceRootUpload(FVoxelTerrainRenderer& Render
 				!Transfer(Walk.Piece->MetadataLease) || !Transfer(Walk.Piece->Mesh->ResourceLease)) return false;
 			EVoxelTerrainResourceAdmission ChunkAdmission = EVoxelTerrainResourceAdmission::None;
 			auto Chunk = Renderer.PrepareChunk(Work.Consumer, Walk.Piece->Mesh, 0,
-				Item.Geometry->WorldCellOrigin * Work.CellSize, Item.Geometry->CellScale * Work.CellSize, 0, INDEX_NONE, &ChunkAdmission);
+				Item.Geometry->WorldCellOrigin * Work.CellSize, Item.Geometry->CellScale * Work.CellSize, Item.bFinalPartition, 0, INDEX_NONE, &ChunkAdmission);
 			if (!Chunk) { ObserveAdmission(ChunkAdmission, Before); return false; }
 			auto Piece = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainCoarseDrawPiece>(Lease);
 			Piece->Lease = MoveTemp(Lease);
@@ -3113,17 +2978,11 @@ void FVoxelTerrainRendererState::AdvanceRootPreparations(const double InDeadline
 		for (const FRootPreparation* Work : ActivePreparations)
 		{
 			const FIntVector Section = Work->Publication->Atoms.IsEmpty() ? FIntVector::ZeroValue : Work->Publication->Atoms[0]->Section;
-			UE_LOG(LogTemp, Display, TEXT("Native active: request=%llu section=%s band=%d enqueued=%d executing=%d completed=%d applied=%d phase=%d fineProgress=%u fineReused=%d fineSourceRangesReused=%d finePrepared=%d fineCompleted=%d fineSection=(%d,%d,%d) capacityWait=%d uploadComplete=%d uploadAdmission=%d fineUpload=%d batch=%d triangle=%d coarseRoot=%d merge=%d ready=%d active=%d heightfieldTiles=%d heightfieldPieces=%d"),
+			UE_LOG(LogTemp, Display, TEXT("Native active: request=%llu section=%s band=%d enqueued=%d executing=%d completed=%d applied=%d phase=%d capacityWait=%d uploadComplete=%d uploadAdmission=%d coarseRoot=%d merge=%d ready=%d active=%d"),
 				Work->Consumer.RequestSerial, *Section.ToString(), int32(Work->SchedulingBand), Work->bEnqueued,
 				Work->bExecuting.Load(), Work->bExecutionComplete.Load(), Work->bDecodeComplete, Work->DiagnosticPhase.Load(),
-				Work->DiagnosticFineProgress.Load(), Work->DiagnosticFineReused.Load(), Work->DiagnosticFineSourceRangesReused.Load(), Work->DiagnosticFinePrepared.Load(),
-				Work->DiagnosticFineCompleted.Load(), Work->DiagnosticFineSectionX.Load(),
-				Work->DiagnosticFineSectionY.Load(), Work->DiagnosticFineSectionZ.Load(),
-				Work->bWaitingCapacity.Load(), Work->bUploadComplete, int32(Work->UploadAdmission),
-				bool(Work->FineUpload), Work->FineUpload ? Work->FineUpload->UploadBatch : -1,
-				Work->FineUpload ? Work->FineUpload->UploadTriangle : -1, Work->UploadRoot,
-				RootMerge && RootMerge->Preparation.Get() == Work, Ready.Num(), ActivePreparations.Num(),
-				Work->DiagnosticHeightfieldTiles.Load(), Work->DiagnosticHeightfieldPieces.Load());
+				Work->bWaitingCapacity.Load(), Work->bUploadComplete, int32(Work->UploadAdmission), Work->UploadRoot,
+				RootMerge && RootMerge->Preparation.Get() == Work, Ready.Num(), ActivePreparations.Num());
 		}
 		int32 Logged = 0;
 		for (int32 Scan = 0; Scan < FMath::Min(32, Ready.Num()) && FPlatformTime::Seconds() < Deadline; ++Scan)
@@ -3146,18 +3005,18 @@ void FVoxelTerrainRendererState::AdvanceRootPreparations(const double InDeadline
 				if (Shared)
 				{
 					const auto& Key = Shared->Geometry->Stamp.GeometryIdentity.Key;
-					UE_LOG(LogTemp, Display, TEXT("Native shared coarse wait: section=%s source=%s representation=%d level=%d coordinate=(%d,%d,%d) boundary=%d finalPartition=%d masks=%d trianglesKnown=%d triangles=%llu rawEmpty=%d fineOnly=%d"),
+					UE_LOG(LogTemp, Display, TEXT("Native shared coarse wait: section=%s source=%s representation=%d level=%d coordinate=(%d,%d,%d) finalPartition=%d masks=%d trianglesKnown=%d triangles=%llu rawEmpty=%d fineOnly=%d"),
 						*Section.ToString(), *Shared->SourceId.ToString(), int32(Key.Representation), Key.Level,
-						Key.Coordinate.X, Key.Coordinate.Y, Key.Coordinate.Z, Shared->bBoundaryOnly, Shared->bFinalPartition,
+						Key.Coordinate.X, Key.Coordinate.Y, Key.Coordinate.Z, Shared->bFinalPartition,
 						Shared->CoverageExclusions.Num(), Shared->bDrawMetricsAvailable, Shared->DrawTriangles,
 						Shared->Evidence.bKnownEmpty, Pending.Resources->AddsFineCoverageOnly());
 				}
 			}
-			UE_LOG(LogTemp, Display, TEXT("Native publication: section=%s atoms=%d coarse=%d band=%d waiting=%d terminal=%d prep=%d phase=%d enqueued=%d decoded=%d uploaded=%d fineUpload=%d admission=%d merge=%d ready=%d active=%d"),
+			UE_LOG(LogTemp, Display, TEXT("Native publication: section=%s atoms=%d coarse=%d band=%d waiting=%d terminal=%d prep=%d phase=%d enqueued=%d decoded=%d uploaded=%d admission=%d merge=%d ready=%d active=%d"),
 				*Section.ToString(), Pending.Resources->Atoms.Num(), Pending.Resources->CoarseChanges.Num(),
 				int32(Pending.Priority.Band), Pending.bPreparationAdmissionWaiting,
 				Pending.bTerminalFailure, bool(Work), Work ? (Work->bEnqueued ? -2 : Work->Phase) : -1, Work && Work->bEnqueued,
-				Work && Work->bDecodeComplete, Work && Work->bUploadComplete, Work && Work->FineUpload,
+				Work && Work->bDecodeComplete, Work && Work->bUploadComplete,
 				Work ? int32(Work->UploadAdmission) : -1, RootMerge && RootMerge->Preparation == Work, Ready.Num(), ActivePreparations.Num());
 		}
 
@@ -3554,10 +3413,6 @@ FSnapshotPtr FVoxelTerrainRendererState::SealFrameSnapshot(const uint64 InFrameC
 		for (const auto& Atom : Pending.Resources->Atoms)
 		{
 			if (!Atom->IsResourceReady()) return false;
-			for (const auto& Boundary : Atom->Boundaries)
-				if (!Boundary || !Boundary->Validate() || Boundary->Input.WorldEpoch != Transaction.WorldEpoch ||
-					Boundary->Input.DataRevision != Atom->Evidence.Content.DataRevision ||
-					Boundary->Input.OverlayRevision != Atom->Evidence.Content.OverlayRevision) return false;
 		}
 		return true;
 	};
@@ -3985,7 +3840,9 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 			for (const int32 Side : {32, 64})
 			{
 				FIntVector Min;
-				if (FVoxelFineSpatial::TrySnap(Section * 16, Side, Min) && Interest.FineShardDemands.Contains({Min, Side})) return true;
+				if (!FVoxelFineSpatial::TrySnap(Section * VoxelBlock::Size, Side, Min)) continue;
+				const auto* Demand = Interest.FineShardDemands.Find({Min, Side});
+				if (Demand && !Demand->bCollisionOnly) return true;
 			}
 			return false;
 		};
@@ -4002,8 +3859,7 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 				const int64 Side = int64(1) << Level;
 				const FIntVector Coordinate(int32(FVoxelFineSpatial::FloorDivide(Section.X, Side)),
 					int32(FVoxelFineSpatial::FloorDivide(Section.Y, Side)), int32(FVoxelFineSpatial::FloorDivide(Section.Z, Side)));
-				if (Interest.Geometry.Contains({EVoxelTerrainRepresentation::VoxelProxy, Coordinate, Level}) ||
-					Interest.Geometry.Contains({EVoxelTerrainRepresentation::Surface, FIntVector(Coordinate.X, Coordinate.Y, 0), Level}) ||
+				if (Interest.Geometry.Contains({EVoxelTerrainRepresentation::Surface, FIntVector(Coordinate.X, Coordinate.Y, 0), Level}) ||
 					Interest.Geometry.Contains({EVoxelTerrainRepresentation::Macro, FIntVector(Coordinate.X, Coordinate.Y, 0), Level})) return true;
 			}
 			return false;
@@ -4109,6 +3965,92 @@ void FVoxelTerrainRendererState::RemoveRetiringFrame(const FRenderSnapshot& InSn
 	const auto Retiring = MoveTemp(InSnapshot.Retirement.Snapshot);
 }
 
+void FVoxelTerrainRendererState::PresentWorldModels(const FIntVector& InSection, const FAtomPtr& InAtom)
+{
+	const FWorldModelSection* Previous = WorldModelSections.Find(InSection);
+	if (Previous && Previous->Atom.Pin() == InAtom) return;
+	if (!Previous && (!InAtom || InAtom->WorldModelInstances.IsEmpty())) return;
+	AActor* Actor = Host.Get();
+	const auto Registry = Module.GetRegistry();
+	if (!Actor || !Registry) return;
+
+	constexpr int32 SectionsPerBatch = 4;
+	const FIntVector Group(
+		int32(FVoxelFineSpatial::FloorDivide(InSection.X, SectionsPerBatch)),
+		int32(FVoxelFineSpatial::FloorDivide(InSection.Y, SectionsPerBatch)),
+		int32(FVoxelFineSpatial::FloorDivide(InSection.Z, SectionsPerBatch)));
+	FWorldModelSection Next;
+	if (InAtom)
+	{
+		Next.Atom = InAtom;
+		TMap<uint16, TArray<FTransform>> Transforms;
+		for (const auto& Placement : InAtom->WorldModelInstances)
+		{
+			const auto* Definition = Registry->Find(Placement.TypeId);
+			if (!Definition || Definition->WorldRenderMesh.IsNull()) continue;
+			const FVector Location = (FVector(Placement.OwnerCell) + FVector(0.5, 0.5, 0)) * CellSize + Definition->ModelOffsetCm;
+			Transforms.FindOrAdd(Placement.TypeId).Emplace(Location);
+		}
+		for (const auto& Pair : Transforms)
+		{
+			const FWorldModelBatchKey Key{Group, Pair.Key};
+			auto& Batch = WorldModelBatches.FindOrAdd(Key);
+			auto* InstanceComponent = Batch.Get();
+			if (!InstanceComponent)
+			{
+				const auto* Definition = Registry->Find(Pair.Key);
+				auto* Mesh = Cast<UStaticMesh>(Definition->WorldRenderMesh.TryLoad());
+				if (!ensureMsgf(Mesh, TEXT("Published voxel render mesh failed to load: %s"), *Definition->WorldRenderMesh.ToString()))
+				{
+					WorldModelBatches.Remove(Key);
+					continue;
+				}
+				InstanceComponent = NewObject<UInstancedStaticMeshComponent>(Actor, NAME_None, RF_Transient);
+				InstanceComponent->SetupAttachment(Actor->GetRootComponent());
+				InstanceComponent->SetMobility(EComponentMobility::Movable);
+				InstanceComponent->SetRelativeLocation(FVector(Group) * (SectionsPerBatch * VoxelBlock::Size * CellSize));
+				InstanceComponent->SetStaticMesh(Mesh);
+				InstanceComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				InstanceComponent->SetGenerateOverlapEvents(false);
+				InstanceComponent->SetCanEverAffectNavigation(false);
+				Actor->AddInstanceComponent(InstanceComponent);
+				InstanceComponent->RegisterComponent();
+				Batch = InstanceComponent;
+			}
+			Next.Instances.Add(Pair.Key, InstanceComponent->AddInstancesById(Pair.Value, true, false));
+			WorldModelCount += Pair.Value.Num();
+		}
+	}
+	if (Previous)
+	{
+		for (const auto& Pair : Previous->Instances)
+		{
+			const FWorldModelBatchKey Key{Group, Pair.Key};
+			if (auto* InstanceComponent = WorldModelBatches.FindRef(Key).Get())
+			{
+				InstanceComponent->RemoveInstancesById(Pair.Value, false);
+				if (InstanceComponent->GetInstanceCount() == 0)
+				{
+					InstanceComponent->DestroyComponent();
+					WorldModelBatches.Remove(Key);
+				}
+			}
+			WorldModelCount -= Pair.Value.Num();
+		}
+	}
+	if (Next.Instances.IsEmpty()) WorldModelSections.Remove(InSection);
+	else WorldModelSections.Add(InSection, MoveTemp(Next));
+#if !UE_BUILD_SHIPPING
+	const double Now = FPlatformTime::Seconds();
+	if (Now - WorldModelLastLog > 5.0 || WorldModelCount == 0)
+	{
+		WorldModelLastLog = Now;
+		UE_LOG(LogTemp, Display, TEXT("Voxel published static models: components=%d instances=%d sections=%d"),
+			WorldModelBatches.Num(), WorldModelCount, WorldModelSections.Num());
+	}
+#endif
+}
+
 void FVoxelTerrainRendererState::AdvanceFrameReceipt(FRetiringFrame& Retiring, const bool bInClosing)
 {
 	check(IsInGameThread() && Retiring.bHasReceipts && Retiring.Snapshot->WorldEpoch == Epoch &&
@@ -4152,6 +4094,10 @@ void FVoxelTerrainRendererState::AdvanceFrameReceipt(FRetiringFrame& Retiring, c
 	if (Frozen.Resources->Atoms.IsValidIndex(Frozen.Resources->ReceiptAtomCursor))
 	{
 		const auto& Atom = Frozen.Resources->Atoms[Frozen.Resources->ReceiptAtomCursor++];
+		if (!bInClosing && PresentedSnapshot && (!Atom->WorldModelInstances.IsEmpty() || WorldModelSections.Contains(Atom->Section)))
+		{
+			PresentWorldModels(Atom->Section, FindFineAtom(PresentedSnapshot->Root, Atom->Section));
+		}
 		if (Atom->Evidence.GeometryLease && Atom->Evidence.GeometryLease->WorkReceipt)
 			Atom->Evidence.GeometryLease->WorkReceipt->Resolve(true);
 		return;
@@ -4420,13 +4366,7 @@ bool FVoxelTerrainRenderer::TryCountPublishedTerrainMeshes(int32& OutCount, uint
 		if (Depth > 64) { OutError = TEXT("Invalid Fine snapshot tree"); return false; }
 		if (const FVoxelTerrainRenderAtom* Atom = Node->Atom.Get())
 		{
-			if (!Atom->bDrawMetricsAvailable) { OutError = TEXT("Fine draw metrics unavailable"); return false; }
-			if (Atom->bUseDrawRanges)
-			{
-				for (const auto& Range : Atom->DrawRanges)
-					if (!VisitChunk(Range.Chunk.Get(), Range.FirstTriangle, Range.TriangleCount, nullptr, INDEX_NONE)) return false;
-			}
-			else for (const auto& Chunk : Atom->Chunks)
+			for (const auto& Chunk : Atom->Chunks)
 			{
 				if (!Chunk) { OutError = TEXT("Fine draw chunk unavailable"); return false; }
 				if (!VisitChunk(Chunk.Get(), 0, Chunk->SourceTriangleCount, nullptr, INDEX_NONE)) return false;
@@ -4549,7 +4489,7 @@ bool FVoxelTerrainRenderer::HasPresentedCoverage(const FBox& InCellBounds) const
 	const auto CoarseVisit = [&](auto&& Self, const FCoarseNodePtr& Node) -> bool
 	{
 		if (!Node || !Node->CellBounds.Intersect(InCellBounds)) return false;
-		if (Node->Item) return !Node->Item->bBoundaryOnly && Node->Item->Evidence.bGeometryReady;
+		if (Node->Item) return Node->Item->Evidence.bGeometryReady;
 		for (const auto& Child : Node->Children) if (Self(Self, Child)) return true;
 		return false;
 	};

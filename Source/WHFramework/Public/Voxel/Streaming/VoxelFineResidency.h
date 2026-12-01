@@ -5,9 +5,7 @@
 
 struct WHFRAMEWORK_API FVoxelFineMovementDelta
 {
-	TVoxelFineSetDelta<FIntVector> F0;
 	TVoxelFineSetDelta<FIntVector> Collision;
-	bool bCoreChanged = false;
 	bool bGuardChanged = false;
 	bool bPriorityChanged = false;
 };
@@ -32,7 +30,6 @@ struct WHFRAMEWORK_API FVoxelFineSectionCoverage
 struct WHFRAMEWORK_API FVoxelFineSafetyResult
 {
 	uint64 CoverageRootSerial = 0;
-	bool bWholeCoreCovered = false;
 	bool bWholeGuardCovered = false;
 	bool bWholeSweepCovered = false;
 	TSet<FIntVector> MissingSections;
@@ -40,7 +37,7 @@ struct WHFRAMEWORK_API FVoxelFineSafetyResult
 
 	bool IsSafe() const
 	{
-		return bWholeCoreCovered && bWholeGuardCovered && bWholeSweepCovered;
+		return bWholeGuardCovered && bWholeSweepCovered;
 	}
 };
 
@@ -68,7 +65,7 @@ public:
 	void BindResources(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources, const FVoxelGenerationConsumerKey& InConsumer);
 	TSharedPtr<const FVoxelFineResidency, ESPMode::ThreadSafe> Capture(FString& OutError) const;
 	bool Initialize(const FGuid& InSource, const FVoxelFineWindowSettings& InSettings, const FIntVector& InPosition,
-		int32 InCoreRadiusCells, int32 InCoreVerticalCells, int32 InGuardRadiusCells,
+		int32 InGuardRadiusCells,
 		int32 InWorldMinZ, int32 InWorldMaxZ, FString& OutError);
 	bool UpdateMovement(const FIntVector& InPosition, const FVector& InVelocityCellsPerSecond, double InPredictionSeconds,
 		FVoxelFineMovementDelta& OutDelta, FString& OutError, bool bInProduceDelta = true);
@@ -94,7 +91,6 @@ public:
 	bool Retains(const FVoxelFineShardKey& InKey) const;
 	const FVoxelFineWindow& GetCurrent() const;
 	const TOptional<FVoxelFineWindow>& GetPending() const;
-	const TSet<FIntVector>& GetCore() const;
 	const TSet<FIntVector>& GetGuard() const;
 	uint64 GetRuntimeDemandRevision() const;
 	uint64 GetResidencyRevision() const;
@@ -111,15 +107,12 @@ private:
 	TSharedPtr<const TOptional<FVoxelFineWindow>, ESPMode::ThreadSafe> CurrentOptional;
 	TSharedPtr<const TOptional<FVoxelFineWindow>, ESPMode::ThreadSafe> Pending;
 	TSharedPtr<const TSet<FVoxelFineShardKey>, ESPMode::ThreadSafe> Residents;
-	TSharedPtr<const TSet<FIntVector>, ESPMode::ThreadSafe> Core;
 	TSharedPtr<const TSet<FIntVector>, ESPMode::ThreadSafe> Guard;
-	TOptional<FIntVector> CoreAnchor;
+	TOptional<FIntVector> GuardStartAnchor;
 	TOptional<FIntVector> GuardEndAnchor;
 	FIntVector LastPosition = FIntVector::ZeroValue;
 	FVector LastVelocity = FVector::ZeroVector;
 	double LastPredictionSeconds = 0.0;
-	int32 CoreRadiusCells = 0;
-	int32 CoreVerticalCells = 0;
 	int32 GuardRadiusCells = 0;
 	int32 WorldMinZ = 0;
 	int32 WorldMaxZ = 0;

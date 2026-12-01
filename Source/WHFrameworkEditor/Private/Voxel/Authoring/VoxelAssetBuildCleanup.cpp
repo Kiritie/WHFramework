@@ -1,4 +1,5 @@
 #include "VoxelAssetBuildCommit.h"
+#include "VoxelAssetIconSource.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetDeleteModel.h"
@@ -399,7 +400,7 @@ bool FVoxelAssetBuildCommit::CleanupStaged(const UVoxelAsset& Source, const FVox
 		FString Filename;
 		if (ExpectedHash && FPaths::GetPath(RelativeSource) == ManagedDirectory &&
 			FPaths::GetExtension(RelativeSource).Equals(TEXT("png"), ESearchCase::IgnoreCase) &&
-			FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(RelativeSource, TEXT("")), Filename, TEXT(".png")) &&
+			VoxelAssetIconSource::ResolveExisting(RelativeSource, Filename) &&
 			FVoxelAssetBaker::FileHash(Filename) == *ExpectedHash && !IFileManager::Get().IsReadOnly(*Filename))
 		{
 			for (const TPair<FString, int32>& Entry : DeleteModel.GetPendingDeletedSourceFileCounts())

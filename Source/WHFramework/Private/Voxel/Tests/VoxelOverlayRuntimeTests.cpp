@@ -38,17 +38,14 @@ bool FVoxelNaturalPublicationRevisionTest::RunTest(const FString& InParameters)
 	(void)InParameters;
 	FVoxelWorldRuntime Runtime(1, true, VoxelTest::MakeRegistry(), VoxelTest::MakeGenerator());
 	const FIntVector Origin = FIntVector::ZeroValue;
-	const FVoxelViewKey Proxy{FIntVector::ZeroValue, 1};
 	const FVoxelSurfaceTileKey Surface{FIntPoint::ZeroValue, 0};
 	const FVoxelMacroTileKey Macro{FIntPoint::ZeroValue, 0};
 	FString Error;
 	const auto RegisterRepresentations = [&](FVoxelWorldRuntime& InRuntime)
 	{
-		for (const auto Representation : {EVoxelTerrainRepresentation::VoxelProxy, EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
+		for (const auto Representation : {EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
 		{
-			const bool bProxy = Representation == EVoxelTerrainRepresentation::VoxelProxy;
-			const FVoxelTerrainGeometry Geometry{{Representation, FIntVector::ZeroValue, uint8(bProxy ? 1 : 0)},
-				bProxy ? 2 : 1, -128, 512, 17, 23};
+			const FVoxelTerrainGeometry Geometry{{Representation, FIntVector::ZeroValue, 0}, 1, -128, 512, 17, 23};
 			if (!TestTrue(TEXT("The edited Runtime owns the actual registered representation"),
 				InRuntime.GetChangeHierarchy().RegisterGeometry(Geometry, Error))) return false;
 		}
@@ -57,7 +54,6 @@ bool FVoxelNaturalPublicationRevisionTest::RunTest(const FString& InParameters)
 	if (!RegisterRepresentations(Runtime)) return false;
 	if (!TestTrue(TEXT("First natural section publishes"), PublishTestSection(Runtime, Origin, 0, Error))) return false;
 	const FVoxelChangeHierarchy& Hierarchy = Runtime.GetChangeHierarchy();
-	TestEqual(TEXT("Natural residency preserves procedural Proxy revision"), Hierarchy.GetVoxelProxyRevision(Proxy), 0ull);
 	TestEqual(TEXT("Natural residency preserves procedural Surface revision"), Hierarchy.GetSurfaceRevision(Surface), 0ull);
 	TestEqual(TEXT("Natural residency preserves procedural Macro revision"), Hierarchy.GetMacroRevision(Macro), 0ull);
 	FVoxelPreparedEdit Prepared;
@@ -65,27 +61,27 @@ bool FVoxelNaturalPublicationRevisionTest::RunTest(const FString& InParameters)
 		Runtime.PrepareEdit({{Origin, FVoxelBlockState(), FVoxelBlockState(1, 0)}}, {}, Prepared, Error))) return false;
 	FVoxelEditBatch Batch;
 	if (!TestTrue(TEXT("An actual change commits"), Runtime.CommitPreparedEdit(MoveTemp(Prepared), Batch, Error))) return false;
-	const uint64 ChangedRevision = Hierarchy.GetVoxelProxyRevision(Proxy);
+	const uint64 ChangedRevision = Hierarchy.GetSurfaceRevision(Surface);
 	TestTrue(TEXT("An actual change invalidates every representation"), ChangedRevision > 0 &&
 		Hierarchy.GetSurfaceRevision(Surface) > 0 && Hierarchy.GetMacroRevision(Macro) > 0);
 	if (!TestTrue(TEXT("Neighbor natural section publishes"), PublishTestSection(Runtime, FIntVector(1, 0, 0), 0, Error))) return false;
-	TestEqual(TEXT("Neighbor residency cannot cancel a prepared changed Proxy"), Hierarchy.GetVoxelProxyRevision(Proxy), ChangedRevision);
+	TestEqual(TEXT("Neighbor residency cannot cancel a prepared changed Surface"), Hierarchy.GetSurfaceRevision(Surface), ChangedRevision);
 	FVoxelWorldRuntime Replica(1, false, VoxelTest::MakeRegistry(), VoxelTest::MakeGenerator());
 	if (!RegisterRepresentations(Replica)) return false;
 	if (!PublishTestSection(Replica, Origin, 0, Error)) return false;
 	const TMap<int32, FVoxelBlockState> Overlay{{0, FVoxelBlockState(1, 0)}};
 	Replica.InvalidateRemoteSection(Origin);
-	const uint64 RemoteRevision = Replica.GetChangeHierarchy().GetVoxelProxyRevision(Proxy);
+	const uint64 RemoteRevision = Replica.GetChangeHierarchy().GetSurfaceRevision(Surface);
 	TestTrue(TEXT("Remote replacement applies a modification"), Replica.PublishFinal(Origin, 1, Overlay, {}, Error));
 	TestEqual(TEXT("Remote materialization does not duplicate replica content invalidation"),
-		Replica.GetChangeHierarchy().GetVoxelProxyRevision(Proxy), RemoteRevision);
+		Replica.GetChangeHierarchy().GetSurfaceRevision(Surface), RemoteRevision);
 	Replica.InvalidateRemoteSection(Origin);
-	const uint64 RestoredRevision = Replica.GetChangeHierarchy().GetVoxelProxyRevision(Proxy);
+	const uint64 RestoredRevision = Replica.GetChangeHierarchy().GetSurfaceRevision(Surface);
 	TestTrue(TEXT("Remote restoration publishes natural data"), Replica.PublishFinal(Origin, 2, {}, {}, Error));
 	TestTrue(TEXT("Restoring modified remote data still invalidates coarse representations"),
 		RestoredRevision > RemoteRevision);
 	TestEqual(TEXT("Restoration materialization preserves the replica event version"),
-		Replica.GetChangeHierarchy().GetVoxelProxyRevision(Proxy), RestoredRevision);
+		Replica.GetChangeHierarchy().GetSurfaceRevision(Surface), RestoredRevision);
 	TestFalse(TEXT("Remote restoration clears the modification index"), Replica.GetChangeIndex().IsModified(Origin));
 	return true;
 }
@@ -106,12 +102,8 @@ bool FVoxelChangeHierarchyRevisionTest::RunTest(const FString& InParameters)
 		return TestTrue(TEXT("The hierarchy tracks a real geometry and sampling halo"),
 			Hierarchy.RegisterGeometry({{Representation, Coordinate, Level}, Step, -128, 512, 17, 23}, Error));
 	};
-	if (!Register(EVoxelTerrainRepresentation::VoxelProxy, {-9, 1, -1}, 1, 2) ||
-		!Register(EVoxelTerrainRepresentation::Macro, {0, 0, 0}, 7, 128) ||
+	if (!Register(EVoxelTerrainRepresentation::Macro, {0, 0, 0}, 7, 128) ||
 		!Register(EVoxelTerrainRepresentation::Macro, {3, 0, 0}, 7, 128) ||
-		!Register(EVoxelTerrainRepresentation::VoxelProxy, {0, 0, 0}, 1, 2) ||
-		!Register(EVoxelTerrainRepresentation::VoxelProxy, {0, 0, 1}, 1, 2) ||
-		!Register(EVoxelTerrainRepresentation::VoxelProxy, {0, 0, 2}, 1, 2) ||
 		!Register(EVoxelTerrainRepresentation::Surface, {0, 0, 0}, 0, 1)) return false;
 	const FIntVector Section(-17, 3, -2);
 	const uint64 First = Hierarchy.InvalidateSection(Section);
@@ -119,27 +111,11 @@ bool FVoxelChangeHierarchyRevisionTest::RunTest(const FString& InParameters)
 	const uint64 Second = Hierarchy.InvalidateSection(Section);
 	TestTrue(TEXT("Revision never reuses after release"), Second > First);
 	TestEqual(TEXT("Section revision is current"), Hierarchy.GetSectionRevision(Section), Second);
-	TestEqual(TEXT("Voxel proxy parent invalidated"), Hierarchy.GetVoxelProxyRevision({ FIntVector(-9, 1, -1), 1 }), Second);
 	const uint64 FarRevision = Hierarchy.InvalidateSection(FIntVector(100, 0, 0));
 	TestEqual(TEXT("Macro revision uses the actual 2048-cell tile"),
 		Hierarchy.GetMacroRevision({ FIntPoint(0, 0), 7 }), FarRevision);
 	TestEqual(TEXT("Unrelated macro tile is unchanged"),
 		Hierarchy.GetMacroRevision({ FIntPoint(3, 0), 7 }), uint64(0));
-	Hierarchy.SetVoxelProxyRevision({ FIntVector(20, 20, 20), 1 }, 100);
-	TestEqual(TEXT("Revision keys distinguish LOD levels"),
-		Hierarchy.GetVoxelProxyRevision({ FIntVector(20, 20, 20), 2 }), uint64(0));
-	const uint64 BoundaryRevision = Hierarchy.InvalidateSection(FIntVector(2, 0, 0));
-	TestEqual(TEXT("Neighbour halo dependency is invalidated"),
-		Hierarchy.GetVoxelProxyRevision({ FIntVector(0, 0, 0), 1 }), BoundaryRevision);
-	Hierarchy.SetNaturalInfluence(6, 34);
-	const FIntVector TreeSection(0, 0, 0);
-	const uint64 TreeRevision = Hierarchy.InvalidateSection(TreeSection);
-	TestEqual(TEXT("Tree trunk edits invalidate canopy in the upper proxy"),
-		Hierarchy.GetVoxelProxyRevision({ FIntVector(0, 0, 1), 1 }), TreeRevision);
-	TestTrue(TEXT("Ready canopy proxy is invalidated by a trunk edit"),
-		Hierarchy.AffectsVoxelProxy({ FIntVector(0, 0, 1), 1 }, TreeSection));
-	TestFalse(TEXT("Unrelated higher proxy stays intact"),
-		Hierarchy.AffectsVoxelProxy({ FIntVector(0, 0, 2), 1 }, TreeSection));
 	Hierarchy.SetNaturalInfluence(20, 34);
 	const FIntVector NeighborTreeSection(-2, 0, 0);
 	const uint64 NeighborRevision = Hierarchy.InvalidateSection(NeighborTreeSection);
@@ -222,7 +198,7 @@ bool FVoxelNaturalRestoreTest::RunTest(const FString& InParameters)
 	{
 		TestTrue(TEXT("Natural restore removes overlay"), Restored->Overlay.IsEmpty());
 		TestFalse(TEXT("Natural restore clears change index"), Runtime.GetChangeIndex().IsModified(Section));
-		TestEqual(TEXT("Final cell equals natural base"), Restored->Blocks[0].Pack(), (*Restored->BaseBlocks)[0].Pack());
+		TestEqual(TEXT("Final cell equals natural base"), Restored->GetMaterializedBlock(0).Pack(), (*Restored->BaseBlocks)[0].Pack());
 	}
 	return true;
 }
@@ -257,8 +233,8 @@ bool FVoxelPatchAtomicityTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Revision mismatch rejects the batch"), Runtime.ApplyRemotePatchBatch(Batch, Error));
 	TestEqual(TEXT("First section revision remains atomic"), Runtime.FindSection(SectionA)->CommittedRevision, uint64(5));
 	TestEqual(TEXT("Second section revision remains atomic"), Runtime.FindSection(SectionB)->CommittedRevision, uint64(5));
-	TestTrue(TEXT("First section blocks remain unchanged"), Runtime.FindSection(SectionA)->Blocks[0].IsAir());
-	TestTrue(TEXT("Second section blocks remain unchanged"), Runtime.FindSection(SectionB)->Blocks[0].IsAir());
+	TestTrue(TEXT("First section blocks remain unchanged"), Runtime.FindSection(SectionA)->GetMaterializedBlock(0).IsAir());
+	TestTrue(TEXT("Second section blocks remain unchanged"), Runtime.FindSection(SectionB)->GetMaterializedBlock(0).IsAir());
 
 	PatchB.FromRevision = 5;
 	PatchB.ToRevision = 6;
@@ -268,7 +244,7 @@ bool FVoxelPatchAtomicityTest::RunTest(const FString& InParameters)
 	TestEqual(TEXT("Second section advances"), Runtime.FindSection(SectionB)->CommittedRevision, uint64(6));
 	TestTrue(TEXT("Remote resync replaces an already ready section"), Runtime.PublishFinal(SectionA, 8, {}, {}, Error));
 	TestEqual(TEXT("Resync advances committed revision"), Runtime.FindSection(SectionA)->CommittedRevision, uint64(8));
-	TestTrue(TEXT("Resync restores the authoritative natural base"), Runtime.FindSection(SectionA)->Blocks[0].IsAir());
+	TestTrue(TEXT("Resync restores the authoritative natural base"), Runtime.FindSection(SectionA)->GetMaterializedBlock(0).IsAir());
 	TMap<int32, FVoxelBlockState> InvalidOverlay;
 	InvalidOverlay.Add(VoxelBlock::Volume, FVoxelBlockState(1, 0));
 	TestFalse(TEXT("Invalid resync cannot partially replace ready data"), Runtime.PublishFinal(SectionA, 9, InvalidOverlay, {}, Error));

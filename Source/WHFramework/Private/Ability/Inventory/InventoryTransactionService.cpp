@@ -106,7 +106,7 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
     Result.Code = EInventoryResultCode::InvalidRequest;
     const int32 MaximumOperations = InAuthority.bServerDomain ? 4096 : 256;
     if(InRequest.Operations.Num() > MaximumOperations || InRequest.CreateInventories.Num() > 32 || InRequest.DeleteInventories.Num() > 32 ||
-       InRequest.DomainChanges.Num() > 256 || InRequest.ExpectedRevisions.Num() > 64)
+       InRequest.DomainChanges.Num() > FInventoryJournal::MaximumDomainChanges || InRequest.ExpectedRevisions.Num() > 64)
     {
         return Result;
     }
@@ -361,6 +361,7 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
             InAuthority, Plan, PreparedRequest.DomainChanges, Error);
         if(ProjectionResult != EInventoryResultCode::Success)
         {
+            if (!Error.IsEmpty()) UE_LOG(LogTemp, Warning, TEXT("Inventory projection %s failed: %s"), *Name.ToString(), *Error);
             // A projector cannot report a successful or partially committed transaction.
             Result.Code = ProjectionResult == EInventoryResultCode::None || ProjectionResult == EInventoryResultCode::Partial ||
                 ProjectionResult == EInventoryResultCode::NoChange || ProjectionResult == EInventoryResultCode::AlreadyCommitted ?
@@ -368,7 +369,7 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
             return Result;
         }
     }
-    if(PreparedRequest.DomainChanges.Num() > 256)
+    if(PreparedRequest.DomainChanges.Num() > FInventoryJournal::MaximumDomainChanges)
     {
         return Result;
     }
@@ -393,7 +394,9 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
         Plan.Code = EInventoryResultCode::Success;
     }
     FInventoryCommitCoordinator Coordinator(World);
-    return Coordinator.Commit(MoveTemp(Plan), PreparedRequest, Error);
+    Result = Coordinator.Commit(MoveTemp(Plan), PreparedRequest, Error);
+    if (!Result.IsSuccess() && !Error.IsEmpty()) UE_LOG(LogTemp, Warning, TEXT("Inventory commit failed: %s"), *Error);
+    return Result;
 }
 
 void FInventoryTransactionService::ForgetConnection(const FGuid& InConnectionId)

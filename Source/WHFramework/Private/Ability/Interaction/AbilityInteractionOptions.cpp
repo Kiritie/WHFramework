@@ -10,14 +10,15 @@
 bool UInteractionCondition_AbilityRevive::Evaluate_Implementation(const FInteractionContext& InContext, FText& OutReason) const
 {
 	const IAbilityVitalityInterface* Target = Cast<IAbilityVitalityInterface>(InContext.Target);
-	return Target && Cast<IAbilityVitalityInterface>(InContext.Interactor) && Target->IsDead();
+	const IAbilityVitalityInterface* Rescuer = Cast<IAbilityVitalityInterface>(InContext.Interactor);
+	return Target && Target->CanOfferRevive(Rescuer);
 }
 
 bool UInteractionAction_AbilityRevive::Execute_Implementation(const FInteractionContext& InContext, FText& OutReason) const
 {
 	IAbilityVitalityInterface* Target = Cast<IAbilityVitalityInterface>(InContext.Target);
 	IAbilityVitalityInterface* Rescuer = Cast<IAbilityVitalityInterface>(InContext.Interactor);
-	if (!Target || !Rescuer || !Target->IsDead()) return false;
+	if (!Target || !Target->CanOfferRevive(Rescuer)) return false;
 	Target->Revive(Rescuer);
 	return true;
 }

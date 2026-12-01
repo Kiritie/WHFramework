@@ -22,6 +22,8 @@ public:
 
 	virtual void Revive(IAbilityVitalityInterface* InRescuer) = 0;
 
+	virtual bool CanOfferRevive(const IAbilityVitalityInterface* InRescuer) const { return InRescuer && IsDead(); }
+
 	virtual void Static() = 0;
 
 	virtual void UnStatic() = 0;

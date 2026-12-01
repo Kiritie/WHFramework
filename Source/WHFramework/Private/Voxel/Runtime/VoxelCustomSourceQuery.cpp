@@ -21,19 +21,11 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 		OutError = TEXT("Invalid Custom source query");
 		return EVoxelCustomSourceQuery::Invalid;
 	}
-	if (!Registry->CustomModelBoundsCm.IsValid) return EVoxelCustomSourceQuery::Ready;
-	const FVector Origin(0.5, 0.5, 0.0);
-	const FBox Relative(Origin + Registry->CustomModelBoundsCm.Min / InBlockSize,
-		Origin + Registry->CustomModelBoundsCm.Max / InBlockSize);
 	FIntVector OwnerMin;
 	FIntVector OwnerMax;
-	for (int32 Axis = 0; Axis < 3; ++Axis)
+	if (!Registry->GetCustomModelOwnerRange(InBounds, InBlockSize, OwnerMin, OwnerMax))
 	{
-		OwnerMin[Axis] = FMath::CeilToInt(FMath::Clamp(InBounds.Min[Axis] / InBlockSize - Relative.Max[Axis] - 1.e-9,
-			double(-VoxelBlock::MaxAbsCoordinate), double(VoxelBlock::MaxAbsCoordinate - 1)));
-		OwnerMax[Axis] = FMath::FloorToInt(FMath::Clamp(InBounds.Max[Axis] / InBlockSize - Relative.Min[Axis] + 1.e-9,
-			double(-VoxelBlock::MaxAbsCoordinate), double(VoxelBlock::MaxAbsCoordinate - 1)));
-		if (OwnerMin[Axis] > OwnerMax[Axis]) return EVoxelCustomSourceQuery::Ready;
+		return EVoxelCustomSourceQuery::Ready;
 	}
 	const FVoxelSectionKey Min = VoxelCoord::Section(OwnerMin);
 	const FVoxelSectionKey Max = VoxelCoord::Section(OwnerMax);
@@ -61,9 +53,8 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 		const FVoxelSectionKey Key{X, Y, Z};
 		const FIntVector SectionPosition(X, Y, Z);
 		const FVoxelSection* Section = FindSection(SectionPosition);
-		FVoxelBlockState Probe;
-		if (!Section || Section->Status != EVoxelSectionStatus::DataReady || Section->Blocks.Num() != 4096 ||
-			!TryGetBlock(VoxelCoord::Origin(Key), Probe))
+		if (!Section || Section->Status != EVoxelSectionStatus::DataReady ||
+			(!bAuthority && (!RemoteSectionValidator || !RemoteSectionValidator(SectionPosition, Section->CommittedRevision))))
 		{
 			OutResults.Reset();
 			OutError = TEXT("Custom source section is not ready");
@@ -74,7 +65,7 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 		{
 			for (const FVoxelPreparedInventorySection& Candidate : InPrepared->Sections)
 				if (Candidate.Section == SectionPosition) { Prepared = &Candidate; break; }
-			if (Prepared && (!Prepared->bLoaded || Prepared->Data.Blocks.Num() != 4096))
+			if (Prepared && (!Prepared->bLoaded || Prepared->Data.Blocks.Num() != VoxelBlock::Volume))
 			{
 				OutResults.Reset();
 				OutError = TEXT("Prepared Custom source section is not ready");
@@ -86,9 +77,9 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 			for (const FVoxelSectionCellEdit& Edit : Prepared->Data.Patch.Edits)
 			{
 				const FIntVector P = VoxelCoord::Unlinear(uint16(Edit.CellIndex));
-				Regions |= uint64(1) << ((P.X >> 2) | ((P.Y >> 2) << 2) | ((P.Z >> 2) << 4));
+				Regions |= VoxelCustomRegions::Bit(P);
 			}
-		int32 PlanIndices[4096];
+		int32 PlanIndices[VoxelBlock::Volume];
 		if (!InPlannedEdits.IsEmpty())
 		{
 			FMemory::Memset(PlanIndices, 0xff, sizeof(PlanIndices));
@@ -98,31 +89,56 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 				if (VoxelCoord::Section(Edit.Position) != Key) continue;
 				const FIntVector P = VoxelCoord::Local(Edit.Position);
 				PlanIndices[VoxelCoord::Linear(P)] = Index;
-				Regions |= uint64(1) << ((P.X >> 2) | ((P.Y >> 2) << 2) | ((P.Z >> 2) << 4));
+				Regions |= VoxelCustomRegions::Bit(P);
 			}
 		}
-		for (int32 Region = 0; Region < 64; ++Region)
+		const bool bNeedsNaturalBlocks = !Prepared && !Section->HasMaterializedBase();
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NaturalLease;
+		TArray<FVoxelBlockState> NaturalBlocks;
+		for (int32 Region = 0; Region < VoxelCustomRegions::Count; ++Region)
 		{
 			if (!(Regions & (uint64(1) << Region))) continue;
-			IndexedCells += 64;
+			const FIntVector SectionOrigin = VoxelCoord::Origin(Key);
+			const FIntVector Base = VoxelCustomRegions::Origin(Region);
+			const FIntVector First = Base.ComponentMax(OwnerMin - SectionOrigin);
+			const FIntVector Last = (Base + FIntVector(VoxelCustomRegions::Side - 1)).ComponentMin(OwnerMax - SectionOrigin);
+			if (First.X > Last.X || First.Y > Last.Y || First.Z > Last.Z) continue;
+			const FIntVector Count = Last - First + FIntVector(1);
+			IndexedCells += Count.X * Count.Y * Count.Z;
 			if (IndexedCells > MaximumIndexedCells)
 			{
 				OutResults.Reset();
 				OutError = TEXT("CapacityUnachievable: Custom source cell traversal exceeds budget");
 				return EVoxelCustomSourceQuery::Invalid;
 			}
-			const FIntVector Base((Region & 3) * 4, ((Region >> 2) & 3) * 4, (Region >> 4) * 4);
-			for (int32 DZ = 0; DZ < 4; ++DZ)
-			for (int32 DY = 0; DY < 4; ++DY)
-			for (int32 DX = 0; DX < 4; ++DX)
+			if (bNeedsNaturalBlocks && NaturalBlocks.IsEmpty())
 			{
-				const FIntVector Local = Base + FIntVector(DX, DY, DZ);
-				const FIntVector Cell = VoxelCoord::Origin(Key) + Local;
-				if (Cell.X < OwnerMin.X || Cell.Y < OwnerMin.Y || Cell.Z < OwnerMin.Z ||
-					Cell.X > OwnerMax.X || Cell.Y > OwnerMax.Y || Cell.Z > OwnerMax.Z) continue;
+				const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId, Section->Stamp.Token,
+					SectionPosition, ++NextAllocationSerial);
+				if (!TerrainResources->Acquire(Consumer, EVoxelTerrainResourcePool::Working,
+					VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(VoxelBlock::Volume), NaturalLease))
+				{
+					OutResults.Reset();
+					OutError = TEXT("CapacityBlocked: Custom source natural blocks");
+					return EVoxelCustomSourceQuery::NeedsData;
+				}
+				if (!BuildNaturalBlocks(*Section, SectionPosition, NaturalBlocks, NaturalLease.Get(), OutError))
+				{
+					OutResults.Reset();
+					return EVoxelCustomSourceQuery::NeedsData;
+				}
+				for (const auto& Override : Section->Overlay) NaturalBlocks[Override.Key] = Override.Value;
+			}
+			for (int32 DZ = First.Z; DZ <= Last.Z; ++DZ)
+			for (int32 DY = First.Y; DY <= Last.Y; ++DY)
+			for (int32 DX = First.X; DX <= Last.X; ++DX)
+			{
+				const FIntVector Local(DX, DY, DZ);
+				const FIntVector Cell = SectionOrigin + Local;
 				const int32 Index = VoxelCoord::Linear(Local);
 				const FVoxelBlockState& State = !InPlannedEdits.IsEmpty() && PlanIndices[Index] != INDEX_NONE
-					? InPlannedEdits[PlanIndices[Index]].Value : Prepared ? Prepared->Data.Blocks[Index] : Section->Blocks[Index];
+					? InPlannedEdits[PlanIndices[Index]].Value : Prepared ? Prepared->Data.Blocks[Index]
+					: bNeedsNaturalBlocks ? NaturalBlocks[Index] : Section->GetMaterializedBlock(Index);
 				const FVoxelRuntimeDefinition* Definition = Registry->Find(State.TypeId);
 				if (!Definition || Definition->Shape != EVoxelShapeKind::Custom) continue;
 				const FVector WorldOrigin = FVector(Cell) * InBlockSize + FVector(InBlockSize * 0.5, InBlockSize * 0.5, 0.0);

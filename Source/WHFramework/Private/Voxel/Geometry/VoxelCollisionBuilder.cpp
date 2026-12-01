@@ -6,32 +6,56 @@
 #include "Voxel/Task/VoxelTerrainResources.h"
 
 bool FVoxelSectionCollisionResult::BindFineGeometry(
-	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> InGeometry, const FIntVector& InSection)
+	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> InGeometry, const FIntVector& InSection,
+	const int32 InSideCells)
 {
 	if (!InGeometry || !InGeometry->bCoverageValidated || !Vertices.IsEmpty() || !Triangles.IsEmpty()) return false;
+	if (InSideCells != VoxelBlock::Size && InSideCells != VoxelCollisionGroup::SideCells) return false;
 	const FIntVector SectionMin = InSection * VoxelBlock::Size;
+	if (InSideCells == VoxelBlock::Size)
+	{
+		if (const auto* Blocking = InGeometry->FindBlockingGeometry(InSection))
+		{
+			FineVertexCount = Blocking->GetVertexCount();
+			FineIndexCount = Blocking->GetIndexCount();
+			FineSideCells = InSideCells;
+			FineNonemptyAtoms = Blocking->IsEmpty() ? 0 : 1;
+			LocalBounds = Blocking->LocalBounds;
+			FineBlockingGeometry = Blocking;
+			FineGeometry = MoveTemp(InGeometry);
+			return true;
+		}
+	}
+	const int32 AtomsPerAxis = InSideCells / VoxelBlock::Size;
+	uint8 NonemptyAtoms = 0;
 	int64 Volume = 0;
 	int64 VertexCount = 0;
 	int64 IndexCount = 0;
 	FBox Bounds(ForceInit);
 	for (const FVoxelFineMeshPiece& Piece : InGeometry->Pieces)
 	{
-		const FIntVector Owner(int32(FVoxelFineSpatial::FloorDivide(Piece.Key.Min.X, VoxelBlock::Size)),
-			int32(FVoxelFineSpatial::FloorDivide(Piece.Key.Min.Y, VoxelBlock::Size)),
-			int32(FVoxelFineSpatial::FloorDivide(Piece.Key.Min.Z, VoxelBlock::Size)));
-		if (Owner != InSection) continue;
+		const auto PieceBounds = Piece.Key.Bounds();
+		const FIntVector Intersection = PieceBounds.Max.ComponentMin(SectionMin + FIntVector(InSideCells)) -
+			PieceBounds.Min.ComponentMax(SectionMin);
+		if (Intersection.GetMin() <= 0) continue;
+		if (!Piece.bCollisionMeshCompatible || !Piece.Mesh || !Piece.Mesh->bValidated) return false;
+		Volume += int64(Intersection.X) * Intersection.Y * Intersection.Z;
 		const FIntVector Offset = Piece.Key.Min - SectionMin;
-		if (!Piece.bCollisionMeshCompatible || !Piece.Mesh || !Piece.Mesh->bValidated || Piece.Key.SideCells <= 0 ||
-			Offset.GetMin() < 0 || Offset.GetMax() + Piece.Key.SideCells > VoxelBlock::Size) return false;
-		Volume += int64(Piece.Key.SideCells) * Piece.Key.SideCells * Piece.Key.SideCells;
 		bool bHasBlockingFaces = false;
 		for (const FVoxelRenderBatch& Batch : Piece.Mesh->Batches)
 		{
 			if (Batch.CollisionMode != EVoxelMeshCollisionMode::Blocking) continue;
+			const FIntVector BatchOffset = Piece.GetBatchCellOrigin(Batch) - SectionMin;
+			if (BatchOffset.GetMin() < 0 || BatchOffset.GetMax() >= InSideCells) continue;
 			if (Batch.Mesh.Triangles.Num() % 3 != 0) return false;
 			VertexCount += Batch.Mesh.Vertices.Num();
 			IndexCount += Batch.Mesh.Triangles.Num();
-			bHasBlockingFaces |= !Batch.Mesh.Triangles.IsEmpty();
+			if (!Batch.Mesh.Triangles.IsEmpty())
+			{
+				bHasBlockingFaces = true;
+				const FIntVector Atom = BatchOffset / VoxelBlock::Size;
+				NonemptyAtoms |= uint8(1u << (Atom.X + AtomsPerAxis * (Atom.Y + AtomsPerAxis * Atom.Z)));
+			}
 		}
 		if (bHasBlockingFaces)
 		{
@@ -39,10 +63,12 @@ bool FVoxelSectionCollisionResult::BindFineGeometry(
 			Bounds += FBox(Piece.Mesh->LocalBounds.Min + FVector(Offset), Piece.Mesh->LocalBounds.Max + FVector(Offset));
 		}
 	}
-	if (Volume != VoxelBlock::Volume || VertexCount > MAX_int32 || IndexCount > MAX_int32 ||
+	if (Volume != int64(InSideCells) * InSideCells * InSideCells || VertexCount > MAX_int32 || IndexCount > MAX_int32 ||
 		(IndexCount && (!VertexCount || !Bounds.IsValid))) return false;
 	FineVertexCount = int32(VertexCount);
 	FineIndexCount = int32(IndexCount);
+	FineSideCells = InSideCells;
+	FineNonemptyAtoms = NonemptyAtoms;
 	LocalBounds = Bounds;
 	FineGeometry = MoveTemp(InGeometry);
 	return true;
@@ -55,13 +81,25 @@ uint64 FVoxelCollisionBuilder::MaximumOutputBytes()
 		VoxelBoundedAllocation::ArrayBytes<int32>(MaximumQuads * 6);
 }
 
+bool FVoxelCollisionBuilder::BuildGroup(const TConstArrayView<FVoxelSectionSnapshot> InSnapshots,
+	const FVoxelRegistrySnapshot& InRegistry, const FVoxelShapeRegistry& InShapes,
+	FVoxelSectionCollisionResult& OutResult, const TAtomic<bool>& InCancel, const double InBlockSizeCm)
+{
+	if (InSnapshots.Num() != VoxelCollisionGroup::MemberCount ||
+		!Build(InSnapshots[0], InRegistry, InShapes, OutResult, &InCancel, InBlockSizeCm)) return false;
+	OutResult.FineNonemptyAtoms = OutResult.IsEmpty() ? 0 : 1;
+	OutResult.GroupUnknownHaloMasks[0] = OutResult.UnknownHaloMask;
+	return true;
+}
+
 bool FVoxelCollisionBuilder::Build(
 	const FVoxelSectionSnapshot& InSnapshot,
 	const FVoxelRegistrySnapshot& InRegistry,
 	const FVoxelShapeRegistry& InShapes,
 	FVoxelSectionCollisionResult& OutResult,
 	const TAtomic<bool>* InCancel,
-	const double InBlockSizeCm)
+	const double InBlockSizeCm,
+	const TFunctionRef<bool(uint64)>* InReserveOutput)
 {
 	int32 QuadCount = 0;
 	if (!VisitQuads(InSnapshot, InRegistry, InShapes, [&QuadCount](const FVector*)
@@ -84,6 +122,7 @@ bool FVoxelCollisionBuilder::Build(
 	const uint64 IndexBytes = VoxelBoundedAllocation::ArrayBytes<int32>(IndexCount);
 	const uint64 PeakBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionCollisionResult>() +
 		OutResult.Vertices.GetAllocatedSize() + OutResult.Triangles.GetAllocatedSize() + VertexBytes + IndexBytes;
+	if (InReserveOutput && !(*InReserveOutput)(PeakBytes)) return false;
 	if (OutResult.ResourceLease && OutResult.ResourceLease->Bytes() < PeakBytes) return false;
 
 	FVoxelSectionCollisionResult Candidate;

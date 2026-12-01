@@ -12,7 +12,6 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Components/VoxelMeshComponent.h"
 #include "Voxel/Geometry/VoxelSectionMesher.h"
-#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Generation/VoxelGenerationBinding.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
 #include "Voxel/Generation/VoxelGenerationPlanCache.h"
@@ -21,8 +20,6 @@
 #include "Voxel/Network/VoxelRepresentationSync.h"
 #include "Voxel/Network/VoxelGeometryWire.h"
 #include "Voxel/Rendering/VoxelHeightfieldMesher.h"
-#include "Voxel/Rendering/VoxelHeightfieldTransitionBuilder.h"
-#include "Voxel/Rendering/VoxelVolumeTransitionPlanner.h"
 #include "Voxel/Rendering/VoxelCoverage.h"
 #include "Voxel/Rendering/VoxelMeshClipper.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
@@ -31,43 +28,15 @@
 #include "Voxel/Rendering/VoxelViewLod.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
-#include "Voxel/Rendering/VoxelProxyPageBuild.h"
-#include "Voxel/Rendering/VoxelProxyPageMesh.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageMesh.h"
 #include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
 #include "Voxel/Rendering/VoxelRemotePageBuild.h"
-#include "Voxel/Rendering/VoxelVolumeInterfaceMesh.h"
-#include "Voxel/Rendering/VoxelHeightfieldInterfaceMesh.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
 #include "Voxel/Task/VoxelTaskScheduler.h"
 #include "Voxel/VoxelModule.h"
-#include "VoxelSeamPolicy.h"
-
-struct FVoxelHeightfieldCoveragePlan final : FVoxelTaskCustomPayload
-{
-	uint64 Signature = 0;
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	virtual uint64 GetAllocatedBytes() const override { return Edges.GetAllocatedSize(); }
-};
-
-struct FVoxelVolumeCoveragePlan final : FVoxelTaskCustomPayload
-{
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-	uint64 Signature = 0;
-	TSet<FVoxelViewKey> Nodes;
-	TMap<FVoxelViewKey, int32> SampleSteps;
-	TArray<FVoxelVolumeTransitionFace> Faces;
-	virtual uint64 GetAllocatedBytes() const override
-	{
-		return VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVolumeCoveragePlan>() +
-			Nodes.GetAllocatedSize() + SampleSteps.GetAllocatedSize() + Faces.GetAllocatedSize();
-	}
-	virtual uint64 GetResourceAccountedBytes() const override { return ResourceLease ? ResourceLease->Bytes() : 0; }
-};
 
 namespace
 {
@@ -189,12 +158,6 @@ struct FRepresentationOverlayRead
 		return true;
 	}
 };
-struct FProxyMeshEstimate
-{
-	bool bCounting = true;
-	FVoxelProxyPageMesh Counter;
-	TSharedPtr<FVoxelVoxelProxyData, ESPMode::ThreadSafe> Data;
-};
 	struct FHeightfieldMeshEstimate
 	{
 		bool bCounting = true;
@@ -204,7 +167,7 @@ struct FProxyMeshEstimate
 		TSharedPtr<FVoxelMacroTileData, ESPMode::ThreadSafe> Macro;
 		bool bCompacted = false;
 	};
-	constexpr int32 ViewSectionSide = 16;
+	constexpr int32 ViewSectionSide = VoxelBlock::Size;
 
 	TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> RetainEnvironmentData(
 		const FVoxelGenerationPipeline& Generator, const FVoxelGenerationBounds& Bounds)
@@ -217,104 +180,11 @@ struct FProxyMeshEstimate
 			static_cast<int32>((FMath::Max(Width, Height) + 1) / 2));
 	}
 
-	struct FHeightfieldTransitionTaskPayload : FVoxelTaskCustomPayload
-	{
-		TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> Mesh;
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-
-		virtual uint64 GetAllocatedBytes() const override
-		{
-			return sizeof(*this) + (Mesh ? Mesh->Bytes() : 0);
-		}
-	};
-
-	struct FHeightfieldTransitionTileSource
-	{
-		TSharedPtr<const FVoxelSurfaceTileData, ESPMode::ThreadSafe> Surface;
-		TSharedPtr<const FVoxelMacroTileData, ESPMode::ThreadSafe> Macro;
-
-		FVoxelHeightfieldTileView View() const
-		{
-			return Surface ? FVoxelHeightfieldTransitionBuilder::MakeView(*Surface)
-				: FVoxelHeightfieldTransitionBuilder::MakeView(*Macro);
-		}
-	};
-
-	struct FHeightfieldTransitionBuild
-	{
-		TSharedPtr<FVoxelCoarseBuildStorage, ESPMode::ThreadSafe> Storage;
-		TSharedPtr<const FVoxelFrozenHeightfieldInputs, ESPMode::ThreadSafe> Inputs;
-		TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView> Views;
-		FVoxelHeightfieldInterfaceMesh Counter, Builder;
-		uint64 GeometryLimit = 0, MeshBytes = 0;
-		double TextureStretch = 8.0;
-		int32 Phase = 0;
-
-		FVoxelTaskResult Advance(const FVoxelGenerationRuntimeConfig& Config, const FVoxelRegistrySnapshot& Registry,
-			const TAtomic<bool>& Cancel)
-		{
-			FVoxelTaskResult Result;
-			if (Cancel.Load()) { Result.bCanceled = true; return Result; }
-			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Working;
-			if (!(Phase < 2 ? Storage->BeginCount(Result, Working) : Storage->Begin(Result, Working))) return Result;
-			bool bComplete = false;
-			if (Phase == 0)
-			{
-				Views.Reserve(Inputs->Sources.Num());
-				for (const auto& Source : Inputs->Sources)
-				{
-					if (!Source.Surface && !Source.Macro) { Result.Error = TEXT("Missing frozen heightfield side"); return Result; }
-					Views.Add(Source.Key, Source.Surface ? FVoxelHeightfieldTransitionBuilder::MakeView(*Source.Surface) :
-						FVoxelHeightfieldTransitionBuilder::MakeView(*Source.Macro));
-				}
-				Counter.Initialize(true, Storage->WorkingCapacityBytes, GeometryLimit); ++Phase;
-			}
-			else if (Phase == 1)
-			{
-				FVoxelSectionMeshResult Counted;
-				if (!Counter.Advance(*Inputs, Views, Config, Registry, Config.Recipe->Settings.MinZ, TextureStretch,
-					Counted, bComplete, Result.Error, Cancel)) return Result;
-				if (bComplete)
-				{
-					MeshBytes = Counter.EstimatedBytes();
-					Storage->GeometryCapacityBytes = MeshBytes + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() +
-						VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldTransitionTaskPayload>();
-					if (Storage->GeometryCapacityBytes > GeometryLimit)
-					{ Result.Error = TEXT("Oversized: complete heightfield interface geometry"); return Result; }
-					Builder.Initialize(false, Storage->WorkingCapacityBytes, GeometryLimit, MeshBytes); ++Phase;
-				}
-			}
-			else
-			{
-				auto Payload = Storage->MakeResult<FHeightfieldTransitionTaskPayload>();
-				Payload->Mesh = Storage->MakeResult<FVoxelSectionMeshResult>();
-				if (!Builder.Advance(*Inputs, Views, Config, Registry, Config.Recipe->Settings.MinZ, TextureStretch,
-					*Payload->Mesh, bComplete, Result.Error, Cancel)) return Result;
-				if (bComplete)
-				{
-					Payload->Mesh->ResourceLease = Storage->GeometryLease;
-					Payload->Mesh->FrozenHeightfieldInputs = Inputs;
-					Result.bSuccess = true;
-					if (!Storage->SettleCompleted(Result, Payload->Mesh.Get(),
-						VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldTransitionTaskPayload>(), &Cancel))
-					{
-						return Result;
-					}
-					Result.CustomPayload = MoveTemp(Payload); Result.InputResourceLease = Storage->ResultInputLease;
-					Result.OutputResourceLease = Storage->GeometryLease;
-					Result.bSuccess = true; return Result;
-				}
-			}
-			Result.bSuccess = Result.bContinue = Result.bContinueImmediately = true;
-			return Result;
-		}
-	};
-
 	FVoxelGenerationConsumerKey MakeCoarseGenerationConsumer(const FVoxelTerrainGeometry& Geometry, const FVoxelTaskStamp& Stamp)
 	{
 		FIntVector Min, Max;
 		if (!Geometry.Key.TryBounds(Geometry.WorldMinZ, Geometry.WorldMaxZ, Min, Max)) return {};
-		return {Geometry.Key.IsColumn() ? EVoxelGenerationConsumerKind::Heightfield : EVoxelGenerationConsumerKind::VoxelProxy,
+		return {EVoxelGenerationConsumerKind::Heightfield,
 			Stamp.WorldEpoch, Stamp.OwnerId, Stamp.OwnerIncarnation, EVoxelGenerationSpatialKind::Bounds, Min, Max, Stamp.Token};
 	}
 
@@ -425,14 +295,12 @@ FVoxelViewManager::FVoxelViewManager(
 	  OriginalWorld(InModule.GetWorld()),
 	  TerrainFrameBudget(InModule.GetTerrainFrameContext().GetPublishBudget())
 {
-	UE_LOG(LogTemp, Display, TEXT("Voxel terrain seam generation: enabled=%d"), int32(VoxelSeamPolicy::IsEnabled()));
 	const auto SelectionConsumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation, {}, 1);
 	FineShardAdmissionSelection.BindResources(Scheduler.GetTerrainResources(), SelectionConsumer);
 	FineShardPresentationSelection.BindResources(Scheduler.GetTerrainResources(), SelectionConsumer);
 	for (int32 Stage = 0; Stage < 2; ++Stage)
 	{
 		AdmissionSelection[Stage].BindResources(Scheduler.GetTerrainResources(), SelectionConsumer);
-		TransitionAdmissionSelection[Stage].BindResources(Scheduler.GetTerrainResources(), SelectionConsumer);
 	}
 	BindCoverageIndexResources();
 	Publisher = MakeUnique<FVoxelViewPublisher>(Module, Scheduler, WorldEpoch);
@@ -444,11 +312,6 @@ FVoxelViewManager::FVoxelViewManager(
 	{
 		return Stamp.WorldEpoch == WorldEpoch && Stamp.OwnerId == TaskOwnerId &&
 			Stamp.OwnerIncarnation == TaskOwnerIncarnation;
-	});
-	Publisher->SetMeshValidator([this](const FVoxelSectionMeshResult& Mesh)
-	{
-		return (!Mesh.FrozenBoundaryInputs || AreBoundaryInputsCurrent(*Mesh.FrozenBoundaryInputs)) &&
-			(!Mesh.FrozenHeightfieldInputs || AreHeightfieldInputsCurrent(*Mesh.FrozenHeightfieldInputs));
 	});
 	Publisher->SetCommitGate([this](const FVoxelPublishGroupKey& Key)
 	{
@@ -548,6 +411,10 @@ void FVoxelViewManager::Tick(
 	// 地形 GT 的发布、覆盖、准入、回收共用同一个期限；被推迟阶段保留队列/游标。
 	// 有覆盖续算时，每轮给覆盖两次队首机会，其他阶段各一次；始终推进轮转游标。
 	const bool bCoveragePriority = CoverageContinuation.IsValid() && !bCoverageDrainThisTick && AppliedInterestSnapshot.IsValid();
+#if !UE_BUILD_SHIPPING
+	const TCHAR* SlowestAdmission = TEXT("none");
+	double SlowestAdmissionMilliseconds = 0.0;
+#endif
 	constexpr int32 WeightedPhases[] = {0, 1, 2, 3, 4, 2};
 	const int32 SlotCount = bCoveragePriority ? UE_ARRAY_COUNT(WeightedPhases) : 5;
 	NextManagerPhase %= SlotCount;
@@ -633,19 +500,33 @@ void FVoxelViewManager::Tick(
 			});
 		else if (Phase == 3 && bCurrentInterest)
 		{
-			const auto RunAdmission = [this, &Run](auto&& Operation)
+			const auto RunAdmission = [&, this](const TCHAR* Name, auto&& Operation)
 			{
 				const double Remaining = double(Module.GetViewSettings().Budget.AdmissionMilliseconds) -
 					TerrainFrameBudget.GetTiming(EVoxelPublishPhase::Admission).Milliseconds;
 				if (Remaining <= 0.0) return;
 				const double Deadline = TerrainDeadline(Remaining);
-				Run(EVoxelPublishPhase::Admission, [&Operation, Deadline] { Operation(Deadline); });
+				Run(EVoxelPublishPhase::Admission, [&]
+				{
+#if !UE_BUILD_SHIPPING
+					const double Start = FPlatformTime::Seconds();
+#endif
+					Operation(Deadline);
+#if !UE_BUILD_SHIPPING
+					const double Milliseconds = (FPlatformTime::Seconds() - Start) * 1000.0;
+					if (Milliseconds > SlowestAdmissionMilliseconds)
+					{
+						SlowestAdmission = Name;
+						SlowestAdmissionMilliseconds = Milliseconds;
+					}
+#endif
+				});
 			};
 			const int32 FirstService = NextAdmissionPhase;
-			NextAdmissionPhase = (FirstService + 1) % 5;
-			for (int32 Service = 0; Service < 5 && TerrainFrameBudget.RemainingMilliseconds(FPlatformTime::Seconds()) > 0.0; ++Service)
+			NextAdmissionPhase = (FirstService + 1) % 4;
+			for (int32 Service = 0; Service < 4 && TerrainFrameBudget.RemainingMilliseconds(FPlatformTime::Seconds()) > 0.0; ++Service)
 			{
-				switch ((FirstService + Service) % 5)
+				switch ((FirstService + Service) % 4)
 				{
 				case 0:
 					Run(EVoxelPublishPhase::Prepare, [this]
@@ -662,20 +543,13 @@ void FVoxelViewManager::Tick(
 					});
 					break;
 				case 1:
-					RunAdmission([this](const double Deadline) { ProcessDataAdmissions(Deadline); });
+					RunAdmission(TEXT("data"), [this](const double Deadline) { ProcessDataAdmissions(Deadline); });
 					break;
 				case 2:
-					RunAdmission([this](const double Deadline) { ProcessFineShardAdmissions(Deadline); });
+					RunAdmission(TEXT("fineShard"), [this](const double Deadline) { ProcessFineShardAdmissions(Deadline); });
 					break;
 				case 3:
-					RunAdmission([this](const double Deadline) { ProcessAdmissions(Deadline); });
-					break;
-				case 4:
-					if (!bCoverageReadScope)
-					{
-						RunAdmission([this](const double Deadline) { PumpHeightfieldTransitions(Deadline); });
-						RunAdmission([this](const double Deadline) { PumpVolumeTransitions(Deadline); });
-					}
+					RunAdmission(TEXT("mesh"), [this](const double Deadline) { ProcessAdmissions(Deadline); });
 					break;
 				}
 			}
@@ -742,9 +616,10 @@ void FVoxelViewManager::Tick(
 #if !UE_BUILD_SHIPPING
 	if (FrameTimings.bPublishBudgetOverrun && FPlatformTime::Seconds() >= NextBudgetLog)
 	{
-		UE_LOG(LogTemp, Display, TEXT("Voxel terrain budget overrun: totalMs=%.3f maximumOperationMs=%.3f budgetMs=%.3f planMs=%.3f admissionMs=%.3f prepareMs=%.3f commitMs=%.3f retireMs=%.3f workers=%d invalidTiming=%d overloaded=%d"),
+		UE_LOG(LogTemp, Display, TEXT("Voxel terrain budget overrun: totalMs=%.3f maximumOperationMs=%.3f budgetMs=%.3f planMs=%.3f admissionMs=%.3f slowestAdmission=%s slowestAdmissionMs=%.3f prepareMs=%.3f commitMs=%.3f retireMs=%.3f workers=%d invalidTiming=%d overloaded=%d"),
 			FrameTimings.PublishTotalMilliseconds, FrameTimings.PublishMaximumOperationMilliseconds, Module.GetTerrainFrameContext().GetAllocation().TotalMilliseconds,
-			FrameTimings.PublishPlanMilliseconds, FrameTimings.AdmissionMilliseconds, FrameTimings.PublishPrepareMilliseconds,
+			FrameTimings.PublishPlanMilliseconds, FrameTimings.AdmissionMilliseconds, SlowestAdmission, SlowestAdmissionMilliseconds,
+			FrameTimings.PublishPrepareMilliseconds,
 			FrameTimings.PublishCommitMilliseconds, FrameTimings.RetireMilliseconds,
 			Module.GetTerrainFrameContext().GetAllocation().MaximumWorkers,
 			Module.GetTerrainFrameContext().GetAllocation().bInvalidTiming,
@@ -764,7 +639,6 @@ void FVoxelViewManager::AdvanceCoveragePlan(const double InDeadline)
 	const double Start = FPlatformTime::Seconds();
 	if (!CoverageContinuation.IsValid())
 	{
-		if (!AreTransitionDirectoriesReady()) return;
 		CoveragePassFirstFrame = Module.GetTerrainFrameContext().GetFrameCounter();
 		bActiveCoverageFull = bCoverageDirtyFull;
 		bCoverageDirtyFull = false;
@@ -779,7 +653,7 @@ void FVoxelViewManager::AdvanceCoveragePlan(const double InDeadline)
 		{
 			ActiveCoveragePublishGroups = MoveTemp(OpenPublishGroups);
 		}
-		CoverageContinuation = ResolveTransitionVisibilitySteps();
+		CoverageContinuation = ResolveCoverageVisibilitySteps();
 		InvalidateCoverageCommitGate();
 	}
 	{
@@ -825,20 +699,6 @@ bool FVoxelViewManager::IsAdmissionDataReady(const FVoxelViewAdmission& InAdmiss
 	const FVoxelChangeHierarchy& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
 	switch (InAdmission.Kind)
 	{
-	case EVoxelViewAdmissionKind::VoxelProxy:
-		Key.Kind = EVoxelTaskKind::GenerateVoxelProxy;
-		MeshKind = EVoxelTaskKind::BuildVoxelProxy;
-		Key.Stamp.ViewKey = InAdmission.ProxyKey;
-		Key.Stamp.Revision = Hierarchy.GetVoxelProxyRevision(InAdmission.ProxyKey);
-		if (const auto* Geometry = GetViewInterest().FindGeometry(InAdmission.ProxyKey))
-		{
-			Key.Stamp = MakeRepresentationStamp(*Geometry, Key.Stamp.Revision);
-		}
-		else
-		{
-			return false;
-		}
-		break;
 	case EVoxelViewAdmissionKind::Surface:
 		Key.Kind = EVoxelTaskKind::GenerateSurface;
 		MeshKind = EVoxelTaskKind::BuildSurface;
@@ -987,14 +847,6 @@ bool FVoxelViewManager::IsServiceAdmissionIdentityCurrent(const FVoxelTaskKey& I
 			Section->Stamp.Token != InIdentity.Stamp.Token || Section->CommittedRevision != InIdentity.Stamp.Revision) return false;
 		break;
 	}
-	case EVoxelTaskKind::GenerateVoxelProxy:
-	case EVoxelTaskKind::BuildVoxelProxy:
-		Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-		Admission.ProxyKey = InIdentity.Stamp.ViewKey;
-		if (!GetInputRoot().ProxyWanted.Contains(Admission.ProxyKey)) return false;
-		Geometry = GetViewInterest().FindGeometry(Admission.ProxyKey);
-		Revision = Hierarchy.GetVoxelProxyRevision(Admission.ProxyKey);
-		break;
 	case EVoxelTaskKind::GenerateSurface:
 	case EVoxelTaskKind::BuildSurface:
 		Admission.Kind = EVoxelViewAdmissionKind::Surface;
@@ -1017,8 +869,7 @@ bool FVoxelViewManager::IsServiceAdmissionIdentityCurrent(const FVoxelTaskKey& I
 	if (Admission.Kind != EVoxelViewAdmissionKind::Fine &&
 		(!Geometry || !IsRepresentationStampCurrent(InIdentity.Stamp) || *Geometry != InIdentity.Stamp.GeometryIdentity ||
 			(Module.IsAuthority() ? Revision != InIdentity.Stamp.Revision : Revision > InIdentity.Stamp.Revision))) return false;
-	const bool bDataOnly = InIdentity.Kind == EVoxelTaskKind::GenerateVoxelProxy ||
-		InIdentity.Kind == EVoxelTaskKind::GenerateSurface || InIdentity.Kind == EVoxelTaskKind::GenerateMacro;
+	const bool bDataOnly = InIdentity.Kind == EVoxelTaskKind::GenerateSurface || InIdentity.Kind == EVoxelTaskKind::GenerateMacro;
 	return !IsAdmissionTerminalFailure(Admission) && !(bDataOnly ? IsAdmissionDataReady(Admission, true) : IsAdmissionMeshReady(Admission));
 }
 
@@ -1055,7 +906,7 @@ void FVoxelViewManager::ProcessServiceAdmissions(const bool bInDataOnly, const d
 	const auto& Policy = Module.GetViewSettings();
 	const int32 Stage = bInDataOnly ? 0 : 1;
 	const int32 Limits[] = {bInDataOnly ? 0 : Policy.Budget.FineAdmissionPerFrame,
-		bInDataOnly ? Policy.Budget.DataAdmissionPerFrame : Policy.Budget.VoxelProxyAdmissionPerFrame,
+		0,
 		bInDataOnly ? Policy.Budget.DataAdmissionPerFrame : Policy.Budget.SurfaceAdmissionPerFrame,
 		bInDataOnly ? Policy.Budget.DataAdmissionPerFrame : Policy.Budget.MacroAdmissionPerFrame};
 	int32 Submitted[4] = {};
@@ -1123,12 +974,6 @@ void FVoxelViewManager::ProcessServiceAdmissions(const bool bInDataOnly, const d
 				Identity.Stamp.Revision = Section->CommittedRevision;
 				break;
 			}
-			case EVoxelViewAdmissionKind::VoxelProxy:
-				if (!bInDataOnly && GetInputRoot().bInitialLayout && VoxelSeamPolicy::IsEnabled()) continue;
-				Identity.Kind = bInDataOnly ? EVoxelTaskKind::GenerateVoxelProxy : EVoxelTaskKind::BuildVoxelProxy;
-				Geometry = Interest.FindGeometry(Admission.ProxyKey);
-				Revision = Hierarchy.GetVoxelProxyRevision(Admission.ProxyKey);
-				break;
 			case EVoxelViewAdmissionKind::Surface:
 				Identity.Kind = bInDataOnly ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::BuildSurface;
 				Geometry = Interest.FindGeometry(Admission.SurfaceKey);
@@ -1148,9 +993,9 @@ void FVoxelViewManager::ProcessServiceAdmissions(const bool bInDataOnly, const d
 			if (bReady || IsAdmissionTerminalFailure(Admission))
 			{
 				AdmissionAges[Stage].Remove(Identity);
-				if (bReady && !Scheduler.Has(Identity.Stamp, Identity.Kind) && !HasDeferredRepresentation(Identity.Stamp))
+				if (!Scheduler.Has(Identity.Stamp, Identity.Kind) && !HasDeferredRepresentation(Identity.Stamp))
 				{
-					Scheduler.CancelTask(Identity.Kind, Identity.Stamp);
+					if (bReady) Scheduler.CancelTask(Identity.Kind, Identity.Stamp);
 					if (bInDataOnly && PreparedEnvironmentRetentions.Remove(Identity) > 0)
 						Module.ReleaseGenerationFacts(MakeCoarseGenerationConsumer(Identity.Stamp.GeometryIdentity, Identity.Stamp));
 				}
@@ -1159,8 +1004,7 @@ void FVoxelViewManager::ProcessServiceAdmissions(const bool bInDataOnly, const d
 			if (Scheduler.Has(Identity.Stamp, Identity.Kind) || HasDeferredRepresentation(Identity.Stamp) || Limits[Kind] <= 0) continue;
 			if (!bInDataOnly && Geometry && Module.IsAuthority())
 			{
-				const EVoxelTaskKind DataKind = Admission.Kind == EVoxelViewAdmissionKind::VoxelProxy ? EVoxelTaskKind::GenerateVoxelProxy :
-					Admission.Kind == EVoxelViewAdmissionKind::Surface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
+				const EVoxelTaskKind DataKind = Admission.Kind == EVoxelViewAdmissionKind::Surface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
 				if (!PreparedData.Contains({DataKind, Identity.Stamp})) continue;
 			}
 			EVoxelWorkClass WorkClass = EVoxelWorkClass::Visible;
@@ -1245,7 +1089,6 @@ void FVoxelViewManager::ProcessServiceAdmissions(const bool bInDataOnly, const d
 		if (!bInDataOnly) bSubmitted = TrySubmitAdmission(*Admission);
 		else switch (Admission->Kind)
 		{
-		case EVoxelViewAdmissionKind::VoxelProxy: bSubmitted = RequestVoxelProxy(Admission->ProxyKey, Admission->Priority, true); break;
 		case EVoxelViewAdmissionKind::Surface: bSubmitted = RequestSurface(Admission->SurfaceKey, Admission->Priority, true); break;
 		case EVoxelViewAdmissionKind::Macro: bSubmitted = RequestMacro(Admission->MacroKey, Admission->Priority, true); break;
 		default: break;
@@ -1278,8 +1121,7 @@ FVoxelTaskStamp FVoxelViewManager::MakeRepresentationStamp(const FVoxelTerrainGe
 		if (Existing->Stamp.Revision == InRevision) return Existing->Stamp;
 		if (!Module.IsAuthority() && Existing->Stamp.Revision > InRevision)
 		{
-			const EVoxelTaskKind Kind = InGeometry.Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-				EVoxelTaskKind::GenerateVoxelProxy : InGeometry.Key.Representation == EVoxelTerrainRepresentation::Surface ?
+			const EVoxelTaskKind Kind = InGeometry.Key.Representation == EVoxelTerrainRepresentation::Surface ?
 				EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
 			const auto* Pending = PreparedData.Find({Kind, Existing->Stamp});
 			if (Pending && *Pending && ((*Pending)->PreparedRevisionAdmission == EVoxelTerrainResourceAdmission::None ||
@@ -1298,9 +1140,6 @@ FVoxelTaskStamp FVoxelViewManager::MakeRepresentationStamp(const FVoxelTerrainGe
 	Stamp.GeometryIdentity = InGeometry;
 	switch (InGeometry.Key.Representation)
 	{
-	case EVoxelTerrainRepresentation::VoxelProxy:
-		Stamp.ViewKey = {InGeometry.Key.Coordinate, InGeometry.Key.Level};
-		break;
 	case EVoxelTerrainRepresentation::Surface:
 		Stamp.SurfaceKey = {FIntPoint(InGeometry.Key.Coordinate.X, InGeometry.Key.Coordinate.Y), InGeometry.Key.Level};
 		break;
@@ -1349,10 +1188,6 @@ bool FVoxelViewManager::IsPreparedDataCurrent(const FVoxelTaskKey& InKey) const
 	};
 	switch (InKey.Kind)
 	{
-	case EVoxelTaskKind::GenerateVoxelProxy:
-		return GetInputRoot().ProxyWanted.Contains(InKey.Stamp.ViewKey) && RevisionCurrent(Hierarchy.GetVoxelProxyRevision(InKey.Stamp.ViewKey)) &&
-			   GetViewInterest().FindGeometry(InKey.Stamp.ViewKey) &&
-			   *GetViewInterest().FindGeometry(InKey.Stamp.ViewKey) == InKey.Stamp.GeometryIdentity;
 	case EVoxelTaskKind::GenerateSurface:
 		return GetInputRoot().SurfaceWanted.Contains(InKey.Stamp.SurfaceKey) && RevisionCurrent(Hierarchy.GetSurfaceRevision(InKey.Stamp.SurfaceKey)) &&
 			   GetViewInterest().FindGeometry(InKey.Stamp.SurfaceKey) &&
@@ -1376,8 +1211,7 @@ void FVoxelViewManager::PrunePreparedData()
 		}
 	for (auto It = PreparedData.CreateIterator(); It; ++It)
 	{
-		const EVoxelTaskKind MeshKind = It.Key().Kind == EVoxelTaskKind::GenerateVoxelProxy ? EVoxelTaskKind::BuildVoxelProxy :
-			It.Key().Kind == EVoxelTaskKind::GenerateSurface ? EVoxelTaskKind::BuildSurface : EVoxelTaskKind::BuildMacro;
+		const EVoxelTaskKind MeshKind = It.Key().Kind == EVoxelTaskKind::GenerateSurface ? EVoxelTaskKind::BuildSurface : EVoxelTaskKind::BuildMacro;
 		if (!IsPreparedDataCurrent(It.Key()) || Scheduler.IsTerminal(It.Key()) || Scheduler.IsTerminal({MeshKind, It.Key().Stamp}))
 		{
 			PreparedDataBytes -= It.Value()->ResultBytes() + sizeof(FVoxelTaskResult) + sizeof(FVoxelTaskKey);
@@ -1386,7 +1220,7 @@ void FVoxelViewManager::PrunePreparedData()
 	}
 	Scheduler.CancelMatching([this](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
 	{
-		return (Kind == EVoxelTaskKind::GenerateVoxelProxy || Kind == EVoxelTaskKind::GenerateSurface ||
+		return (Kind == EVoxelTaskKind::GenerateSurface ||
 			Kind == EVoxelTaskKind::GenerateMacro) && !IsPreparedDataCurrent({ Kind, Stamp });
 	});
 }
@@ -1422,8 +1256,16 @@ TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> FVoxelViewM
 	const FVoxelGenerationBounds& InBounds)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewEnvironmentRetention);
-	auto& Retention = PreparedEnvironmentRetentions.FindOrAdd(InKey);
-	if (!Retention) Retention = RetainEnvironmentData(InGenerator, InBounds);
+	if (const auto* Existing = PreparedEnvironmentRetentions.Find(InKey)) return *Existing;
+	// 中远景的事实订阅早于工作任务，必须单独限制在途预检，给已登记的共享事实留下输入空间。
+	const int32 MaximumPreflights = FMath::Max(1, Module.GetViewSettings().Budget.CoveragePreparationBatchSize);
+	if (PreparedEnvironmentRetentions.Num() >= MaximumPreflights)
+	{
+		RecordDataAdmissionGate(InKey.Stamp, TEXT("EnvironmentPreflightBacklog"));
+		return nullptr;
+	}
+	auto Retention = RetainEnvironmentData(InGenerator, InBounds);
+	if (Retention) PreparedEnvironmentRetentions.Add(InKey, Retention);
 	return Retention;
 }
 
@@ -1479,11 +1321,9 @@ bool FVoxelViewManager::EnqueuePreparedData(FVoxelTaskRequest&& InRequest, const
 			return;
 		}
 		const auto& Interest = GetViewInterest();
-		const auto* Geometry = Result.VoxelProxy ? Interest.FindGeometry(Result.VoxelProxy->Key) :
-			Result.Surface ? Interest.FindGeometry(Result.Surface->Key) :
+		const auto* Geometry = Result.Surface ? Interest.FindGeometry(Result.Surface->Key) :
 			Result.Macro ? Interest.FindGeometry(Result.Macro->Key) : nullptr;
-		if (!Geometry || (Result.VoxelProxy && *Geometry != Result.VoxelProxy->Geometry) ||
-			(Result.Surface && *Geometry != Result.Surface->Geometry) || (Result.Macro && *Geometry != Result.Macro->Geometry))
+		if (!Geometry || (Result.Surface && *Geometry != Result.Surface->Geometry) || (Result.Macro && *Geometry != Result.Macro->Geometry))
 		{
 			RecordDataAdmissionGate(Key.Stamp, TEXT("DataGeometryStale"));
 			return;
@@ -1513,33 +1353,6 @@ bool FVoxelViewManager::EnqueuePreparedData(FVoxelTaskRequest&& InRequest, const
 			return;
 		}
 		RecordDataAdmissionGate(Key.Stamp, TEXT("DataAccepted"));
-		if (GetInputRoot().bInitialLayout && Prepared->VoxelProxy)
-		{
-			VoxelProxyData.Add(Prepared->VoxelProxy->Key, Prepared->VoxelProxy);
-			MarkCoverageDirty(VoxelProxyCoverageRect(Prepared->VoxelProxy->Key));
-		}
-		if (!GetInputRoot().bInitialLayout && !ShouldDeferCoverage(VoxelProxyCoverageRect(Prepared->Stamp.ViewKey)) &&
-			Prepared->bKnownEmptyMesh && Prepared->VoxelProxy && !VoxelProxySources.Contains(Prepared->Stamp.ViewKey))
-		{
-			if (!Prepared->InputResourceLease) return;
-			FVoxelTaskResult Empty;
-			Empty.Kind = Prepared->Kind;
-			Empty.Stamp = Prepared->Stamp;
-			Empty.OverlayReadResult = Prepared->OverlayReadResult;
-			Empty.VoxelProxy = Prepared->VoxelProxy;
-			Empty.VoxelProxyMesh = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionMeshResult>(Prepared->InputResourceLease);
-			Empty.VoxelProxyMesh->ResourceLease = Prepared->InputResourceLease;
-			Empty.VoxelProxyMesh->FrozenVoxelProxy = Prepared->VoxelProxy;
-			Empty.VoxelProxyMesh->ValidateAndCache();
-			Empty.VoxelProxyMesh->InputWorkReceipt = Prepared->WorkReceipt;
-			if (PublishVoxelProxy(Empty))
-			{
-				++SkippedProxyMeshes;
-				MarkCoverageDirty(VoxelProxyCoverageRect(Prepared->Stamp.ViewKey));
-				RemovePreparedData(Key);
-				return;
-			}
-		}
 	}, CallbackBindingError))
 		{
 			Scheduler.ObserveDemand(InRequest.Kind, InRequest.Stamp,
@@ -1593,10 +1406,6 @@ bool FVoxelViewManager::TryAcceptPreparedRevision(const FVoxelTaskKey& InKey, FV
 	FVoxelGenerationRequiredSourceScope ResultSource(&Resources.Get(), InOutResult.InputResourceLease.Get());
 	switch (InKey.Kind)
 	{
-	case EVoxelTaskKind::GenerateVoxelProxy:
-		bAccepted = Hierarchy.GetVoxelProxyRevision(InKey.Stamp.ViewKey) == InKey.Stamp.Revision ||
-			Hierarchy.SetVoxelProxyRevision(InKey.Stamp.ViewKey, InKey.Stamp.Revision, Error);
-		break;
 	case EVoxelTaskKind::GenerateSurface:
 		bAccepted = Hierarchy.GetSurfaceRevision(InKey.Stamp.SurfaceKey) == InKey.Stamp.Revision ||
 			Hierarchy.SetSurfaceRevision(InKey.Stamp.SurfaceKey, InKey.Stamp.Revision, Error);
@@ -1628,33 +1437,9 @@ TSharedPtr<const FVoxelTaskResult, ESPMode::ThreadSafe> FVoxelViewManager::FindP
 	return *Data;
 }
 
-int32 FVoxelViewManager::VoxelProxyTerrainStage(const FVoxelViewKey& InKey) const
-{
-	return Module.GetCurrentInterest().CriticalDependencies.Contains(
-		{EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level}) ? 0 : 1;
-}
-
 int32 FVoxelViewManager::AdmissionTerrainStage(const FVoxelViewAdmission& InAdmission) const
 {
-	return InAdmission.Kind == EVoxelViewAdmissionKind::VoxelProxy
-		? VoxelProxyTerrainStage(InAdmission.ProxyKey) : static_cast<int32>(InAdmission.Kind);
-}
-
-EVoxelWorkClass FVoxelViewManager::VolumeTransitionWorkClass(const FVoxelViewKey& InOwner) const
-{
-	const auto Context = DesiredVolumeContexts.FindRef(InOwner);
-	if (Context && Context->Patches.ContainsByPredicate(
-					   [this](const FVoxelBoundaryTransitionPatch& Patch)
-					   {
-						   const auto* Demand = Patch.Face.Neighbor.Level == 0 ? GetViewInterest().Exact.Find(Patch.Face.Neighbor.Coordinate) : nullptr;
-						   return Demand && (Demand->bWarmupData || Demand->bWarmupCollision || Demand->bMovementCriticalFine ||
-												Demand->bMovementCriticalCollision || Demand->bMovementCriticalData);
-					   }))
-		return EVoxelWorkClass::Critical;
-	return VoxelProxyTerrainStage(InOwner) == 0 || (Context && Context->Patches.ContainsByPredicate([](const FVoxelBoundaryTransitionPatch& Patch)
-	{
-		return Patch.Face.Neighbor.Level == 0;
-	})) ? EVoxelWorkClass::Interactive : EVoxelWorkClass::Boundary;
+	return static_cast<int32>(InAdmission.Kind);
 }
 
 bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, const FVoxelTaskStamp& InStamp,
@@ -1701,13 +1486,6 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 			InOutWorkClass = FVoxelTerrainWorkSelection::IsNear(Priority->Band) ? EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
 		}
 		break;
-	case EVoxelTaskKind::BuildVoxelProxy:
-	case EVoxelTaskKind::GenerateVoxelProxy:
-	case EVoxelTaskKind::BuildVolumeTransition:
-		Spatial = {EVoxelTerrainRepresentation::VoxelProxy, InStamp.ViewKey.Coordinate, InStamp.ViewKey.Level};
-		Priority = Latest.GeometryServicePriorities.Find(Spatial);
-		InOutWorkClass = InKind == EVoxelTaskKind::GenerateVoxelProxy ? EVoxelWorkClass::Prefetch : EVoxelWorkClass::Boundary;
-		break;
 	case EVoxelTaskKind::BuildSurface:
 	case EVoxelTaskKind::GenerateSurface:
 		Spatial = {EVoxelTerrainRepresentation::Surface, FIntVector(InStamp.SurfaceKey.Coordinate.X, InStamp.SurfaceKey.Coordinate.Y, 0), InStamp.SurfaceKey.Level};
@@ -1719,16 +1497,6 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 		Spatial = {EVoxelTerrainRepresentation::Macro, FIntVector(InStamp.MacroKey.Coordinate.X, InStamp.MacroKey.Coordinate.Y, 0), InStamp.MacroKey.Level};
 		Priority = Latest.GeometryServicePriorities.Find(Spatial);
 		InOutWorkClass = InKind == EVoxelTaskKind::GenerateMacro ? EVoxelWorkClass::Prefetch : EVoxelWorkClass::Background;
-		break;
-	case EVoxelTaskKind::BuildViewTransition:
-	case EVoxelTaskKind::BuildViewCoverage:
-		if (InStamp.Section.Z != -1)
-		{
-			Spatial = {static_cast<EVoxelHeightfieldRepresentation>(InStamp.Section.Z) == EVoxelHeightfieldRepresentation::Surface
-				? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro,
-				FIntVector(InStamp.Section.X, InStamp.Section.Y, 0), InStamp.ViewKey.Level};
-			Priority = Latest.GeometryServicePriorities.Find(Spatial);
-		}
 		break;
 	default:
 		return false;
@@ -1758,11 +1526,6 @@ void FVoxelViewManager::UpdateTaskPriorities()
 		{
 			switch (Kind)
 			{
-			case EVoxelTaskKind::BuildVoxelProxy:
-				Stage = IsCriticalDependency({EVoxelTerrainRepresentation::VoxelProxy, Stamp.ViewKey.Coordinate, Stamp.ViewKey.Level})
-							? 0
-							: VoxelProxyTerrainStage(Stamp.ViewKey);
-				break;
 			case EVoxelTaskKind::BuildSurface:
 				Stage = IsCriticalDependency({EVoxelTerrainRepresentation::Surface, FIntVector(Stamp.SurfaceKey.Coordinate.X, Stamp.SurfaceKey.Coordinate.Y, 0),
 							Stamp.SurfaceKey.Level})
@@ -1830,67 +1593,12 @@ void FVoxelViewManager::RebuildAdmissions(TConstArrayView<FVector> InObservers)
 	FMemory::Memzero(ServiceAdmissionScans);
 }
 
-void FVoxelViewManager::TrackReadyTerrainNode(FVoxelViewKey InKey)
-{
-	if (bReadyTerrainBranchesDirty) return;
-	while (InKey.Level < 24)
-	{
-		bool bAlreadyPresent = false;
-		ReadyTerrainBranches.Add(InKey, &bAlreadyPresent);
-		if (bAlreadyPresent) break;
-		InKey = InKey.GetParent();
-	}
-}
-
-void FVoxelViewManager::RebuildReadyTerrainBranches()
-{
-	ReadyTerrainBranches.Reset();
-	bReadyTerrainBranchesDirty = false;
-	for (const FIntVector& Key : FineReady) TrackReadyTerrainNode({ Key, 0 });
-	for (const FVoxelViewKey& Key : VoxelProxyReady) TrackReadyTerrainNode(Key);
-}
-
-#if WITH_DEV_AUTOMATION_TESTS
-void FVoxelViewManager::SortAdmissionsByPriority(TArray<FVoxelViewAdmission>& InOutAdmissions)
-
-{
-	InOutAdmissions.Sort([](const FVoxelViewAdmission& A, const FVoxelViewAdmission& B)
-	{
-		if (A.Priority != B.Priority) return A.Priority < B.Priority;
-		return A.DistanceCells != B.DistanceCells ? A.DistanceCells < B.DistanceCells :
-			static_cast<uint8>(A.Kind) < static_cast<uint8>(B.Kind);
-	});
-}
-
-double FVoxelViewManager::ResolveAdmissionFrontier(
-	const TConstArrayView<FVoxelViewAdmission> InAdmissions,
-	const TFunctionRef<bool(const FVoxelViewAdmission&)> InIsReady,
-	const double InBandWidthCells)
-{
-	for (const FVoxelViewAdmission& Admission : InAdmissions)
-	{
-		if (!InIsReady(Admission))
-		{
-			return Admission.DistanceCells + InBandWidthCells;
-		}
-	}
-	return TNumericLimits<double>::Max();
-}
-
-#endif
-
 bool FVoxelViewManager::IsAdmissionMeshReady(const FVoxelViewAdmission& A) const
 {
 	switch (A.Kind)
 	{
 	case EVoxelViewAdmissionKind::Fine:
 		return IsFineGeometryPrepared(A.FineKey);
-	case EVoxelViewAdmissionKind::VoxelProxy:
-		{
-		const auto Data = VoxelProxyData.FindRef(A.ProxyKey);
-		const auto* Geometry = GetViewInterest().FindGeometry(A.ProxyKey);
-		return VoxelProxyReady.Contains(A.ProxyKey) && Data && Geometry && Data->Geometry == *Geometry;
-		}
 	case EVoxelViewAdmissionKind::Surface:
 		{
 		const auto Data = SurfaceData.FindRef(A.SurfaceKey);
@@ -1917,10 +1625,6 @@ bool FVoxelViewManager::IsAdmissionPresented(const FVoxelViewAdmission& InAdmiss
 	case EVoxelViewAdmissionKind::Fine:
 		if (!VisibleTerrainNodes.Contains({InAdmission.FineKey, 0})) return false;
 		return IsFinePresented(InAdmission.FineKey);
-	case EVoxelViewAdmissionKind::VoxelProxy:
-		if (!VisibleTerrainNodes.Contains(InAdmission.ProxyKey)) return false;
-		SourceId = VoxelProxySources.FindRef(InAdmission.ProxyKey);
-		break;
 	case EVoxelViewAdmissionKind::Surface:
 		SourceId = SurfaceSources.FindRef(InAdmission.SurfaceKey);
 		break;
@@ -1940,10 +1644,6 @@ bool FVoxelViewManager::IsTerrainGeometryPresented(const FVoxelTerrainGeometry& 
 	FVoxelViewAdmission Admission;
 	switch (InGeometry.Key.Representation)
 	{
-	case EVoxelTerrainRepresentation::VoxelProxy:
-		Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-		Admission.ProxyKey = {InGeometry.Key.Coordinate, InGeometry.Key.Level};
-		break;
 	case EVoxelTerrainRepresentation::Surface:
 		Admission.Kind = EVoxelViewAdmissionKind::Surface;
 		Admission.SurfaceKey = {FIntPoint(InGeometry.Key.Coordinate.X, InGeometry.Key.Coordinate.Y), InGeometry.Key.Level};
@@ -1996,7 +1696,7 @@ bool FVoxelViewManager::IsAdmissionTerminalFailure(const FVoxelViewAdmission& A)
 	if (A.Kind == EVoxelViewAdmissionKind::Fine)
 	{
 		const auto* Section = Module.GetRuntime()->FindSection(A.FineKey);
-		const auto* Slot = FineShardSlots.Find({A.FineKey * 16, 16});
+		const auto* Slot = FineShardSlots.Find({A.FineKey * VoxelBlock::Size, VoxelBlock::Size});
 		return (Section && Section->Status == EVoxelSectionStatus::Failed) || (Slot && !Slot->Build.GetFailure().IsEmpty());
 	}
 	FVoxelTaskStamp Stamp;
@@ -2004,14 +1704,7 @@ bool FVoxelViewManager::IsAdmissionTerminalFailure(const FVoxelViewAdmission& A)
 	const auto& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
 	EVoxelTaskKind DataKind, MeshKind;
 	const FVoxelTerrainGeometry* Geometry = nullptr;
-	if (A.Kind == EVoxelViewAdmissionKind::VoxelProxy)
-	{
-		Stamp.ViewKey = A.ProxyKey;
-		Stamp.Revision = Hierarchy.GetVoxelProxyRevision(A.ProxyKey);
-		Geometry = GetViewInterest().FindGeometry(A.ProxyKey);
-		DataKind = EVoxelTaskKind::GenerateVoxelProxy; MeshKind = EVoxelTaskKind::BuildVoxelProxy;
-	}
-	else if (A.Kind == EVoxelViewAdmissionKind::Surface)
+	if (A.Kind == EVoxelViewAdmissionKind::Surface)
 	{
 		Stamp.SurfaceKey = A.SurfaceKey;
 		Stamp.Revision = Hierarchy.GetSurfaceRevision(A.SurfaceKey);
@@ -2104,9 +1797,6 @@ bool FVoxelViewManager::TrySubmitAdmission(const FVoxelViewAdmission& A)
 			return RequestFine(A.FineKey, Section->CommittedRevision);
 		}
 		return false;
-	case EVoxelViewAdmissionKind::VoxelProxy:
-		if (IsAdmissionMeshReady(A)) return false;
-		return RequestVoxelProxy(A.ProxyKey, A.Priority);
 	case EVoxelViewAdmissionKind::Surface:
 		if (IsAdmissionMeshReady(A)) return false;
 		return RequestSurface(A.SurfaceKey, A.Priority);
@@ -2127,9 +1817,6 @@ void FVoxelViewManager::CancelStaleViewTasks()
 		case EVoxelTaskKind::BuildFineMesh:
 			if (Stamp.Section.X == MIN_int32 && Stamp.Section.Y == 1) return !GetInputRoot().FinePagePlan.Pages.Contains({Stamp.ViewKey.Coordinate, Stamp.ViewKey.Level});
 			return !GetInputRoot().FineWanted.Contains(Stamp.Section);
-		case EVoxelTaskKind::BuildVoxelProxy:
-			return !GetInputRoot().ProxyWanted.Contains(Stamp.ViewKey) || !GetViewInterest().FindGeometry(Stamp.ViewKey) ||
-				   (!Stamp.bHasGeometryIdentity || *GetViewInterest().FindGeometry(Stamp.ViewKey) != Stamp.GeometryIdentity);
 		case EVoxelTaskKind::BuildSurface:
 		case EVoxelTaskKind::BuildWater:
 			return !GetInputRoot().SurfaceWanted.Contains(Stamp.SurfaceKey) || !GetViewInterest().FindGeometry(Stamp.SurfaceKey) ||
@@ -2155,16 +1842,12 @@ void FVoxelViewManager::LogRepresentationState(const TConstArrayView<FVector> In
 			WorldEpoch, Work.Completed, Work.Used, Work.Discarded, Work.Unresolved, Work.CompletedMilliseconds,
 			Work.UsedMilliseconds, Work.DiscardedMilliseconds, Work.UnresolvedMilliseconds, Work.EffectiveRatio());
 	}
-	UE_LOG(LogTemp, Display, TEXT("Voxel actual RT coverage: serial=%llu F0Atoms=%d F1PlusAtoms=%d ProxyKeys=%d SurfaceKeys=%d MacroKeys=%d metricsInputRevision=%llu phase=%d cursor=%d"),
+	UE_LOG(LogTemp, Display, TEXT("Voxel actual RT coverage: serial=%llu F0Atoms=%d F1PlusAtoms=%d SurfaceKeys=%d MacroKeys=%d metricsInputRevision=%llu phase=%d cursor=%d"),
 		Presented ? Presented->GetSerial() : 0, Presented ? Presented->GetOwnerAtomCount(EVoxelFineOwnerKind::F0) : 0,
 		Presented ? Presented->GetOwnerAtomCount(EVoxelFineOwnerKind::F1Plus) : 0,
-		Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Proxy) : 0,
 		Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Surface) : 0,
 		Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Macro) : 0,
 		StatisticsInputRevision, StatisticsInputPhase, StatisticsInputCursor);
-	UE_LOG(LogTemp, Display, TEXT("Voxel volume topology reuse: retained=%llu promoted=%llu rejected=%llu guardWaits=%llu plannedMaximumLevel=%d regions=%d initialLayout=%d"),
-		VolumeCandidatesRetained, VolumeCandidatesPromoted, VolumeCandidatesRejected, VolumeCandidateGuardWaits,
-		int32(GetInputRoot().MaximumProxyLevel), VolumeCoveragePlans.Num(), int32(GetInputRoot().bInitialLayout));
 	UE_LOG(LogTemp, Display, TEXT("Voxel prepared data: readyBytes=%llu pendingBytes=%llu initialQueueLimit=%llu"),
 		PreparedDataBytes, PendingDataBytes, GetInputRoot().bInitialLayout ? GeometryResources.Limits.ResidentBytes : 0);
 	UE_LOG(LogTemp, Display, TEXT("Voxel resource grants: Geometry Input=%llu Working=%llu Staged=%llu Resident=%llu Overlap=%llu Facts Input=%llu Working=%llu Staged=%llu Resident=%llu Overlap=%llu"),
@@ -2184,42 +1867,22 @@ void FVoxelViewManager::LogRepresentationState(const TConstArrayView<FVector> In
 			const bool bSurface = Geometry.Key.Representation == EVoxelTerrainRepresentation::Surface;
 			const FIntPoint Coordinate(Geometry.Key.Coordinate.X, Geometry.Key.Coordinate.Y);
 			const uint8 Level = Geometry.Key.Level;
-			const FVoxelHeightfieldNodeKey Owner{bSurface ? EVoxelHeightfieldRepresentation::Surface : EVoxelHeightfieldRepresentation::Macro, Coordinate, Level};
 			const FVoxelViewSourceId Source = bSurface ? SurfaceSources.FindRef({Coordinate, Level}) : MacroSources.FindRef({Coordinate, Level});
 			uint64 Triangles = 0;
 			bool bFinalPartition = false;
 			const bool bNativeReady = Source && Publisher->GetPresentedTriangles(Source, Triangles, bFinalPartition);
 			if (Source && Publisher->IsCommitted(Source) && !Publisher->IsHidden(Source) && bNativeReady) continue;
 			++Logged;
-			const auto* Plan = HeightfieldCoveragePlans.Find(Owner);
-			FVoxelTaskStamp PlanStamp;
-			PlanStamp.WorldEpoch = WorldEpoch;
-			PlanStamp.Section = FIntVector(Coordinate.X, Coordinate.Y, int32(Owner.Representation));
-			PlanStamp.ViewKey.Level = Level;
-			PlanStamp.Token = Plan ? Plan->PendingSignature : 0;
-			const uint64 Desired = DesiredTransitionSignatures.FindRef(Owner);
-			FVoxelTaskStamp TransitionStamp = PlanStamp;
-			TransitionStamp.Token = PendingTransitionSignatures.FindRef(Owner);
-			TransitionStamp.OwnerId = TaskOwnerId;
-			TransitionStamp.OwnerIncarnation = TaskOwnerIncarnation;
-			TransitionStamp.bHasGeometryIdentity = true;
-			TransitionStamp.GeometryIdentity = Geometry;
-			TransitionStamp.GeometryRevision = GetTypeHash(Geometry);
-			const auto Inputs = DesiredHeightfieldInputs.FindRef(Owner);
 			const auto* Attempt = RepresentationAttempts.Find(Geometry.Key);
 			const EVoxelTaskKind DataKind = bSurface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
 			const EVoxelTaskKind MeshKind = bSurface ? EVoxelTaskKind::BuildSurface : EVoxelTaskKind::BuildMacro;
 			const bool bDataTask = Attempt && Scheduler.Has(Attempt->Stamp, DataKind);
 			const bool bMeshTask = Attempt && Scheduler.Has(Attempt->Stamp, MeshKind);
 			UE_LOG(LogTemp, Display,
-				TEXT("Voxel heightfield publication proof: key=%d:%d:%d:0:%d token=%llu dataTask=%d meshTask=%d preparedData=%d dataGate=%s planBlocked=%d planDesired=%llu planPending=%llu planBuilt=%llu planTask=%d transitionDesired=%llu transitionPending=%llu transitionTask=%d transitionPrepared=%llu transitionBuilt=%llu transitionQueued=%d inputCurrent=%d inputSources=%d source=%s committed=%d hidden=%d publishing=%d nativeReady=%d triangles=%llu finalPartition=%d"),
+				TEXT("Voxel heightfield publication proof: key=%d:%d:%d:0:%d token=%llu dataTask=%d meshTask=%d preparedData=%d dataGate=%s source=%s committed=%d hidden=%d publishing=%d nativeReady=%d triangles=%llu finalPartition=%d"),
 				int32(Geometry.Key.Representation), Coordinate.X, Coordinate.Y, int32(Level), Attempt ? Attempt->Stamp.Token : 0,
-				bDataTask, bMeshTask, Attempt && PreparedData.Contains({DataKind, Attempt->Stamp}), Attempt ? *Attempt->DataAdmissionGate.ToString() : TEXT("None"),
-				PendingHeightfieldPlanOwners.Contains(Owner), Plan ? Plan->DesiredSignature : 0, Plan ? Plan->PendingSignature : 0,
-				Plan && Plan->Plan ? Plan->Plan->Signature : 0, PlanStamp.Token && Scheduler.Has(PlanStamp, EVoxelTaskKind::BuildViewCoverage),
-				Desired, TransitionStamp.Token, TransitionStamp.Token && Scheduler.Has(TransitionStamp, EVoxelTaskKind::BuildViewTransition),
-				PreparedTransitionSignatures.FindRef(Owner), HeightfieldTransitionSignatures.FindRef(Owner), UnsubmittedTransitionOwners.Contains(Owner),
-				Inputs && AreHeightfieldInputsCurrent(*Inputs), Inputs ? Inputs->Sources.Num() : 0, *Source.Value.ToString(),
+				bDataTask, bMeshTask, Attempt && PreparedData.Contains({DataKind, Attempt->Stamp}),
+				Attempt ? *Attempt->DataAdmissionGate.ToString() : TEXT("None"), *Source.Value.ToString(),
 				Source && Publisher->IsCommitted(Source), Source && Publisher->IsHidden(Source),
 				Publisher->IsGroupBusy({uint8(bSurface ? 2 : 3), Coordinate, Level}), bNativeReady, Triangles, bFinalPartition);
 		}
@@ -2237,7 +1900,6 @@ void FVoxelViewManager::UpdateWantedTimestamps(
 		}
 	};
 	Refresh(FineLastWanted, GetInputRoot().FineWanted);
-	Refresh(VoxelProxyLastWanted, GetInputRoot().ProxyWanted);
 	Refresh(SurfaceLastWanted, GetInputRoot().SurfaceWanted);
 	Refresh(MacroLastWanted, GetInputRoot().MacroWanted);
 }
@@ -2248,20 +1910,9 @@ FVoxelCoverageBox FVoxelViewManager::FineCoverageBox(const FIntVector& InKey) co
 	return { Min, Min + FIntVector(ViewSectionSide) };
 }
 
-FVoxelCoverageBox FVoxelViewManager::VoxelProxyCoverageBox(const FVoxelViewKey& InKey) const
-{
-	const FVoxelGenerationBounds Bounds = InKey.GetBounds();
-	return { Bounds.Min, Bounds.Max };
-}
-
 FVoxelCoverageRect FVoxelViewManager::FineCoverageRect(const FIntVector& InKey) const
 {
 	return FineCoverageBox(InKey).ProjectXY();
-}
-
-FVoxelCoverageRect FVoxelViewManager::VoxelProxyCoverageRect(const FVoxelViewKey& InKey) const
-{
-	return VoxelProxyCoverageBox(InKey).ProjectXY();
 }
 
 FVoxelCoverageRect FVoxelViewManager::SurfaceCoverageRect(const FVoxelSurfaceTileKey& InKey) const
@@ -2289,18 +1940,6 @@ void FVoxelViewManager::GatherReadyWantedFineBoxes(TArray<FVoxelCoverageBox>& Ou
 	}
 }
 
-void FVoxelViewManager::GatherReadyWantedProxyBoxes(TArray<FVoxelCoverageBox>& OutCoverage) const
-{
-	OutCoverage.Reset();
-	OutCoverage.Reserve(VoxelProxyReady.Num());
-	for (const FVoxelViewKey& Key : VoxelProxyReady)
-	{
-		FVoxelViewSourceId SourceId = VoxelProxySources.FindRef(Key);
-		if (GetInputRoot().ProxyWanted.Contains(Key) && VisibleTerrainNodes.Contains(Key) &&
-			(!SourceId || (!Publisher->IsHidden(SourceId) && Publisher->IsCommitted(SourceId)))) OutCoverage.Add(VoxelProxyCoverageBox(Key));
-	}
-}
-
 void FVoxelViewManager::GatherReadyWantedSurfaceRects(TArray<FVoxelCoverageRect>& OutCoverage) const
 {
 	OutCoverage.Reset();
@@ -2325,46 +1964,11 @@ void FVoxelViewManager::GatherReadyWantedMacroRects(TArray<FVoxelCoverageRect>& 
 	}
 }
 
-void FVoxelViewManager::GatherReadyWantedProxySurfaceRects(
-	const FVoxelCoverageRect& InTarget,
-	TArray<FVoxelCoverageRect>& OutCoverage) const
-{
-	OutCoverage.Reset();
-	for (const FVoxelViewKey& Key : VoxelProxyReady)
-	{
-		FVoxelViewSourceId SourceId = VoxelProxySources.FindRef(Key);
-		if (!GetInputRoot().ProxyWanted.Contains(Key) || !VisibleTerrainNodes.Contains(Key) ||
-			!SourceId || Publisher->IsHidden(SourceId) || !Publisher->IsCommitted(SourceId) || !VoxelProxyCoverageRect(Key).Intersects(InTarget))
-		{
-			continue;
-		}
-		if (const auto Coverage = ProxySurfaceCoverage.FindRef(Key))
-		{
-			for (const FVoxelCoverageRect& Rect : Coverage->TopSurfaceCoverage)
-			{
-				if (Rect.Intersects(InTarget))
-				{
-					OutCoverage.Add(Rect);
-				}
-			}
-		}
-	}
-}
-
-void FVoxelViewManager::UpdateProxySurfaceCoverage(TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe> InData)
-{
-	bHeightfieldTopologyDirty |= !GetInputRoot().bInitialLayout;
-	check(InData && InData->CapturedSurfaceRows == InData->GridSide);
-	const auto Key = InData->Key;
-	ProxySurfaceCoverage.Add(Key, MoveTemp(InData));
-}
-
 void FVoxelViewManager::GatherCurrentRenderDomainRects(TArray<FVoxelCoverageRect>& OutCoverage) const
 {
 	OutCoverage.Reset();
-	OutCoverage.Reserve(GetInputRoot().FineWanted.Num() + GetInputRoot().ProxyWanted.Num() + GetInputRoot().SurfaceWanted.Num() + GetInputRoot().MacroWanted.Num());
+	OutCoverage.Reserve(GetInputRoot().FineWanted.Num() + GetInputRoot().SurfaceWanted.Num() + GetInputRoot().MacroWanted.Num());
 	for (const FIntVector& Key : GetInputRoot().FineWanted) OutCoverage.Add(FineCoverageRect(Key));
-	for (const FVoxelViewKey& Key : GetInputRoot().ProxyWanted) OutCoverage.Add(VoxelProxyCoverageRect(Key));
 	for (const FVoxelSurfaceTileKey& Key : GetInputRoot().SurfaceWanted) OutCoverage.Add(SurfaceCoverageRect(Key));
 	for (const FVoxelMacroTileKey& Key : GetInputRoot().MacroWanted) OutCoverage.Add(MacroCoverageRect(Key));
 }
@@ -2374,13 +1978,6 @@ bool FVoxelViewManager::IsFineReplacementReady(const FIntVector& InKey) const
 	FCoveragePassSnapshot Snapshot;
 	BuildCoveragePassSnapshot(Snapshot);
 	return IsFineReplacementReady(InKey, Snapshot);
-}
-
-bool FVoxelViewManager::IsProxyReplacementReady(const FVoxelViewKey& InKey) const
-{
-	FCoveragePassSnapshot Snapshot;
-	BuildCoveragePassSnapshot(Snapshot);
-	return IsProxyReplacementReady(InKey, Snapshot);
 }
 
 bool FVoxelViewManager::IsSurfaceReplacementReady(const FVoxelSurfaceTileKey& InKey) const
@@ -2400,12 +1997,6 @@ bool FVoxelViewManager::IsMacroReplacementReady(const FVoxelMacroTileKey& InKey)
 bool FVoxelViewManager::IsFineInsideRenderDomain(const FIntVector& InKey) const
 {
 	const auto Bounds = FineCoverageBox(InKey);
-	return CoverageIndex.AnyRecord(Bounds.Min, Bounds.Max, [](const FVoxelCoverageRecord& Record) { return Record.bWanted; });
-}
-
-bool FVoxelViewManager::IsProxyInsideRenderDomain(const FVoxelViewKey& InKey) const
-{
-	const auto Bounds = VoxelProxyCoverageBox(InKey);
 	return CoverageIndex.AnyRecord(Bounds.Min, Bounds.Max, [](const FVoxelCoverageRecord& Record) { return Record.bWanted; });
 }
 
@@ -2532,7 +2123,6 @@ void FVoxelViewManager::ApplyInterestDelta(const FVoxelInterestDelta& InDelta)
 		return;
 	}
 	for (const auto& Key : InDelta.RemovedFine) QueueRetirement({4, Key, 0});
-	for (const auto& Key : InDelta.RemovedProxy) QueueRetirement({1, Key.Coordinate, Key.Level});
 	for (const auto& Key : InDelta.RemovedSurface) QueueRetirement({2, Key.Coordinate, Key.Level});
 	for (const auto& Key : InDelta.RemovedMacro) QueueRetirement({3, Key.Coordinate, Key.Level});
 	for (const auto& Key : InDelta.ChangedGeometry)
@@ -2557,8 +2147,6 @@ void FVoxelViewManager::ApplyInterestDelta(const FVoxelInterestDelta& InDelta)
 	if (bCoverageDirtyFull || !InDelta.bVisualPartitionChanged) return;
 	for (const FIntVector& Key : InDelta.AddedFine) MarkCoverageDirty(FineCoverageRect(Key));
 	for (const FIntVector& Key : InDelta.RemovedFine) MarkCoverageDirty(FineCoverageRect(Key));
-	for (const FVoxelViewKey& Key : InDelta.AddedProxy) MarkCoverageDirty(VoxelProxyCoverageRect(Key));
-	for (const FVoxelViewKey& Key : InDelta.RemovedProxy) MarkCoverageDirty(VoxelProxyCoverageRect(Key));
 	for (const FVoxelSurfaceTileKey& Key : InDelta.AddedSurface) MarkCoverageDirty(SurfaceCoverageRect(Key));
 	for (const FVoxelSurfaceTileKey& Key : InDelta.RemovedSurface) MarkCoverageDirty(SurfaceCoverageRect(Key));
 	for (const FVoxelMacroTileKey& Key : InDelta.AddedMacro) MarkCoverageDirty(MacroCoverageRect(Key));
@@ -2667,11 +2255,11 @@ FVoxelCoverageRect FVoxelViewManager::CoverageBounds(const FVoxelTaskStamp& InSt
 	return {FIntPoint(Min.X, Min.Y), FIntPoint(Max.X, Max.Y)};
 }
 
-void FVoxelViewManager::ResolveTransitionVisibility()
+void FVoxelViewManager::ResolveCoverageVisibility()
 {
 	{
 		FScopedCoverageGateRead ReadScope(bCoverageReadScope, CoverageCommitGateRevision);
-		auto Steps = GetInputRoot().bInitialLayout ? ResolveInitialLayoutSteps() : ResolveTransitionVisibilitySteps();
+		auto Steps = GetInputRoot().bInitialLayout ? ResolveInitialLayoutSteps() : ResolveCoverageVisibilitySteps();
 		while (!Steps.IsComplete())
 			Steps.Resume();
 	}
@@ -2685,547 +2273,27 @@ void FVoxelViewManager::ResolveTransitionVisibility()
 
 bool FVoxelViewManager::CommitTerrainOwnership(const FVoxelPublishGroupKey& InKey, const TConstArrayView<FVoxelViewKey> InTarget)
 {
-	if (InKey.Representation == 1)
-		if (auto* Metrics = GeometryMetrics.Find({EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level}))
-			Metrics->bPresented = !InTarget.IsEmpty();
 	// 每代提交替换此 owner 当前的完整节点集，包括前代在快照形成后才提交的节点。
 	TArray<FVoxelViewKey>& Current = VisibleTerrainNodesByGroup.FindOrAdd(InKey);
 	bool bChanged = false;
 	for (const FVoxelViewKey& Node : Current)
 		if (!InTarget.Contains(Node))
+		{
 			bChanged |= VisibleTerrainNodes.Remove(Node) > 0;
+			IndexCoverage(Node);
+		}
 	for (const FVoxelViewKey& Node : InTarget)
 		if (!VisibleTerrainNodes.Contains(Node))
 		{
 			VisibleTerrainNodes.Add(Node);
 			bChanged = true;
 		}
-	for (const auto& Node : Current)
-		IndexCoverage(Node);
 	for (const auto& Node : InTarget)
 		IndexCoverage(Node);
 	Current = TArray<FVoxelViewKey>(InTarget);
 	if (Current.IsEmpty())
 		VisibleTerrainNodesByGroup.Remove(InKey);
 	return bChanged;
-}
-
-void FVoxelViewManager::RebuildHeightfieldTransitions(const FCoveragePassSnapshot& InSnapshot)
-{
-	auto Work = RebuildHeightfieldTransitionSteps(InSnapshot);
-	while (!Work.IsComplete())
-	{
-		Work.Resume();
-	}
-}
-
-void FVoxelViewManager::PumpHeightfieldTransitions(const double InDeadline)
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewHeightfieldTransitionAdmissions);
-	if (!VoxelSeamPolicy::IsEnabled()) return;
-	if (UnsubmittedTransitionOwners.IsEmpty())
-		return;
-	const auto Config = Module.GetGenerationConfig();
-	const auto Registry = Module.GetRegistry();
-	if (!Config || !Config->Recipe || !Registry)
-		return;
-	const double Deadline = FMath::Min(InDeadline, TerrainDeadline(Module.GetViewSettings().Budget.AdmissionMilliseconds));
-	TArray<FVoxelTerrainServiceCandidate, TInlineAllocator<64>> Candidates;
-	TArray<FVoxelHeightfieldNodeKey, TInlineAllocator<64>> Owners;
-	const int32 ScanCount = FMath::Min(64, UnsubmittedTransitionOwners.Num());
-	for (int32 Scan = 0; Scan < ScanCount && FPlatformTime::Seconds() < Deadline; ++Scan)
-	{
-		TransitionAdmissionCursor[0] %= UnsubmittedTransitionOwners.Num();
-		const auto Owner = UnsubmittedTransitionOwners[TransitionAdmissionCursor[0]++];
-		const auto Rect = Owner.Representation == EVoxelHeightfieldRepresentation::Surface ?
-			SurfaceCoverageRect({Owner.Coordinate, Owner.Level}) : MacroCoverageRect({Owner.Coordinate, Owner.Level});
-		if (ShouldDeferCoverage(Rect)) continue;
-		const auto Inputs = DesiredHeightfieldInputs.FindRef(Owner);
-		FVoxelTerrainServiceCandidate Candidate;
-		const FVoxelTerrainSpatialKey Key{Owner.Representation == EVoxelHeightfieldRepresentation::Surface ?
-			EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro,
-			FIntVector(Owner.Coordinate.X, Owner.Coordinate.Y, 0), Owner.Level};
-		if (const auto* Priority = GetViewInterest().GeometryServicePriorities.Find(Key)) Candidate.Priority = *Priority;
-		else Candidate.Priority.DistanceCells = MinimumObserverDistanceCells(
-			Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? SurfaceWorldCenter({Owner.Coordinate, Owner.Level}) :
-			MacroWorldCenter({Owner.Coordinate, Owner.Level}));
-		Candidate.Index = Owners.Add(Owner);
-		Candidate.FirstQueuedSeconds = Inputs ? Inputs->FirstQueuedSeconds : 0.0;
-		Candidate.Sequence = Inputs ? Inputs->InputSerial : 0;
-		Candidate.EstimatedMicroseconds = TransitionAdmissionCostMicroseconds[0];
-		Candidate.bRunnable = true;
-		Candidates.Add(Candidate);
-	}
-	FVoxelTerrainServiceCapacity Capacity;
-	Capacity.MaximumWaitSeconds = Module.GetViewSettings().Fine.MaximumBackgroundWaitSeconds;
-	for (int32 Submitted = 0; Submitted < 4 && FPlatformTime::Seconds() < Deadline;)
-	{
-		Capacity.bAllowOverdueOpportunity = Module.GetTerrainFrameContext().IsOverdueOpportunityAvailable();
-		FVoxelTerrainServiceCharge Charge;
-		const int32 Chosen = TransitionAdmissionSelection[0].Select(Candidates, Capacity, FPlatformTime::Seconds(), Charge);
-		if (Chosen == INDEX_NONE) break;
-		Candidates[Chosen].bRunnable = false;
-		if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
-		const double Started = FPlatformTime::Seconds();
-		ON_SCOPE_EXIT
-		{
-			const double Actual = (FPlatformTime::Seconds() - Started) * 1000000.0;
-			TransitionAdmissionSelection[0].Settle(Charge.Serial, Actual);
-			TransitionAdmissionCostMicroseconds[0] = FMath::Lerp(TransitionAdmissionCostMicroseconds[0], FMath::Max(1.0, Actual), 0.15);
-		};
-		const FVoxelHeightfieldNodeKey Owner = Owners[Chosen];
-		const uint64* Signature = DesiredTransitionSignatures.Find(Owner);
-		const TArray<FVoxelHeightfieldTransitionEdge>* Edges = DesiredTransitionEdges.Find(Owner);
-		const auto Inputs = DesiredHeightfieldInputs.FindRef(Owner);
-		const uint64* Built = HeightfieldTransitionSignatures.Find(Owner);
-		const uint64* Pending = PendingTransitionSignatures.Find(Owner);
-		const uint64* Prepared = PreparedTransitionSignatures.Find(Owner);
-		if (!Signature || !Edges || !Inputs || !AreHeightfieldInputsCurrent(*Inputs) ||
-			Edges->ContainsByPredicate([](const auto& Edge) { return Edge.bPending; }) ||
-			(Built && *Built == *Signature) || (Pending && *Pending == *Signature) || (Prepared && *Prepared == *Signature))
-		{
-			UnsubmittedTransitionOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-			continue;
-		}
-		FVoxelTaskRequest Request;
-		Request.Kind = EVoxelTaskKind::BuildViewTransition;
-		Request.TerrainStage = Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? 2 : 3;
-		Request.WorkClass = EVoxelWorkClass::Boundary;
-		Request.FirstRunnableSeconds = Inputs->FirstQueuedSeconds;
-		Request.ServiceBand = Candidates[Chosen].Priority.Band;
-		Request.SourceStableKey = Candidates[Chosen].Priority.SourceStableKey;
-		Request.ForwardScore = Candidates[Chosen].Priority.ForwardScore;
-		if (Owner.Representation == EVoxelHeightfieldRepresentation::Surface)
-		{
-			if (const auto* Priority = GetViewInterest().SurfacePriorities.Find({Owner.Coordinate, Owner.Level}))
-				Request.SourcePriority = *Priority;
-		}
-		else if (const auto* Priority = GetViewInterest().MacroPriorities.Find({Owner.Coordinate, Owner.Level}))
-			Request.SourcePriority = *Priority;
-		Request.DistanceScore = Owner.Representation == EVoxelHeightfieldRepresentation::Surface
-									? MinimumObserverDistanceCells(SurfaceWorldCenter({Owner.Coordinate, Owner.Level}))
-									: MinimumObserverDistanceCells(MacroWorldCenter({Owner.Coordinate, Owner.Level}));
-		Request.Stamp.WorldEpoch = WorldEpoch;
-		Request.Stamp.Token = *Signature;
-		Request.Stamp.Section = FIntVector(Owner.Coordinate.X, Owner.Coordinate.Y, static_cast<int32>(Owner.Representation));
-		Request.Stamp.ViewKey.Level = Owner.Level;
-		const FVoxelTerrainSpatialKey SpatialKey{Owner.Representation == EVoxelHeightfieldRepresentation::Surface ?
-			EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro,
-			FIntVector(Owner.Coordinate.X, Owner.Coordinate.Y, 0), Owner.Level};
-		const auto* Geometry = GetViewInterest().Geometry.Find(SpatialKey);
-		if (!Geometry) { UnsubmittedTransitionOwners.RemoveSingleSwap(Owner, EAllowShrinking::No); continue; }
-		Request.Stamp.OwnerId = TaskOwnerId;
-		Request.Stamp.OwnerIncarnation = TaskOwnerIncarnation;
-		Request.Stamp.bHasGeometryIdentity = true;
-		Request.Stamp.GeometryIdentity = *Geometry;
-		Request.Stamp.GeometryRevision = GetTypeHash(*Geometry);
-		Request.bResumable = true;
-		const auto Storage = CreateCoarseBuildStorage(Scheduler, Request, *Geometry,
-			VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldTransitionBuild>() +
-			VoxelBoundedAllocation::MapBytes<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView>(Inputs->Sources.Num()), 0);
-		if (!Storage) continue;
-		Storage->WorkingCapacityBytes = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
-		const auto Worker = VoxelBoundedAllocation::MakeWorkerShared<FHeightfieldTransitionBuild>(Storage->MetadataLease);
-		Worker->Storage = Storage; Worker->Inputs = Inputs;
-		Worker->GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
-		Worker->TextureStretch = Module.GetViewSettings().MaximumTextureStretchCells;
-		{
-			FString CallbackBindingError;
-			if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[Worker, Config, Registry](const TAtomic<bool>& Cancel) { return Worker->Advance(*Config, *Registry, Cancel); }, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		FVoxelCoverageLocalSnapshot Guard;
-		const auto Rect = Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? SurfaceCoverageRect({Owner.Coordinate, Owner.Level})
-																						   : MacroCoverageRect({Owner.Coordinate, Owner.Level});
-		HeightfieldCoverageIndex.Capture(FIntVector(Rect.Min.X - 1, Rect.Min.Y - 1, Module.GetManifest().Settings.MinZ),
-			FIntVector(Rect.Max.X + 1, Rect.Max.Y + 1, Module.GetManifest().Settings.MaxZ), Guard, false);
-		if (Guard.bCountOnly) continue;
-		{
-			FString CallbackBindingError;
-			if (!Request.BindApply(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[this, Owner, Inputs, TaskSignature = *Signature, Guard = MoveTemp(Guard)](FVoxelTaskResult&& Result)
-		{
-			if (!AreHeightfieldInputsCurrent(*Inputs) || !HeightfieldCoverageIndex.IsCurrent(Guard))
-			{
-				Result.bSuccess = false;
-				Result.bCanceled = true;
-			}
-			ApplyHeightfieldTransition(Owner, TaskSignature, MoveTemp(Result));
-		}, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		if (Scheduler.IsTerminal({Request.Kind, Request.Stamp}))
-		{
-			UnsubmittedTransitionOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-			continue;
-		}
-		if (!EnqueueViewTask(MoveTemp(Request)))
-			continue;
-		PendingTransitionSignatures.Add(Owner, *Signature);
-		UnsubmittedTransitionOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-		++Submitted;
-	}
-}
-
-void FVoxelViewManager::ApplyHeightfieldTransition(const FVoxelHeightfieldNodeKey& InOwner, const uint64 InSignature, FVoxelTaskResult&& InResult)
-{
-	if (const uint64* Pending = PendingTransitionSignatures.Find(InOwner); Pending && *Pending == InSignature)
-	{
-		PendingTransitionSignatures.Remove(InOwner);
-	}
-	const uint64* Desired = DesiredTransitionSignatures.Find(InOwner);
-	if (InResult.Stamp.WorldEpoch != WorldEpoch || !Desired || *Desired != InSignature)
-		return;
-	if (InResult.bCanceled)
-	{
-		UnsubmittedTransitionOwners.AddUnique(InOwner);
-		return;
-	}
-	if (!InResult.bSuccess || !InResult.CustomPayload)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("Heightfield transition build failed: %s"), *InResult.Error);
-		Scheduler.ObserveDemand(EVoxelTaskKind::BuildViewTransition, InResult.Stamp, EVoxelTaskBlockReason::TerminalFailure);
-		return;
-	}
-	const auto Payload = StaticCastSharedPtr<const FHeightfieldTransitionTaskPayload>(InResult.CustomPayload);
-	if (!Payload->Mesh)
-	{
-		UnsubmittedTransitionOwners.AddUnique(InOwner);
-		return;
-	}
-	PreparedTransitionSignatures.Add(InOwner, InSignature);
-	Payload->Mesh->WorkReceipt = InResult.WorkReceipt;
-	PreparedTransitionMeshes.Add(InOwner, Payload->Mesh);
-	MarkCoverageDirty(InOwner.Representation == EVoxelHeightfieldRepresentation::Surface ? SurfaceCoverageRect({InOwner.Coordinate, InOwner.Level})
-																						 : MacroCoverageRect({InOwner.Coordinate, InOwner.Level}));
-}
-
-bool FVoxelViewManager::IsHeightfieldTransitionPresented(const FVoxelHeightfieldNodeKey& InKey) const
-{
-	if (!VoxelSeamPolicy::IsEnabled()) return true;
-	const uint64* Desired = DesiredTransitionSignatures.Find(InKey);
-	const uint64* Built = HeightfieldTransitionSignatures.Find(InKey);
-	const FVoxelViewSourceId SourceId = HeightfieldTransitionSources.FindRef(InKey);
-	return Desired && Built && *Built == *Desired &&
-		(!SourceId || (Publisher->IsCommitted(SourceId) && !Publisher->IsHidden(SourceId)));
-}
-
-bool FVoxelViewManager::VolumeHandoffAffectsHeightfield(const FVoxelHeightfieldNodeKey& InKey) const
-{
-	if (GetInputRoot().bInitialLayout) return false;
-	FVoxelHeightfieldTileView View;
-	if (InKey.Representation == EVoxelHeightfieldRepresentation::Surface)
-	{
-		const auto Data = SurfaceData.FindRef({InKey.Coordinate, InKey.Level});
-		if (!Data)
-			return false;
-		View = FVoxelHeightfieldTransitionBuilder::MakeView(*Data);
-	}
-	else
-	{
-		const auto Data = MacroData.FindRef({InKey.Coordinate, InKey.Level});
-		if (!Data)
-			return false;
-		View = FVoxelHeightfieldTransitionBuilder::MakeView(*Data);
-	}
-	int32 MinimumHeight = MAX_int32;
-	int32 MaximumHeight = MIN_int32;
-	for (const int32 Height : View.Ground)
-	{
-		if (Height == MIN_int32)
-			continue;
-		MinimumHeight = FMath::Min(MinimumHeight, Height);
-		MaximumHeight = FMath::Max(MaximumHeight, Height);
-	}
-	for (const int32 Height : View.Water)
-	{
-		if (Height == MIN_int32)
-			continue;
-		MinimumHeight = FMath::Min(MinimumHeight, Height);
-		MaximumHeight = FMath::Max(MaximumHeight, Height);
-	}
-	if (MinimumHeight > MaximumHeight)
-		return false;
-	const FIntPoint Maximum = View.Origin + FIntPoint(View.CellSide() * View.Step);
-	const FVoxelCoverageBox Bounds{FIntVector(View.Origin.X, View.Origin.Y, MinimumHeight - 1), FIntVector(Maximum.X, Maximum.Y, MaximumHeight + 2)};
-	return VoxelCoverage::IntersectsAny3D(Bounds, PendingVolumeHandoffBoxes);
-}
-
-void FVoxelViewManager::RebuildVolumeTransitions(const TSet<FVoxelViewKey>& InTargetNodes)
-{
-	auto Work = RebuildVolumeTransitionSteps(InTargetNodes);
-	while (!Work.IsComplete())
-	{
-		Work.Resume();
-	}
-}
-
-TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FVoxelViewManager::FindFineBoundaryGeometry(const FIntVector& InSection) const
-{
-	for (const int32 Side : {16, 32, 64})
-	{
-		FIntVector Min;
-		if (!FVoxelFineSpatial::TrySnap(InSection * 16, Side, Min)) continue;
-		if (const auto* Slot = FineShardSlots.Find({Min, Side}); Slot && Slot->Build.IsMeshReady())
-			if (const auto Geometry = Slot->Build.GetPreparedGeometry()) return Geometry;
-	}
-	const auto Presented = CapturePresentedSnapshot();
-	const auto* Evidence = Presented ? Presented->Find(InSection) : nullptr;
-	if (Evidence && (Evidence->Owner.Kind == EVoxelFineOwnerKind::F0 || Evidence->Owner.Kind == EVoxelFineOwnerKind::F1Plus))
-		return StaticCastSharedPtr<const FVoxelFineShardGeometry>(Evidence->GeometryLease);
-	return nullptr;
-}
-
-bool FVoxelViewManager::AreBoundaryInputsCurrent(const FVoxelBoundaryTransitionContext& InContext) const
-{
-	if (InContext.WorldEpoch != WorldEpoch || InContext.GeneratorIdentity != Module.GetManifest().BaseSampleHash ||
-		InContext.RegistryRevision != Module.GetRegistry()->Hash || InContext.ShapeRevision != Module.GetShapes()->GetContentHash()) return false;
-	const auto IsDataCurrent = [this](const TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe>& Data)
-	{
-		if (!Data || VoxelProxyData.FindRef(Data->Key) != Data) return false;
-		if (!GetInputRoot().bInitialLayout) return true;
-		const auto* Geometry = GetViewInterest().FindGeometry(Data->Key);
-		return Geometry && *Geometry == Data->Geometry &&
-			Module.GetRuntime()->GetChangeHierarchy().GetVoxelProxyRevision(Data->Key) == Data->Revision;
-	};
-	if (!IsDataCurrent(InContext.OwnerGeometry)) return false;
-	const auto Desired = DesiredVolumeContexts.FindRef(InContext.Owner);
-	if (!Desired || Desired->InputSerial != InContext.InputSerial || !Desired->SameInputs(InContext)) return false;
-	for (const auto& Patch : InContext.Patches)
-	{
-		if (Patch.Neighbor.FineSource.Boundary)
-		{
-			const auto Geometry = FindFineBoundaryGeometry(Patch.Face.Neighbor.Coordinate);
-			if (!Geometry || !Patch.Neighbor.FineSource.Matches(*Geometry) ||
-				!Module.IsOverlayVersionCurrent(Patch.Neighbor.FineSource.OverlayVersion)) return false;
-		}
-		else if (!IsDataCurrent(Patch.Neighbor.ProxyGeometry)) return false;
-	}
-	for (const auto& Source : InContext.SuppressionSources)
-		if (!IsDataCurrent(Source)) return false;
-	return true;
-}
-
-bool FVoxelViewManager::AreHeightfieldInputsCurrent(const FVoxelFrozenHeightfieldInputs& InInputs) const
-{
-	if (InInputs.WorldEpoch != WorldEpoch || InInputs.GeneratorIdentity != Module.GetManifest().BaseSampleHash ||
-		InInputs.RegistryRevision != Module.GetRegistry()->Hash || InInputs.ShapeRevision != Module.GetShapes()->GetContentHash()) return false;
-	const auto Desired = DesiredHeightfieldInputs.FindRef(InInputs.Owner);
-	if (!Desired || Desired->InputSerial != InInputs.InputSerial || !Desired->SameInputs(InInputs)) return false;
-	for (const auto& Source : InInputs.Sources)
-	{
-		if (Source.Surface)
-		{
-			if (SurfaceData.FindRef({Source.Key.Coordinate, Source.Key.Level}) != Source.Surface) return false;
-		}
-		else if (!Source.Macro || MacroData.FindRef({Source.Key.Coordinate, Source.Key.Level}) != Source.Macro) return false;
-	}
-	return true;
-}
-
-void FVoxelViewManager::PumpVolumeTransitions(const double InDeadline)
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewVolumeTransitionAdmissions);
-	if (!VoxelSeamPolicy::IsEnabled()) return;
-	if (UnsubmittedVolumeOwners.IsEmpty())
-		return;
-	const auto Registry = Module.GetRegistry();
-	const auto Shapes = Module.GetShapes();
-	if (!Registry || !Shapes)
-		return;
-	const double Deadline = FMath::Min(InDeadline, TerrainDeadline(Module.GetViewSettings().Budget.AdmissionMilliseconds));
-	TArray<FVoxelTerrainServiceCandidate, TInlineAllocator<64>> Candidates;
-	TArray<FVoxelViewKey, TInlineAllocator<64>> Owners;
-	const int32 ScanCount = FMath::Min(64, UnsubmittedVolumeOwners.Num());
-	for (int32 Scan = 0; Scan < ScanCount && FPlatformTime::Seconds() < Deadline; ++Scan)
-	{
-		TransitionAdmissionCursor[1] %= UnsubmittedVolumeOwners.Num();
-		const auto Owner = UnsubmittedVolumeOwners[TransitionAdmissionCursor[1]++];
-		if (ShouldDeferCoverage(VoxelProxyCoverageRect(Owner))) continue;
-		const auto Context = DesiredVolumeContexts.FindRef(Owner);
-		FVoxelTerrainServiceCandidate Candidate;
-		const FVoxelTerrainSpatialKey Key{EVoxelTerrainRepresentation::VoxelProxy, Owner.Coordinate, Owner.Level};
-		if (const auto* Priority = GetViewInterest().GeometryServicePriorities.Find(Key)) Candidate.Priority = *Priority;
-		else Candidate.Priority.DistanceCells = MinimumObserverDistanceCells(Owner.GetBounds());
-		Candidate.Index = Owners.Add(Owner);
-		Candidate.FirstQueuedSeconds = Context ? Context->FirstQueuedSeconds : 0.0;
-		Candidate.Sequence = Context ? Context->InputSerial : 0;
-		Candidate.EstimatedMicroseconds = TransitionAdmissionCostMicroseconds[1];
-		Candidate.bRunnable = true;
-		Candidates.Add(Candidate);
-	}
-	FVoxelTerrainServiceCapacity Capacity;
-	Capacity.MaximumWaitSeconds = Module.GetViewSettings().Fine.MaximumBackgroundWaitSeconds;
-	for (int32 Submitted = 0; Submitted < 4 && FPlatformTime::Seconds() < Deadline;)
-	{
-		Capacity.bAllowOverdueOpportunity = Module.GetTerrainFrameContext().IsOverdueOpportunityAvailable();
-		FVoxelTerrainServiceCharge Charge;
-		const int32 Chosen = TransitionAdmissionSelection[1].Select(Candidates, Capacity, FPlatformTime::Seconds(), Charge);
-		if (Chosen == INDEX_NONE) break;
-		Candidates[Chosen].bRunnable = false;
-		if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
-		const double Started = FPlatformTime::Seconds();
-		ON_SCOPE_EXIT
-		{
-			const double Actual = (FPlatformTime::Seconds() - Started) * 1000000.0;
-			TransitionAdmissionSelection[1].Settle(Charge.Serial, Actual);
-			TransitionAdmissionCostMicroseconds[1] = FMath::Lerp(TransitionAdmissionCostMicroseconds[1], FMath::Max(1.0, Actual), 0.15);
-		};
-		const FVoxelViewKey Owner = Owners[Chosen];
-		const uint64* Signature = DesiredVolumeSignatures.Find(Owner);
-		const auto Data = VoxelProxyData.FindRef(Owner);
-		const auto Context = DesiredVolumeContexts.FindRef(Owner);
-		if (!Signature || !Data || !Context || !AreBoundaryInputsCurrent(*Context) || VolumeTransitionSignatures.FindRef(Owner) == *Signature ||
-			PendingVolumeSignatures.FindRef(Owner) == *Signature || PreparedVolumeSignatures.FindRef(Owner) == *Signature)
-		{
-			UnsubmittedVolumeOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-			continue;
-		}
-		FVoxelTaskRequest Request;
-		Request.Kind = EVoxelTaskKind::BuildVolumeTransition;
-		Request.WorkClass = VolumeTransitionWorkClass(Owner);
-		Request.FirstRunnableSeconds = Context->FirstQueuedSeconds;
-		Request.ServiceBand = Candidates[Chosen].Priority.Band;
-		Request.SourceStableKey = Candidates[Chosen].Priority.SourceStableKey;
-		Request.ForwardScore = Candidates[Chosen].Priority.ForwardScore;
-		if (const auto* Priority = GetViewInterest().VoxelProxyPriorities.Find(Owner)) Request.SourcePriority = *Priority;
-		Request.DistanceScore = MinimumObserverDistanceCells(Owner.GetBounds());
-		Request.Stamp.WorldEpoch = WorldEpoch;
-		Request.Stamp.ViewKey = Owner;
-		Request.Stamp.OwnerId = TaskOwnerId;
-		Request.Stamp.OwnerIncarnation = TaskOwnerIncarnation;
-		Request.Stamp.Revision = Data->Revision;
-		Request.Stamp.GeometryRevision = GetTypeHash(Data->Geometry);
-		Request.Stamp.bHasGeometryIdentity = true;
-		Request.Stamp.GeometryIdentity = Data->Geometry;
-		Request.Stamp.Token = *Signature;
-		Request.bResumable = true;
-		const auto Storage = CreateCoarseBuildStorage(Scheduler, Request, Data->Geometry,
-			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVolumeTransitionBuild>());
-		if (!Storage) continue;
-		Storage->WorkingCapacityBytes = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
-		const auto Worker = VoxelBoundedAllocation::MakeWorkerShared<FVoxelVolumeTransitionBuild>(Storage->MetadataLease);
-		Worker->Storage = Storage; Worker->Data = Data; Worker->Inputs = Context;
-		Worker->GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
-		{
-			FString CallbackBindingError;
-			if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[Worker, Registry, Shapes](const TAtomic<bool>& Cancel) { return Worker->Advance(*Registry, *Shapes, Cancel); }, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		FVoxelCoverageLocalSnapshot Guard;
-		const auto Bounds = Owner.GetBounds();
-		CoverageIndex.Capture(Bounds.Min - FIntVector(1), Bounds.Max + FIntVector(1), Guard, false);
-		if (Guard.bCountOnly) continue;
-		{
-			FString CallbackBindingError;
-			if (!Request.BindApply(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[this, Owner, Data, Context, TaskSignature = *Signature,
-					bInitialBuild = GetInputRoot().bInitialLayout, Guard = MoveTemp(Guard)](FVoxelTaskResult&& Result)
-		{
-			if (!AreBoundaryInputsCurrent(*Context) || VoxelProxyData.FindRef(Owner) != Data ||
-				(!(bInitialBuild && GetInputRoot().bInitialLayout) && !CoverageIndex.IsCurrent(Guard)))
-			{
-				Result.bSuccess = false;
-				Result.bCanceled = true;
-			}
-			ApplyVolumeTransition(Owner, TaskSignature, MoveTemp(Result));
-		}, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		if (Scheduler.IsTerminal({Request.Kind, Request.Stamp}))
-		{
-			UnsubmittedVolumeOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-			continue;
-		}
-		if (!EnqueueViewTask(MoveTemp(Request)))
-			continue;
-		PendingVolumeSignatures.Add(Owner, *Signature);
-		UnsubmittedVolumeOwners.RemoveSingleSwap(Owner, EAllowShrinking::No);
-		++Submitted;
-	}
-}
-
-void FVoxelViewManager::ApplyVolumeTransition(const FVoxelViewKey& InOwner, const uint64 InSignature, FVoxelTaskResult&& InResult)
-{
-	if (PendingVolumeSignatures.FindRef(InOwner) == InSignature)
-	{
-		PendingVolumeSignatures.Remove(InOwner);
-	}
-	const uint64* Desired = DesiredVolumeSignatures.Find(InOwner);
-	const auto* Geometry = GetViewInterest().FindGeometry(InOwner);
-	if (!Geometry || GetTypeHash(*Geometry) != InResult.Stamp.GeometryRevision || InResult.Stamp.WorldEpoch != WorldEpoch || !Desired ||
-		*Desired != InSignature)
-		return;
-	if (InResult.bCanceled)
-	{
-		UnsubmittedVolumeOwners.AddUnique(InOwner);
-		return;
-	}
-	if (!InResult.bSuccess || !InResult.VoxelProxyMesh)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("Volume transition build failed: %s"), *InResult.Error);
-		Scheduler.ObserveDemand(EVoxelTaskKind::BuildVolumeTransition, InResult.Stamp, EVoxelTaskBlockReason::TerminalFailure);
-		MarkCoverageDirty(VoxelProxyCoverageRect(InOwner));
-		return;
-	}
-	InResult.VoxelProxyMesh->WorkReceipt = InResult.WorkReceipt;
-	if (InResult.VolumeBoundaryMesh) InResult.VolumeBoundaryMesh->WorkReceipt = InResult.WorkReceipt;
-	if (GetInputRoot().bInitialLayout && !VoxelProxyReady.Contains(InOwner))
-	{
-		const auto Data = VoxelProxyData.FindRef(InOwner);
-		if (!Data) return;
-		const FVoxelTaskKey DataKey{EVoxelTaskKind::GenerateVoxelProxy,
-			MakeRepresentationStamp(Data->Geometry, Data->Revision)};
-		const auto Prepared = FindPreparedData(DataKey);
-		if (!Prepared || !Prepared->VoxelProxy || Prepared->VoxelProxy != Data ||
-			(Prepared->OverlayReadResult && !Module.IsOverlayReadCurrent(*Prepared->OverlayReadResult))) return;
-		InResult.VoxelProxy = Prepared->VoxelProxy;
-		InResult.Stamp = Prepared->Stamp;
-		InResult.OverlayReadResult = Prepared->OverlayReadResult;
-		InResult.VoxelProxyMesh->FrozenVoxelProxy = InResult.VoxelProxy;
-		InResult.VoxelProxyMesh->InputWorkReceipt = Prepared->WorkReceipt;
-		if (!PublishVoxelProxy(InResult))
-		{
-			VoxelProxyData.Add(InOwner, Data);
-			IndexCoverage(InOwner);
-			MarkCoverageDirty(VoxelProxyCoverageRect(InOwner));
-			UnsubmittedVolumeOwners.AddUnique(InOwner);
-			return;
-		}
-		RemovePreparedData(DataKey);
-	}
-	PreparedVolumeMeshes.Add(InOwner, InResult.VoxelProxyMesh);
-	PreparedVolumeBoundaryMeshes.Add(InOwner, InResult.VolumeBoundaryMesh);
-	if (const auto Context = DesiredVolumeContexts.FindRef(InOwner))
-		for (const auto& Patch : Context->Patches)
-			if (Patch.Face.Neighbor.Level == 0)
-				if (const auto* Page = GetInputRoot().FinePagePlan.SectionOwners.Find(Patch.Face.Neighbor.Coordinate))
-					MarkFinePageDirty(*Page);
-	bFinePresentationDirty |= !DirtyFinePages.IsEmpty();
-	PreparedVolumeSignatures.Add(InOwner, InSignature);
-	MarkCoverageDirty(VoxelProxyCoverageRect(InOwner));
 }
 
 void FVoxelViewManager::QueueRetirement(const FVoxelPublishGroupKey& InKey)
@@ -3262,7 +2330,7 @@ bool FVoxelViewManager::OnTask(FVoxelTaskResult&& InResult)
 	if (InResult.Stamp.WorldEpoch != WorldEpoch)
 		++TerrainWorkMetrics.Stale;
 	if (ShouldDeferCoverage(InResult.Stamp) && InResult.bSuccess && !InResult.bCanceled && InResult.Stamp.WorldEpoch == WorldEpoch &&
-		(InResult.Kind == EVoxelTaskKind::BuildFineMesh || InResult.Kind == EVoxelTaskKind::BuildVoxelProxy || InResult.Kind == EVoxelTaskKind::BuildSurface ||
+		(InResult.Kind == EVoxelTaskKind::BuildFineMesh || InResult.Kind == EVoxelTaskKind::BuildSurface ||
 			InResult.Kind == EVoxelTaskKind::BuildMacro))
 	{
 		DeferredCoverageResults.Add(MoveTemp(InResult));
@@ -3275,7 +2343,7 @@ bool FVoxelViewManager::OnTask(FVoxelTaskResult&& InResult)
 			Scheduler.ObserveDemand(InResult.Kind, InResult.Stamp, EVoxelTaskBlockReason::TerminalFailure);
 			UE_LOG(LogTemp, Warning, TEXT("Voxel representation task failed: kind=%d error=%s"), static_cast<int32>(InResult.Kind), *InResult.Error);
 		}
-		return InResult.Kind == EVoxelTaskKind::BuildFineMesh || InResult.Kind == EVoxelTaskKind::BuildVoxelProxy ||
+		return InResult.Kind == EVoxelTaskKind::BuildFineMesh ||
 			   InResult.Kind == EVoxelTaskKind::BuildSurface || InResult.Kind == EVoxelTaskKind::BuildWater || InResult.Kind == EVoxelTaskKind::BuildMacro;
 	}
 
@@ -3284,10 +2352,6 @@ bool FVoxelViewManager::OnTask(FVoxelTaskResult&& InResult)
 	case EVoxelTaskKind::BuildFineMesh:
 		if (PublishFine(InResult))
 			MarkCoverageDirty(FineCoverageRect(InResult.Stamp.Section));
-		return true;
-	case EVoxelTaskKind::BuildVoxelProxy:
-		if (PublishVoxelProxy(InResult))
-			MarkCoverageDirty(VoxelProxyCoverageRect(InResult.Stamp.ViewKey));
 		return true;
 	case EVoxelTaskKind::BuildSurface:
 		if (InResult.Surface && GetInputRoot().SurfaceWanted.Contains(InResult.Stamp.SurfaceKey) && PublishSurface(InResult))
@@ -3332,13 +2396,7 @@ bool FVoxelViewManager::ApplyRemoteRepresentation(const FVoxelRepresentationRepl
 	Request.Stamp.WorldEpoch = WorldEpoch;
 	Request.Stamp.Revision = InReply.Revision;
 	Request.WorkClass = EVoxelWorkClass::Visible;
-	if (InReply.Type == EVoxelRepresentationWireType::VoxelProxy)
-	{
-		Request.Kind = EVoxelTaskKind::BuildVoxelProxy;
-		Request.Stamp.ViewKey = {InReply.Key.Coordinate, InReply.Key.Level};
-		Desired = GetViewInterest().FindGeometry(Request.Stamp.ViewKey);
-	}
-	else if (InReply.Type == EVoxelRepresentationWireType::SurfaceProxy)
+	if (InReply.Type == EVoxelRepresentationWireType::SurfaceProxy)
 	{
 		Request.Kind = EVoxelTaskKind::BuildSurface;
 		Request.Stamp.SurfaceKey = {FIntPoint(InReply.Key.Coordinate.X, InReply.Key.Coordinate.Y), InReply.Key.Level};
@@ -3362,18 +2420,15 @@ bool FVoxelViewManager::ApplyRemoteRepresentation(const FVoxelRepresentationRepl
 		OutError.Reset();
 		return true;
 	}
-	Request.Kind = InReply.Type == EVoxelRepresentationWireType::VoxelProxy		? EVoxelTaskKind::GenerateVoxelProxy
-				   : InReply.Type == EVoxelRepresentationWireType::SurfaceProxy ? EVoxelTaskKind::GenerateSurface
-																				: EVoxelTaskKind::GenerateMacro;
+	Request.Kind = InReply.Type == EVoxelRepresentationWireType::SurfaceProxy ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
 	if (!Desired)
 	{
 		OutError = TEXT("Remote geometry is obsolete");
 		return false;
 	}
 	const auto Registry = Module.GetRegistry();
-	const auto Shapes = Module.GetShapes();
 	const auto Config = Module.GetGenerationConfig();
-	if (!Registry || !Shapes || !Config)
+	if (!Registry || !Config)
 	{
 		OutError = TEXT("Remote terrain dependencies unavailable");
 		return false;
@@ -3416,9 +2471,9 @@ bool FVoxelViewManager::ApplyRemoteRepresentation(const FVoxelRepresentationRepl
 	{
 		FString CallbackBindingError;
 		if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-			[Page, Registry, Shapes, Config, TextureStretch = Module.GetViewSettings().MaximumTextureStretchCells](const TAtomic<bool>& Cancel)
+			[Page, Registry, Config, TextureStretch = Module.GetViewSettings().MaximumTextureStretchCells](const TAtomic<bool>& Cancel)
 	{
-		return Page->Advance(*Registry, *Shapes, *Config, TextureStretch, Cancel);
+		return Page->Advance(*Registry, *Config, TextureStretch, Cancel);
 	}, CallbackBindingError))
 		{
 			Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
@@ -3456,8 +2511,7 @@ bool FVoxelViewManager::InvalidateRemoteRepresentations(const FVoxelRepresentati
 			++InOutCursor;
 			continue;
 		}
-		const FVoxelCoverageRect Bounds = Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-			VoxelProxyCoverageRect({Key.Coordinate, Key.Level}) : Key.Representation == EVoxelTerrainRepresentation::Surface ?
+		const FVoxelCoverageRect Bounds = Key.Representation == EVoxelTerrainRepresentation::Surface ?
 			SurfaceCoverageRect({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) :
 			MacroCoverageRect({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 		if (ShouldDeferCoverage(Bounds))
@@ -3468,14 +2522,6 @@ bool FVoxelViewManager::InvalidateRemoteRepresentations(const FVoxelRepresentati
 		bool bChanged = false;
 		switch (Key.Representation)
 		{
-		case EVoxelTerrainRepresentation::VoxelProxy:
-		{
-			const FVoxelViewKey Proxy{Key.Coordinate, Key.Level};
-			if (Entry.Revision <= Hierarchy.GetVoxelProxyRevision(Proxy)) break;
-			if (!Hierarchy.SetVoxelProxyRevision(Proxy, Entry.Revision, OutError)) return false;
-			bChanged = true;
-			break;
-		}
 		case EVoxelTerrainRepresentation::Surface:
 		{
 			const FVoxelSurfaceTileKey Surface{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level};
@@ -3538,8 +2584,6 @@ void FVoxelViewManager::InvalidateSection(const FIntVector& InKey)
 
 void FVoxelViewManager::InvalidateRepresentationKeys(const FVoxelAffectedRepresentationKeys& InAffected)
 {
-	for (const auto& Key : InAffected.Proxy)
-		InvalidateRepresentationKey({EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level});
 	for (const auto& Key : InAffected.Surface)
 		InvalidateRepresentationKey({EVoxelTerrainRepresentation::Surface, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level});
 	for (const auto& Key : InAffected.Macro)
@@ -3548,8 +2592,7 @@ void FVoxelViewManager::InvalidateRepresentationKeys(const FVoxelAffectedReprese
 
 void FVoxelViewManager::InvalidateRepresentationKey(const FVoxelTerrainSpatialKey& InKey)
 {
-	const FVoxelCoverageRect Bounds = InKey.Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-		VoxelProxyCoverageRect({InKey.Coordinate, InKey.Level}) : InKey.Representation == EVoxelTerrainRepresentation::Surface ?
+	const FVoxelCoverageRect Bounds = InKey.Representation == EVoxelTerrainRepresentation::Surface ?
 		SurfaceCoverageRect({FIntPoint(InKey.Coordinate.X, InKey.Coordinate.Y), InKey.Level}) :
 		MacroCoverageRect({FIntPoint(InKey.Coordinate.X, InKey.Coordinate.Y), InKey.Level});
 	if (ShouldDeferCoverage(Bounds))
@@ -3560,23 +2603,7 @@ void FVoxelViewManager::InvalidateRepresentationKey(const FVoxelTerrainSpatialKe
 	}
 	bTerrainBuildStageDirty = true;
 	Scheduler.SetObservedTerrainStage(0);
-	if (InKey.Representation == EVoxelTerrainRepresentation::VoxelProxy)
-	{
-		const FVoxelViewKey Key{InKey.Coordinate, InKey.Level};
-		const bool bRelevant = GetInputRoot().ProxyWanted.Contains(Key) || VoxelProxyReady.Contains(Key) || VoxelProxySources.Contains(Key) ||
-			VisibleTerrainNodes.Contains(Key) || VoxelProxyData.Contains(Key);
-		VoxelProxyRevisions.Remove(Key);
-		if (bRelevant) MarkCoverageDirty(VoxelProxyCoverageRect(Key));
-		const bool bRemovedSurfaceCoverage = ProxySurfaceCoverage.Remove(Key) > 0;
-		bHeightfieldTopologyDirty |= bRemovedSurfaceCoverage && !GetInputRoot().bInitialLayout;
-		bReadyTerrainBranchesDirty |= VoxelProxyReady.Remove(Key) > 0;
-		VoxelProxyData.Remove(Key);
-		AirVoxelProxyNodes.Remove(Key);
-		VolumeTransitionSignatures.Remove(Key);
-		PreparedVolumeSignatures.Remove(Key);
-		PreparedVolumeMeshes.Remove(Key);
-	}
-	else if (InKey.Representation == EVoxelTerrainRepresentation::Surface)
+	if (InKey.Representation == EVoxelTerrainRepresentation::Surface)
 	{
 		const FVoxelSurfaceTileKey Key{FIntPoint(InKey.Coordinate.X, InKey.Coordinate.Y), InKey.Level};
 		const bool bRelevant = GetInputRoot().SurfaceWanted.Contains(Key) || SurfaceReady.Contains(Key) || SurfaceSources.Contains(Key) || SurfaceData.Contains(Key);
@@ -3618,10 +2645,9 @@ void FVoxelViewManager::InvalidateNeighbors(const FIntVector& InKey)
 		{
 			FIntVector Key = InKey;
 			Key[Axis] += Sign;
-			if (!GetInputRoot().FineWanted.Contains(Key) && !FineReady.Contains(Key) && !FineSectionMeshes.Contains(Key))
+			if (!GetInputRoot().FineWanted.Contains(Key) && !FineReady.Contains(Key))
 				continue;
 			const bool bRemoved = FineReady.Remove(Key) > 0;
-			bReadyTerrainBranchesDirty |= bRemoved;
 			if (bRemoved)
 				MarkCoverageDirty(FineCoverageRect(Key));
 			InvalidateFinePresentation(Key);
@@ -3662,9 +2688,6 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		FineShardAdmissionSelection.Reset();
 		for (int32 Stage = 0; Stage < 2; ++Stage)
 		{
-			TransitionAdmissionSelection[Stage].Reset();
-			TransitionAdmissionCursor[Stage] = 0;
-			TransitionAdmissionCostMicroseconds[Stage] = 50.0;
 		}
 		FineShardPresentationSelection.Reset();
 		for (auto& Queue : FinePresentationQueues) Queue.Empty();
@@ -3673,6 +2696,7 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		FineShardBackingReleaseVersion = 0;
 		FineShardBackingAdmission = EVoxelTerrainResourceAdmission::Granted;
 		FineShardAdmissionCursor = 0;
+		CriticalFineShardAdmissionCursor = 0;
 		FineShardAdmissionContinuation.Reset();
 		FineShardAdmissionScans = 0;
 		FineShardAdmissionAttempts = 0;
@@ -3714,24 +2738,6 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		TerrainWorkMetrics = {};
 		bTerrainBuildStageDirty = true;
 		Scheduler.SetObservedTerrainStage(0);
-		++VolumePlanSerial;
-		++HeightfieldPlanSerial;
-		HeightfieldCoveragePlans.Reset();
-		PendingHeightfieldPlanOwners.Reset();
-		VolumeCoveragePlans.Reset();
-		VolumeCandidatesRetained = 0;
-		VolumeCandidatesPromoted = 0;
-		VolumeCandidatesRejected = 0;
-		VolumeCandidateGuardWaits = 0;
-		VolumePlanIndex.Reset();
-		PendingVolumeHandoffBoxes.Reset();
-		for (const TPair<FVoxelViewKey, FVoxelViewSourceId>& Pair : VoxelProxySources)
-		{
-			if (Pair.Value)
-			{
-				Publisher->Forget(Pair.Value);
-			}
-		}
 		for (const TPair<FVoxelSurfaceTileKey, FVoxelViewSourceId>& Pair : SurfaceSources)
 		{
 			if (Pair.Value)
@@ -3747,24 +2753,17 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 			if (Pair.Value)
 				Publisher->Forget(Pair.Value);
 		}
-		for (const TPair<FVoxelHeightfieldNodeKey, FVoxelViewSourceId>& Pair : HeightfieldTransitionSources)
-		{
-			if (Pair.Value)
-				Publisher->Forget(Pair.Value);
-		}
 		PreparedData.Reset();
 		for (const auto& Entry : PreparedEnvironmentRetentions)
 			Module.ReleaseGenerationFacts(MakeCoarseGenerationConsumer(Entry.Key.Stamp.GeometryIdentity, Entry.Key.Stamp));
 		PreparedEnvironmentRetentions.Reset();
 		PreparedDataBytes = 0;
 		PendingDataBytes = 0;
-		SkippedProxyMeshes = 0;
-		SkippedVolumeMeshes = 0;
 		for (auto& Scans : DataScanIndices)
 			Scans.Reset();
 		for (auto& Scans : DataFrontierScanIndices)
 			Scans.Reset();
-		FineSectionMeshes.Reset();
+		FineSectionsWithRenderableMesh.Reset();
 		for (int32 Stage = 0; Stage < 2; ++Stage)
 		{
 			verify(AdmissionSelection[Stage].Reset());
@@ -3790,33 +2789,9 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		bFinePresentationDirty = true;
 		bHeightfieldTopologyDirty = true;
 		FineRevisions.Reset();
-		VoxelProxySources.Reset();
-		VoxelProxyRevisions.Reset();
 		SurfaceSources.Reset();
 		WaterSources.Reset();
 		MacroSources.Reset();
-		HeightfieldTransitionSources.Reset();
-		HeightfieldTransitionSignatures.Reset();
-		ResetTransitionInputDirectories();
-		PendingTransitionSignatures.Reset();
-		PreparedTransitionSignatures.Reset();
-		PreparedTransitionMeshes.Reset();
-		UnsubmittedTransitionOwners.Reset();
-		PendingHeightfieldHandoffRects.Reset();
-		HeightfieldUnbalancedEdgeCount = 0;
-		VolumeTransitionSignatures.Reset();
-		PendingVolumeSignatures.Reset();
-		PreparedVolumeSignatures.Reset();
-		PreparedVolumeMeshes.Reset();
-		PreparedVolumeBoundaryMeshes.Reset();
-		for (const auto& Pair : VolumeBoundarySources)
-			if (Pair.Value)
-			{
-				Publisher->Forget(Pair.Value);
-			}
-		VolumeBoundarySources.Reset();
-		UnsubmittedVolumeOwners.Reset();
-		VolumeUnbalancedFaceCount = 0;
 		SurfaceRevisions.Reset();
 		MacroRevisions.Reset();
 		VisibleTerrainNodes.Reset();
@@ -3824,25 +2799,16 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		CoverageIndex.Reset();
 		HeightfieldCoverageIndex.Reset();
 		GetInputRoot().FineWanted.Reset();
-		GetInputRoot().ProxyWanted.Reset();
-		GetInputRoot().MaximumProxyLevel = 0;
 		GetInputRoot().bInitialLayout = false;
 		GetInputRoot().SurfaceWanted.Reset();
 		GetInputRoot().MacroWanted.Reset();
 		FineReady.Reset();
-		VoxelProxyReady.Reset();
-		ReadyTerrainBranches.Reset();
-		bReadyTerrainBranchesDirty = true;
 		SurfaceReady.Reset();
 		MacroReady.Reset();
-		VoxelProxyData.Reset();
-		AirVoxelProxyNodes.Reset();
-		ProxySurfaceCoverage.Reset();
 		SurfaceData.Reset();
 		WaterData.Reset();
 		MacroData.Reset();
 		FineLastWanted.Reset();
-		VoxelProxyLastWanted.Reset();
 		SurfaceLastWanted.Reset();
 		MacroLastWanted.Reset();
 		Admissions = {};
@@ -3897,7 +2863,7 @@ bool FVoxelViewManager::RequiresSectionData(const FIntVector& InKey) const
 bool FVoxelViewManager::HasPrimaryRepresentation() const
 {
 	const auto Presented = CapturePresentedSnapshot();
-	return Presented && (Presented->GetFineAtomCount() > 0 || Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Proxy) > 0 ||
+	return Presented && (Presented->GetFineAtomCount() > 0 ||
 		Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Surface) > 0 || Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Macro) > 0);
 }
 
@@ -3906,7 +2872,6 @@ FVoxelRepresentationReadiness FVoxelViewManager::GetRepresentationReadiness() co
 	FVoxelRepresentationReadiness Result;
 	const auto Presented = CapturePresentedSnapshot();
 	Result.PresentedFine = Presented ? Presented->GetFineAtomCount() : 0;
-	Result.PresentedVoxelProxy = Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Proxy) : 0;
 	Result.PresentedSurface = Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Surface) : 0;
 	Result.PresentedMacro = Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Macro) : 0;
 	return Result;
@@ -3933,16 +2898,6 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 	{
 		Snapshot.Sources.Add(Pair.Key, Pair.Value.Source);
 	}
-	TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldNodeKey> PendingNeighborTransitions;
-	for (const auto& Pair : DesiredTransitionEdges)
-	{
-		if (IsHeightfieldTransitionPresented(Pair.Key)) continue;
-		for (const auto& Edge : Pair.Value)
-		{
-			if (!Edge.bPending && !PendingNeighborTransitions.Contains(Edge.Neighbor))
-				PendingNeighborTransitions.Add(Edge.Neighbor, Pair.Key);
-		}
-	}
 	TSet<FIntVector> CountedFineSections;
 	Snapshot.Targets.Reserve(Interest.Geometry.Num());
 	for (const auto& Pair : Interest.Geometry)
@@ -3968,13 +2923,13 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 				const bool bPresented = Actual && IsFinePresentationCurrent(Actual->Evidence);
 				const bool bPrepared = IsFineGeometryPrepared(Section);
 				Target.bFailed |= IsFineReadinessTerminalFailure(Section, bPrepared, bPresented);
-				// F1+ 从独立采样生成，不创建 Runtime Section；当前版本几何证明其采样已完成。
-				const bool bShardDataReady = !GetInputRoot().FineWanted.Contains(Section) && (bPrepared || bPresented);
+				// 当前版本的精细网格证明采样已完成，体素基座此时可能已经释放。
+				const bool bShardDataReady = bPrepared || bPresented;
 				Target.ReadySections += (Data && Data->Status == EVoxelSectionStatus::DataReady) || bShardDataReady ? 1 : 0;
 				Target.PresentedSections += bPresented ? 1 : 0;
 				Target.bMeshReady &= bPrepared || bPresented;
 				Target.bPublishing |= bPrepared && !bPresented;
-				const bool bNativeReady = bPresented && Actual->bDrawMetricsAvailable;
+				const bool bNativeReady = bPresented;
 				bool bAlreadyCounted = false;
 				CountedFineSections.Add(Section, &bAlreadyCounted);
 				if (!bAlreadyCounted)
@@ -4001,12 +2956,6 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 			uint8 GroupKind = 0;
 			switch (Key.Representation)
 			{
-			case EVoxelTerrainRepresentation::VoxelProxy:
-				Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-				Admission.ProxyKey = {Key.Coordinate, Key.Level};
-				SourceId = VoxelProxySources.FindRef(Admission.ProxyKey);
-				GroupKind = 1;
-				break;
 			case EVoxelTerrainRepresentation::Surface:
 				Admission.Kind = EVoxelViewAdmissionKind::Surface;
 				Admission.SurfaceKey = {FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level};
@@ -4030,32 +2979,6 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 			Target.bFailed = IsAdmissionTerminalFailure(Admission);
 			Target.bPublishing = Publisher->IsGroupBusy({GroupKind, Key.Coordinate, Key.Level});
 			Target.bPresentationHidden = SourceId && Publisher->IsHidden(SourceId);
-			if (SourceId && Target.bMeshReady && !Target.bPresented &&
-				(Key.Representation == EVoxelTerrainRepresentation::Surface || Key.Representation == EVoxelTerrainRepresentation::Macro))
-			{
-				const FVoxelHeightfieldNodeKey Owner{Key.Representation == EVoxelTerrainRepresentation::Surface ?
-					EVoxelHeightfieldRepresentation::Surface : EVoxelHeightfieldRepresentation::Macro, FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level};
-				if (PendingHeightfieldPlanOwners.Contains(Owner)) Target.PresentationGate = TEXT("HeightfieldPlanPending");
-				else if (const uint64* Desired = DesiredTransitionSignatures.Find(Owner); Desired && !IsHeightfieldTransitionPresented(Owner))
-				{
-					Target.PresentationGate = HeightfieldTransitionSignatures.FindRef(Owner) == *Desired ? TEXT("HeightfieldTransitionPresentationPending") :
-						PreparedTransitionSignatures.FindRef(Owner) == *Desired ? TEXT("HeightfieldTransitionPrepared") :
-						PendingTransitionSignatures.FindRef(Owner) == *Desired ? TEXT("HeightfieldTransitionRunning") : TEXT("HeightfieldTransitionUnsubmitted");
-				}
-				else if (const auto* Dependency = PendingNeighborTransitions.Find(Owner); Dependency && Target.bPresentationHidden && !Target.bPublishing)
-				{
-					Target.PresentationDependency = {Dependency->Representation == EVoxelHeightfieldRepresentation::Surface ?
-						EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro,
-						FIntVector(Dependency->Coordinate.X, Dependency->Coordinate.Y, 0), Dependency->Level};
-					Target.PresentationGate = TEXT("HeightfieldNeighborTransitionPending");
-					const uint64* DependencySignature = DesiredTransitionSignatures.Find(*Dependency);
-					Target.PresentationDependencyGate = PendingHeightfieldPlanOwners.Contains(*Dependency) ? TEXT("PlanPending") :
-						!DependencySignature ? TEXT("SignatureMissing") :
-						PreparedTransitionSignatures.FindRef(*Dependency) == *DependencySignature ? TEXT("Prepared") :
-						PendingTransitionSignatures.FindRef(*Dependency) == *DependencySignature ? TEXT("Running") :
-						HeightfieldTransitionSignatures.FindRef(*Dependency) == *DependencySignature ? TEXT("PresentationPending") : TEXT("Unsubmitted");
-				}
-			}
 			if (const FVoxelTerrainGeometryMetrics* Metrics = GeometryMetrics.Find(Key))
 			{
 				Target.bKnownEmpty = Target.bMeshReady && Metrics->Geometry == Target.Geometry && Metrics->bGenerated && Metrics->Triangles == 0;
@@ -4093,187 +3016,6 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 		}
 	}
 	return Snapshot;
-}
-
-FVoxelProxyPublicationState FVoxelViewManager::CaptureProxyPublicationState(const FVoxelViewKey& InKey, const uint64 InExpectedEpoch) const
-{
-	FVoxelProxyPublicationState State;
-	if (!IsInGameThread())
-	{
-		State.Error = TEXT("Proxy probe must be queried on the game thread");
-		return State;
-	}
-	State.WorldEpoch = WorldEpoch;
-	if (!InExpectedEpoch || InExpectedEpoch != WorldEpoch || Module.GetWorldEpoch() != WorldEpoch)
-	{
-		State.Error = TEXT("Proxy probe requires the current world epoch");
-		return State;
-	}
-	if (InKey.Level == 0 || InKey.Level > VoxelStreamingGeometry::MaximumSpatialLevel)
-	{
-		State.Error = TEXT("Invalid proxy level");
-		return State;
-	}
-	if (!Module.GetRuntime() || !Publisher || !Module.GetCurrentInterestSnapshot())
-	{
-		State.Error = TEXT("Proxy runtime, publisher or current interest is unavailable");
-		return State;
-	}
-	const auto& Settings = Module.GetManifest().Settings;
-	const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level};
-	if (!Spatial.TryBounds(Settings.MinZ, Settings.MaxZ, State.Bounds.Min, State.Bounds.Max) ||
-		!VoxelGeneration::IsWorldCell(State.Bounds.Min.X) || !VoxelGeneration::IsWorldCell(int64(State.Bounds.Max.X) - 1) ||
-		!VoxelGeneration::IsWorldCell(State.Bounds.Min.Y) || !VoxelGeneration::IsWorldCell(int64(State.Bounds.Max.Y) - 1) ||
-		!VoxelGeneration::IsWorldCell(State.Bounds.Min.Z) || !VoxelGeneration::IsWorldCell(int64(State.Bounds.Max.Z) - 1) ||
-		State.Bounds.Min.Z >= Settings.MaxZ || State.Bounds.Max.Z <= Settings.MinZ)
-	{
-		State.Error = TEXT("Invalid proxy bounds for the current world");
-		return State;
-	}
-	State.bAvailable = true;
-	State.Frame = Module.GetTerrainFrameContext().GetFrameCounter();
-	State.GenerationIdentity = Module.GetManifest().BaseSampleHash;
-	const auto Desired = Module.GetDesiredInterestSnapshot();
-	State.bDesiredSnapshot = Desired.IsValid();
-	State.bAppliedSnapshot = AppliedInterestSnapshot.IsValid() && AppliedInputRoot.IsValid();
-	State.bCoverageSnapshot = CoverageInterestSnapshot.IsValid() && CoverageInputRoot.IsValid();
-	if (Desired)
-	{
-		State.DesiredRevision = Desired->PublicationRevision;
-		State.bDesiredWanted = Desired->VoxelProxy.Contains(InKey);
-	}
-	if (AppliedInterestSnapshot)
-	{
-		State.AppliedRevision = AppliedInterestSnapshot->PublicationRevision;
-		if (const auto* Geometry = AppliedInterestSnapshot->Geometry.Find(Spatial))
-		{
-			State.bGeometryFound = true;
-			State.Geometry = *Geometry;
-		}
-	}
-	if (AppliedInputRoot) State.bAppliedWanted = AppliedInputRoot->ProxyWanted.Contains(InKey);
-	if (CoverageInterestSnapshot) State.CoverageRevision = CoverageInterestSnapshot->PublicationRevision;
-	if (CoverageInputRoot) State.bCoverageWanted = CoverageInputRoot->ProxyWanted.Contains(InKey);
-	State.bInterestInputActive = bConsumingPublicationInputs;
-	State.bCoverageActive = CoverageContinuation.IsValid();
-	State.bCoverageFull = bActiveCoverageFull;
-	State.bCoverageDirty = bCoverageDirty;
-	State.bDirtyFull = bCoverageDirtyFull;
-	State.bCoverageRetry = bCoverageRetryRequested;
-	State.bCoverageDrain = bCoverageDrainPending;
-	if (State.bCoverageActive) State.CoverageAgeSeconds = FMath::Max(0.0, FPlatformTime::Seconds() - CoverageStartedSeconds);
-	FVoxelViewAdmission Admission;
-	Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-	Admission.ProxyKey = InKey;
-	State.bMeshReady = IsAdmissionMeshReady(Admission);
-	State.bDataReady = IsAdmissionDataReady(Admission);
-	State.bAdmissionPresented = IsAdmissionPresented(Admission);
-	State.bTerminalFailure = IsAdmissionTerminalFailure(Admission);
-	if (const auto* Attempt = RepresentationAttempts.Find(Spatial)) State.DataAdmissionGate = Attempt->DataAdmissionGate;
-	if (const auto* Metrics = GeometryMetrics.Find(Spatial))
-	{
-		State.bKnownEmptyAvailable = State.bMeshReady && State.bGeometryFound && Metrics->Geometry == State.Geometry && Metrics->bGenerated;
-		State.bKnownEmpty = State.bKnownEmptyAvailable && Metrics->Triangles == 0;
-	}
-	if (const auto Record = CoverageIndex.Find(Spatial))
-	{
-		State.bIndexed = true;
-		State.bIndexWanted = Record->bWanted;
-		State.bIndexReady = Record->bReady;
-		State.bIndexCommitted = Record->bCommitted;
-	}
-	State.bOwned = VisibleTerrainNodes.Contains(InKey);
-	const FVoxelViewSourceId Source = VoxelProxySources.FindRef(InKey);
-	State.bSourceExists = Source.IsValid();
-	State.SourceId = Source.Value;
-	if (State.bSourceExists && Publisher)
-	{
-		State.bHidden = Publisher->IsHidden(Source);
-		State.bHasPresentation = Publisher->HasPresentation(Source);
-		State.bPresented = Publisher->IsPresented(Source);
-		State.bCommitted = Publisher->IsCommitted(Source);
-	}
-	const FVoxelPublishGroupKey Group{1, InKey.Coordinate, InKey.Level};
-	State.bGroupOpen = OpenPublishGroups.Contains(Group);
-	State.bGroupActive = ActiveCoveragePublishGroups.Contains(Group);
-	State.bGroupBusy = Publisher && Publisher->IsGroupBusy(Group);
-	constexpr int32 MaximumScan = 1024;
-	State.PendingBoxes.Total = PendingVolumeHandoffBoxes.Num();
-	State.PendingBoxes.Scanned = FMath::Min(State.PendingBoxes.Total, MaximumScan);
-	for (int32 Index = 0; Index < State.PendingBoxes.Scanned; ++Index)
-	{
-		if (State.Bounds.Intersects(PendingVolumeHandoffBoxes[Index]))
-		{
-			if (State.PendingBoxes.FirstIndex == INDEX_NONE)
-			{
-				State.PendingBoxes.FirstIndex = Index;
-				State.FirstPendingBox = PendingVolumeHandoffBoxes[Index];
-			}
-			++State.PendingBoxes.Matches;
-		}
-	}
-	const FVoxelCoverageRect Rect = State.Bounds.ProjectXY();
-	const auto ScanRects = [&Rect, MaximumScan](const TArray<FVoxelCoverageRect>& InRects, FVoxelProxyProbeScan& OutScan)
-	{
-		OutScan.Total = InRects.Num();
-		OutScan.Scanned = FMath::Min(OutScan.Total, MaximumScan);
-		for (int32 Index = 0; Index < OutScan.Scanned; ++Index)
-		{
-			if (Rect.Intersects(InRects[Index]))
-			{
-				if (OutScan.FirstIndex == INDEX_NONE) OutScan.FirstIndex = Index;
-				++OutScan.Matches;
-			}
-		}
-	};
-	ScanRects(DirtyCoverageRects, State.DirtyRects);
-	ScanRects(ActiveDirtyCoverageRects, State.ActiveRects);
-	ScanRects(FailedPublishCoverageRects, State.FailedRects);
-	const auto CopySignature = [&InKey](const TMap<FVoxelViewKey, uint64>& InMap, FVoxelProxyProbeSignature& OutSignature)
-	{
-		if (const uint64* Value = InMap.Find(InKey))
-		{
-			OutSignature.bPresent = true;
-			OutSignature.Value = *Value;
-		}
-	};
-	CopySignature(DesiredVolumeSignatures, State.DesiredTransition);
-	CopySignature(PendingVolumeSignatures, State.PendingTransition);
-	CopySignature(PreparedVolumeSignatures, State.PreparedTransition);
-	CopySignature(VolumeTransitionSignatures, State.BuiltTransition);
-	State.Unsubmitted.Total = UnsubmittedVolumeOwners.Num();
-	State.Unsubmitted.Scanned = FMath::Min(State.Unsubmitted.Total, MaximumScan);
-	for (int32 Index = 0; Index < State.Unsubmitted.Scanned; ++Index)
-	{
-		if (UnsubmittedVolumeOwners[Index] == InKey)
-		{
-			if (State.Unsubmitted.FirstIndex == INDEX_NONE) State.Unsubmitted.FirstIndex = Index;
-			++State.Unsubmitted.Matches;
-		}
-	}
-	State.RegionTotal = VolumeCoveragePlans.Num();
-	for (const auto& Pair : VolumeCoveragePlans)
-	{
-		if (State.RegionScanned == MaximumScan) break;
-		++State.RegionScanned;
-		if (Pair.Key.Level < InKey.Level || Pair.Key.Level > VoxelStreamingGeometry::MaximumSpatialLevel) continue;
-		FVoxelViewKey Ancestor = InKey;
-		while (Ancestor.Level < Pair.Key.Level) Ancestor = Ancestor.GetParent();
-		if (!(Ancestor == Pair.Key)) continue;
-		++State.OwnerRegionMatches;
-		if (State.bOwnerRegionFound && State.OwnerRegion.Level <= Pair.Key.Level) continue;
-		State.bOwnerRegionFound = true;
-		State.OwnerRegion = Pair.Key;
-		State.OwnerDesiredSignature = Pair.Value.DesiredSignature;
-		State.OwnerPendingSignature = Pair.Value.PendingSignature;
-		State.bOwnerPlan = Pair.Value.Plan.IsValid();
-		if (Pair.Value.Plan)
-		{
-			State.OwnerPlanSignature = Pair.Value.Plan->Signature;
-			State.bOwnerPlanContainsKey = Pair.Value.Plan->Nodes.Contains(InKey);
-		}
-	}
-	return State;
 }
 
 FVoxelPrimaryFineReadiness FVoxelViewManager::GetPrimaryFineReadiness(const TMap<FIntVector, FVoxelExactDemand>& InExact) const
@@ -4341,7 +3083,7 @@ bool FVoxelViewManager::TryResolveFineWithoutMesh(const FIntVector& InSection, c
 	const FVoxelSection* Section = Module.GetRuntime()->FindSection(InSection);
 	const TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry = Module.GetRegistry();
 	if (!Section || Section->Status != EVoxelSectionStatus::DataReady || Section->CommittedRevision != InRevision ||
-		Section->Blocks.Num() != ViewSectionSide * ViewSectionSide * ViewSectionSide || !Registry)
+		!Section->HasMaterializedBase() || !Registry)
 	{
 		return false;
 	}
@@ -4358,8 +3100,9 @@ bool FVoxelViewManager::TryResolveFineWithoutMesh(const FIntVector& InSection, c
 
 	bool bAllAir = true;
 	bool bFullyOccluding = true;
-	for (const FVoxelBlockState& Block : Section->Blocks)
+	for (int32 Index = 0; Index < VoxelBlock::Volume; ++Index)
 	{
+		const FVoxelBlockState& Block = Section->GetMaterializedBlock(Index);
 		if (Block.IsAir())
 		{
 			bFullyOccluding = false;
@@ -4389,7 +3132,7 @@ bool FVoxelViewManager::TryResolveFineWithoutMesh(const FIntVector& InSection, c
 			NeighborKey[Axis] += Face % 2 == 0 ? 1 : -1;
 			const FVoxelSection* Neighbor = Module.GetRuntime()->FindSection(NeighborKey);
 			if (!Neighbor || Neighbor->Status != EVoxelSectionStatus::DataReady ||
-				Neighbor->Blocks.Num() != ViewSectionSide * ViewSectionSide * ViewSectionSide)
+				!Neighbor->HasMaterializedBase())
 			{
 				return false;
 			}
@@ -4403,7 +3146,7 @@ bool FVoxelViewManager::TryResolveFineWithoutMesh(const FIntVector& InSection, c
 					Local[UAxis] = U;
 					Local[VAxis] = V;
 					const int32 Index = Local.X + ViewSectionSide * (Local.Y + ViewSectionSide * Local.Z);
-					if (!IsOccludingFullCube(Neighbor->Blocks[Index]))
+					if (!IsOccludingFullCube(Neighbor->GetMaterializedBlock(Index)))
 					{
 						return false;
 					}
@@ -4429,441 +3172,6 @@ bool FVoxelViewManager::RequestFine(const FIntVector& InSection, const uint64 In
 {
 	return RequestF0Fine(InSection, InRevision);
 }
-bool FVoxelViewManager::RequestVoxelProxy(const FVoxelViewKey& InKey, const int32 InPriority, const bool bDataOnly)
-{
-	const bool bInitialData = bDataOnly && GetInputRoot().bInitialLayout;
-	if (GetInputRoot().bInitialLayout && !GetInputRoot().ProxyWanted.Contains(InKey)) return false;
-	if (!bDataOnly && GetInputRoot().bInitialLayout && VoxelSeamPolicy::IsEnabled()) return false;
-	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewRequestProxy);
-	const auto* DesiredGeometry = GetViewInterest().FindGeometry(InKey);
-	if (!DesiredGeometry)
-		return false;
-	const FVoxelTerrainGeometry Geometry = *DesiredGeometry;
-	FString GeometryError;
-	if (!Geometry.Validate(GeometryError) || InKey.Level == 0 ||
-		Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level}) return false;
-	const TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config = Module.GetGenerationConfig();
-	if (!Config || !Config->Recipe)
-		return false;
-	const int32 Step = Geometry.SampleStepCells;
-	const FVoxelTreeGenerationSettings& Tree = Config->Recipe->Settings.Ecology.Tree;
-	const int32 Crown = Tree.bEnabled ? Tree.CrownRadius : 0;
-	const int32 TreeHeight = Tree.bEnabled ? Tree.MaxHeight + Crown : 0;
-	const int32 SampleStep = Geometry.SampleStepCells;
-	const int32 TreePadding = Tree.bEnabled ? (FMath::Max(1, (Crown - 1) / SampleStep) + 1) * SampleStep : 0;
-	const int32 HorizontalMargin = FMath::Max(Step + Crown, TreePadding);
-	FVoxelGenerationBounds OverlayBounds;
-	if (!VoxelStreamingGeometry::TrySamplingBounds(Geometry,
-		FIntVector(HorizontalMargin, HorizontalMargin, Step + TreeHeight), FIntVector(HorizontalMargin, HorizontalMargin, Step),
-		OverlayBounds.Min, OverlayBounds.Max, GeometryError)) return false;
-	if (!Module.IsAuthority())
-	{
-		const bool bModified = Module.GetRuntime()->GetChangeIndex().Count(OverlayBounds) > 0;
-
-		FVoxelTaskStamp RemoteDataStamp;
-		RemoteDataStamp.WorldEpoch = WorldEpoch;
-		RemoteDataStamp.ViewKey = InKey;
-		RemoteDataStamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetVoxelProxyRevision(InKey);
-		RemoteDataStamp = MakeRepresentationStamp(Geometry, RemoteDataStamp.Revision);
-		if (bModified && !PreparedData.Contains({EVoxelTaskKind::GenerateVoxelProxy, RemoteDataStamp}))
-		{
-			if (bDataOnly)
-				return false;
-			const uint64* Revision = VoxelProxyRevisions.Find(InKey);
-
-			return Module.RequestRemoteRepresentation(EVoxelRepresentationWireType::VoxelProxy, {InKey.Coordinate, InKey.Level}, Revision ? *Revision : 0);
-		}
-	}
-
-	const TSharedPtr<FVoxelGenerationPlanCache, ESPMode::ThreadSafe> Cache = Module.GetGenerationCache();
-	const TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator = Module.GetGenerator();
-
-	if (!Config || !Cache)
-	{
-		return false;
-	}
-
-	FVoxelTaskRequest Request;
-	Request.SourcePriority = InPriority;
-
-	Request.Kind = EVoxelTaskKind::BuildVoxelProxy;
-
-	Request.TerrainStage = VoxelProxyTerrainStage(InKey);
-	Request.WorkClass = Request.TerrainStage == 0 ? EVoxelWorkClass::Interactive : EVoxelWorkClass::Boundary;
-
-	const bool bCriticalDependency =
-		IsCriticalDependency(FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, FIntVector(InKey.Coordinate), InKey.Level});
-	if (bCriticalDependency)
-	{
-		Request.WorkClass = EVoxelWorkClass::Critical;
-		Request.TerrainStage = 0;
-	}
-	Request.Stamp.WorldEpoch = WorldEpoch;
-
-	Request.Stamp.ViewKey = InKey;
-
-	Request.Stamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetVoxelProxyRevision(InKey);
-
-	Request.Stamp = MakeRepresentationStamp(Geometry, Request.Stamp.Revision);
-	Request.GenerationConsumer = MakeCoarseGenerationConsumer(Geometry, Request.Stamp);
-	if (!Request.GenerationConsumer.IsValid()) return false;
-	FVoxelGenerationConsumerScope ConsumerScope(Request.GenerationConsumer);
-	struct FAdmissionFactSources
-	{
-		const FVoxelViewManager* Manager;
-		FVoxelGenerationConsumerKey Consumer;
-		FVoxelTaskKey RetentionKey;
-	};
-	const FAdmissionFactSources FactSourceContext{this, Request.GenerationConsumer, {EVoxelTaskKind::GenerateVoxelProxy, Request.Stamp}};
-	const auto GenerationFactResources = Scheduler.GetRuntimeResources();
-	FVoxelGenerationRequiredSourceScope FactSources(&GenerationFactResources.Get(), &FactSourceContext,
-		[](const void* InContext, FVoxelGenerationRequiredSourceScope::FVisit InVisit)
-		{
-			const auto& Sources = *static_cast<const FAdmissionFactSources*>(InContext);
-			Sources.Manager->Module.VisitGenerationFactSources(Sources.Consumer, InVisit);
-			if (const auto* Retention = Sources.Manager->PreparedEnvironmentRetentions.Find(Sources.RetentionKey); Retention && *Retention)
-			{
-				const auto& Lease = (*Retention)->GetResourceLease();
-				if (Lease->IsOwnedBy(*Sources.Manager->Scheduler.GetRuntimeResources()))
-					FVoxelGenerationRequiredSourceScope::VisitLease(&Lease.Get(), InVisit);
-			}
-		});
-	ON_SCOPE_EXIT
-	{
-		if (bDataOnly && Scheduler.IsTerminal(FactSourceContext.RetentionKey))
-		{
-			Module.ReleaseGenerationFacts(FactSourceContext.Consumer);
-			PreparedEnvironmentRetentions.Remove(FactSourceContext.RetentionKey);
-		}
-	};
-
-	Request.ReservedBytes = 1;
-	const FVoxelGenerationBounds ProxyBounds = InKey.GetBounds();
-	Request.DistanceScore = VoxelProxyTerrainStage(InKey) == 0 ? 0.0 : MinimumObserverDistanceCells(ProxyBounds);
-	Request.ForwardScore = 0.0;
-
-	if (Scheduler.Has(Request.Stamp, Request.Kind) || HasDeferredRepresentation(Request.Stamp))
-	{
-		return false;
-	}
-
-	const FVoxelTaskKey DataKey{EVoxelTaskKind::GenerateVoxelProxy, Request.Stamp};
-	TSharedPtr<const FVoxelTaskResult, ESPMode::ThreadSafe> Prepared;
-	if (bDataOnly)
-	{
-		if (PreparedData.Contains(DataKey) || Scheduler.Has(Request.Stamp, DataKey.Kind))
-			return false;
-		Request.Kind = DataKey.Kind;
-		Request.ReservedBytes = 1;
-		Request.WorkClass = bCriticalDependency ? EVoxelWorkClass::Critical : EVoxelWorkClass::Prefetch;
-	}
-	else
-	{
-		Prepared = FindPreparedData(DataKey);
-		if (!Prepared || !Prepared->VoxelProxy || Prepared->VoxelProxy->Geometry != Geometry)
-			return false;
-		if (Prepared->bKnownEmptyMesh)
-		{
-			FVoxelTaskResult Empty;
-			Empty.Stamp = Request.Stamp;
-			if (Prepared->OverlayReadResult && !Module.IsOverlayReadCurrent(*Prepared->OverlayReadResult))
-			{
-				RemovePreparedData(DataKey);
-				return false;
-			}
-			Empty.OverlayReadResult = Prepared->OverlayReadResult;
-			Empty.VoxelProxy = Prepared->VoxelProxy;
-			if (!Prepared->VoxelProxy->ResourceLease) return false;
-			Empty.VoxelProxyMesh = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionMeshResult>(Prepared->VoxelProxy->ResourceLease);
-			Empty.VoxelProxyMesh->ResourceLease = Prepared->VoxelProxy->ResourceLease;
-			Empty.VoxelProxyMesh->InputWorkReceipt = Prepared->WorkReceipt;
-			Empty.VoxelProxyMesh->FrozenVoxelProxy = Prepared->VoxelProxy;
-			Empty.VoxelProxyMesh->ValidateAndCache();
-			if (!PublishVoxelProxy(Empty))
-				return false;
-			++SkippedProxyMeshes;
-			MarkCoverageDirty(VoxelProxyCoverageRect(InKey));
-			RemovePreparedData(DataKey);
-			return true;
-		}
-	}
-
-	const TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry = Module.GetRegistry();
-
-	const TSharedPtr<const FVoxelShapeRegistry, ESPMode::ThreadSafe> Shapes = Module.GetShapes();
-
-	const uint64 RecipeHash = Module.GetManifest().RecipeHash;
-	FVoxelFineOverlayCapture OverlayCapture;
-	FString OverlayError;
-	Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Dependency, Request.InputBytes, Request.ReservedBytes);
-	if (bDataOnly)
-	{
-		RecordDataAdmissionGate(Request.Stamp, TEXT("QueueAdmission"));
-		if (!CanEnqueueViewTask(Request))
-		{
-			return false;
-		}
-	}
-	const bool bRequiresNaturalPlanning = bDataOnly && Generator->GetRuntimeConfig()->TerrainType != EVoxelTerrainType::Superflat;
-	if (bRequiresNaturalPlanning) RecordDataAdmissionGate(Request.Stamp, TEXT("EnvironmentRetention"));
-	const auto EnvironmentRetention = bRequiresNaturalPlanning ? RetainPreparedEnvironment(DataKey, *Generator, OverlayBounds) : nullptr;
-	if (bRequiresNaturalPlanning && !EnvironmentRetention) return false;
-	if (bRequiresNaturalPlanning)
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewProxyEnvironment);
-		RecordDataAdmissionGate(Request.Stamp, TEXT("HydrologyPreflight"));
-		if (!CheckCoarsePreflight(Module.EnsureEnvironmentGeometry(Request.GenerationConsumer, Geometry, Request.WorkClass, InPriority, Request.DistanceScore, Request.ForwardScore), Request, TEXT("Natural")))
-			return false;
-	}
-	const auto EnvironmentInputs = bRequiresNaturalPlanning ? Module.GetEnvironmentGeometryInputs(Request.GenerationConsumer, Geometry) : nullptr;
-	if (bRequiresNaturalPlanning)
-	{
-		if (!EnvironmentInputs) return false;
-		PreparedEnvironmentRetentions.FindChecked(DataKey) = EnvironmentInputs->GetRetention();
-	}
-	if (bDataOnly)
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewProxyOverlayPreflight);
-		RecordDataAdmissionGate(Request.Stamp, TEXT("ProjectOverlayPreflight"));
-		if (!CheckCoarsePreflight(Generator->EnsureCoarseOverlayBoundsReady(OverlayBounds, Request.WorkClass, InPriority, Request.DistanceScore, Request.ForwardScore), Request, TEXT("ProjectOverlay")))
-			return false;
-	}
-	if (bDataOnly)
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewProxyOverlayCapture);
-		RecordDataAdmissionGate(Request.Stamp, TEXT("OverlayCapture"));
-		if (!Module.CaptureFineOverlays(OverlayBounds, OverlayCapture, OverlayError, &Request.GenerationConsumer))
-			return false;
-	}
-	Request.InputBytes = Prepared ? Prepared->ResultBytes() : OverlayCapture.AllocatedBytes();
-
-	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("BuildStorage"));
-	const auto BuildStorage = CreateCoarseBuildStorage(Scheduler, Request, Geometry,
-        VoxelBoundedAllocation::WorkerSharedBytes<FVoxelProxyPageBuild>() +
-        VoxelBoundedAllocation::WorkerSharedBytes<FVoxelProxyPageMesh>() +
-        VoxelBoundedAllocation::WorkerSharedBytes<FProxyMeshEstimate>() +
-        VoxelBoundedAllocation::WorkerSharedBytes<FRepresentationOverlayRead>(), 1, bDataOnly ? 2 : 1);
-    if (!BuildStorage) return false;
-	BuildStorage->WorkingCapacityBytes = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
-	const uint64 GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
-    TSharedPtr<FProxyMeshEstimate, ESPMode::ThreadSafe> MeshEstimate;
-	TSharedPtr<FVoxelProxyPageBuild, ESPMode::ThreadSafe> PageBuild;
-	TSharedPtr<FRepresentationOverlayRead, ESPMode::ThreadSafe> OverlayRead;
-	if (bDataOnly)
-	{
-		PageBuild = VoxelBoundedAllocation::MakeWorkerShared<FVoxelProxyPageBuild>(BuildStorage->MetadataLease);
-		FString Error;
-		MeshEstimate = VoxelBoundedAllocation::MakeWorkerShared<FProxyMeshEstimate>(BuildStorage->MetadataLease);
-		if (!PageBuild->Initialize(Geometry, Error) || (!bInitialData && !MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)))
-		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
-			UE_LOG(LogTemp, Warning, TEXT("Proxy page retained after capacity failure: %s"), *Error);
-			return false;
-		}
-		OverlayRead = VoxelBoundedAllocation::MakeWorkerShared<FRepresentationOverlayRead>(BuildStorage->MetadataLease);
-        OverlayRead->MetadataLease = BuildStorage->ResultInputLease;
-        OverlayRead->FactResources = Scheduler.GetRuntimeResources();
-        OverlayRead->FactConsumer = BuildStorage->Consumer;
-        {
-			FString CallbackBindingError;
-			if (!Request.BindGetBlockReason(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[BuildStorage, OverlayRead]
-        {
-            if (OverlayRead->IsBlocked())
-                return EVoxelTaskBlockReason::Memory;
-            return BuildStorage->BlockReason();
-        }, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				return false;
-			}
-        }
-		if (!OverlayRead->Reader.Initialize(MoveTemp(OverlayCapture), Error))
-		{
-			return false;
-		}
-		Request.bResumable = true;
-		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
-		Request.ReservedBytes = 1;
-	}
-	TSharedPtr<FVoxelProxyPageMesh, ESPMode::ThreadSafe> PageMesh;
-	if (!bDataOnly)
-	{
-		PageMesh = VoxelBoundedAllocation::MakeWorkerShared<FVoxelProxyPageMesh>(BuildStorage->MetadataLease);
-		FString Error;
-		const uint64 RetainedBytes = Prepared->VoxelProxy->EstimatedMeshBytes + 64ull * 1024ull;
-		if (Prepared->VoxelProxy->EstimatedMeshBytes == 0)
-		{
-			MeshEstimate = VoxelBoundedAllocation::MakeWorkerShared<FProxyMeshEstimate>(BuildStorage->MetadataLease);
-			if (!MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)) return false;
-		}
-		else if (!PageMesh->Initialize(Geometry, Error, RetainedBytes, false, BuildStorage->WorkingCapacityBytes, GeometryLimit))
-		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
-			return false;
-		}
-		Request.bResumable = true;
-		BuildStorage->GeometryCapacityBytes = MeshEstimate ? 0 : RetainedBytes + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>();
-		Request.ReservedBytes = 1;
-	}
-	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("CompletionCapacity"));
-	if ((bDataOnly || !MeshEstimate) && !AdmitCoarseCompletion(Scheduler, Request, BuildStorage)) return false;
-	{
-		FString CallbackBindingError;
-		if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-			[BuildStorage, bDataOnly, bInitialData, GeometryLimit, PageBuild, MeshEstimate, PageMesh, Prepared, Config, Cache, Generator, EnvironmentInputs, Registry, Shapes, RecipeHash,
-						  OverlayRead, InKey, Geometry, TextureStretch = Module.GetViewSettings().MaximumTextureStretchCells,
-						  Lod = Module.GetViewSettings().Lod](const TAtomic<bool>& InCancel)
-	{
-		FVoxelGenerationRequiredSourceScope EnvironmentSources(Generator->GetPlanCache()->GetResources().Get(), EnvironmentInputs.Get(),
-			[](const void* InContext, FVoxelGenerationRequiredSourceScope::FVisit InVisit)
-			{
-				if (InContext) static_cast<const FVoxelGenerationEnvironmentInputs*>(InContext)->VisitRequiredSources(InVisit);
-			}, &InCancel);
-		FVoxelTaskResult Result;
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> WorkingLease;
-		if (bDataOnly) OverlayRead->Begin();
-		const bool bCountMesh = !bDataOnly && MeshEstimate && MeshEstimate->bCounting;
-		if (!(bCountMesh ? BuildStorage->BeginCount(Result, WorkingLease) : BuildStorage->Begin(Result, WorkingLease))) return Result;
-		Result.InputResourceLease = BuildStorage->ResultInputLease;
-		if (bDataOnly && !OverlayRead->Advance(Result, InCancel))
-		{
-			return Result;
-		}
-		if (!bDataOnly)
-		{
-			Result.OverlayReadResult = Prepared->OverlayReadResult;
-		}
-
-		if (bCountMesh)
-		{
-			FVoxelSectionMeshResult CountedMesh;
-			bool bComplete = false;
-			Result.bSuccess = MeshEstimate->Counter.Advance(*Prepared->VoxelProxy, *Registry, *Shapes, nullptr,
-				Geometry.SampleStepCells / VoxelViewLod::TexturePeriodCells(Geometry.SampleStepCells, TextureStretch),
-				CountedMesh, bComplete, Result.Error, &InCancel);
-			if (!Result.bSuccess) return Result;
-			if (bComplete)
-			{
-				const uint64 RetainedBytes = MeshEstimate->Counter.GetEstimatedMeshBytes() + 64ull * 1024ull;
-				Result.bSuccess = PageMesh->Initialize(Geometry, Result.Error, RetainedBytes, false,
-					BuildStorage->WorkingCapacityBytes, GeometryLimit);
-				if (!Result.bSuccess) return Result;
-				BuildStorage->GeometryCapacityBytes = RetainedBytes + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>();
-				MeshEstimate->bCounting = false;
-			}
-			Result.bContinue = true;
-			Result.bContinueImmediately = true;
-			return Result;
-		}
-
-		if (bDataOnly)
-		{
-			if (MeshEstimate->Data)
-			{
-				if (bInitialData)
-				{
-					Result.VoxelProxy = MeshEstimate->Data;
-					Result.bSuccess = true;
-					BuildStorage->SettleCompleted(Result, nullptr, 0, &InCancel);
-					return Result;
-				}
-				FVoxelSectionMeshResult CountedMesh;
-				bool bComplete = false;
-				Result.bSuccess = MeshEstimate->Counter.Advance(*MeshEstimate->Data, *Registry, *Shapes, nullptr,
-					Geometry.SampleStepCells / VoxelViewLod::TexturePeriodCells(Geometry.SampleStepCells, TextureStretch), CountedMesh, bComplete, Result.Error,
-					&InCancel);
-				if (!Result.bSuccess)
-					return Result;
-				if (!bComplete)
-				{
-					Result.bContinue = true;
-					Result.bContinueImmediately = true;
-					return Result;
-				}
-				MeshEstimate->Data->EstimatedMeshBytes = MeshEstimate->Counter.GetEstimatedMeshBytes();
-				Result.VoxelProxy = MeshEstimate->Data;
-				Result.bKnownEmptyMesh = Result.VoxelProxy->EstimatedMeshBytes == 0;
-				BuildStorage->SettleCompleted(Result, nullptr, 0, &InCancel);
-				return Result;
-			}
-			Result.VoxelProxy = BuildStorage->MakeResult<FVoxelVoxelProxyData>();
-
-			const FVoxelVoxelProxyBuilder Builder(Config.ToSharedRef(), Cache.ToSharedRef(), Generator);
-
-			bool bComplete = false;
-			Result.bSuccess = PageBuild->Advance(Builder, *OverlayRead->Result->Snapshot, *Result.VoxelProxy, bComplete, Result.Error, &InCancel);
-			if (Result.VoxelProxy) Result.VoxelProxy->ResourceLease = BuildStorage->GeometryLease;
-			if (!Result.bSuccess && !InCancel.Load() && OverlayRead->DeferFacts(Result))
-			{
-				Result.VoxelProxy.Reset();
-				return Result;
-			}
-			if (Result.bSuccess && !bComplete)
-			{
-				Result.VoxelProxy.Reset();
-				Result.bContinue = true;
-				Result.bContinueImmediately = true;
-				return Result;
-			}
-
-			if (Result.bSuccess)
-			{
-				MeshEstimate->Data = Result.VoxelProxy;
-				Result.VoxelProxy.Reset();
-				Result.bContinue = true;
-				Result.bContinueImmediately = true;
-			}
-			return Result;
-		}
-		Result.bSuccess = true;
-		Result.VoxelProxy = Prepared->VoxelProxy;
-
-		if (!Result.bSuccess || !Registry || !Shapes)
-		{
-			return Result;
-		}
-
-		Result.VoxelProxyMesh = BuildStorage->MakeResult<FVoxelSectionMeshResult>();
-		bool bComplete = false;
-		Result.bSuccess = PageMesh->Advance(*Result.VoxelProxy, *Registry, *Shapes, nullptr,
-			Geometry.SampleStepCells / VoxelViewLod::TexturePeriodCells(Geometry.SampleStepCells, TextureStretch), *Result.VoxelProxyMesh, bComplete,
-			Result.Error, &InCancel);
-		if (Result.VoxelProxyMesh) Result.VoxelProxyMesh->ResourceLease = BuildStorage->GeometryLease;
-		if (Result.bSuccess && bComplete)
-		{
-			Result.VoxelProxyMesh->InputWorkReceipt = Prepared->WorkReceipt;
-			Result.VoxelProxyMesh->FrozenVoxelProxy = Prepared->VoxelProxy;
-			BuildStorage->SettleCompleted(Result, nullptr, 0, &InCancel);
-		}
-		if (Result.bSuccess && !bComplete)
-		{
-			Result.VoxelProxy.Reset();
-			Result.VoxelProxyMesh.Reset();
-			Result.bContinue = true;
-			Result.bContinueImmediately = true;
-		}
-
-		return Result;
-	}, CallbackBindingError))
-		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-				CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-					? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-			return false;
-		}
-	}
-
-	if (bDataOnly)
-		return EnqueuePreparedData(MoveTemp(Request), BuildStorage->GeometryCapacityBytes);
-	if (!EnqueueViewTask(MoveTemp(Request)))
-		return false;
-	// 保留原数据直到网格成功接纳，避免取消后重建数据。
-	return true;
-}
-
 bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const int32 InPriority, const bool bDataOnly)
 {
 	const bool bReportAdmission = !bDataOnly && FPlatformTime::Seconds() >= NextInterestProgressLog;
@@ -5097,7 +3405,7 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 			return false;
 		}
 		Request.bResumable = true;
-		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
+		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
 		Request.ReservedBytes = 1;
 	}
 	TSharedPtr<FVoxelHeightfieldPageMesh, ESPMode::ThreadSafe> PageMesh;
@@ -5507,7 +3815,7 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 			return false;
 		}
 		Request.bResumable = true;
-		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
+		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
 		Request.ReservedBytes = 1;
 	}
 	TSharedPtr<FVoxelHeightfieldPageMesh, ESPMode::ThreadSafe> PageMesh;
@@ -5699,75 +4007,15 @@ bool FVoxelViewManager::PublishFine(const FVoxelTaskResult& InResult)
 		return false;
 	FineReady.Add(Key);
 	FineRevisions.Add(Key, InResult.Stamp.Revision);
-	FineSectionMeshes.Add(Key, InResult.FineMesh);
+	if (HasRenderableMesh(*InResult.FineMesh)) FineSectionsWithRenderableMesh.Add(Key);
+	else FineSectionsWithRenderableMesh.Remove(Key);
 	IndexCoverage(FVoxelViewKey{Key, 0});
 	FineLastWanted.Add(Key, FPlatformTime::Seconds());
-	TrackReadyTerrainNode({Key, 0});
 	if (const FVoxelFinePageKey* Page = GetInputRoot().FinePagePlan.SectionOwners.Find(Key))
 		MarkFinePageDirty(*Page);
 	bFinePresentationDirty = true;
 	bTerrainBuildStageDirty = true;
 	MarkCoverageDirty(FineCoverageRect(Key));
-	return true;
-}
-
-bool FVoxelViewManager::PublishVoxelProxy(const FVoxelTaskResult& InResult)
-{
-	const auto* DesiredGeometry = GetViewInterest().FindGeometry(InResult.Stamp.ViewKey);
-	if (!InResult.VoxelProxy || !DesiredGeometry || InResult.VoxelProxy->Geometry != *DesiredGeometry)
-		return false;
-	const FVoxelViewKey& Key = InResult.Stamp.ViewKey;
-	if (!InResult.VoxelProxy || !InResult.VoxelProxyMesh || !GetInputRoot().ProxyWanted.Contains(Key) ||
-		!IsRepresentationStampCurrent(InResult.Stamp) ||
-		Module.GetRuntime()->GetChangeHierarchy().GetVoxelProxyRevision(Key) != InResult.Stamp.Revision)
-	{
-		return false;
-	}
-
-	VoxelProxyData.Add(Key, InResult.VoxelProxy);
-	if (!InResult.VoxelProxy->Cells.IsEmpty() && !InResult.VoxelProxy->Cells.ContainsByPredicate(
-													 [](const FVoxelBlockState& State)
-													 {
-														 return !State.IsAir();
-													 }))
-		AirVoxelProxyNodes.Add(Key);
-	else
-		AirVoxelProxyNodes.Remove(Key);
-	PreparedVolumeSignatures.Remove(Key);
-	PreparedVolumeMeshes.Remove(Key);
-	FVoxelBoundaryTransitionContext BaseContext;
-	BaseContext.Owner = Key;
-	BaseContext.SampleStepCells = InResult.VoxelProxy->Geometry.SampleStepCells;
-	check(NextVolumeInputSerial < MAX_uint64);
-	BaseContext.InputSerial = ++NextVolumeInputSerial;
-	VolumeTransitionSignatures.Add(Key, BaseContext.Signature(InResult.VoxelProxy->Revision));
-	UpdateProxySurfaceCoverage(InResult.VoxelProxy);
-	bTerrainBuildStageDirty = true;
-	VoxelProxyReady.Add(Key);
-	TrackReadyTerrainNode(Key);
-	VoxelProxyLastWanted.Add(Key, FPlatformTime::Seconds());
-	VoxelProxyRevisions.Add(Key, InResult.Stamp.Revision);
-	IndexCoverage(Key);
-	const int32 TerrainStage = VoxelProxyTerrainStage(Key);
-	const FGuid Group = BeginPublishGroup({1, Key.Coordinate, Key.Level});
-	Publisher->SetTerrainStage(Group, TerrainStage);
-	FVoxelViewSourceId SourceId = VoxelProxySources.FindRef(Key);
-	InResult.VoxelProxyMesh->Stamp = InResult.Stamp;
-	const TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> Mesh = InResult.VoxelProxyMesh;
-	if (!Publisher->StageImmutable(Group, SourceId, FVector(Key.GetBounds().Min) * Module.BlockSize(),
-			Module.BlockSize() * InResult.VoxelProxy->Geometry.SampleStepCells, Mesh, TerrainStage))
-	{
-		bReadyTerrainBranchesDirty |= VoxelProxyReady.Remove(Key) > 0;
-		VoxelProxyData.Remove(Key);
-		AirVoxelProxyNodes.Remove(Key);
-		ProxySurfaceCoverage.Remove(Key);
-		VoxelProxyRevisions.Remove(Key);
-		VolumeTransitionSignatures.Remove(Key);
-		return false;
-	}
-	VoxelProxySources.Add(Key, SourceId);
-	RecordTerrainMesh({EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}, *Mesh, InResult.ExecuteMilliseconds);
-	RemovePreparedData({EVoxelTaskKind::GenerateVoxelProxy, InResult.Stamp});
 	return true;
 }
 
@@ -5880,7 +4128,7 @@ bool FVoxelViewManager::IsFineCoverageReady(const FIntVector& InSection, const I
 	const auto* Evidence = InPresented->Find(InSection);
 	if (!Evidence || Evidence->Content.SampleStepCells != 1 ||
 		(Evidence->Owner.Kind != EVoxelFineOwnerKind::F0 && Evidence->Owner.Kind != EVoxelFineOwnerKind::F1Plus)) return false;
-	const auto Geometry = StaticCastSharedPtr<const FVoxelFineShardGeometry>(Evidence->GeometryLease);
+	const auto Geometry = StaticCastSharedPtr<const FVoxelFineShardEvidence>(Evidence->GeometryLease);
 	return Geometry && Module.IsOverlayVersionCurrent(Geometry->OverlayVersion) &&
 		Evidence->Content.GeneratorIdentity == Module.GetManifest().BaseSampleHash &&
 		Evidence->Content.RecipeRevision == Module.GetManifest().RecipeHash &&
@@ -5991,8 +4239,8 @@ void FVoxelViewManager::GatherFinePageCandidates(const TSet<FVoxelViewKey>& InCa
 
 void FVoxelViewManager::InvalidateFinePresentation(const FIntVector& InSection)
 {
-	FineSectionMeshes.Remove(InSection);
-	bReadyTerrainBranchesDirty |= FineReady.Remove(InSection) > 0;
+	FineSectionsWithRenderableMesh.Remove(InSection);
+	FineReady.Remove(InSection);
 	FineRevisions.Remove(InSection);
 	if (const FVoxelFinePageKey* Page = GetInputRoot().FinePagePlan.SectionOwners.Find(InSection))
 	{
@@ -6006,7 +4254,7 @@ void FVoxelViewManager::InvalidateFinePresentation(const FIntVector& InSection)
 
 FVoxelCoverageRect FVoxelViewManager::TerrainCoverageRect(const FVoxelViewKey& InKey) const
 {
-	return InKey.Level == 0 ? FineCoverageRect(InKey.Coordinate) : VoxelProxyCoverageRect(InKey);
+	return FineCoverageRect(InKey.Coordinate);
 }
 
 void FVoxelViewManager::BuildCoveragePassSnapshot(FCoveragePassSnapshot& OutSnapshot) const
@@ -6014,18 +4262,16 @@ void FVoxelViewManager::BuildCoveragePassSnapshot(FCoveragePassSnapshot& OutSnap
 	++CoverageSnapshotBuildCount;
 	OutSnapshot = {};
 	TSet<FIntVector> FineCandidates;
-	TSet<FVoxelViewKey> ProxyCandidates;
 	TSet<FVoxelSurfaceTileKey> SurfaceCandidates;
 	TSet<FVoxelMacroTileKey> MacroCandidates;
 	if (bActiveCoverageFull)
 	{
-		CaptureCoverageCandidates(FineCandidates, ProxyCandidates, SurfaceCandidates, MacroCandidates);
-		ProxyCandidates = VoxelProxyReady;
+		CaptureCoverageCandidates(FineCandidates, SurfaceCandidates, MacroCandidates);
 		SurfaceCandidates = GetInputRoot().SurfaceWanted;
 		MacroCandidates = GetInputRoot().MacroWanted;
 	}
 	else
-		CaptureCoverageCandidates(FineCandidates, ProxyCandidates, SurfaceCandidates, MacroCandidates);
+		CaptureCoverageCandidates(FineCandidates, SurfaceCandidates, MacroCandidates);
 	for (const FIntVector& Section : FineCandidates)
 	{
 		if (!GetInputRoot().FineWanted.Contains(Section) || !VisibleTerrainNodes.Contains({Section, 0}) || !IsFinePresented(Section))
@@ -6033,19 +4279,6 @@ void FVoxelViewManager::BuildCoveragePassSnapshot(FCoveragePassSnapshot& OutSnap
 		OutSnapshot.PresentedFineSections.Add(Section);
 		if (const auto* Owner = PresentedFineSectionOwners.Find(Section)) OutSnapshot.PresentedFineOwners.Add(Section, *Owner);
 		OutSnapshot.Fine.Add(FineCoverageBox(Section));
-		OutSnapshot.FineNodes.Add({Section, 0});
-	}
-	for (const FVoxelViewKey& Node : ProxyCandidates)
-	{
-		if (!VoxelProxyReady.Contains(Node) || !GetInputRoot().ProxyWanted.Contains(Node) || !VisibleTerrainNodes.Contains(Node))
-			continue;
-		FVoxelViewSourceId SourceId = VoxelProxySources.FindRef(Node);
-		if (SourceId && (Publisher->IsHidden(SourceId) || !Publisher->IsCommitted(SourceId)))
-			continue;
-		OutSnapshot.ProxyNodes.Add(Node);
-		OutSnapshot.Proxy.Add(VoxelProxyCoverageBox(Node));
-		if (const auto Data = ProxySurfaceCoverage.FindRef(Node))
-			OutSnapshot.ProxySurface.Append(Data->TopSurfaceCoverage);
 	}
 	for (const auto& Key : SurfaceCandidates)
 	{
@@ -6065,62 +4298,17 @@ void FVoxelViewManager::BuildCoveragePassSnapshot(FCoveragePassSnapshot& OutSnap
 		OutSnapshot.WantedHeightfield.Add(SurfaceCoverageRect(Key));
 	for (const auto& Key : MacroCandidates)
 		OutSnapshot.WantedHeightfield.Add(MacroCoverageRect(Key));
-	const auto BuildBranches = [](const TSet<FVoxelViewKey>& Nodes, TSet<FVoxelViewKey>& Branches)
-	{
-		for (FVoxelViewKey Node : Nodes)
-		{
-			while (Node.Level <= 20)
-			{
-				bool bExists = false;
-				Branches.Add(Node, &bExists);
-				if (bExists)
-					break;
-				Node = Node.GetParent();
-			}
-		}
-	};
-	BuildBranches(OutSnapshot.FineNodes, OutSnapshot.FineBranches);
-	BuildBranches(OutSnapshot.ProxyNodes, OutSnapshot.ProxyBranches);
 	OutSnapshot.bComplete = true;
-}
-
-bool FVoxelViewManager::IsTerrainVolumeCovered(const FVoxelViewKey& InNode, const FCoveragePassSnapshot& InSnapshot, const bool bByFine) const
-{
-	const auto& Nodes = bByFine ? InSnapshot.FineNodes : InSnapshot.ProxyNodes;
-	const auto& Branches = bByFine ? InSnapshot.FineBranches : InSnapshot.ProxyBranches;
-	FVoxelViewKey Ancestor = InNode;
-	while (Ancestor.Level <= 20)
-	{
-		if (Nodes.Contains(Ancestor))
-			return true;
-		Ancestor = Ancestor.GetParent();
-	}
-	if (InNode.Level == 0 || !Branches.Contains(InNode))
-		return false;
-	TArray<FVoxelViewKey> Children;
-	InNode.GetChildren(Children);
-	for (const FVoxelViewKey& Child : Children)
-	{
-		if (!IsTerrainVolumeCovered(Child, InSnapshot, bByFine))
-			return false;
-	}
-	return true;
 }
 
 bool FVoxelViewManager::IsFineReplacementReady(const FIntVector& InKey, const FCoveragePassSnapshot& InSnapshot) const
 {
-	return IsTerrainVolumeCovered({InKey, 0}, InSnapshot, false) || VoxelCoverage::IsFullyCovered2D(FineCoverageRect(InKey), InSnapshot.Heightfield);
-}
-
-bool FVoxelViewManager::IsProxyReplacementReady(const FVoxelViewKey& InKey, const FCoveragePassSnapshot& InSnapshot) const
-{
-	return IsTerrainVolumeCovered(InKey, InSnapshot, true) || VoxelCoverage::IsFullyCovered2D(VoxelProxyCoverageRect(InKey), InSnapshot.Heightfield);
+	return VoxelCoverage::IsFullyCovered2D(FineCoverageRect(InKey), InSnapshot.Heightfield);
 }
 
 bool FVoxelViewManager::IsSurfaceReplacementReady(const FVoxelSurfaceTileKey& InKey, const FCoveragePassSnapshot& InSnapshot) const
 {
-	return VoxelCoverage::IsFullyCovered2D(SurfaceCoverageRect(InKey), InSnapshot.Macro) ||
-		   VoxelCoverage::IsFullyCovered2D(SurfaceCoverageRect(InKey), InSnapshot.ProxySurface);
+	return VoxelCoverage::IsFullyCovered2D(SurfaceCoverageRect(InKey), InSnapshot.Macro);
 }
 
 bool FVoxelViewManager::IsMacroReplacementReady(const FVoxelMacroTileKey& InKey, const FCoveragePassSnapshot& InSnapshot) const
@@ -6137,36 +4325,24 @@ void FVoxelViewManager::IndexCoverage(const FVoxelViewKey& InKey)
 {
 	FVoxelCoverageRecord Value;
 	auto* Record = &Value;
-	Record->Geometry.Key = {InKey.Level == 0 ? EVoxelTerrainRepresentation::Fine : EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level};
-	if (InKey.Level > 0)
-	{
-		if (const auto Data = VoxelProxyData.FindRef(InKey))
-			Record->Geometry = Data->Geometry;
-		else if (const auto* Geometry = GetViewInterest().FindGeometry(InKey))
-			Record->Geometry = *Geometry;
-	}
-	Record->Stamp = {WorldEpoch, 0, InKey.Level == 0 ? FineRevisions.FindRef(InKey.Coordinate) : VoxelProxyRevisions.FindRef(InKey), 0};
+	if (InKey.Level != 0) return;
+	Record->Geometry.Key = FVoxelTerrainSpatialKey::FineSection(InKey.Coordinate);
+	Record->Stamp = {WorldEpoch, 0, FineRevisions.FindRef(InKey.Coordinate), 0};
 	Record->bCommitted = VisibleTerrainNodes.Contains(InKey);
-	Record->bWanted = InKey.Level == 0 ? GetInputRoot().FineWanted.Contains(InKey.Coordinate) : GetInputRoot().ProxyWanted.Contains(InKey);
-	Record->bReady = InKey.Level == 0 ? FineReady.Contains(InKey.Coordinate) : VoxelProxyReady.Contains(InKey);
-	Record->bHasGeometry =
-		Record->bReady && (InKey.Level > 0 ? !AirVoxelProxyNodes.Contains(InKey)
-									   : (FineSectionMeshes.FindRef(InKey.Coordinate) && HasRenderableMesh(*FineSectionMeshes.FindRef(InKey.Coordinate))));
-	if (InKey.Level == 0)
+	Record->bWanted = GetInputRoot().FineWanted.Contains(InKey.Coordinate);
+	Record->bHasGeometry = FineReady.Contains(InKey.Coordinate) && FineSectionsWithRenderableMesh.Contains(InKey.Coordinate);
+	Record->Geometry.SampleStepCells = 1;
+	Record->Geometry.WorldMinZ = Module.GetManifest().Settings.MinZ;
+	Record->Geometry.WorldMaxZ = Module.GetManifest().Settings.MaxZ;
+	Record->bReady = IsFineGeometryPrepared(InKey.Coordinate);
+	if (const auto* Actual = Publisher->GetTerrainRenderer().FindPresentedAtom(InKey.Coordinate))
 	{
-		Record->Geometry.SampleStepCells = 1;
-		Record->Geometry.WorldMinZ = Module.GetManifest().Settings.MinZ;
-		Record->Geometry.WorldMaxZ = Module.GetManifest().Settings.MaxZ;
-		Record->bReady = IsFineGeometryPrepared(InKey.Coordinate);
-		if (const auto* Actual = Publisher->GetTerrainRenderer().FindPresentedAtom(InKey.Coordinate))
-		{
-			Record->Stamp.ContentRevision = Actual->Evidence.Content.DataRevision;
-			Record->bCommitted = IsLatestFinePresented(InKey.Coordinate);
-			Record->bReady |= Record->bCommitted;
-			Record->bHasGeometry = !Actual->Evidence.bKnownEmpty;
-		}
+		Record->Stamp.ContentRevision = Actual->Evidence.Content.DataRevision;
+		Record->bCommitted = IsLatestFinePresented(InKey.Coordinate);
+		Record->bReady |= Record->bCommitted;
+		Record->bHasGeometry = !Actual->Evidence.bKnownEmpty;
 	}
-	const auto Bounds = InKey.GetBounds();
+	const auto Bounds = FineCoverageBox(InKey.Coordinate);
 	Record->Min = Bounds.Min;
 	Record->Max = Bounds.Max;
 	ApplyCoverageIndexRecord(*Record);
@@ -6213,7 +4389,7 @@ void FVoxelViewManager::IndexCoverage(const FVoxelMacroTileKey& InKey)
 }
 
 void FVoxelViewManager::CaptureCoverageCandidates(
-	TSet<FIntVector>& OutFine, TSet<FVoxelViewKey>& OutProxy, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro) const
+	TSet<FIntVector>& OutFine, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro) const
 {
 	for (const FVoxelCoverageRect& Rect : ActiveDirtyCoverageRects)
 	{
@@ -6230,9 +4406,6 @@ void FVoxelViewManager::CaptureCoverageCandidates(
 			{
 			case EVoxelTerrainRepresentation::Fine:
 				OutFine.Add(Key.Coordinate);
-				break;
-			case EVoxelTerrainRepresentation::VoxelProxy:
-				OutProxy.Add({Key.Coordinate, Key.Level});
 				break;
 			case EVoxelTerrainRepresentation::Surface:
 				OutSurface.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
@@ -6258,9 +4431,6 @@ void FVoxelViewManager::RefreshIndexedCoverage(const FVoxelCoverageRect& InBound
 		switch (Key.Representation)
 		{
 		case EVoxelTerrainRepresentation::Fine:
-		case EVoxelTerrainRepresentation::VoxelProxy:
-			IndexCoverage(FVoxelViewKey{Key.Coordinate, Key.Level});
-			break;
 		case EVoxelTerrainRepresentation::Surface:
 			IndexCoverage(FVoxelSurfaceTileKey{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 			break;
@@ -6300,13 +4470,7 @@ void FVoxelViewManager::RetireFinePageLayoutState(const FVoxelFinePageKey& InPag
 
 bool FVoxelViewManager::IsCriticalDependency(const FVoxelTerrainSpatialKey& InKey) const
 {
-	if (Module.GetCurrentInterest().CriticalDependencies.Contains(InKey))
-		return true;
-	if (InKey.Representation == EVoxelTerrainRepresentation::VoxelProxy)
-	{
-		return VolumeTransitionWorkClass({InKey.Coordinate, InKey.Level}) == EVoxelWorkClass::Critical;
-	}
-	return false;
+	return Module.GetCurrentInterest().CriticalDependencies.Contains(InKey);
 }
 
 bool FVoxelViewManager::IsCriticalDependency(const FVoxelViewAdmission& InAdmission) const
@@ -6327,9 +4491,7 @@ bool FVoxelViewManager::IsCriticalDependency(const FVoxelViewAdmission& InAdmiss
 							 Demand->bMovementCriticalFine);
 	}
 	const FVoxelTerrainSpatialKey Key =
-		InAdmission.Kind == EVoxelViewAdmissionKind::VoxelProxy
-			? FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, InAdmission.ProxyKey.Coordinate, InAdmission.ProxyKey.Level}
-		: InAdmission.Kind == EVoxelViewAdmissionKind::Surface
+		InAdmission.Kind == EVoxelViewAdmissionKind::Surface
 			? FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Surface,
 				  FIntVector(InAdmission.SurfaceKey.Coordinate.X, InAdmission.SurfaceKey.Coordinate.Y, 0), InAdmission.SurfaceKey.Level}
 			: FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Macro, FIntVector(InAdmission.MacroKey.Coordinate.X, InAdmission.MacroKey.Coordinate.Y, 0),
@@ -6337,1256 +4499,7 @@ bool FVoxelViewManager::IsCriticalDependency(const FVoxelViewAdmission& InAdmiss
 	return IsCriticalDependency(Key);
 }
 
-FVoxelGameThreadContinuation FVoxelViewManager::RebuildHeightfieldTransitionSteps(const FCoveragePassSnapshot& CoverageSnapshot)
-{
-	if (!VoxelSeamPolicy::IsEnabled()) co_return;
-	TArray<FVoxelHeightfieldTileView> Views;
-	TArray<FHeightfieldTransitionTileSource> ViewPins;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CandidateLease;
-	bool bCaptured = false;
-	TSet<FIntVector> FineCandidates;
-	TSet<FVoxelViewKey> ProxyCandidates;
-	TSet<FVoxelSurfaceTileKey> SurfaceCandidates;
-	TSet<FVoxelMacroTileKey> MacroCandidates;
-	co_await CaptureCoverageCandidateSteps(FineCandidates, ProxyCandidates, SurfaceCandidates, MacroCandidates, CandidateLease, bCaptured);
-	if (!bCaptured) { RetryActiveCoverage(); co_return; }
-	TSet<FVoxelHeightfieldNodeKey> LocalOwners;
-	for (const auto& Key : SurfaceCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (CoverageAffects(SurfaceCoverageRect(Key)))
-			LocalOwners.Add({EVoxelHeightfieldRepresentation::Surface, Key.Coordinate, Key.Level});
-	}
-	for (const auto& Key : MacroCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (CoverageAffects(MacroCoverageRect(Key)))
-			LocalOwners.Add({EVoxelHeightfieldRepresentation::Macro, Key.Coordinate, Key.Level});
-	}
-	const double NeighborStarted = FPlatformTime::Seconds();
-	int32 NeighborRecords = 0;
-	if (!bActiveCoverageFull && !LocalOwners.IsEmpty())
-	{
-		const auto OwnerRect = [this](const FVoxelHeightfieldNodeKey& Owner)
-		{
-			return Owner.Representation == EVoxelHeightfieldRepresentation::Surface
-				? SurfaceCoverageRect({Owner.Coordinate, Owner.Level}) : MacroCoverageRect({Owner.Coordinate, Owner.Level});
-		};
-		FIntPoint QueryMin(MAX_int32, MAX_int32), QueryMax(MIN_int32, MIN_int32);
-		for (const auto& Owner : LocalOwners)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			const auto Rect = OwnerRect(Owner);
-			QueryMin.X = FMath::Min(QueryMin.X, Rect.Min.X - 1);
-			QueryMin.Y = FMath::Min(QueryMin.Y, Rect.Min.Y - 1);
-			QueryMax.X = FMath::Max(QueryMax.X, Rect.Max.X + 1);
-			QueryMax.Y = FMath::Max(QueryMax.Y, Rect.Max.Y + 1);
-		}
-		// 一次捕获同一冻结根，再以原每个 owner 的精确范围过滤；不扩大依赖集合。
-		FVoxelCoverageLocalSnapshot Neighbors;
-		co_await HeightfieldCoverageIndex.CaptureSteps(FIntVector(QueryMin.X, QueryMin.Y, MIN_int32 + 1),
-			FIntVector(QueryMax.X, QueryMax.Y, MAX_int32), Neighbors, true, false);
-		if (Neighbors.bCountOnly) { RetryActiveCoverage(); co_return; }
-		NeighborRecords = Neighbors.Records.Num();
-		int64 SurfaceCapacity = SurfaceCandidates.Num(), MacroCapacity = MacroCandidates.Num();
-		for (const auto& Record : Neighbors.Records)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			SurfaceCapacity += Record->Geometry.Key.Representation == EVoxelTerrainRepresentation::Surface;
-			MacroCapacity += Record->Geometry.Key.Representation == EVoxelTerrainRepresentation::Macro;
-		}
-		if (SurfaceCapacity > MAX_int32 || MacroCapacity > MAX_int32) { RetryActiveCoverage(); co_return; }
-		// 新邻居可能位于最初候选范围之外；集合扩容峰值必须先取得原 Working 授额。
-		const uint64 StableBytes = VoxelGenerationAllocation::AllocatedBytes(FineCandidates) + VoxelGenerationAllocation::AllocatedBytes(ProxyCandidates);
-		const uint64 OldBytes = StableBytes + VoxelGenerationAllocation::AllocatedBytes(SurfaceCandidates) + VoxelGenerationAllocation::AllocatedBytes(MacroCandidates);
-		const uint64 NewBytes = StableBytes +
-			FMath::Max<uint64>(VoxelGenerationAllocation::AllocatedBytes(SurfaceCandidates),
-				VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelSurfaceTileKey>(SurfaceCandidates, int32(SurfaceCapacity))) +
-			FMath::Max<uint64>(VoxelGenerationAllocation::AllocatedBytes(MacroCandidates),
-				VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelMacroTileKey>(MacroCandidates, int32(MacroCapacity)));
-		bool bCapacity = false;
-		co_await AcquireCoverageCapacitySteps(OldBytes + NewBytes, CandidateLease, bCapacity);
-		if (!bCapacity) { RetryActiveCoverage(); co_return; }
-		SurfaceCandidates.Reserve(int32(SurfaceCapacity));
-		MacroCandidates.Reserve(int32(MacroCapacity));
-		const uint64 ActualBytes = StableBytes + VoxelGenerationAllocation::AllocatedBytes(SurfaceCandidates) + VoxelGenerationAllocation::AllocatedBytes(MacroCandidates);
-		check(ActualBytes <= NewBytes);
-		if (CandidateLease) verify(CandidateLease->Resize(ActualBytes));
-		uint32 FilterSteps = 0;
-		for (const auto& Record : Neighbors.Records)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			bool bNeighbor = false;
-			for (const auto& Owner : LocalOwners)
-			{
-				if ((FilterSteps++ & 31u) == 0) co_await FVoxelGameThreadContinuation::Yield();
-				const auto Rect = OwnerRect(Owner);
-				if (Record->Min.X < Rect.Max.X + 1 && Record->Max.X > Rect.Min.X - 1 &&
-					Record->Min.Y < Rect.Max.Y + 1 && Record->Max.Y > Rect.Min.Y - 1 &&
-					Record->Min.Z < MAX_int32 && Record->Max.Z > MIN_int32 + 1)
-				{
-					bNeighbor = true;
-					break;
-				}
-			}
-			if (!bNeighbor) continue;
-			const auto& Key = Record->Geometry.Key;
-			if (Key.Representation == EVoxelTerrainRepresentation::Surface)
-				SurfaceCandidates.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
-			else if (Key.Representation == EVoxelTerrainRepresentation::Macro)
-				MacroCandidates.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
-		}
-	}
-	if (CVarVoxelDebugRepresentation.GetValueOnGameThread() > 0 && FPlatformTime::Seconds() >= NextTimingLog)
-		UE_LOG(LogTemp, Display, TEXT("Voxel heightfield neighbors elapsed ms: neighbors=%.3f owners=%d records=%d candidates=%d/%d activeRects=%d"),
-			(FPlatformTime::Seconds() - NeighborStarted) * 1000.0, LocalOwners.Num(), NeighborRecords, SurfaceCandidates.Num(), MacroCandidates.Num(), ActiveDirtyCoverageRects.Num());
-	Views.Reserve(SurfaceCandidates.Num() + MacroCandidates.Num());
-	for (const auto& Key : SurfaceCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const TPair<FVoxelSurfaceTileKey, TSharedPtr<const FVoxelSurfaceTileData, ESPMode::ThreadSafe>> Pair(Key, SurfaceData.FindRef(Key));
-		if (!Pair.Value || !SurfaceReady.Contains(Pair.Key) || !SurfaceSources.FindRef(Pair.Key))
-		{
-			continue;
-		}
-		if (!GetInputRoot().SurfaceWanted.Contains(Pair.Key))
-		{
-			bool bReplaced = false;
-			co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Pair.Key), CoverageSnapshot.Macro, bReplaced);
-			if (!bReplaced)
-			{
-				co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Pair.Key), CoverageSnapshot.ProxySurface, bReplaced);
-			}
-			if (bReplaced)
-			{
-				continue;
-			}
-		}
-		Views.Add(FVoxelHeightfieldTransitionBuilder::MakeView(*Pair.Value));
-		FHeightfieldTransitionTileSource Pin;
-		Pin.Surface = Pair.Value;
-		ViewPins.Add(MoveTemp(Pin));
-	}
-	for (const auto& Key : MacroCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const TPair<FVoxelMacroTileKey, TSharedPtr<const FVoxelMacroTileData, ESPMode::ThreadSafe>> Pair(Key, MacroData.FindRef(Key));
-		if (!Pair.Value || !MacroReady.Contains(Pair.Key) || !MacroSources.FindRef(Pair.Key))
-		{
-			continue;
-		}
-		if (!GetInputRoot().MacroWanted.Contains(Pair.Key))
-		{
-			bool bReplaced = false;
-			co_await VoxelCoverage::IsFullyCovered2DSteps(MacroCoverageRect(Pair.Key), CoverageSnapshot.Surface, bReplaced);
-			if (bReplaced)
-			{
-				continue;
-			}
-		}
-		Views.Add(FVoxelHeightfieldTransitionBuilder::MakeView(*Pair.Value));
-		FHeightfieldTransitionTileSource Pin;
-		Pin.Macro = Pair.Value;
-		ViewPins.Add(MoveTemp(Pin));
-	}
-	TArray<FVoxelHeightfieldTileFootprint> PendingTiles;
-	PendingTiles.Reserve(SurfaceCandidates.Num() + MacroCandidates.Num());
-	for (const FVoxelSurfaceTileKey& Key : SurfaceCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (!GetInputRoot().SurfaceWanted.Contains(Key))
-			continue;
-		if (SurfaceReady.Contains(Key) && SurfaceData.Contains(Key) && SurfaceSources.FindRef(Key))
-			continue;
-		const auto* DesiredGeometry = GetViewInterest().FindGeometry(Key);
-		if (!DesiredGeometry)
-			continue;
-		const int32 Step = DesiredGeometry->SampleStepCells;
-		const int32 Side = VoxelViewLod::SurfaceSide(Module.GetViewSettings().Lod, Key.Level);
-		PendingTiles.Add({{EVoxelHeightfieldRepresentation::Surface, Key.Coordinate, Key.Level}, Key.Coordinate * Side, Side, Step});
-	}
-	for (const FVoxelMacroTileKey& Key : MacroCandidates)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (!GetInputRoot().MacroWanted.Contains(Key))
-			continue;
-		if (MacroReady.Contains(Key) && MacroData.Contains(Key) && MacroSources.FindRef(Key))
-			continue;
-		const auto* DesiredGeometry = GetViewInterest().FindGeometry(Key);
-		if (!DesiredGeometry)
-			continue;
-		const int32 Step = DesiredGeometry->SampleStepCells;
-		const int32 Side = VoxelViewLod::MacroSide(Module.GetViewSettings().Lod, Key.Level);
-		PendingTiles.Add({{EVoxelHeightfieldRepresentation::Macro, Key.Coordinate, Key.Level}, Key.Coordinate * Side, Side, Step});
-	}
-	TMap<FVoxelHeightfieldNodeKey, int32> ViewIndices;
-	TMap<FVoxelHeightfieldNodeKey, int32> PendingIndices;
-	for (int32 Index = 0; Index < Views.Num(); ++Index)
-		ViewIndices.Add(Views[Index].Key, Index);
-	for (int32 Index = 0; Index < PendingTiles.Num(); ++Index)
-		PendingIndices.Add(PendingTiles[Index].Key, Index);
-	TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldNodeKey>> Dependencies;
-	co_await FVoxelHeightfieldTransitionBuilder::GatherOwnerDependenciesSteps(Views, PendingTiles, Dependencies);
-
-	if (bActiveCoverageFull)
-		PendingHeightfieldPlanOwners.Reset();
-	else
-		for (const auto& Key : LocalOwners)
-			PendingHeightfieldPlanOwners.Remove(Key);
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	for (const auto& OwnerView : Views)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const FVoxelHeightfieldNodeKey Owner = OwnerView.Key;
-		if (!LocalOwners.Contains(Owner))
-			continue;
-		TArray<FVoxelHeightfieldTileView> LocalViews;
-		TArray<FVoxelHeightfieldTileFootprint> LocalPending;
-		TArray<FHeightfieldTransitionTileSource> Pins;
-		uint64 Signature = 1469598103934665603ull;
-		const auto Mix = [&Signature](const uint64 Value)
-		{
-			Signature = (Signature ^ Value) * 1099511628211ull;
-		};
-		const auto& Keys = Dependencies.FindChecked(Owner);
-		for (const auto& Key : Keys)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			Mix(GetTypeHash(Key));
-			if (const int32* Index = ViewIndices.Find(Key))
-			{
-				LocalViews.Add(Views[*Index]);
-				Mix(Views[*Index].Revision);
-				Mix(Views[*Index].GeometryRevision);
-				Pins.Add(ViewPins[*Index]);
-			}
-			else if (const int32* PendingIndex = PendingIndices.Find(Key))
-			{
-				Mix(0);
-				LocalPending.Add(PendingTiles[*PendingIndex]);
-			}
-		}
-		if (GetInputRoot().bInitialLayout && !LocalPending.IsEmpty())
-		{
-			PendingHeightfieldPlanOwners.Add(Owner);
-			continue;
-		}
-		auto& State = HeightfieldCoveragePlans.FindOrAdd(Owner);
-		State.DesiredSignature = Signature;
-		if (State.Plan && State.Plan->Signature == Signature)
-		{
-			const auto PlanSnapshot = State.Plan;
-			co_await VoxelGameThread::AppendSteps(Edges, PlanSnapshot->Edges);
-		}
-		if (!State.Plan || State.Plan->Signature != Signature)
-		{
-			for (const auto& Key : Keys)
-				PendingHeightfieldPlanOwners.Add(Key);
-			// 高度场拓扑使用不可变输入完成一次规划；Fine 的移动裁剪由发布器单独处理。
-			if (State.PendingSignature != 0)
-				continue;
-			FVoxelTaskRequest Request;
-			Request.Kind = EVoxelTaskKind::BuildViewCoverage;
-			Request.WorkClass = EVoxelWorkClass::Boundary;
-			Request.TerrainStage = Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? 2 : 3;
-			if (Owner.Representation == EVoxelHeightfieldRepresentation::Surface)
-			{
-				if (const auto* Priority = GetViewInterest().SurfacePriorities.Find({Owner.Coordinate, Owner.Level}))
-					Request.SourcePriority = *Priority;
-			}
-			else if (const auto* Priority = GetViewInterest().MacroPriorities.Find({Owner.Coordinate, Owner.Level}))
-				Request.SourcePriority = *Priority;
-			Request.Stamp.WorldEpoch = WorldEpoch;
-			Request.Stamp.Section = FIntVector(Owner.Coordinate.X, Owner.Coordinate.Y, static_cast<int32>(Owner.Representation));
-			Request.Stamp.ViewKey.Level = Owner.Level;
-			Request.Stamp.Token = Signature;
-			Request.ReservedBytes = 1024ull * 1024ull;
-			Request.InputBytes = LocalViews.GetAllocatedSize() + LocalPending.GetAllocatedSize();
-			Request.DistanceScore = Owner.Representation == EVoxelHeightfieldRepresentation::Surface
-										? MinimumObserverDistanceCells(SurfaceWorldCenter({Owner.Coordinate, Owner.Level}))
-										: MinimumObserverDistanceCells(MacroWorldCenter({Owner.Coordinate, Owner.Level}));
-			{
-				FString CallbackBindingError;
-				if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-					[Owner, LocalViews = MoveTemp(LocalViews), LocalPending = MoveTemp(LocalPending), Pins = MoveTemp(Pins), Signature](
-								  const TAtomic<bool>& Cancel)
-			{
-				FVoxelTaskResult Result;
-				if (Cancel.Load())
-					return Result;
-				auto Payload = MakeShared<FVoxelHeightfieldCoveragePlan, ESPMode::ThreadSafe>();
-				Payload->Signature = Signature;
-				if (!FVoxelHeightfieldTransitionBuilder::BuildEdges(LocalViews, Payload->Edges, Result.Error))
-					return Result;
-				FVoxelHeightfieldTransitionBuilder::AppendPendingEdges(LocalViews, LocalPending, Payload->Edges);
-				Payload->Edges.RemoveAll(
-					[Owner](const auto& Edge)
-					{
-						return !(Edge.Owner == Owner);
-					});
-				Result.CustomPayload = Payload;
-				Result.bSuccess = !Cancel.Load();
-				return Result;
-			}, CallbackBindingError))
-				{
-					Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-						CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-							? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-					continue;
-				}
-			}
-			const FVoxelCoverageRect OwnerRect = Owner.Representation == EVoxelHeightfieldRepresentation::Surface
-													 ? SurfaceCoverageRect({Owner.Coordinate, Owner.Level})
-													 : MacroCoverageRect({Owner.Coordinate, Owner.Level});
-			FVoxelCoverageLocalSnapshot Guard;
-			co_await HeightfieldCoverageIndex.CaptureSteps(FIntVector(OwnerRect.Min.X - 1, OwnerRect.Min.Y - 1, Module.GetManifest().Settings.MinZ),
-				FIntVector(OwnerRect.Max.X + 1, OwnerRect.Max.Y + 1, Module.GetManifest().Settings.MaxZ), Guard, false, false);
-			if (Guard.bCountOnly) { RetryActiveCoverage(); co_return; }
-			auto& ResumedState = HeightfieldCoveragePlans.FindChecked(Owner);
-			const uint64 Serial = HeightfieldPlanSerial;
-			{
-				FString CallbackBindingError;
-				if (!Request.BindApply(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-					[this, Serial, Owner, Signature, Guard = MoveTemp(Guard)](FVoxelTaskResult&& Result)
-			{
-				if (Serial != HeightfieldPlanSerial || Result.Stamp.WorldEpoch != WorldEpoch)
-					return;
-				auto* Current = HeightfieldCoveragePlans.Find(Owner);
-				if (!Current || Current->PendingSignature != Signature)
-					return;
-				Current->PendingSignature = 0;
-				bHeightfieldTopologyDirty = true;
-				if (!HeightfieldCoverageIndex.IsCurrent(Guard))
-				{
-					MarkCoverageDirty(Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? SurfaceCoverageRect({Owner.Coordinate, Owner.Level})
-																									   : MacroCoverageRect({Owner.Coordinate, Owner.Level}));
-					return;
-				}
-				if (Result.bSuccess && !Result.bCanceled &&
-					(!Current->Plan || Current->Plan->Signature != Current->DesiredSignature || Signature == Current->DesiredSignature))
-				{
-					Current->Plan = StaticCastSharedPtr<const FVoxelHeightfieldCoveragePlan>(Result.CustomPayload);
-				}
-				MarkCoverageDirty(Owner.Representation == EVoxelHeightfieldRepresentation::Surface ? SurfaceCoverageRect({Owner.Coordinate, Owner.Level})
-																								   : MacroCoverageRect({Owner.Coordinate, Owner.Level}));
-			}, CallbackBindingError))
-				{
-					Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-						CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-							? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-					continue;
-				}
-			}
-			if (EnqueueViewTask(MoveTemp(Request)))
-				ResumedState.PendingSignature = Signature;
-			continue;
-		}
-	}
-	if (bActiveCoverageFull)
-	{
-		for (auto It = HeightfieldCoveragePlans.CreateIterator(); It; ++It)
-			if (!ViewIndices.Contains(It.Key()))
-				It.RemoveCurrent();
-	}
-	else
-		for (const auto& Key : LocalOwners)
-			if (!ViewIndices.Contains(Key))
-				HeightfieldCoveragePlans.Remove(Key);
-	HeightfieldUnbalancedEdgeCount = 0;
-	for (const FVoxelHeightfieldTransitionEdge& Edge : Edges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		HeightfieldUnbalancedEdgeCount += Edge.bUnbalanced ? 1 : 0;
-	}
-	TMap<FVoxelHeightfieldNodeKey, uint64> Revisions;
-	for (const FVoxelHeightfieldTileView& View : Views)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		Revisions.Add(View.Key, View.Revision);
-	}
-	TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldTransitionEdge>> NewEdges;
-	for (const FVoxelHeightfieldTransitionEdge& Edge : Edges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		NewEdges.FindOrAdd(Edge.Owner).Add(Edge);
-	}
-	const int64 DirectoryCapacity = int64(NewEdges.Num()) + (bActiveCoverageFull ? 0 : DesiredTransitionEdges.Num());
-	if (DirectoryCapacity > MAX_int32) { RetryActiveCoverage(); co_return; }
-	uint64 DirectoryEdgeBytes = 0;
-	for (const auto& Pair : NewEdges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		DirectoryEdgeBytes += VoxelBoundedAllocation::ArrayBytes<FVoxelHeightfieldTransitionEdge>(Pair.Value.Max());
-	}
-	if (!bActiveCoverageFull)
-		for (const auto& Pair : DesiredTransitionEdges)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			DirectoryEdgeBytes += VoxelBoundedAllocation::ArrayBytes<FVoxelHeightfieldTransitionEdge>(Pair.Value.Num());
-		}
-	const auto NextDirectory = CreateHeightfieldInputDirectory(int32(DirectoryCapacity), DirectoryEdgeBytes);
-	if (!NextDirectory) { RetryActiveCoverage(); co_return; }
-	auto& NewSignatures = NextDirectory->Signatures;
-	auto& NewInputs = NextDirectory->Inputs;
-	TArray<FVoxelHeightfieldNodeKey> NewUnsubmitted;
-	for (const auto& Pair : NewEdges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		check(NextHeightfieldInputSerial < MAX_uint64);
-		const uint64 Serial = ++NextHeightfieldInputSerial;
-		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation,
-			FIntVector(Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, int32(Pair.Key.Representation)), Serial);
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease;
-		const uint64 InputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFrozenHeightfieldInputs>() +
-			VoxelBoundedAllocation::ArrayBytes<FVoxelFrozenHeightfieldSource>(Pair.Value.Num() + 1) +
-			VoxelBoundedAllocation::ArrayBytes<FVoxelHeightfieldTransitionEdge>(Pair.Value.Num()) + 512;
-		if (!Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Resident, InputBytes, InputLease))
-		{
-			MarkCoverageDirty(Pair.Key.Representation == EVoxelHeightfieldRepresentation::Surface ?
-				SurfaceCoverageRect({Pair.Key.Coordinate, Pair.Key.Level}) : MacroCoverageRect({Pair.Key.Coordinate, Pair.Key.Level}));
-			continue;
-		}
-		auto Inputs = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFrozenHeightfieldInputs>(InputLease);
-		Inputs->ResourceLease = MoveTemp(InputLease);
-		Inputs->Owner = Pair.Key;
-		Inputs->WorldEpoch = WorldEpoch;
-		Inputs->GeneratorIdentity = Module.GetManifest().BaseSampleHash;
-		Inputs->RegistryRevision = Module.GetRegistry()->Hash;
-		Inputs->ShapeRevision = Module.GetShapes()->GetContentHash();
-		Inputs->Sources.Reserve(Pair.Value.Num() + 1);
-		Inputs->Edges.Reserve(Pair.Value.Num());
-		Inputs->Edges.Append(Pair.Value);
-		const auto Pin = [&](const FVoxelHeightfieldNodeKey& Key)
-		{
-			if (Inputs->Sources.ContainsByPredicate([&Key](const auto& Source) { return Source.Key == Key; })) return;
-			FVoxelFrozenHeightfieldSource Source;
-			Source.Key = Key;
-			if (const int32* Index = ViewIndices.Find(Key))
-			{
-				Source.Surface = ViewPins[*Index].Surface;
-				Source.Macro = ViewPins[*Index].Macro;
-			}
-			Inputs->Sources.Add(MoveTemp(Source));
-		};
-		Pin(Pair.Key);
-		for (const auto& Edge : Pair.Value) if (!Edge.bPending) Pin(Edge.Neighbor);
-		const auto Previous = DesiredHeightfieldInputs.FindRef(Pair.Key);
-		Inputs->InputSerial = Previous && Previous->SameInputs(*Inputs) ? Previous->InputSerial : Serial;
-		Inputs->FirstQueuedSeconds = Previous && Previous->SameInputs(*Inputs) ? Previous->FirstQueuedSeconds : FPlatformTime::Seconds();
-		const uint64 Signature = Inputs->InputSerial;
-		NewInputs.Add(Pair.Key, Inputs);
-		NewSignatures.Add(Pair.Key, Signature);
-		const uint64* Built = HeightfieldTransitionSignatures.Find(Pair.Key);
-		const uint64* Pending = PendingTransitionSignatures.Find(Pair.Key);
-		const uint64* Prepared = PreparedTransitionSignatures.Find(Pair.Key);
-		if ((!Built || *Built != Signature) && (!Pending || *Pending != Signature) && (!Prepared || *Prepared != Signature))
-		{
-			NewUnsubmitted.Add(Pair.Key);
-		}
-	}
-	for (auto& Pair : NewEdges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		NextDirectory->Edges.Add(Pair.Key, MoveTemp(Pair.Value));
-	}
-	if (bActiveCoverageFull)
-	{
-		for (const auto& Pair : DesiredTransitionSignatures)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			LocalOwners.Add(Pair.Key);
-		}
-	}
-	else
-	{
-		for (const auto& Pair : DesiredTransitionSignatures)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (!LocalOwners.Contains(Pair.Key) && !NewSignatures.Contains(Pair.Key)) NewSignatures.Add(Pair.Key, Pair.Value);
-		}
-		for (const auto& Pair : DesiredHeightfieldInputs)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (!LocalOwners.Contains(Pair.Key) && !NewInputs.Contains(Pair.Key)) NewInputs.Add(Pair.Key, Pair.Value);
-		}
-		for (const auto& Pair : DesiredTransitionEdges)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (LocalOwners.Contains(Pair.Key) || NextDirectory->Edges.Contains(Pair.Key)) continue;
-			auto& EdgesToRetain = NextDirectory->Edges.Add(Pair.Key);
-			EdgesToRetain.Reserve(Pair.Value.Num());
-			co_await VoxelGameThread::AppendSteps(EdgesToRetain, Pair.Value);
-		}
-	}
-	// UE sparse set 的 GetAllocatedSize 包含对象内的 inline 位图；这里只核对 native heap。
-	uint64 DirectoryNativeBytes = VoxelGenerationAllocation::AllocatedBytes(NextDirectory->Signatures) +
-		VoxelGenerationAllocation::AllocatedBytes(NextDirectory->Inputs) + VoxelGenerationAllocation::AllocatedBytes(NextDirectory->Edges);
-	for (const auto& Pair : NextDirectory->Edges)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		DirectoryNativeBytes += VoxelGenerationAllocation::AllocatedBytes(Pair.Value);
-	}
-	check(DirectoryNativeBytes + VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldInputDirectory>() <= NextDirectory->ResourceLease->Bytes());
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewCommitHeightfieldInputs);
-		// 所有 Yield 都在准备阶段；同一 GT 步骤交换完整目录，旧目录由 worker 删除。
-		Swap(HeightfieldInputs, *NextDirectory);
-	}
-	for (const auto& Key : LocalOwners)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const auto* Desired = DesiredTransitionSignatures.Find(Key);
-		if (!Desired || PreparedTransitionSignatures.FindRef(Key) != *Desired)
-		{
-			PreparedTransitionMeshes.Remove(Key);
-			PreparedTransitionSignatures.Remove(Key);
-		}
-	}
-	// 待办是派生队列；准备期间回调新增的合法重试不能被 Reset 覆盖。
-
-	co_await VoxelGameThread::SortSteps(NewUnsubmitted,
-		[this](const FVoxelHeightfieldNodeKey& A, const FVoxelHeightfieldNodeKey& B)
-		{
-			const bool bASurface = A.Representation == EVoxelHeightfieldRepresentation::Surface;
-			const bool bBSurface = B.Representation == EVoxelHeightfieldRepresentation::Surface;
-			if (bASurface != bBSurface)
-				return !bASurface;
-			const double DistanceA = bASurface ? MinimumObserverDistanceCells(SurfaceWorldCenter({A.Coordinate, A.Level}))
-											   : MinimumObserverDistanceCells(MacroWorldCenter({A.Coordinate, A.Level}));
-			const double DistanceB = bBSurface ? MinimumObserverDistanceCells(SurfaceWorldCenter({B.Coordinate, B.Level}))
-											   : MinimumObserverDistanceCells(MacroWorldCenter({B.Coordinate, B.Level}));
-			return DistanceA > DistanceB;
-		});
-	for (const auto& Key : NewUnsubmitted)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		UnsubmittedTransitionOwners.AddUnique(Key);
-	}
-	Scheduler.CancelMatching(
-		[this](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
-		{
-			if (Kind != EVoxelTaskKind::BuildViewTransition)
-				return false;
-			const FVoxelHeightfieldNodeKey Owner{
-				static_cast<EVoxelHeightfieldRepresentation>(Stamp.Section.Z), FIntPoint(Stamp.Section.X, Stamp.Section.Y), Stamp.ViewKey.Level};
-			const uint64* WantedSignature = DesiredTransitionSignatures.Find(Owner);
-			return !WantedSignature || *WantedSignature != Stamp.Token;
-		});
-	co_return;
-}
-
-FVoxelGameThreadContinuation FVoxelViewManager::RebuildVolumeTransitionSteps(const TSet<FVoxelViewKey>& InTargetNodes)
-{
-	if (!VoxelSeamPolicy::IsEnabled()) co_return;
-#if !UE_BUILD_SHIPPING
-	const bool bRecordGuardDiagnostics = CVarVoxelDebugRepresentation.GetValueOnGameThread() == 2;
-	const uint64 GuardDiagnosticEpoch = WorldEpoch;
-	uint64 GuardCaptures = 0;
-	uint64 GuardCountOnly = 0;
-	uint64 GuardGranted = 0;
-	uint64 GuardCapacityBlocked = 0;
-	uint64 GuardCapacityUnachievable = 0;
-	uint64 GuardInvalidRequest = 0;
-	uint64 GuardOther = 0;
-	bool bGuardPassComplete = false;
-	ON_SCOPE_EXIT
-	{
-		if (bRecordGuardDiagnostics)
-		{
-			UE_LOG(LogTemp, Display, TEXT("Voxel volume guard capture: epoch=%llu complete=%d captures=%llu countOnly=%llu granted=%llu capacityBlocked=%llu capacityUnachievable=%llu invalidRequest=%llu other=%llu"),
-				GuardDiagnosticEpoch, int32(bGuardPassComplete), GuardCaptures, GuardCountOnly, GuardGranted,
-				GuardCapacityBlocked, GuardCapacityUnachievable, GuardInvalidRequest, GuardOther);
-		}
-	};
-#endif
-	// Fine 的局部面由 Native 同帧根事务接管。粗域拓扑规划只处理 Proxy，不能因 F0/F1 切换重建整份 Proxy body。
-	TSet<FVoxelViewKey> CoarseNodes;
-	const bool bInitialLayout = GetInputRoot().bInitialLayout;
-	const auto& TopologyNodes = bInitialLayout ? GetInputRoot().ProxyWanted : InTargetNodes;
-	for (const auto& Node : TopologyNodes)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (Node.Level > 0) CoarseNodes.Add(Node);
-	}
-	TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Regions;
-	co_await FVoxelVolumeTransitionPlanner::GatherCoverageRegionsSteps(CoarseNodes, GetInputRoot().MaximumProxyLevel, Regions);
-	if (bActiveCoverageFull)
-		PendingVolumeHandoffBoxes.Reset();
-	else
-		PendingVolumeHandoffBoxes.RemoveAll(
-			[this](const FVoxelCoverageBox& Box)
-			{
-				return CoverageAffects({FIntPoint(Box.Min.X, Box.Min.Y), FIntPoint(Box.Max.X, Box.Max.Y)});
-			});
-	TSet<FVoxelViewKey> PendingTopologyNodes;
-	TArray<FVoxelVolumeTransitionFace> Faces;
-	for (const auto& Pair : Regions)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const FVoxelViewKey Region = Pair.Key;
-		if (!bInitialLayout && !CoverageAffects(VoxelProxyCoverageRect(Region)))
-			continue;
-		const bool bNewRegion = !VolumeCoveragePlans.Contains(Region);
-		auto& State = VolumeCoveragePlans.FindOrAdd(Region);
-		const auto RegionBounds = Region.GetBounds();
-		if (bNewRegion)
-		{
-			auto RegionRecord = MakeShared<FVoxelCoverageRecord, ESPMode::ThreadSafe>();
-			RegionRecord->Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Region.Coordinate, Region.Level}, 2, Module.GetManifest().Settings.MinZ,
-				Module.GetManifest().Settings.MaxZ, 0, 0};
-			RegionRecord->Min = RegionBounds.Min;
-			RegionRecord->Max = RegionBounds.Max;
-			FString RegionIndexError;
-			VolumePlanIndex.Upsert(RegionRecord, RegionIndexError);
-		}
-		uint64 Signature = 0;
-		TMap<FVoxelViewKey, int32> SampleSteps;
-		for (const auto& Node : Pair.Value)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			Signature ^= VoxelGeneration::Mix(GetTypeHash(Node));
-			if (Node.Level == 0)
-				SampleSteps.Add(Node, 1);
-			else if (const auto* Geometry = GetViewInterest().FindGeometry(Node))
-			{
-				Signature ^= VoxelGeneration::Mix(GetTypeHash(*Geometry));
-				SampleSteps.Add(Node, Geometry->SampleStepCells);
-			}
-		}
-		Signature = VoxelGeneration::Mix(Signature ^ Pair.Value.Num());
-		State.DesiredSignature = Signature;
-		bool bCandidateWaiting = false;
-		if (State.Candidate)
-		{
-			if (State.Candidate->Signature == Signature && FVoxelVolumeTransitionPlanner::SameInputs(
-				State.Candidate->Nodes, State.Candidate->SampleSteps, Pair.Value, SampleSteps))
-			{
-				FVoxelCoverageLocalSnapshot CurrentGuard;
-				CoverageIndex.Capture(RegionBounds.Min - FIntVector(1), RegionBounds.Max + FIntVector(1), CurrentGuard, false);
-				if (CoverageIndex.IsCurrent(CurrentGuard))
-				{
-					State.Plan = MoveTemp(State.Candidate);
-					++VolumeCandidatesPromoted;
-				}
-				else
-				{
-					++VolumeCandidateGuardWaits;
-					bCandidateWaiting = true;
-					MarkCoverageDirty(VoxelProxyCoverageRect(Region));
-				}
-			}
-			else
-			{
-				State.Candidate.Reset();
-				++VolumeCandidatesRejected;
-			}
-		}
-		const bool bPlanMatches = State.Plan && State.Plan->Signature == Signature && FVoxelVolumeTransitionPlanner::SameInputs(
-			State.Plan->Nodes, State.Plan->SampleSteps, Pair.Value, SampleSteps);
-		if (State.Plan && (!bInitialLayout || bPlanMatches))
-		{
-			const auto PlanSnapshot = State.Plan;
-			if (PlanSnapshot->WorkReceipt) PlanSnapshot->WorkReceipt->Resolve(true);
-			if (bInitialLayout)
-			{
-				for (const auto& Face : PlanSnapshot->Faces)
-				{
-					co_await FVoxelGameThreadContinuation::Yield();
-					if (CoverageAffects(TerrainCoverageRect(Face.Owner)) || CoverageAffects(TerrainCoverageRect(Face.Neighbor)))
-						Faces.Add(Face);
-				}
-			}
-			else
-			{
-				co_await VoxelGameThread::AppendSteps(Faces, PlanSnapshot->Faces);
-			}
-		}
-		if (bPlanMatches)
-		{
-			continue;
-		}
-		if (bInitialLayout)
-		{
-			co_await VoxelGameThread::AppendSteps(PendingTopologyNodes, Pair.Value);
-		}
-		// 同精度 Fine 使用 section 邻接网格，不存在 LOD 过渡面；规划快照更新不阻止其取得所有权。
-		auto NeedsTopologyHandoff = [this, Region](const FVoxelViewKey& Node, const TSet<FVoxelViewKey>& Nodes)
-		{
-			if (Node.Level > 0)
-				return true;
-			const FVoxelGenerationBounds Bounds = Node.GetBounds();
-			for (int32 Axis = 0; Axis < 3; ++Axis)
-			{
-				for (const int32 Sign : {-1, 1})
-				{
-					FIntVector SameLevel = Node.Coordinate;
-					SameLevel[Axis] += Sign;
-					if (Nodes.Contains({SameLevel, 0}))
-						continue;
-					FIntVector Point = Bounds.Min + FIntVector(8);
-					Point[Axis] = Sign > 0 ? Bounds.Max[Axis] : Bounds.Min[Axis] - 1;
-					for (uint8 Level = 1; Level <= Region.Level; ++Level)
-					{
-						const int32 Side = 16 << Level;
-						if (Nodes.Contains({FIntVector(VoxelGeneration::FloorDivide(Point.X, Side), VoxelGeneration::FloorDivide(Point.Y, Side),
-												VoxelGeneration::FloorDivide(Point.Z, Side)),
-								Level}))
-							return true;
-					}
-				}
-			}
-			return false;
-		};
-		bool bHasProxy = false;
-		for (const auto& Node : Pair.Value)
-			if (Node.Level > 0)
-			{
-				bHasProxy = true;
-				break;
-			}
-		bool bHadProxy = false;
-		if (State.Plan)
-			for (const auto& Node : State.Plan->Nodes)
-				if (Node.Level > 0)
-				{
-					bHadProxy = true;
-					break;
-				}
-		if (!bInitialLayout && (bHasProxy || bHadProxy))
-			for (const FVoxelViewKey& Node : Pair.Value)
-			{
-				co_await FVoxelGameThreadContinuation::Yield();
-				if ((!State.Plan || !State.Plan->Nodes.Contains(Node)) &&
-					(NeedsTopologyHandoff(Node, Pair.Value) || (State.Plan && NeedsTopologyHandoff(Node, State.Plan->Nodes))))
-					PendingTopologyNodes.Add(Node);
-			}
-		if (!bInitialLayout && State.Plan && (bHasProxy || bHadProxy))
-		{
-			for (const FVoxelViewKey& Node : State.Plan->Nodes)
-			{
-				co_await FVoxelGameThreadContinuation::Yield();
-				if (!Pair.Value.Contains(Node) && (NeedsTopologyHandoff(Node, Pair.Value) || NeedsTopologyHandoff(Node, State.Plan->Nodes)))
-					PendingTopologyNodes.Add(Node);
-			}
-		}
-		// 保留正在计算的不可变快照；完成后只为最新差异补充任务，避免移动时持续取消。
-		if (State.PendingSignature != 0 || bCandidateWaiting)
-			continue;
-		FVoxelTaskRequest Request;
-		Request.Kind = EVoxelTaskKind::BuildViewCoverage;
-		Request.WorkClass = EVoxelWorkClass::Visible;
-		Request.TerrainStage = 1;
-		Request.SourcePriority = MAX_int32;
-		for (const auto& Node : Pair.Value)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (Node.Level == 0)
-				Request.TerrainStage = 0;
-			if (const auto* Demand = Node.Level == 0 ? GetViewInterest().Exact.Find(Node.Coordinate) : nullptr)
-			{
-				Request.SourcePriority = FMath::Min(Request.SourcePriority, Demand->Priority);
-				if (Demand->bWarmupData || Demand->bWarmupCollision || Demand->bMovementCriticalData || Demand->bMovementCriticalCollision ||
-					Demand->bMovementCriticalFine)
-					Request.WorkClass = EVoxelWorkClass::Critical;
-			}
-			else if (const auto* Priority = GetViewInterest().VoxelProxyPriorities.Find(Node))
-				Request.SourcePriority = FMath::Min(Request.SourcePriority, *Priority);
-		}
-		Request.Stamp.WorldEpoch = WorldEpoch;
-		Request.Stamp.Section = FIntVector(Region.Coordinate.X, Region.Coordinate.Y, -1);
-		Request.Stamp.ViewKey = Region;
-		Request.Stamp.Token = Signature;
-		Request.ReservedBytes = 4ull * 1024ull * 1024ull;
-		Request.InputBytes = Pair.Value.GetAllocatedSize() + SampleSteps.GetAllocatedSize();
-		Request.DistanceScore = MinimumObserverDistanceCells(Region.GetBounds());
-		if (Pair.Value.Num() > MAX_int32 / 6)
-		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
-			continue;
-		}
-		const int32 MaximumFaces = Pair.Value.Num() * 6;
-		FDefaultAllocator::ForElementType<FVoxelVolumeTransitionFace> FaceAllocator;
-		const int32 MaximumFaceCapacity = FaceAllocator.CalculateSlackGrow(MaximumFaces, MaximumFaces - 1,
-			sizeof(FVoxelVolumeTransitionFace), alignof(FVoxelVolumeTransitionFace));
-		const uint64 FacePeakBytes = 2 * VoxelBoundedAllocation::QuantizeBytes(
-			uint64(MaximumFaceCapacity) * sizeof(FVoxelVolumeTransitionFace), alignof(FVoxelVolumeTransitionFace));
-		const uint64 OutputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVolumeCoveragePlan>() +
-			VoxelBoundedAllocation::SetBytes<FVoxelViewKey>(Pair.Value.Num()) +
-			VoxelBoundedAllocation::MapBytes<FVoxelViewKey, int32>(SampleSteps.Num()) +
-			FacePeakBytes;
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> OutputLease;
-		if (!Scheduler.GetTerrainResources()->Acquire(Scheduler.GetControlConsumer(), EVoxelTerrainResourcePool::Resident,
-			OutputBytes, OutputLease))
-		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Memory);
-			MarkCoverageDirty(VoxelProxyCoverageRect(Region));
-			continue;
-		}
-		{
-			FString CallbackBindingError;
-			if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[Region, Nodes = Pair.Value, Signature, SampleSteps = MoveTemp(SampleSteps), OutputLease = MoveTemp(OutputLease)](const TAtomic<bool>& Cancel)
-		{
-			FVoxelTaskResult Result;
-			if (Cancel.Load())
-				return Result;
-			auto Payload = VoxelBoundedAllocation::MakeWorkerShared<FVoxelVolumeCoveragePlan>(OutputLease);
-			Payload->ResourceLease = OutputLease;
-			Payload->Signature = Signature;
-			Payload->Nodes.Reserve(Nodes.Num());
-			Payload->Nodes.Append(Nodes);
-			Payload->SampleSteps.Reserve(SampleSteps.Num());
-			Payload->SampleSteps.Append(SampleSteps);
-			uint8 MaximumLevel = 0;
-			for (const FVoxelViewKey& Key : Nodes)
-				MaximumLevel = FMath::Max(MaximumLevel, Key.Level);
-			FVoxelVolumeTransitionPlanner::Build(Payload->Nodes, MaximumLevel, Payload->Faces, &Payload->SampleSteps, &Region);
-			const uint64 ActualBytes = Payload->GetAllocatedBytes();
-			if (ActualBytes > OutputLease->Bytes() || !OutputLease->Resize(FMath::Max<uint64>(1, ActualBytes)))
-			{
-				Result.Error = TEXT("TerminalFailure: volume topology result exceeds original grant");
-				return Result;
-			}
-			Result.CustomPayload = Payload;
-			Result.bSuccess = !Cancel.Load();
-			return Result;
-		}, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		const auto Bounds = Region.GetBounds();
-		FVoxelCoverageLocalSnapshot Guard;
-		CoverageIndex.Capture(Bounds.Min - FIntVector(1), Bounds.Max + FIntVector(1), Guard, false);
-#if !UE_BUILD_SHIPPING
-		if (bRecordGuardDiagnostics)
-		{
-			++GuardCaptures;
-			GuardCountOnly += Guard.bCountOnly ? 1 : 0;
-			switch (Guard.ResourceAdmission)
-			{
-			case EVoxelTerrainResourceAdmission::Granted:
-				++GuardGranted;
-				break;
-			case EVoxelTerrainResourceAdmission::CapacityBlocked:
-				++GuardCapacityBlocked;
-				break;
-			case EVoxelTerrainResourceAdmission::CapacityUnachievable:
-				++GuardCapacityUnachievable;
-				break;
-			case EVoxelTerrainResourceAdmission::InvalidRequest:
-				++GuardInvalidRequest;
-				break;
-			default:
-				++GuardOther;
-				break;
-			}
-		}
-#endif
-		const uint64 Serial = VolumePlanSerial;
-		{
-			FString CallbackBindingError;
-			if (!Request.BindApply(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-				[this, Serial, Region, Signature, Guard = MoveTemp(Guard)](FVoxelTaskResult&& Result)
-		{
-			if (Serial != VolumePlanSerial || Result.Stamp.WorldEpoch != WorldEpoch)
-				return;
-			auto* Current = VolumeCoveragePlans.Find(Region);
-			if (!Current || Current->PendingSignature != Signature)
-				return;
-			Current->PendingSignature = 0;
-			const bool bGuardCurrent = CoverageIndex.IsCurrent(Guard);
-#if !UE_BUILD_SHIPPING
-			if (CVarVoxelDebugRepresentation.GetValueOnGameThread() >= 3)
-			{
-				static uint64 ProcessApplyCount = 0;
-				static uint64 ProcessGuardCurrent = 0;
-				static uint64 ProcessGuardStale = 0;
-				static uint64 ProcessCountOnly = 0;
-				static uint64 ProcessSuccess = 0;
-				static uint64 ProcessCanceled = 0;
-				static uint64 ProcessDesiredChanged = 0;
-				++ProcessApplyCount;
-				ProcessGuardCurrent += bGuardCurrent ? 1 : 0;
-				ProcessGuardStale += bGuardCurrent ? 0 : 1;
-				ProcessCountOnly += Guard.bCountOnly ? 1 : 0;
-				ProcessSuccess += Result.bSuccess ? 1 : 0;
-				ProcessCanceled += Result.bCanceled ? 1 : 0;
-				ProcessDesiredChanged += Current->DesiredSignature != Signature ? 1 : 0;
-				if (ProcessApplyCount <= 4 || ProcessApplyCount % 64 == 0)
-				{
-					UE_LOG(LogTemp, Display, TEXT("Voxel volume guard apply: aggregate=process count=%llu currentTotal=%llu staleTotal=%llu countOnlyTotal=%llu successTotal=%llu canceledTotal=%llu desiredChangedTotal=%llu epoch=%llu serial=%llu owner=%s region=(%d,%d,%d,%d) current=%d countOnly=%d success=%d canceled=%d desiredChanged=%d"),
-						ProcessApplyCount, ProcessGuardCurrent, ProcessGuardStale, ProcessCountOnly, ProcessSuccess,
-						ProcessCanceled, ProcessDesiredChanged, Result.Stamp.WorldEpoch, Serial, *TaskOwnerId.ToString(),
-						Region.Coordinate.X, Region.Coordinate.Y, Region.Coordinate.Z, int32(Region.Level),
-						int32(bGuardCurrent), int32(Guard.bCountOnly), int32(Result.bSuccess), int32(Result.bCanceled),
-						int32(Current->DesiredSignature != Signature));
-				}
-			}
-#endif
-			if (!bGuardCurrent)
-			{
-				if (Result.bSuccess && !Result.bCanceled)
-				{
-					Current->Candidate = StaticCastSharedPtr<const FVoxelVolumeCoveragePlan>(Result.CustomPayload);
-					++VolumeCandidatesRetained;
-				}
-				MarkCoverageDirty(VoxelProxyCoverageRect(Region));
-				return;
-			}
-			if (Result.bSuccess && !Result.bCanceled &&
-				(!Current->Plan || Current->Plan->Signature != Current->DesiredSignature || Signature == Current->DesiredSignature))
-			{
-				Current->Plan = StaticCastSharedPtr<const FVoxelVolumeCoveragePlan>(Result.CustomPayload);
-				Current->Candidate.Reset();
-			}
-			MarkCoverageDirty(VoxelProxyCoverageRect(Region));
-		}, CallbackBindingError))
-			{
-				Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-					CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-						? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
-				continue;
-			}
-		}
-		if (EnqueueViewTask(MoveTemp(Request)))
-			State.PendingSignature = Signature;
-	}
-	TSet<FVoxelViewKey> PreviousRegions;
-	if (bActiveCoverageFull)
-		for (const auto& Pair : VolumeCoveragePlans)
-			PreviousRegions.Add(Pair.Key);
-	else
-		for (const auto& Rect : ActiveDirtyCoverageRects)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			FVoxelCoverageLocalSnapshot LocalPlans;
-			VolumePlanIndex.Capture(FIntVector(Rect.Min.X, Rect.Min.Y, MIN_int32), FIntVector(Rect.Max.X, Rect.Max.Y, MAX_int32), LocalPlans);
-			for (const auto& Record : LocalPlans.Records)
-				PreviousRegions.Add({Record->Geometry.Key.Coordinate, Record->Geometry.Key.Level});
-		}
-	for (const auto& Region : PreviousRegions)
-		if (!Regions.Contains(Region))
-		{
-			VolumeCoveragePlans.Remove(Region);
-			VolumePlanIndex.Remove({EVoxelTerrainRepresentation::VoxelProxy, Region.Coordinate, Region.Level});
-		}
-	for (const FVoxelViewKey& Node : PendingTopologyNodes)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (bInitialLayout) continue;
-		FVoxelCoverageBox Bounds = Node.Level == 0 ? FineCoverageBox(Node.Coordinate) : VoxelProxyCoverageBox(Node);
-		Bounds.Min -= FIntVector(1, 1, 1);
-		Bounds.Max += FIntVector(1, 1, 1);
-		PendingVolumeHandoffBoxes.Add(Bounds);
-	}
-	VolumeUnbalancedFaceCount = 0;
-	MissingFineBoundaryCount = 0;
-	MissingProxyBoundaryCount = 0;
-	InvalidVolumeContextCount = 0;
-	TMap<FVoxelViewKey, TSharedPtr<FVoxelBoundaryTransitionContext>> Contexts;
-	TSet<FVoxelViewKey> BlockedOwners;
-	const auto NewContext = [&](const FVoxelViewKey& Owner) -> TSharedPtr<FVoxelBoundaryTransitionContext>
-	{
-		check(NextVolumeInputSerial < MAX_uint64);
-		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation,
-			Owner.Coordinate, ++NextVolumeInputSerial);
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
-		if (!Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Resident,
-			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelBoundaryTransitionContext>(), Lease)) return nullptr;
-		auto Context = VoxelBoundedAllocation::MakeWorkerShared<FVoxelBoundaryTransitionContext>(Lease);
-		Context->ResourceLease = MoveTemp(Lease);
-		Context->Owner = Owner;
-		Context->WorldEpoch = WorldEpoch;
-		Context->GeneratorIdentity = Module.GetManifest().BaseSampleHash;
-		Context->RegistryRevision = Module.GetRegistry()->Hash;
-		Context->ShapeRevision = Module.GetShapes()->GetContentHash();
-		Context->MaximumTextureStretchCells = Module.GetViewSettings().MaximumTextureStretchCells;
-		return Context;
-	};
-	const auto GrowContext = [&](FVoxelBoundaryTransitionContext& Context, const int32 PatchCount,
-		const int32 SuppressionCount, const int32 SourceCount)
-	{
-		using namespace VoxelBoundedAllocation;
-		const auto Capacity = [](const int32 Previous, const int32 Needed)
-		{
-			return Previous >= Needed ? Previous : int32(FMath::RoundUpToPowerOfTwo(uint32(FMath::Max(Needed, 4))));
-		};
-		const int32 Patches = Capacity(Context.Patches.Max(), PatchCount);
-		const int32 Suppressions = Capacity(Context.SuppressedFaces.Max(), SuppressionCount);
-		const int32 Sources = Capacity(Context.SuppressionSources.Max(), SourceCount);
-		if (Patches == Context.Patches.Max() && Suppressions == Context.SuppressedFaces.Max() && Sources == Context.SuppressionSources.Max()) return true;
-		const uint64 OldBytes = Context.Patches.GetAllocatedSize() + Context.SuppressedFaces.GetAllocatedSize() + Context.SuppressionSources.GetAllocatedSize();
-		const uint64 Bytes = WorkerSharedBytes<FVoxelBoundaryTransitionContext>() + ArrayBytes<FVoxelBoundaryTransitionPatch>(Patches) +
-			ArrayBytes<FVoxelVolumeTransitionFace>(Suppressions) + ArrayBytes<TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe>>(Sources);
-		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation,
-			Context.Owner.Coordinate, NextVolumeInputSerial);
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Overlap;
-		if ((OldBytes && !Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Working, OldBytes, Overlap)) ||
-			!Context.ResourceLease->Resize(Bytes)) return false;
-		Context.Patches.Reserve(Patches); Context.SuppressedFaces.Reserve(Suppressions); Context.SuppressionSources.Reserve(Sources);
-		return true;
-	};
-	// 拓扑依赖不足与网格尚未发布不同；后者只阻止交接，不阻止关联网格继续准备。
-	const TArray<FVoxelCoverageBox> PendingTopologyBoxes = bInitialLayout ? TArray<FVoxelCoverageBox>() : PendingVolumeHandoffBoxes;
-	for (const FVoxelVolumeTransitionFace& Face : Faces)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (Face.Owner.Level == 0 || Face.Neighbor.Level == 0) continue;
-		if (!TopologyNodes.Contains(Face.Owner) || !TopologyNodes.Contains(Face.Neighbor))
-			continue;
-		if (bInitialLayout && (PendingTopologyNodes.Contains(Face.Owner) || PendingTopologyNodes.Contains(Face.Neighbor)))
-		{
-			BlockedOwners.Add(Face.Owner);
-			BlockedOwners.Add(Face.Neighbor);
-			continue;
-		}
-		if (GetInputRoot().bInitialLayout &&
-			(!VoxelProxyData.Contains(Face.Owner) || !VoxelProxyData.Contains(Face.Neighbor)))
-		{
-			BlockedOwners.Add(Face.Owner);
-			BlockedOwners.Add(Face.Neighbor);
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Owner));
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Neighbor));
-			continue;
-		}
-		if (VoxelCoverage::IntersectsAny3D(
-				Face.Neighbor.Level == 0 ? FineCoverageBox(Face.Neighbor.Coordinate) : VoxelProxyCoverageBox(Face.Neighbor), PendingTopologyBoxes))
-		{
-			BlockedOwners.Add(Face.Owner);
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Owner));
-			continue;
-		}
-		VolumeUnbalancedFaceCount += Face.Ratio > 2 ? 1 : 0;
-		FVoxelBoundaryFaceSnapshot Boundary;
-		const uint8 NeighborFace = static_cast<uint8>(Face.Direction) ^ 1;
-		bool bCaptured = false;
-		if (Face.Neighbor.Level == 0)
-		{
-			bCaptured = FVoxelBoundaryFaceSnapshot::CaptureFineShardAtom(Face.Neighbor, NeighborFace,
-				FindFineBoundaryGeometry(Face.Neighbor.Coordinate), Boundary);
-		}
-		else if (const auto Data = VoxelProxyData.FindRef(Face.Neighbor))
-		{
-			bCaptured = FVoxelBoundaryFaceSnapshot::CaptureProxyFrozen(Data, NeighborFace, Boundary);
-		}
-		if (!bCaptured)
-		{
-			if (Face.Neighbor.Level == 0)
-				++MissingFineBoundaryCount;
-			else
-				++MissingProxyBoundaryCount;
-			BlockedOwners.Add(Face.Owner);
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Owner));
-			continue;
-		}
-		TSharedPtr<FVoxelBoundaryTransitionContext>& Context = Contexts.FindOrAdd(Face.Owner);
-		if (!Context)
-		{
-			Context = NewContext(Face.Owner);
-			if (!Context) { BlockedOwners.Add(Face.Owner); PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Owner)); continue; }
-			if (const auto OwnerData = VoxelProxyData.FindRef(Face.Owner))
-			{
-				Context->SampleStepCells = OwnerData->Geometry.SampleStepCells;
-				Context->OwnerGeometry = OwnerData;
-			}
-		}
-		const int32 FaceAxis = static_cast<uint8>(Face.Direction) / 2;
-		const int32 TangentU = (FaceAxis + 1) % 3, TangentV = (FaceAxis + 2) % 3;
-		for (int32 V = Face.Min[TangentV]; V < Face.Max[TangentV]; V += 16)
-			for (int32 U = Face.Min[TangentU]; U < Face.Max[TangentU]; U += 16)
-			{
-				co_await FVoxelGameThreadContinuation::Yield();
-				if (!GrowContext(*Context, Context->Patches.Num() + 1, Context->SuppressedFaces.Num(), Context->SuppressionSources.Num()))
-				{
-					BlockedOwners.Add(Face.Owner); PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Face.Owner)); continue;
-				}
-				auto Tile = Face;
-				Tile.Min[TangentU] = U; Tile.Max[TangentU] = FMath::Min(U + 16, Face.Max[TangentU]);
-				Tile.Min[TangentV] = V; Tile.Max[TangentV] = FMath::Min(V + 16, Face.Max[TangentV]);
-				Context->Patches.Add({Tile, Boundary});
-			}
-		if (Face.Neighbor.Level > 0)
-		{
-			auto& Opposite = Contexts.FindOrAdd(Face.Neighbor);
-			if (!Opposite)
-			{
-				Opposite = NewContext(Face.Neighbor);
-				if (!Opposite) { BlockedOwners.Add(Face.Owner); BlockedOwners.Add(Face.Neighbor); continue; }
-			}
-			if (!GrowContext(*Opposite, Opposite->Patches.Num(), Opposite->SuppressedFaces.Num() + 1, Opposite->SuppressionSources.Num() + 1))
-			{ BlockedOwners.Add(Face.Owner); BlockedOwners.Add(Face.Neighbor); continue; }
-			if (const auto OtherData = VoxelProxyData.FindRef(Face.Neighbor))
-				Opposite->SampleStepCells = OtherData->Geometry.SampleStepCells;
-			auto Suppression = Face;
-			Suppression.Owner = Face.Neighbor;
-			Suppression.Neighbor = Face.Owner;
-			Suppression.Direction = static_cast<EVoxelVolumeFaceDirection>(static_cast<uint8>(Face.Direction) ^ 1);
-			const int32 Axis = static_cast<uint8>(Face.Direction) / 2;
-			const int32 Plane = (static_cast<uint8>(Face.Direction) & 1) ? Face.Max[Axis] : Face.Min[Axis];
-			Suppression.Min[Axis] = Plane;
-			Suppression.Max[Axis] = Plane;
-			Opposite->SuppressedFaces.Add(Suppression);
-			if (const auto OwnerData = VoxelProxyData.FindRef(Face.Owner))
-			{
-				Opposite->SuppressionSources.AddUnique(OwnerData);
-				Opposite->SuppressionRevision = HashCombineFast(
-					GetTypeHash(Opposite->SuppressionRevision), HashCombineFast(GetTypeHash(OwnerData->Revision), GetTypeHash(OwnerData->Geometry)));
-			}
-		}
-	}
-	const int64 DirectoryCapacity = int64(TopologyNodes.Num()) + (bActiveCoverageFull ? 0 : DesiredVolumeSignatures.Num());
-	if (DirectoryCapacity > MAX_int32) { RetryActiveCoverage(); co_return; }
-	const auto NextDirectory = CreateVolumeInputDirectory(int32(DirectoryCapacity));
-	if (!NextDirectory) { RetryActiveCoverage(); co_return; }
-	auto& NewSignatures = NextDirectory->Signatures;
-	auto& NewContexts = NextDirectory->Contexts;
-	TArray<FVoxelViewKey> NewUnsubmitted;
-	for (const FVoxelViewKey& Key : TopologyNodes)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (Key.Level == 0)
-			continue;
-		if (!CoverageAffects(VoxelProxyCoverageRect(Key)))
-			continue;
-		// 全空气节点保留空间所有权和邻接数据，但不会产生接缝几何或网格交接。
-		if (BlockedOwners.Contains(Key) || (bInitialLayout ? PendingTopologyNodes.Contains(Key) :
-			VoxelCoverage::IntersectsAny3D(VoxelProxyCoverageBox(Key), PendingTopologyBoxes)))
-			continue;
-		const auto Data = VoxelProxyData.FindRef(Key);
-		if (!Data)
-		{
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Key));
-			continue;
-		}
-		TSharedPtr<FVoxelBoundaryTransitionContext> Context = Contexts.FindRef(Key);
-		if (!Context)
-		{
-			Context = NewContext(Key);
-			if (!Context) { PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Key)); continue; }
-			Context->SampleStepCells = Data->Geometry.SampleStepCells;
-		}
-		Context->SampleStepCells = Data->Geometry.SampleStepCells;
-		Context->OwnerGeometry = Data;
-		if (!Context->Validate())
-		{
-			++InvalidVolumeContextCount;
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Key));
-			continue;
-		}
-		const auto PreviousContext = DesiredVolumeContexts.FindRef(Key);
-		if (PreviousContext && PreviousContext->SameInputs(*Context))
-		{
-			Context->InputSerial = PreviousContext->InputSerial;
-			Context->FirstQueuedSeconds = PreviousContext->FirstQueuedSeconds;
-		}
-		else
-		{
-			check(NextVolumeInputSerial < MAX_uint64);
-			Context->InputSerial = ++NextVolumeInputSerial;
-			Context->FirstQueuedSeconds = FPlatformTime::Seconds();
-		}
-		// 完整冻结输入决定 serial；hash 只用于查找，不能承担任务身份。
-		const uint64 Signature = Context->InputSerial;
-		NewSignatures.Add(Key, Signature);
-		NewContexts.Add(Key, PreviousContext && PreviousContext->SameInputs(*Context) ? PreviousContext : Context);
-		const uint64* Built = VolumeTransitionSignatures.Find(Key);
-		const uint64* Pending = PendingVolumeSignatures.Find(Key);
-		const uint64* Prepared = PreparedVolumeSignatures.Find(Key);
-		if ((!Built || *Built != Signature) && (!Prepared || *Prepared != Signature))
-		{
-			PendingVolumeHandoffBoxes.Add(VoxelProxyCoverageBox(Key));
-			if (!Pending || *Pending != Signature)
-				NewUnsubmitted.Add(Key);
-		}
-	}
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CandidateLease;
-	bool bCaptured = false;
-	TSet<FVoxelViewKey> LocalOwners;
-	if (bActiveCoverageFull)
-	{
-		for (const auto& Pair : DesiredVolumeSignatures)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			LocalOwners.Add(Pair.Key);
-		}
-	}
-	else
-	{
-		TSet<FIntVector> Fine;
-		TSet<FVoxelSurfaceTileKey> Surface;
-		TSet<FVoxelMacroTileKey> Macro;
-		co_await CaptureCoverageCandidateSteps(Fine, LocalOwners, Surface, Macro, CandidateLease, bCaptured);
-		if (!bCaptured) { RetryActiveCoverage(); co_return; }
-	}
-	co_await VoxelGameThread::AppendSteps(LocalOwners, InTargetNodes);
-	if (!bActiveCoverageFull)
-	{
-		for (const auto& Pair : DesiredVolumeSignatures)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if ((!LocalOwners.Contains(Pair.Key) || !CoverageAffects(VoxelProxyCoverageRect(Pair.Key))) && !NewSignatures.Contains(Pair.Key))
-				NewSignatures.Add(Pair.Key, Pair.Value);
-		}
-		for (const auto& Pair : DesiredVolumeContexts)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if ((!LocalOwners.Contains(Pair.Key) || !CoverageAffects(VoxelProxyCoverageRect(Pair.Key))) && !NewContexts.Contains(Pair.Key))
-				NewContexts.Add(Pair.Key, Pair.Value);
-		}
-	}
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewCommitVolumeInputs);
-		check(VoxelGenerationAllocation::AllocatedBytes(NextDirectory->Signatures) + VoxelGenerationAllocation::AllocatedBytes(NextDirectory->Contexts) +
-			VoxelBoundedAllocation::WorkerSharedBytes<FVolumeInputDirectory>() <= NextDirectory->ResourceLease->Bytes());
-		Swap(VolumeInputs, *NextDirectory);
-	}
-	for (const auto& Key : LocalOwners)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (Key.Level == 0 || !CoverageAffects(VoxelProxyCoverageRect(Key))) continue;
-		const auto* Desired = DesiredVolumeSignatures.Find(Key);
-		if (!Desired || PreparedVolumeSignatures.FindRef(Key) != *Desired)
-		{
-			PreparedVolumeMeshes.Remove(Key);
-			PreparedVolumeBoundaryMeshes.Remove(Key);
-			PreparedVolumeSignatures.Remove(Key);
-		}
-	}
-
-	co_await VoxelGameThread::SortSteps(NewUnsubmitted,
-		[this](const FVoxelViewKey& A, const FVoxelViewKey& B)
-		{
-			const EVoxelWorkClass ClassA = VolumeTransitionWorkClass(A);
-			const EVoxelWorkClass ClassB = VolumeTransitionWorkClass(B);
-			if (ClassA != ClassB)
-				return static_cast<uint8>(ClassA) > static_cast<uint8>(ClassB);
-			return MinimumObserverDistanceCells(A.GetBounds()) > MinimumObserverDistanceCells(B.GetBounds());
-		});
-
-	for (const auto& Key : NewUnsubmitted)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		UnsubmittedVolumeOwners.AddUnique(Key);
-	}
-	Scheduler.CancelMatching(
-		[this](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
-		{
-			if (Kind != EVoxelTaskKind::BuildVolumeTransition)
-				return false;
-			const uint64* Desired = DesiredVolumeSignatures.Find(Stamp.ViewKey);
-			return !Desired || *Desired != Stamp.Token;
-		});
-#if !UE_BUILD_SHIPPING
-	bGuardPassComplete = true;
-#endif
-	co_return;
-}
-
-FVoxelGameThreadContinuation FVoxelViewManager::ResolveTransitionVisibilitySteps()
+FVoxelGameThreadContinuation FVoxelViewManager::ResolveCoverageVisibilitySteps()
 {
 	bCoverageRetryRequested = false;
 	ON_SCOPE_EXIT
@@ -7609,11 +4522,10 @@ FVoxelGameThreadContinuation FVoxelViewManager::ResolveTransitionVisibilitySteps
 	auto& PreviousTerrainNodes = Layout.PreviousTerrainNodes;
 	auto& CandidateLease = Layout.CandidateLease;
 	auto& LocalFineKeys = Layout.LocalFineKeys;
-	auto& LocalProxyKeys = Layout.LocalProxyKeys;
 	auto& LocalSurfaceKeys = Layout.LocalSurfaceKeys;
 	auto& LocalMacroKeys = Layout.LocalMacroKeys;
 	bool bCaptured = false;
-	co_await CaptureCoverageCandidateSteps(LocalFineKeys, LocalProxyKeys, LocalSurfaceKeys, LocalMacroKeys, CandidateLease, bCaptured);
+	co_await CaptureCoverageCandidateSteps(LocalFineKeys, LocalSurfaceKeys, LocalMacroKeys, CandidateLease, bCaptured);
 	if (!bCaptured) { RetryActiveCoverage(); co_return; }
 	for (const auto& Key : LocalFineKeys)
 	{
@@ -7621,26 +4533,16 @@ FVoxelGameThreadContinuation FVoxelViewManager::ResolveTransitionVisibilitySteps
 		if (VisibleTerrainNodes.Contains({Key, 0}))
 			PreviousTerrainNodes.Add({Key, 0});
 	}
-	for (const auto& Key : LocalProxyKeys)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (VisibleTerrainNodes.Contains(Key))
-			PreviousTerrainNodes.Add(Key);
-	}
 	co_await BuildCoverageSnapshotSteps(CoverageSnapshot);
 	if (!CoverageSnapshot.bComplete) { RetryActiveCoverage(); co_return; }
 	co_await VoxelGameThread::AppendSteps(TargetTerrainNodes, PreviousTerrainNodes);
 	for (const FVoxelViewKey& Node : PreviousTerrainNodes)
 	{
 		co_await FVoxelGameThreadContinuation::Yield();
-		const bool bWanted = Node.Level == 0 ? GetInputRoot().FineWanted.Contains(Node.Coordinate) : GetInputRoot().ProxyWanted.Contains(Node);
+		const bool bWanted = GetInputRoot().FineWanted.Contains(Node.Coordinate);
 		if (!bWanted)
 		{
 			bool bReplacement = Node.Level == 0 && !VoxelCoverage::IntersectsAny2D(FineCoverageRect(Node.Coordinate), CoverageSnapshot.WantedHeightfield);
-			if (!bReplacement)
-			{
-				co_await IsTerrainVolumeCoveredSteps(Node, CoverageSnapshot, Node.Level > 0, bReplacement);
-			}
 			if (!bReplacement)
 			{
 				co_await VoxelCoverage::IsFullyCovered2DSteps(TerrainCoverageRect(Node), CoverageSnapshot.Heightfield, bReplacement);
@@ -7659,25 +4561,18 @@ FVoxelGameThreadContinuation FVoxelViewManager::ResolveTransitionVisibilitySteps
 		if (GetInputRoot().FineWanted.Contains(Section) && IsFineCoverageReady(Section, PresentedFine.Get()))
 			TargetTerrainNodes.Add({Section, 0});
 	}
-	for (const auto& Node : LocalProxyKeys)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (GetInputRoot().ProxyWanted.Contains(Node) && VoxelProxyReady.Contains(Node))
-			TargetTerrainNodes.Add(Node);
-	}
 	for (const auto& Node : TargetTerrainNodes)
 	{
 		co_await FVoxelGameThreadContinuation::Yield();
 		if (CoverageAffects(TerrainCoverageRect(Node)))
 			TerrainSourceCandidates.Add(Node);
 	}
-	co_await RebuildVolumeTransitionSteps(TargetTerrainNodes);
 	if (bCoverageRetryRequested) co_return;
 	if (!bActiveCoverageFull)
 	{
 		auto TerrainRect = [this](const FVoxelViewKey& Key)
 		{
-			return Key.Level == 0 ? FineCoverageRect(Key.Coordinate) : VoxelProxyCoverageRect(Key);
+			return FineCoverageRect(Key.Coordinate);
 		};
 		for (const FVoxelViewKey& Key : TargetTerrainNodes)
 		{
@@ -7704,29 +4599,8 @@ FVoxelGameThreadContinuation FVoxelViewManager::ResolveTransitionVisibilitySteps
 	co_await PublishTerrainLayoutSteps(MoveTemp(Layout));
 }
 
-FVoxelGameThreadContinuation FVoxelViewManager::RetirePublishedHeightfieldSteps(const uint64 InIncarnation, TSet<FVoxelHeightfieldNodeKey> InOwners, TArray<FVoxelCoverageRect> InRecheck)
+FVoxelGameThreadContinuation FVoxelViewManager::RecheckPublishedCoverageSteps(const uint64 InIncarnation, TArray<FVoxelCoverageRect> InRecheck)
 {
-	for (const auto& Key : InOwners)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (InIncarnation != TaskOwnerIncarnation) co_return;
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewPublishedHeightfieldRetire);
-		if (DesiredTransitionSignatures.Contains(Key)) continue;
-		const FVoxelCoverageRect Rect = Key.Representation == EVoxelHeightfieldRepresentation::Surface
-			? SurfaceCoverageRect({Key.Coordinate, Key.Level}) : MacroCoverageRect({Key.Coordinate, Key.Level});
-		if (VoxelCoverage::IntersectsAny2D(Rect, PendingHeightfieldHandoffRects)) continue;
-		const FVoxelPublishGroupKey GroupKey{static_cast<uint8>(Key.Representation == EVoxelHeightfieldRepresentation::Surface ? 4 : 5),
-			Key.Coordinate, Key.Level};
-		if (Publisher->IsGroupBusy(GroupKey))
-		{
-			// 旧批次的清理回调不能取消较晚批次或已封存但尚未回执的接缝源。
-			MarkCoverageDirty(Rect);
-			continue;
-		}
-		if (FVoxelViewSourceId SourceId = HeightfieldTransitionSources.FindRef(Key)) Publisher->Forget(SourceId);
-		HeightfieldTransitionSignatures.Remove(Key);
-		HeightfieldTransitionSources.Remove(Key);
-	}
 	for (const auto& Rect : InRecheck)
 	{
 		co_await FVoxelGameThreadContinuation::Yield();
@@ -7772,7 +4646,7 @@ bool FVoxelViewManager::EnqueueViewTask(FVoxelTaskRequest&& InRequest)
 {
 	if (HasDeferredRepresentation(InRequest.Stamp)) return false;
 	// 本地粗层原先走 Module 默认分发；交接必须与显式 Apply 使用同一生命周期。
-	if (!InRequest.Apply && (InRequest.Kind == EVoxelTaskKind::BuildVoxelProxy ||
+	if (!InRequest.Apply && (
 		InRequest.Kind == EVoxelTaskKind::BuildSurface || InRequest.Kind == EVoxelTaskKind::BuildMacro))
 	{
 		const auto Consumer = InRequest.GenerationConsumer.IsValid() ? InRequest.GenerationConsumer : Scheduler.GetControlConsumer();
@@ -7807,7 +4681,7 @@ bool FVoxelViewManager::EnqueueViewTask(FVoxelTaskRequest&& InRequest)
 		InRequest.SetRequiredBindingInput(PreviousRequiredInputBytes + MetadataBytes, PreviousRequiredLeaseCount + 1);
 		FString BindingError;
 		if (!InRequest.WrapApply(Scheduler.GetTerrainResources(), Consumer,
-			[this, MetadataLease, Kind = InRequest.Kind, Stage = InRequest.TerrainStage](TFunction<void(FVoxelTaskResult&&)>&& Previous,
+			[this, MetadataLease, Kind = InRequest.Kind](TFunction<void(FVoxelTaskResult&&)>&& Previous,
 				TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> PreviousLease)
 		{
 			const auto Apply = VoxelBoundedAllocation::MakeWorkerShared<FGrantedCoverageApply>(MetadataLease);
@@ -7823,29 +4697,20 @@ bool FVoxelViewManager::EnqueueViewTask(FVoxelTaskRequest&& InRequest)
 				if (Attempt && Attempt->Stamp == Result.Stamp && Attempt->DeferredKind == Result.Kind)
 					Attempt->DeferredKind = EVoxelTaskKind::None;
 			};
-			return [this, Apply, Kind, Stage](FVoxelTaskResult&& InResult)
+			return [this, Apply, Kind](FVoxelTaskResult&& InResult)
 		{
-			const bool bLegacyHeightfield = !InResult.Stamp.bHasGeometryIdentity &&
-				(Kind == EVoxelTaskKind::BuildViewTransition || (Kind == EVoxelTaskKind::BuildViewCoverage && Stage >= 2));
-			const FIntPoint Coordinate(InResult.Stamp.Section.X, InResult.Stamp.Section.Y);
-			const auto Rect = Stage == 2 ? SurfaceCoverageRect({Coordinate, InResult.Stamp.ViewKey.Level}) :
-				MacroCoverageRect({Coordinate, InResult.Stamp.ViewKey.Level});
-			const bool bLegacyVolume = !InResult.Stamp.bHasGeometryIdentity &&
-				Kind == EVoxelTaskKind::BuildViewCoverage && Stage == 1;
-			const bool bDeferred = bLegacyHeightfield ? ShouldDeferCoverage(Rect) :
-				bLegacyVolume ? ShouldDeferCoverage(VoxelProxyCoverageRect(InResult.Stamp.ViewKey)) :
-				ShouldDeferCoverage(InResult.Stamp);
+			const bool bDeferred = ShouldDeferCoverage(InResult.Stamp);
 			if (bDeferred)
 			{
 				const auto Result = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTaskResult>(Apply->MetadataLease, MoveTemp(InResult));
 				if (Result->bSuccess && !Result->bCanceled && IsRepresentationStampCurrent(Result->Stamp) &&
-					(Kind == EVoxelTaskKind::BuildVoxelProxy || Kind == EVoxelTaskKind::BuildSurface || Kind == EVoxelTaskKind::BuildMacro))
+					(Kind == EVoxelTaskKind::BuildSurface || Kind == EVoxelTaskKind::BuildMacro))
 				{
 					auto& Attempt = RepresentationAttempts.FindChecked(Result->Stamp.GeometryIdentity.Key);
 					check(Attempt.DeferredKind == EVoxelTaskKind::None);
 					Attempt.DeferredKind = Kind;
 				}
-				const auto Bounds = bLegacyHeightfield ? Rect : bLegacyVolume ? VoxelProxyCoverageRect(Result->Stamp.ViewKey) : CoverageBounds(Result->Stamp);
+				const auto Bounds = CoverageBounds(Result->Stamp);
 				DeferredCoverageCallbacks.Enqueue({Bounds, FDeferredGrantedCoverageApply{Apply, Result}, Apply->MetadataLease});
 				return;
 			}
@@ -7935,33 +4800,4 @@ void FVoxelViewManager::LogTerrainGeometryMetrics() const
 			 "ageMs=%.3f"),
 		WorldEpoch, Work.Completed, Work.Failed, Work.Canceled, Work.Stale, Work.Retried, Work.BuildMilliseconds, CoverageMicrosteps,
 		CoverageContinuation.IsValid(), CoverageContinuation.IsValid() ? (FPlatformTime::Seconds() - CoverageStartedSeconds) * 1000.0 : 0.0);
-}
-
-FVoxelGameThreadContinuation FVoxelViewManager::IsTerrainVolumeCoveredSteps(
-	const FVoxelViewKey InNode, const FCoveragePassSnapshot& InSnapshot, const bool bByFine, bool& OutCovered) const
-{
-	OutCovered = false;
-	const auto& Nodes = bByFine ? InSnapshot.FineNodes : InSnapshot.ProxyNodes;
-	const auto& Branches = bByFine ? InSnapshot.FineBranches : InSnapshot.ProxyBranches;
-	for (FVoxelViewKey Ancestor = InNode; Ancestor.Level <= 20; Ancestor = Ancestor.GetParent())
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		if (Nodes.Contains(Ancestor))
-		{
-			OutCovered = true;
-			co_return;
-		}
-	}
-	if (InNode.Level == 0 || !Branches.Contains(InNode))
-		co_return;
-	TArray<FVoxelViewKey> Children;
-	InNode.GetChildren(Children);
-	for (const auto& Child : Children)
-	{
-		bool bChildCovered = false;
-		co_await IsTerrainVolumeCoveredSteps(Child, InSnapshot, bByFine, bChildCovered);
-		if (!bChildCovered)
-			co_return;
-	}
-	OutCovered = true;
 }

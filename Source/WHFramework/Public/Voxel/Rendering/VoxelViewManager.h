@@ -10,15 +10,12 @@
 #include "Voxel/Rendering/VoxelPublishBudget.h"
 #include "Voxel/Rendering/VoxelFinePage.h"
 #include "Voxel/Rendering/VoxelPublishGroups.h"
-#include "Voxel/Rendering/VoxelLodTransition.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
 #include "Voxel/Streaming/VoxelInterest.h"
 #include "Voxel/Rendering/VoxelFineBuildState.h"
 #include "Voxel/Runtime/VoxelChangeHierarchy.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
 
-struct FVoxelHeightfieldCoveragePlan;
-struct FVoxelVolumeCoveragePlan;
 class FVoxelTaskScheduler;
 class FVoxelGenerationPipeline;
 class FVoxelGenerationCacheRetentionLease;
@@ -40,12 +37,10 @@ struct FVoxelSectionSnapshot;
 struct FVoxelSectionStamp;
 struct FVoxelTaskResult;
 struct FVoxelInterestDelta;
-struct FVoxelVoxelProxyData;
 struct FVoxelWaterSurfaceTileData;
-struct FVoxelBoundaryTransitionContext;
-struct FVoxelFrozenHeightfieldInputs;
 struct FVoxelAffectedRepresentationKeys;
 struct FVoxelFineShardGeometry;
+struct FVoxelFineShardEvidence;
 struct FVoxelFineOwnerEvidence;
 struct FVoxelTerrainRenderAtom;
 class IVoxelTerrainPresentedSnapshot;
@@ -111,90 +106,6 @@ struct WHFRAMEWORK_API FVoxelTerrainReadinessSnapshot
 	bool bInitialLayout = false;
 	TMap<FGuid, FVoxelStreamingSource> Sources;
 	TArray<FVoxelTerrainTargetReadiness> Targets;
-};
-
-struct WHFRAMEWORK_API FVoxelProxyProbeScan
-{
-	int32 Total = 0;
-	int32 Scanned = 0;
-	int32 Matches = 0;
-	int32 FirstIndex = INDEX_NONE;
-};
-
-struct WHFRAMEWORK_API FVoxelProxyProbeSignature
-{
-	bool bPresent = false;
-	uint64 Value = 0;
-};
-
-struct WHFRAMEWORK_API FVoxelProxyPublicationState
-{
-	bool bAvailable = false;
-	FString Error;
-	uint64 WorldEpoch = 0;
-	uint64 Frame = 0;
-	uint64 GenerationIdentity = 0;
-	uint64 DesiredRevision = 0;
-	uint64 AppliedRevision = 0;
-	uint64 CoverageRevision = 0;
-	bool bDesiredSnapshot = false;
-	bool bAppliedSnapshot = false;
-	bool bCoverageSnapshot = false;
-	bool bDesiredWanted = false;
-	bool bAppliedWanted = false;
-	bool bCoverageWanted = false;
-	bool bInterestInputActive = false;
-	bool bCoverageActive = false;
-	bool bCoverageFull = false;
-	bool bCoverageDirty = false;
-	bool bDirtyFull = false;
-	bool bCoverageRetry = false;
-	bool bCoverageDrain = false;
-	double CoverageAgeSeconds = 0.0;
-	bool bGeometryFound = false;
-	FVoxelTerrainGeometry Geometry;
-	FVoxelCoverageBox Bounds;
-	bool bMeshReady = false;
-	bool bDataReady = false;
-	bool bAdmissionPresented = false;
-	bool bTerminalFailure = false;
-	FName DataAdmissionGate;
-	bool bKnownEmptyAvailable = false;
-	bool bKnownEmpty = false;
-	bool bIndexed = false;
-	bool bIndexWanted = false;
-	bool bIndexReady = false;
-	bool bIndexCommitted = false;
-	bool bOwned = false;
-	bool bSourceExists = false;
-	FGuid SourceId;
-	bool bHidden = false;
-	bool bHasPresentation = false;
-	bool bPresented = false;
-	bool bCommitted = false;
-	bool bGroupOpen = false;
-	bool bGroupActive = false;
-	bool bGroupBusy = false;
-	FVoxelProxyProbeScan PendingBoxes;
-	FVoxelCoverageBox FirstPendingBox;
-	FVoxelProxyProbeScan DirtyRects;
-	FVoxelProxyProbeScan ActiveRects;
-	FVoxelProxyProbeScan FailedRects;
-	FVoxelProxyProbeSignature DesiredTransition;
-	FVoxelProxyProbeSignature PendingTransition;
-	FVoxelProxyProbeSignature PreparedTransition;
-	FVoxelProxyProbeSignature BuiltTransition;
-	FVoxelProxyProbeScan Unsubmitted;
-	int32 RegionTotal = 0;
-	int32 RegionScanned = 0;
-	int32 OwnerRegionMatches = 0;
-	bool bOwnerRegionFound = false;
-	FVoxelViewKey OwnerRegion;
-	uint64 OwnerDesiredSignature = 0;
-	uint64 OwnerPendingSignature = 0;
-	bool bOwnerPlan = false;
-	uint64 OwnerPlanSignature = 0;
-	bool bOwnerPlanContainsKey = false;
 };
 
 struct WHFRAMEWORK_API FVoxelPrimaryFineReadiness
@@ -267,10 +178,10 @@ public:
 	bool TryCountPublishedTerrainMeshes(int32& OutCount, uint64& OutSerial, uint64& OutScratchBytes,
 		double& OutMilliseconds, FString& OutError) const;
 #endif
-	FVoxelProxyPublicationState CaptureProxyPublicationState(const FVoxelViewKey& InKey, uint64 InExpectedEpoch) const;
 	TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> CapturePresentedSnapshot() const;
 	bool IsFinePresented(const FIntVector& InSection) const;
 	bool IsLatestFinePresented(const FIntVector& InSection) const;
+	bool IsFineGeometryPrepared(const FIntVector& InSection) const;
 	bool IsFinePresentationCurrent(const FVoxelFineOwnerEvidence& InEvidence) const;
 	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FindFineCollisionGeometry(
 		const FIntVector& InSection, bool& bOutExpected) const;
@@ -281,7 +192,6 @@ public:
 	FVoxelPrimaryFineReadiness GetFineRadiusReadiness(
 		TConstArrayView<FIntVector> InFineKeys) const;
 #if WITH_DEV_AUTOMATION_TESTS
-	static void SortAdmissionsByPriority(TArray<FVoxelViewAdmission>& InOutAdmissions);
 	static TMap<int32, uint8> ResolveAdmissionLanes(
 		TConstArrayView<FVoxelViewAdmission> InAdmissions,
 		TFunctionRef<bool(const FVoxelViewAdmission&)> InIsReady);
@@ -289,31 +199,19 @@ public:
 		TConstArrayView<FVoxelViewAdmission> InAdmissions,
 		TFunctionRef<bool(const FVoxelViewAdmission&)> InIsReady,
 		int32* OutPriority = nullptr);
-	static double ResolveAdmissionFrontier(
-		TConstArrayView<FVoxelViewAdmission> InAdmissions,
-		TFunctionRef<bool(const FVoxelViewAdmission&)> InIsReady,
-		double InBandWidthCells);
 #endif
 
 private:
-	struct FLayoutExclusions
-	{
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-		TArray<FBox> Boxes;
-	};
 	struct FInterestInputRoot
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
 		bool bInitialLayout = false;
 		TSet<FIntVector> FineWanted;
-		TSet<FVoxelViewKey> ProxyWanted;
-		uint8 MaximumProxyLevel = 0;
 		TSet<FVoxelSurfaceTileKey> SurfaceWanted;
 		TSet<FVoxelMacroTileKey> MacroWanted;
 		FVoxelFinePagePlan FinePagePlan;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InitialFineExclusions;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InitialHeightfieldExclusions;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InitialTransitionExclusions;
+		TArray<FBox> InitialFineExclusions;
+		TMap<FVoxelTerrainSpatialKey, TArray<FBox>> InitialCoarseExclusions;
 	};
 	struct FInterestWorkspace
 	{
@@ -324,14 +222,25 @@ private:
 		TArray<FVoxelPublishGroupKey> ChangedCoverage;
 		TArray<FVoxelPublishGroupKey> Retirements;
 		TArray<FVoxelFinePageKey> LayoutChanges;
+		TArray<int32> ChangedGeometry;
 		TArray<FVoxelFineShardKey> RetiredShards;
 		TArray<FVoxelFineShardKey> ChangedShardOwners;
+		TAtomic<bool> bPreparationComplete{false};
+		TAtomic<bool> bPreparationCanceled{false};
 		int32 Phase = 0;
 		int32 Cursor = 0;
-		bool bGeometryChanged = false;
 		bool bWaitingHierarchyCapacity = false;
 		uint64 HierarchyCapacityVersion = 0;
 		EVoxelTerrainResourceAdmission HierarchyAdmission = EVoxelTerrainResourceAdmission::Granted;
+	};
+	struct FInterestPreparationTask
+	{
+		TSharedPtr<FInterestWorkspace, ESPMode::ThreadSafe> Workspace;
+		int32 AddedCapacity = 0;
+		int32 RemovedCapacity = 0;
+		int32 ShardCapacity = 0;
+		bool bInitialLayout = false;
+		void operator()() const;
 	};
 	FInterestInputRoot EmptyInputRoot;
 	TSharedPtr<FInterestInputRoot, ESPMode::ThreadSafe> AppliedInputRoot;
@@ -359,6 +268,9 @@ private:
 	struct FFineShardSlot
 	{
 		FVoxelFineBuildState Build;
+		FVoxelGenerationBounds ExternalModelOwners;
+		uint64 ExternalModelWindowSignature = 0;
+		uint64 ExternalModelInterestRevision = 0;
 		TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 		FVoxelGenerationConsumerKey Consumer;
 		FVoxelTaskStamp SubmittedStamp;
@@ -373,6 +285,7 @@ private:
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> SamplesReadyLease;
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> SamplesReady;
 		TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> RenderGeometry;
+		TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> RenderEvidence;
 		// 合法 Fine Shard 最大 64 cells，最多 4^3 个 16-cell Atom；容量随 Slot 一次授予。
 		TArray<TSharedPtr<FVoxelTerrainRenderAtom, ESPMode::ThreadSafe>, TInlineAllocator<64>> RenderAtoms;
 		FGuid RenderTransactions[64] = {};
@@ -382,6 +295,7 @@ private:
 		int32 RenderPieceCursor = 0;
 		int32 RenderBatchCursor = 0;
 		int32 RenderTriangleCursor = 0;
+		int32 RenderInstanceCursor = 0;
 		int32 RenderLeaseCursor = -2;
 		int32 RenderAtomCursor = 0;
 		uint64 CollisionWaitMask = 0;
@@ -398,6 +312,7 @@ private:
 		bool bDependencyWake = true;
 		int32 OrderIndex = INDEX_NONE;
 	};
+	void RefreshExternalModelWindows(const FVoxelFineShardKey& InKey, FFineShardSlot& InOutSlot);
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FineShardBackingLease;
 	int32 FineShardBackingCapacity = 0;
 	int32 FineShardBackingRejectedCount = 0;
@@ -413,6 +328,7 @@ private:
 	uint64 NextFineShardIncarnation = 0;
 	uint64 NextFineShardSequence = 0;
 	int32 FineShardAdmissionCursor = 0;
+	int32 CriticalFineShardAdmissionCursor = 0;
 	TOptional<FVoxelFineShardKey> FineShardAdmissionContinuation;
 	uint64 FineShardAdmissionScans = 0;
 	uint64 FineShardAdmissionAttempts = 0;
@@ -422,12 +338,11 @@ private:
 	FVoxelTerrainWorkSelection FineShardPresentationSelection;
 	double FineShardAdmissionCostMicroseconds = 50.0;
 	double FineShardPresentationCostMicroseconds = 25.0;
-	FVoxelTerrainWorkSelection TransitionAdmissionSelection[2];
-	int32 TransitionAdmissionCursor[2] = {};
-	double TransitionAdmissionCostMicroseconds[2] = {50.0, 50.0};
 	void ProcessFineShardAdmissions(double InDeadline);
 	void PrepareFineShardPresentations(double InDeadline = MAX_dbl);
+	const FVoxelTerrainServicePriority* FindFineShardServicePriority(const FVoxelFineShardKey& InKey) const;
 	void EnqueueFinePresentation(const FVoxelFineShardKey& InKey);
+	void ReleasePresentedFineGeometry(const FVoxelFineShardKey& InKey, FFineShardSlot& InSlot);
 	void OnFineOwnershipChanged(const FIntVector& InSection);
 	void OnPresentationReady(const FIntVector& InSection);
 	void AdvanceNativeFineRetirement(double InDeadline);
@@ -437,9 +352,8 @@ private:
 	int32 StatisticsInputCursor = 0;
 	int32 StatisticsEvidenceCursor = 0;
 	uint64 StatisticsInputRevision = 0;
-	bool IsFineGeometryPrepared(const FIntVector& InSection) const;
 	bool IsFineReadinessTerminalFailure(const FIntVector& InSection, bool bInGeometryPrepared, bool bInPresented) const;
-	bool RequestFineShard(const FVoxelFineShardKey& InKey);
+	bool RequestFineShard(const FVoxelFineShardKey& InKey, double InDeadlineSeconds);
 	bool RequestF0Fine(const FIntVector& InSection, uint64 InRevision);
 	bool ReserveFineShardSlots(int32 InCount, FString& OutError, bool bExactCapacity = false);
 	bool EnsureFineShardRegistration(const FVoxelFineShardKey& InKey);
@@ -464,13 +378,7 @@ private:
 		bool bComplete = false;
 		TSet<FIntVector> PresentedFineSections;
 		TMap<FIntVector, FVoxelFinePageKey> PresentedFineOwners;
-		TSet<FVoxelViewKey> FineNodes;
-		TSet<FVoxelViewKey> ProxyNodes;
-		TSet<FVoxelViewKey> FineBranches;
-		TSet<FVoxelViewKey> ProxyBranches;
 		TArray<FVoxelCoverageBox> Fine;
-		TArray<FVoxelCoverageBox> Proxy;
-		TArray<FVoxelCoverageRect> ProxySurface;
 		TArray<FVoxelCoverageRect> Surface;
 		TArray<FVoxelCoverageRect> Macro;
 		TArray<FVoxelCoverageRect> Heightfield;
@@ -490,17 +398,15 @@ private:
 	void IndexCoverage(const FVoxelSurfaceTileKey& InKey);
 	void IndexCoverage(const FVoxelMacroTileKey& InKey);
 	void RefreshIndexedCoverage(const FVoxelCoverageRect& InBounds);
-	void CaptureCoverageCandidates(TSet<FIntVector>& OutFine, TSet<FVoxelViewKey>& OutProxy, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro) const;
+	void CaptureCoverageCandidates(TSet<FIntVector>& OutFine, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro) const;
 	mutable uint64 CoverageIndexNodesVisited = 0;
 	mutable uint64 CoverageRecordsExamined = 0;
 	mutable uint64 CoverageRecordsCaptured = 0;
 	mutable uint64 CoverageReadGuards = 0;
 	void BuildCoveragePassSnapshot(FCoveragePassSnapshot& OutSnapshot) const;
-	bool IsTerrainVolumeCovered(const FVoxelViewKey& InNode, const FCoveragePassSnapshot& InSnapshot, bool bByFine) const;
 	FVoxelCoverageRect TerrainCoverageRect(const FVoxelViewKey& InKey) const;
 	void GatherFinePageCandidates(const TSet<FVoxelViewKey>& InCandidates, TSet<FVoxelFinePageKey>& OutPages) const;
 	bool IsFineReplacementReady(const FIntVector& InKey, const FCoveragePassSnapshot& InSnapshot) const;
-	bool IsProxyReplacementReady(const FVoxelViewKey& InKey, const FCoveragePassSnapshot& InSnapshot) const;
 	bool IsSurfaceReplacementReady(const FVoxelSurfaceTileKey& InKey, const FCoveragePassSnapshot& InSnapshot) const;
 	bool IsMacroReplacementReady(const FVoxelMacroTileKey& InKey, const FCoveragePassSnapshot& InSnapshot) const;
 #if WITH_DEV_AUTOMATION_TESTS
@@ -511,8 +417,7 @@ private:
 	friend class FVoxelVolumePlanInputReuseTest;
 	friend class FVoxelCoverageDrainProgressTest;
 	friend class FVoxelInterestInputBudgetTest;
-	friend class FVoxelEmptyTransitionConvergenceTest;
-	friend class FVoxelFineProxyDependenciesTest;
+
 	friend class FVoxelFinePageCoverageTest;
 	friend class FVoxelKnownEmptyPageIntegrationTest;
 	friend class FVoxelDeferredRepresentationAdmissionTest;
@@ -560,11 +465,8 @@ private:
 	void UpdateTaskPriorities();
 	bool ResolveTaskServicePriority(EVoxelTaskKind InKind, const FVoxelTaskStamp& InStamp,
 		EVoxelWorkClass& InOutWorkClass, FVoxelTerrainServicePriority& OutPriority) const;
-	int32 VoxelProxyTerrainStage(const FVoxelViewKey& InKey) const;
 	int32 AdmissionTerrainStage(const FVoxelViewAdmission& InAdmission) const;
-	EVoxelWorkClass VolumeTransitionWorkClass(const FVoxelViewKey& InOwner) const;
-	void TrackReadyTerrainNode(FVoxelViewKey InKey);
-	void RebuildReadyTerrainBranches();
+
 	bool CommitTerrainOwnership(const FVoxelPublishGroupKey& InKey, TConstArrayView<FVoxelViewKey> InTarget);
 	double MinimumObserverDistanceCells(const FVector& InWorldCenter) const;
 	double MinimumObserverDistanceCells(const FVoxelGenerationBounds& InCellBounds) const;
@@ -573,9 +475,6 @@ private:
 	void CancelStaleViewTasks();
 	FVector SurfaceWorldCenter(const FVoxelSurfaceTileKey& InKey) const;
 	FVector MacroWorldCenter(const FVoxelMacroTileKey& InKey) const;
-
-	FVoxelGameThreadContinuation IsTerrainVolumeCoveredSteps(
-		FVoxelViewKey InNode, const FCoveragePassSnapshot& InSnapshot, bool bByFine, bool& OutCovered) const;
 
 	void ApplyTaskServicePriority(FVoxelTaskRequest& InRequest) const;
 	bool CanEnqueueViewTask(const FVoxelTaskRequest& InRequest);
@@ -607,7 +506,6 @@ private:
 		TSet<FVoxelViewKey> TargetTerrainNodes;
 		TSet<FVoxelViewKey> PreviousTerrainNodes;
 		TSet<FIntVector> LocalFineKeys;
-		TSet<FVoxelViewKey> LocalProxyKeys;
 		TSet<FVoxelSurfaceTileKey> LocalSurfaceKeys;
 		TSet<FVoxelMacroTileKey> LocalMacroKeys;
 	};
@@ -617,10 +515,6 @@ private:
 		TArray<FBox> ScopeBoxes;
 		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> FineBoxes;
 		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> HeightfieldBoxes;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> TransitionBoxes;
-		TSet<FVoxelHeightfieldNodeKey> HeightfieldOwners;
-		TSet<FVoxelHeightfieldNodeKey> BlockedHeightfieldOwners;
-		TMap<FVoxelHeightfieldNodeKey, uint64> HeightfieldToCommit;
 		TArray<FVoxelCoverageRect> RecheckCoverageRects;
 	};
 	bool NeedsInitialPublication(const FVoxelPublishGroupKey& InKey, FVoxelViewSourceId InSource, bool bInVisible) const;
@@ -629,35 +523,18 @@ private:
 	FVoxelGameThreadContinuation UpdatePublicationCoverageSteps(const FPublicationSources& InSources, const FGuid& InGroup, FVoxelViewSourceId InSource,
 		TArray<FBox> InBoxes, TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommon = nullptr, bool bInRetainPresented = false,
 		bool bInKeepRetainedLocal = true);
-	void ResolveTransitionVisibility();
+	void ResolveCoverageVisibility();
 	FVoxelGameThreadContinuation ResolveInitialLayoutSteps();
-	FVoxelGameThreadContinuation PrepareInitialLayoutMasksSteps();
+
 	FVoxelGameThreadContinuation PublishTerrainLayoutSteps(FPublicationLayout InLayout);
-	FVoxelGameThreadContinuation ResolveTransitionVisibilitySteps();
-	FVoxelGameThreadContinuation RetirePublishedHeightfieldSteps(uint64 InIncarnation, TSet<FVoxelHeightfieldNodeKey> InOwners, TArray<FVoxelCoverageRect> InRecheck);
+	FVoxelGameThreadContinuation ResolveCoverageVisibilitySteps();
+	FVoxelGameThreadContinuation RecheckPublishedCoverageSteps(uint64 InIncarnation, TArray<FVoxelCoverageRect> InRecheck);
 	FVoxelGameThreadContinuation CaptureCoverageCandidateSteps(
-		TSet<FIntVector>& OutFine, TSet<FVoxelViewKey>& OutProxy, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro,
+		TSet<FIntVector>& OutFine, TSet<FVoxelSurfaceTileKey>& OutSurface, TSet<FVoxelMacroTileKey>& OutMacro,
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& OutLease, bool& OutComplete) const;
 	FVoxelGameThreadContinuation AcquireCoverageCapacitySteps(uint64 InBytes,
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& InOutLease, bool& OutComplete) const;
 	FVoxelGameThreadContinuation BuildCoverageSnapshotSteps(FCoveragePassSnapshot& OutSnapshot) const;
-	FVoxelGameThreadContinuation RebuildHeightfieldTransitionSteps(const FCoveragePassSnapshot& InSnapshot);
-	FVoxelGameThreadContinuation RebuildVolumeTransitionSteps(const TSet<FVoxelViewKey>& InTargetNodes);
-	void RebuildHeightfieldTransitions(const FCoveragePassSnapshot& InSnapshot);
-	void ApplyHeightfieldTransition(
-		const FVoxelHeightfieldNodeKey& InOwner,
-		uint64 InSignature,
-		FVoxelTaskResult&& InResult);
-	void PumpHeightfieldTransitions(double InDeadline = MAX_dbl);
-	void RebuildVolumeTransitions(const TSet<FVoxelViewKey>& InTargetNodes);
-	bool IsHeightfieldTransitionPresented(const FVoxelHeightfieldNodeKey& InKey) const;
-	bool VolumeHandoffAffectsHeightfield(const FVoxelHeightfieldNodeKey& InKey) const;
-	void PumpVolumeTransitions(double InDeadline = MAX_dbl);
-	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FindFineBoundaryGeometry(const FIntVector& InSection) const;
-	bool AreBoundaryInputsCurrent(const FVoxelBoundaryTransitionContext& InContext) const;
-	bool AreHeightfieldInputsCurrent(const FVoxelFrozenHeightfieldInputs& InInputs) const;
-	void ApplyVolumeTransition(const FVoxelViewKey& InOwner, uint64 InSignature,
-		FVoxelTaskResult&& InResult);
 	void CleanupRetiredRepresentations(double InNow);
 	FVoxelGameThreadContinuation CleanupRetiredRepresentationSteps(double InNow, FVoxelPublishGroupKey InCandidate);
 	bool ReleaseRetirementGeometry(const FVoxelTerrainSpatialKey& InKey);
@@ -667,24 +544,17 @@ private:
 	void RemoveRetirement(const FVoxelPublishGroupKey& InKey);
 
 	FVoxelCoverageBox FineCoverageBox(const FIntVector& InKey) const;
-	FVoxelCoverageBox VoxelProxyCoverageBox(const FVoxelViewKey& InKey) const;
 	FVoxelCoverageRect FineCoverageRect(const FIntVector& InKey) const;
-	FVoxelCoverageRect VoxelProxyCoverageRect(const FVoxelViewKey& InKey) const;
 	FVoxelCoverageRect SurfaceCoverageRect(const FVoxelSurfaceTileKey& InKey) const;
 	FVoxelCoverageRect MacroCoverageRect(const FVoxelMacroTileKey& InKey) const;
 	void GatherReadyWantedFineBoxes(TArray<FVoxelCoverageBox>& OutCoverage) const;
-	void GatherReadyWantedProxyBoxes(TArray<FVoxelCoverageBox>& OutCoverage) const;
 	void GatherReadyWantedSurfaceRects(TArray<FVoxelCoverageRect>& OutCoverage) const;
 	void GatherReadyWantedMacroRects(TArray<FVoxelCoverageRect>& OutCoverage) const;
-	void GatherReadyWantedProxySurfaceRects(const FVoxelCoverageRect& InTarget, TArray<FVoxelCoverageRect>& OutCoverage) const;
-	void UpdateProxySurfaceCoverage(TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe> InData);
 	void GatherCurrentRenderDomainRects(TArray<FVoxelCoverageRect>& OutCoverage) const;
 	bool IsFineReplacementReady(const FIntVector& InKey) const;
-	bool IsProxyReplacementReady(const FVoxelViewKey& InKey) const;
 	bool IsSurfaceReplacementReady(const FVoxelSurfaceTileKey& InKey) const;
 	bool IsMacroReplacementReady(const FVoxelMacroTileKey& InKey) const;
 	bool IsFineInsideRenderDomain(const FIntVector& InKey) const;
-	bool IsProxyInsideRenderDomain(const FVoxelViewKey& InKey) const;
 	bool IsSurfaceInsideRenderDomain(const FVoxelSurfaceTileKey& InKey) const;
 	bool IsMacroInsideRenderDomain(const FVoxelMacroTileKey& InKey) const;
 	static bool HasRenderableMesh(const FVoxelSectionMeshResult& InMesh);
@@ -692,12 +562,10 @@ private:
 
 
 	bool RequestFine(const FIntVector& InSection, uint64 InRevision);
-	bool RequestVoxelProxy(const FVoxelViewKey& InKey, int32 InPriority, bool bDataOnly = false);
 	bool RequestSurface(const FVoxelSurfaceTileKey& InKey, int32 InPriority, bool bDataOnly = false);
 	bool RequestMacro(const FVoxelMacroTileKey& InKey, int32 InPriority, bool bDataOnly = false);
 
 	bool PublishFine(const FVoxelTaskResult& InResult);
-	bool PublishVoxelProxy(const FVoxelTaskResult& InResult);
 	bool PublishSurface(const FVoxelTaskResult& InResult);
 	void PublishWater(const FVoxelTaskResult& InResult);
 	bool PublishMacro(const FVoxelTaskResult& InResult);
@@ -739,6 +607,7 @@ private:
 	TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> AppliedInterestSnapshot;
 	bool bConsumingPublicationInputs = false;
 	const FVoxelInterestSet& GetViewInterest() const;
+	const FVoxelInterestSet& GetFineBuildInterest(const FVoxelFineShardKey& InKey) const;
 	uint64 PendingInterestRevision = 0;
 	int32 InterestInputPhase = 0;
 	int32 InterestInputCursor = 0;
@@ -774,8 +643,6 @@ private:
 	TMap<FVoxelTaskKey, TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe>> PreparedEnvironmentRetentions;
 	uint64 PreparedDataBytes = 0;
 	uint64 PendingDataBytes = 0;
-	uint64 SkippedProxyMeshes = 0;
-	uint64 SkippedVolumeMeshes = 0;
 	double AdmissionBandWidthCells = 64.0;
 	double LastResolvedFrontier = 0.0;
 	int32 LastActiveAdmissionKind = 4;
@@ -874,28 +741,6 @@ private:
 	bool bActiveCoverageFull = true;
 	TArray<FVoxelCoverageRect> DirtyCoverageRects;
 	TArray<FVoxelCoverageRect> ActiveDirtyCoverageRects;
-	template<typename TPlan>
-	struct TLocalCoverageState
-	{
-		uint64 DesiredSignature = 0;
-		uint64 PendingSignature = 0;
-		TSharedPtr<const TPlan, ESPMode::ThreadSafe> Plan;
-	};
-	uint64 HeightfieldPlanSerial = 0;
-	TMap<FVoxelHeightfieldNodeKey, TLocalCoverageState<FVoxelHeightfieldCoveragePlan>> HeightfieldCoveragePlans;
-	TSet<FVoxelHeightfieldNodeKey> PendingHeightfieldPlanOwners;
-	uint64 VolumePlanSerial = 0;
-	struct FVolumeCoverageState : TLocalCoverageState<FVoxelVolumeCoveragePlan>
-	{
-		TSharedPtr<const FVoxelVolumeCoveragePlan, ESPMode::ThreadSafe> Candidate;
-	};
-	TMap<FVoxelViewKey, FVolumeCoverageState> VolumeCoveragePlans;
-	uint64 VolumeCandidatesRetained = 0;
-	uint64 VolumeCandidatesPromoted = 0;
-	uint64 VolumeCandidatesRejected = 0;
-	uint64 VolumeCandidateGuardWaits = 0;
-	FVoxelCoverageIndex VolumePlanIndex;
-	TArray<FVoxelCoverageBox> PendingVolumeHandoffBoxes;
 	TArray<FVoxelPublishGroupKey> RetirementQueue;
 	TMap<FVoxelPublishGroupKey, int32> RetirementIndices;
 	int32 RetirementCursor = 0;
@@ -914,14 +759,11 @@ private:
 
 	TSet<FVoxelViewKey> VisibleTerrainNodes;
 	TMap<FVoxelPublishGroupKey, TArray<FVoxelViewKey>> VisibleTerrainNodesByGroup;
-	TSet<FVoxelViewKey> ReadyTerrainBranches;
-	bool bReadyTerrainBranchesDirty = true;
 	TSet<FIntVector> FineReady;
-	TSet<FVoxelViewKey> VoxelProxyReady;
 	TSet<FVoxelSurfaceTileKey> SurfaceReady;
 	TSet<FVoxelMacroTileKey> MacroReady;
 
-	TMap<FIntVector, TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe>> FineSectionMeshes;
+	TSet<FIntVector> FineSectionsWithRenderableMesh;
 	TMap<FIntVector, FVoxelFinePageKey> PresentedFineSectionOwners;
 	TSet<FVoxelFinePageKey> DirtyFinePages;
 	TSet<FVoxelFinePageKey> PendingFinePages;
@@ -929,85 +771,22 @@ private:
 	bool bHeightfieldTopologyDirty = true;
 	uint64 FinePageLayoutRevision = 0;
 	mutable uint64 CoverageSnapshotBuildCount = 0;
-	uint64 HeightfieldTopologyRebuildCount = 0;
 	uint64 TerrainCandidateCount = 0;
 	uint64 FullTerrainActorScanCount = 0;
 	TMap<FIntVector, uint64> FineRevisions;
 
-	TMap<FVoxelViewKey, FVoxelViewSourceId> VoxelProxySources;
-	TMap<FVoxelViewKey, uint64> VoxelProxyRevisions;
 
 	TMap<FVoxelSurfaceTileKey, FVoxelViewSourceId> SurfaceSources;
 	TMap<FVoxelSurfaceTileKey, FVoxelViewSourceId> WaterSources;
 	TMap<FVoxelMacroTileKey, FVoxelViewSourceId> MacroSources;
-	TMap<FVoxelHeightfieldNodeKey, FVoxelViewSourceId> HeightfieldTransitionSources;
-	TMap<FVoxelHeightfieldNodeKey, uint64> HeightfieldTransitionSignatures;
-	struct FHeightfieldInputDirectory
-	{
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-		TMap<FVoxelHeightfieldNodeKey, uint64> Signatures;
-		TMap<FVoxelHeightfieldNodeKey, TSharedPtr<const FVoxelFrozenHeightfieldInputs, ESPMode::ThreadSafe>> Inputs;
-		TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldTransitionEdge>> Edges;
-	};
-	FHeightfieldInputDirectory HeightfieldInputs;
-	// 引用只是当前完整目录的成员视图；写入只能在目录准备完成后的同一 GT 步骤交换。
-	TMap<FVoxelHeightfieldNodeKey, uint64>& DesiredTransitionSignatures = HeightfieldInputs.Signatures;
-	TMap<FVoxelHeightfieldNodeKey, TSharedPtr<const FVoxelFrozenHeightfieldInputs, ESPMode::ThreadSafe>>& DesiredHeightfieldInputs = HeightfieldInputs.Inputs;
-	uint64 NextHeightfieldInputSerial = 0;
-	TMap<FVoxelHeightfieldNodeKey, uint64> PendingTransitionSignatures;
-	TMap<FVoxelHeightfieldNodeKey, uint64> PreparedTransitionSignatures;
-	TMap<FVoxelHeightfieldNodeKey, TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe>> PreparedTransitionMeshes;
-	TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldTransitionEdge>>& DesiredTransitionEdges = HeightfieldInputs.Edges;
-	TArray<FVoxelHeightfieldNodeKey> UnsubmittedTransitionOwners;
-	TArray<FVoxelCoverageRect> PendingHeightfieldHandoffRects;
-	int32 HeightfieldUnbalancedEdgeCount = 0;
-	TMap<FVoxelViewKey, uint64> VolumeTransitionSignatures;
-	uint64 NextVolumeInputSerial = 0;
-	struct FVolumeInputDirectory
-	{
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-		TMap<FVoxelViewKey, uint64> Signatures;
-		TMap<FVoxelViewKey, TSharedPtr<const FVoxelBoundaryTransitionContext>> Contexts;
-	};
-	FVolumeInputDirectory VolumeInputs;
-	TMap<FVoxelViewKey, uint64>& DesiredVolumeSignatures = VolumeInputs.Signatures;
-	TMap<FVoxelViewKey, uint64> PendingVolumeSignatures;
-	TMap<FVoxelViewKey, uint64> PreparedVolumeSignatures;
-	TMap<FVoxelViewKey, TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe>> PreparedVolumeMeshes;
-	TMap<FVoxelViewKey, TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe>> PreparedVolumeBoundaryMeshes;
-	TMap<FVoxelViewKey, FVoxelViewSourceId> VolumeBoundarySources;
-	TMap<FVoxelViewKey, TSharedPtr<const FVoxelBoundaryTransitionContext>>& DesiredVolumeContexts = VolumeInputs.Contexts;
-	TArray<FVoxelViewKey> UnsubmittedVolumeOwners;
-	int32 VolumeUnbalancedFaceCount = 0;
-	int32 MissingFineBoundaryCount = 0;
-	int32 MissingProxyBoundaryCount = 0;
-	int32 InvalidVolumeContextCount = 0;
-	struct FInputDirectoryCapacityWait
-	{
-		bool bWaiting = false;
-		uint64 ReleaseVersion = 0;
-		uint64 InputLimit = 0;
-	};
-	FInputDirectoryCapacityWait InputDirectoryCapacityWaits[2];
-	bool AreTransitionDirectoriesReady() const;
-	bool AcquireInputDirectoryCapacity(uint8 InKind, uint64 InBytes,
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& OutLease);
-	TSharedPtr<FVolumeInputDirectory, ESPMode::ThreadSafe> CreateVolumeInputDirectory(int32 InCapacity);
-	TSharedPtr<FHeightfieldInputDirectory, ESPMode::ThreadSafe> CreateHeightfieldInputDirectory(int32 InCapacity, uint64 InEdgeBytes);
-	void ResetTransitionInputDirectories();
-
 	TMap<FVoxelSurfaceTileKey, uint64> SurfaceRevisions;
 	TMap<FVoxelMacroTileKey, uint64> MacroRevisions;
 
-	TMap<FVoxelViewKey, TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe>> VoxelProxyData;
-	TSet<FVoxelViewKey> AirVoxelProxyNodes;
-	TMap<FVoxelViewKey, TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe>> ProxySurfaceCoverage;
 	TMap<FVoxelSurfaceTileKey, TSharedPtr<const FVoxelSurfaceTileData, ESPMode::ThreadSafe>> SurfaceData;
 	TMap<FVoxelSurfaceTileKey, TSharedPtr<const FVoxelWaterSurfaceTileData, ESPMode::ThreadSafe>> WaterData;
 	TMap<FVoxelMacroTileKey, TSharedPtr<const FVoxelMacroTileData, ESPMode::ThreadSafe>> MacroData;
 
 	TMap<FIntVector, double> FineLastWanted;
-	TMap<FVoxelViewKey, double> VoxelProxyLastWanted;
 	TMap<FVoxelSurfaceTileKey, double> SurfaceLastWanted;
 	TMap<FVoxelMacroTileKey, double> MacroLastWanted;
 };

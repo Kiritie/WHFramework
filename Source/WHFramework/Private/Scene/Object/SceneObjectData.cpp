@@ -1,6 +1,7 @@
 #include "Scene/Object/SceneObjectData.h"
 #include "Asset/AssetModuleStatics.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "Voxel/VoxelModule.h"
 
@@ -64,6 +65,48 @@ bool USceneObjectData::GetPreviewVisualParts(TArray<FSceneObjectVisualPart>& Out
 {
 	OutParts = VisualParts;
 	return !OutParts.IsEmpty();
+}
+
+bool USceneObjectData::GetSocketTransform(const FSceneObjectSocketReference& InSocket, const FTransform& InTransform, float InAlpha, FTransform& OutTransform) const
+{
+	if (InSocket.SocketName.IsNone() || !InTransform.IsValid() || !FMath::IsFinite(InAlpha) || InAlpha < 0.f || InAlpha > 1.f) return false;
+	const FSceneObjectVisualPart* Part = FindVisualPartById(InSocket.PartId);
+	const UStaticMesh* StaticMesh = Part ? Part->Mesh.LoadSynchronous() : nullptr;
+	const UStaticMeshSocket* Socket = nullptr;
+	if (StaticMesh)
+	{
+		for (const UStaticMeshSocket* Candidate : StaticMesh->Sockets)
+		{
+			if (!Candidate || Candidate->SocketName != InSocket.SocketName) continue;
+			if (Socket) return false;
+			Socket = Candidate;
+		}
+	}
+	if (!Socket) return false;
+	const FTransform SocketTransform(Socket->RelativeRotation, Socket->RelativeLocation, Socket->RelativeScale);
+	const FTransform PartTransform(FQuat::Slerp(Part->ClosedRotation.Quaternion(), Part->OpenRotation.Quaternion(), InAlpha),
+		FMath::Lerp(Part->ClosedOffset, Part->OpenOffset, InAlpha), Part->Scale);
+	OutTransform = SocketTransform * PartTransform * InTransform;
+	return true;
+}
+
+const FSceneObjectInteractionSocket* USceneObjectData::FindInteractionSocket(FName InName) const
+{
+	if (InName.IsNone()) return nullptr;
+	const FSceneObjectInteractionSocket* Found = nullptr;
+	for (const FSceneObjectInteractionSocket& Entry : InteractionSockets)
+	{
+		if (Entry.Name != InName) continue;
+		if (Found) return nullptr;
+		Found = &Entry;
+	}
+	return Found;
+}
+
+bool USceneObjectData::GetInteractionSocketTransform(FName InName, const FTransform& InTransform, float InAlpha, FTransform& OutTransform) const
+{
+	const FSceneObjectInteractionSocket* Found = FindInteractionSocket(InName);
+	return Found && GetSocketTransform(Found->Socket, InTransform, InAlpha, OutTransform);
 }
 
 FBox USceneObjectData::GetWorldBounds(const FTransform& InstanceTransform) const

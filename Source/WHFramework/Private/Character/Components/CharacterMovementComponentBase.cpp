@@ -350,7 +350,7 @@ void UCharacterMovementComponentBase::RefreshEnvironment()
 	if (ICharacterMovementEnvironmentInterface* Provider = GetEnvironmentProvider())
 	{
 		const FCharacterMovementEnvironment Sample = Provider->SampleMovementEnvironment(UpdatedComponent->GetComponentLocation());
-		bWaitingForTerrain = Sample.Result != ECharacterWorldQueryResult::Ready;
+		SetWaitingForTerrain(Sample.Result != ECharacterWorldQueryResult::Ready);
 		if (Sample.WorldEpoch != 0 && Sample.WorldEpoch != ObservedWorldEpoch)
 		{
 			ObservedWorldEpoch = Sample.WorldEpoch;
@@ -377,6 +377,15 @@ void UCharacterMovementComponentBase::SetMovementEnvironment(const FCharacterMov
 	{
 		OnWaterStateChanged.Broadcast();
 	}
+}
+
+void UCharacterMovementComponentBase::SetWaitingForTerrain(const bool bInWaiting)
+{
+	if (bInWaiting && !bWaitingForTerrain)
+	{
+		++TerrainWaitCount;
+	}
+	bWaitingForTerrain = bInWaiting;
 }
 
 void UCharacterMovementComponentBase::SelectEnvironmentMovement()
@@ -749,7 +758,7 @@ UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponen
 	PathBounds += MakeMovementBounds(Start + HorizontalDelta);
 	if (Provider->QueryMovementCoverage(PathBounds) != ECharacterWorldQueryResult::Ready)
 	{
-		bWaitingForTerrain = true;
+		SetWaitingForTerrain(true);
 		return EWaterExitStepResult::Waiting;
 	}
 
@@ -806,7 +815,7 @@ UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponen
 	FloorBounds += MakeMovementBounds(CandidateLocation - FVector(0.0, 0.0, FloorReach));
 	if (Provider->QueryMovementCoverage(FloorBounds) != ECharacterWorldQueryResult::Ready)
 	{
-		bWaitingForTerrain = true;
+		SetWaitingForTerrain(true);
 		return Reject();
 	}
 	FFindFloorResult CandidateFloor;
@@ -822,7 +831,7 @@ UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponen
 	if (CandidateEnvironment.Result != ECharacterWorldQueryResult::Ready ||
 		CandidateEnvironment.WorldEpoch != Environment.WorldEpoch)
 	{
-		bWaitingForTerrain = true;
+		SetWaitingForTerrain(true);
 		return Reject();
 	}
 	if (CandidateEnvironment.bHeadUnderWater)
@@ -998,7 +1007,7 @@ bool UCharacterMovementComponentBase::MoveUpdatedComponentImpl(const FVector& In
 		Bounds += MakeMovementBounds(Start + InDelta);
 		if (Provider->QueryMovementCoverage(Bounds) != ECharacterWorldQueryResult::Ready)
 		{
-			bWaitingForTerrain = true;
+			SetWaitingForTerrain(true);
 			if (OutHit)
 			{
 				*OutHit = FHitResult(0.f);
@@ -1034,6 +1043,11 @@ bool UCharacterMovementComponentBase::IsSprinting() const
 bool UCharacterMovementComponentBase::IsWaitingForTerrain() const
 {
 	return bWaitingForTerrain;
+}
+
+uint64 UCharacterMovementComponentBase::GetTerrainWaitCount() const
+{
+	return TerrainWaitCount;
 }
 
 bool UCharacterMovementComponentBase::IsHeadUnderWater() const

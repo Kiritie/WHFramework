@@ -121,7 +121,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (EditCondition = "!bInheritWorldView"))
 	FVoxelStreamingSourceView StreamingView;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (ToolTip = "Request world Macro coverage in addition to this source's Fine, Proxy and Surface ranges."))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (ToolTip = "Request world Macro coverage in addition to this source's Fine and Surface ranges."))
 	bool bProvideWorldView = true;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (ToolTip = "Smaller values are scheduled first."))

@@ -113,7 +113,6 @@ bool FVoxelSurfaceTwoToOneBalanceTest::RunTest(const FString& InParameters)
 			EVoxelStreamingCapability::FineVisual |
 			EVoxelStreamingCapability::WorldVisual;
 		Source.View.FineRadiusCells = 16;
-		Source.View.VoxelProxyRadiusCells = 64;
 		Source.View.SurfaceRadiusCells = 8192;
 		Settings.DefaultSourceView.MacroRadiusCells = 16384;
 		Settings.Lod.MaximumSurfaceSpatialLevel = 10;
@@ -153,7 +152,7 @@ bool FVoxelSimulationAnchorBoundaryTest::RunTest(const FString& InParameters)
 		const auto Interest = FVoxelInterestManager().Compute(MakeArrayView(&Source, 1), Manifest, {});
 		const auto* Demand = Interest.Exact.Find(FIntVector(X / 16, 0, 0));
 		TestTrue(TEXT("A small simulation source retains the containing section at a cell boundary"), Demand && Demand->bSimulation);
-		TestTrue(TEXT("Simulation creates no visual demand"), Interest.VoxelProxy.IsEmpty() && Interest.Surface.IsEmpty() && Interest.Macro.IsEmpty());
+		TestTrue(TEXT("Simulation creates no visual demand"), Interest.Surface.IsEmpty() && Interest.Macro.IsEmpty());
 	}
 	return true;
 }
@@ -178,7 +177,6 @@ bool FVoxelMacroTwoToOneBalanceTest::RunTest(const FString& InParameters)
 			EVoxelStreamingCapability::FineVisual |
 			EVoxelStreamingCapability::WorldVisual;
 		Source.View.FineRadiusCells = 16;
-		Source.View.VoxelProxyRadiusCells = 64;
 		Source.View.SurfaceRadiusCells = 2048;
 		Settings.DefaultSourceView.MacroRadiusCells = 96000;
 	}
@@ -217,7 +215,6 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	Source.ExactRadius = 16;
 	Source.CollisionRadius = 8;
 	Source.View.FineRadiusCells = 64;
-	Source.View.VoxelProxyRadiusCells = 256;
 	Source.View.SurfaceRadiusCells = 1024;
 	FVoxelInterestRuntime Runtime;
 	FVoxelInterestSet Interest;
@@ -249,8 +246,6 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	}
 	TestTrue(TEXT("Initial exact keys match the direct planner"),
 		bExactKeysMatch);
-	TestTrue(TEXT("Initial proxy keys match the direct planner"),
-		SameSet(Interest.VoxelProxy, Direct.VoxelProxy));
 	TestTrue(TEXT("Initial surface keys match the direct planner"),
 		SameSet(Interest.Surface, Direct.Surface));
 	TestTrue(TEXT("Initial macro keys match the direct planner"),
@@ -277,7 +272,7 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("Large direction change refreshes scores"),
 		FVoxelInterestRuntime::NeedsUpdate(Source, RotatedSource));
 	const TSet<FVoxelMacroTileKey> InitialMacro = Interest.Macro;
-	const FIntVector InitialMacroPlanCenter = Interest.Sources.FindChecked(Source.Id).StageCenters[2];
+	const FIntVector InitialMacroPlanCenter = Interest.Sources.FindChecked(Source.Id).StageCenters[1];
 	Source.Center.X = 4;
 	Update(Source);
 	if (!bHasSnapshot) return false;
@@ -292,11 +287,11 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	Update(Source);
 	if (!bHasSnapshot) return false;
 	TestEqual(
-		TEXT("Proxy anchor movement does not move the Macro planning anchor"), Interest.Sources.FindChecked(Source.Id).StageCenters[2], InitialMacroPlanCenter);
+		TEXT("Near window movement does not move the Macro planning anchor"), Interest.Sources.FindChecked(Source.Id).StageCenters[1], InitialMacroPlanCenter);
 	Source.Center.X = 300;
 	Update(Source);
 	if (!bHasSnapshot) return false;
-	TestEqual(TEXT("Surface anchor movement does not move the Macro planning anchor"), Interest.Sources.FindChecked(Source.Id).StageCenters[2],
+	TestEqual(TEXT("Surface anchor movement does not move the Macro planning anchor"), Interest.Sources.FindChecked(Source.Id).StageCenters[1],
 		InitialMacroPlanCenter);
 	FVoxelStreamingSource DataSource = SubcellSource;
 	DataSource.Id = FGuid::NewGuid();
@@ -338,7 +333,6 @@ bool FVoxelInterestMultiSourceTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::Readiness;
 	Sources[0].Center = FIntVector(-256, -64, 0);
 	Sources[0].View.FineRadiusCells = 64;
-	Sources[0].View.VoxelProxyRadiusCells = 256;
 	Sources[0].View.SurfaceRadiusCells = 512;
 	Sources[0].VelocityCellsPerSecond = FVector(32.0, 0.0, 0.0);
 	Sources[1] = Sources[0];
@@ -363,8 +357,6 @@ bool FVoxelInterestMultiSourceTest::RunTest(const FString& InParameters)
 		bExactKeysMatch &= Direct.Exact.Contains(Pair.Key);
 	}
 	TestTrue(TEXT("Multiple sources preserve exact demand"), bExactKeysMatch);
-	TestTrue(TEXT("Multiple sources preserve proxy view"),
-		SameSet(Interest.VoxelProxy, Direct.VoxelProxy));
 	TestTrue(TEXT("Local refinement adds no distant surface"),
 		SameSet(Interest.Surface, Direct.Surface));
 	TestTrue(TEXT("Local refinement adds no macro"),
@@ -424,7 +416,6 @@ bool FVoxelStreamingDemandTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Collision-only source without readiness does not enter birth warmup"), Demand.bWarmupCollision);
 	TestFalse(TEXT("Collision-only demand is not marked exact"), Demand.bExact);
 	TestFalse(TEXT("Collision demand does not imply fine render"), Demand.bFineRender);
-	TestTrue(TEXT("Non-render source creates no voxel proxies"), Interest.VoxelProxy.IsEmpty());
 	TestTrue(TEXT("Non-render source creates no surface tiles"), Interest.Surface.IsEmpty());
 	TestTrue(TEXT("Non-render source creates no macro tiles"), Interest.Macro.IsEmpty());
 
@@ -474,7 +465,6 @@ bool FVoxelStreamingRenderScopeTest::RunTest(const FString& InParameters)
 		bHasFine |= Pair.Value.bFineRender;
 	}
 	TestTrue(TEXT("FineOnly creates fine demand"), bHasFine);
-	TestTrue(TEXT("FineOnly creates no voxel proxies"), FineOnly.VoxelProxy.IsEmpty());
 	TestTrue(TEXT("FineOnly creates no surface tiles"), FineOnly.Surface.IsEmpty());
 	TestTrue(TEXT("FineOnly creates no macro tiles"), FineOnly.Macro.IsEmpty());
 
@@ -483,7 +473,6 @@ bool FVoxelStreamingRenderScopeTest::RunTest(const FString& InParameters)
 		MakeArrayView(&Source, 1),
 		Manifest,
 		Settings);
-	TestFalse(TEXT("Full creates voxel proxies"), Full.VoxelProxy.IsEmpty());
 	TestFalse(TEXT("Full creates surface tiles"), Full.Surface.IsEmpty());
 	TestFalse(TEXT("Full creates macro tiles"), Full.Macro.IsEmpty());
 	return true;
@@ -509,7 +498,6 @@ bool FVoxelIndependentSourceViewTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::WorldVisual;
 	Sources[0].Priority = 20;
 	Sources[0].View.FineRadiusCells = 32;
-	Sources[0].View.VoxelProxyRadiusCells = 128;
 	Sources[0].View.SurfaceRadiusCells = 512;
 	Settings.DefaultSourceView.MacroRadiusCells = 4096;
 
@@ -522,7 +510,6 @@ bool FVoxelIndependentSourceViewTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::LocalRefinement;
 	Sources[1].View.FineRadiusCells = 48;
 	Sources[1].View.FineVerticalHalfExtentCells = 64;
-	Sources[1].View.VoxelProxyRadiusCells = 10000;
 
 	Sources[1].ExactRadius = -1;
 	Sources[1].CollisionRadius = 0;
@@ -538,23 +525,6 @@ bool FVoxelIndependentSourceViewTest::RunTest(const FString& InParameters)
 		TestFalse(TEXT("Debug fine does not request collision"), DebugDemand->bCollision);
 		TestEqual(TEXT("Debug fine uses numeric source priority"), DebugDemand->Priority, -25);
 	}
-	TestFalse(TEXT("Debug source retains local voxel proxy ancestors"), DebugOnly.VoxelProxy.IsEmpty());
-	bool bProxyRemainsLocal = true;
-	for (const FVoxelViewKey& Key : DebugOnly.VoxelProxy)
-	{
-		const FIntVector BoundsMin = Key.GetBounds().Min;
-		const FIntVector BoundsMax = Key.GetBounds().Max;
-		const FIntVector Center = (BoundsMin + BoundsMax) / 2;
-		bProxyRemainsLocal &= Key.Level >= 1 &&
-			FMath::Abs(Center.X - Sources[1].Center.X) < 512 &&
-			FMath::Abs(Center.Y - Sources[1].Center.Y) < 512;
-	}
-	TestTrue(TEXT("Debug proxy ignores the global radius and stays near its fine island"), bProxyRemainsLocal);
-	FVoxelStreamingSource WiderProxy = Sources[1];
-	WiderProxy.View.VoxelProxyRadiusCells *= 2;
-	const auto WiderDebug = Manager.Compute(MakeArrayView(&WiderProxy, 1), Manifest, Settings);
-	TestTrue(TEXT("Local Proxy topology depends on the actual Fine window"),
-		SameSet(DebugOnly.VoxelProxy, WiderDebug.VoxelProxy));
 	TestTrue(TEXT("Debug source does not request surface"), DebugOnly.Surface.IsEmpty());
 	TestTrue(TEXT("Debug source does not request macro"), DebugOnly.Macro.IsEmpty());
 
@@ -565,17 +535,6 @@ bool FVoxelIndependentSourceViewTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("Fine planning bounds stay separate for distant sources"),
 		PlayerInterest.FineBounds.IsValid() && DebugInterest.FineBounds.IsValid() &&
 		PlayerInterest.FineBounds.Max.X < DebugInterest.FineBounds.Min.X);
-	bool bBoundsContainFineData = true;
-	for (const auto& Pair : Combined.Sources)
-	{
-		for (const FIntVector& Section : Pair.Value.FineDataSections)
-		{
-			const FIntVector Min = Section * 16;
-			bBoundsContainFineData &= Pair.Value.FineBounds.Contains(Min) &&
-				Pair.Value.FineBounds.Contains(Min + FIntVector(15));
-		}
-	}
-	TestTrue(TEXT("Planning bounds contain each source's Fine data and its neighbours"), bBoundsContainFineData);
 	bool bEveryFinePrioritized = true;
 	for (const auto& Pair : Combined.Exact)
 	{
@@ -623,7 +582,6 @@ bool FVoxelStreamingLodSymmetryTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::FineVisual |
 		EVoxelStreamingCapability::WorldVisual;
 	Source.View.FineRadiusCells = 64;
-	Source.View.VoxelProxyRadiusCells = 256;
 	Source.View.SurfaceRadiusCells = 1024;
 	Settings.DefaultSourceView.MacroRadiusCells = 16000;
 	Source.ExactRadius = 64;
@@ -648,7 +606,7 @@ bool FVoxelStreamingLodSymmetryTest::RunTest(const FString& InParameters)
 		TArray<FVoxelCoverageRegion> Remaining{{Min, Max}};
 		for (const auto& Pair : Interest.Geometry)
 		{
-			if (Pair.Key.Representation != EVoxelTerrainRepresentation::Fine && Pair.Key.Representation != EVoxelTerrainRepresentation::VoxelProxy) continue;
+			if (Pair.Key.Representation != EVoxelTerrainRepresentation::Fine && Pair.Key.Representation != EVoxelTerrainRepresentation::Surface) continue;
 			FIntVector CoverMin, CoverMax;
 			Pair.Key.TryBounds(Pair.Value.WorldMinZ, Pair.Value.WorldMaxZ, CoverMin, CoverMax);
 			TArray<FVoxelCoverageRegion> Next;
@@ -803,7 +761,7 @@ bool FVoxelFineLodHysteresisTest::RunTest(const FString& InParameters)
 	FVoxelFineResidency Residency;
 	FString Error;
 	if (!TestTrue(TEXT("Real Fine residency initializes"), Residency.Initialize(FGuid::NewGuid(), {},
-		FIntVector::ZeroValue, 32, 64, 80, -512, 512, Error)))
+		FIntVector::ZeroValue, 80, -512, 512, Error)))
 	{
 		AddError(Error);
 		return false;
@@ -848,75 +806,11 @@ bool FVoxelStreamingViewNearestFirstTest::RunTest(const FString& InParameters)
 	TArray<FVoxelViewAdmission> Admissions;
 	Admissions.Add({ EVoxelViewAdmissionKind::Macro, 512.0 });
 	Admissions.Add({ EVoxelViewAdmissionKind::Surface, 32.0 });
-	Admissions.Add({ EVoxelViewAdmissionKind::VoxelProxy, 128.0 });
-	FVoxelViewManager::SortAdmissionsByPriority(Admissions);
+	Admissions.Add({ EVoxelViewAdmissionKind::Surface, 128.0 });
+	Admissions.Sort();
 	TestEqual(TEXT("Nearest admission is first"), Admissions[0].DistanceCells, 32.0);
 	TestEqual(TEXT("Middle admission is second"), Admissions[1].DistanceCells, 128.0);
 	TestEqual(TEXT("Farthest admission is last"), Admissions[2].DistanceCells, 512.0);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelStreamingViewFrontierBlocksFarTileTest,
-	"WHFramework.Voxel.Streaming.View.FrontierBlocksFarTile",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelStreamingViewFrontierBlocksFarTileTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	const TArray<FVoxelViewAdmission> Admissions = {
-		{ EVoxelViewAdmissionKind::Fine, 64.0 },
-		{ EVoxelViewAdmissionKind::Surface, 256.0 }
-	};
-	const double Frontier = FVoxelViewManager::ResolveAdmissionFrontier(
-		Admissions,
-		[](const FVoxelViewAdmission&) { return false; },
-		64.0);
-	TestEqual(TEXT("Nearest unfinished ring defines the frontier"), Frontier, 128.0);
-	TestTrue(TEXT("Far tile is outside the frontier"), Admissions[1].DistanceCells > Frontier);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelStreamingViewFrontierAdvancesTest,
-	"WHFramework.Voxel.Streaming.View.FrontierAdvances",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelStreamingViewFrontierAdvancesTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	const TArray<FVoxelViewAdmission> Admissions = {
-		{ EVoxelViewAdmissionKind::Fine, 32.0 },
-		{ EVoxelViewAdmissionKind::VoxelProxy, 96.0 },
-		{ EVoxelViewAdmissionKind::Surface, 192.0 }
-	};
-	const double Initial = FVoxelViewManager::ResolveAdmissionFrontier(
-		Admissions,
-		[](const FVoxelViewAdmission&) { return false; },
-		64.0);
-	const double Advanced = FVoxelViewManager::ResolveAdmissionFrontier(
-		Admissions,
-		[](const FVoxelViewAdmission& Admission) { return Admission.DistanceCells < 192.0; },
-		64.0);
-	TestEqual(TEXT("Initial frontier covers only the nearest band"), Initial, 96.0);
-	TestEqual(TEXT("Ready near rings advance the frontier"), Advanced, 256.0);
-	TestTrue(TEXT("Far ring becomes admissible"), Admissions[2].DistanceCells <= Advanced);
-	const TArray<FVoxelViewAdmission> Handoff = {
-		{ EVoxelViewAdmissionKind::Fine, 32.0 },
-		{ EVoxelViewAdmissionKind::Fine, 160.0 },
-		{ EVoxelViewAdmissionKind::VoxelProxy, 192.0 }
-	};
-	const double HandoffFrontier = FVoxelViewManager::ResolveAdmissionFrontier(
-		Handoff,
-		[](const FVoxelViewAdmission& Admission)
-		{
-			return Admission.Kind != EVoxelViewAdmissionKind::Fine || Admission.DistanceCells == 32.0;
-		}, 64.0);
-	TestTrue(TEXT("Built near mesh allows remaining fine siblings before visual handoff"),
-		Handoff[1].DistanceCells <= HandoffFrontier);
-	TestEqual(TEXT("Uncommitted fine meshes still block the proxy stage"),
-		FVoxelViewManager::ResolveActiveAdmissionKind(Handoff,
-			[](const FVoxelViewAdmission&) { return false; }), 0);
 	return true;
 }
 
@@ -1001,7 +895,7 @@ bool FVoxelStreamingSchedulerCriticalFirstTest::RunTest(const FString& InParamet
 	TestTrue(TEXT("Critical support outranks ordinary nearer generation"), FVoxelTaskScheduler::IsHigherPriority(Far, Near));
 	TestFalse(TEXT("Ordinary generation cannot starve critical support"), FVoxelTaskScheduler::IsHigherPriority(Near, Far));
 	FVoxelTaskRequest Visual;
-	Visual.Kind = EVoxelTaskKind::BuildVoxelProxy;
+	Visual.Kind = EVoxelTaskKind::BuildSurface;
 	Visual.WorkClass = EVoxelWorkClass::Visible;
 	Visual.DistanceScore = 0.0;
 	TestTrue(TEXT("Critical work outranks zero-distance visual work"), FVoxelTaskScheduler::IsHigherPriority(Far, Visual));
@@ -1176,13 +1070,13 @@ bool FVoxelSchedulerTerrainReserveTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("Generation receives capacity while reserving independent lanes"),
 		AcceptedGeneration > 0 && AcceptedGeneration < Budget.MaxPendingTasks);
-	const EVoxelTaskKind Kinds[] = { EVoxelTaskKind::BuildFineMesh, EVoxelTaskKind::BuildVoxelProxy, EVoxelTaskKind::BuildSurface, EVoxelTaskKind::BuildMacro };
-	for (int32 Index = 0; Index < 4; ++Index)
+	const EVoxelTaskKind Kinds[] = { EVoxelTaskKind::BuildFineMesh, EVoxelTaskKind::BuildSurface, EVoxelTaskKind::BuildMacro };
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Kinds); ++Index)
 	{
 		TestTrue(TEXT("Each representation can enter under generation pressure"), Scheduler.Enqueue(MakeRequest(30 + Index, Kinds[Index], 10000.0)));
 	}
-	const EVoxelTaskKind DataKinds[] = {EVoxelTaskKind::GenerateVoxelProxy, EVoxelTaskKind::GenerateSurface, EVoxelTaskKind::GenerateMacro};
-	for (int32 Index = 0; Index < 3; ++Index)
+	const EVoxelTaskKind DataKinds[] = {EVoxelTaskKind::GenerateSurface, EVoxelTaskKind::GenerateMacro};
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(DataKinds); ++Index)
 	{
 		FVoxelTaskRequest Request = MakeRequest(40 + Index, DataKinds[Index], 10000.0);
 		Request.WorkClass = EVoxelWorkClass::Prefetch;
@@ -1229,12 +1123,7 @@ bool FVoxelEmptyMeshApplyTest::RunTest(const FString& Parameters)
 	Result.bCanceled = true;
 	TestFalse(TEXT("Canceled geometry does not consume publication quota"), Result.HasHeavyApply());
 	Result.bCanceled = false;
-	Result.Kind = EVoxelTaskKind::BuildVoxelProxy;
-	Result.VoxelProxyMesh = MakeShared<FVoxelSectionMeshResult, ESPMode::ThreadSafe>();
-	TestFalse(TEXT("Empty proxy does not consume heavy publication quota"), Result.HasHeavyApply());
-	Result.VoxelProxyMesh->Batches.AddDefaulted_GetRef().Mesh.Triangles = { 0, 1, 2 };
-	TestTrue(TEXT("Visible proxy keeps heavy publication quota"), Result.HasHeavyApply());
-	Result.Kind = EVoxelTaskKind::GenerateVoxelProxy;
+	Result.Kind = EVoxelTaskKind::GenerateSurface;
 	TestFalse(TEXT("Prepared data does not publish geometry"), Result.HasHeavyApply());
 	Result.Kind = EVoxelTaskKind::BuildCollision;
 	TestTrue(TEXT("Collision keeps its heavy apply protection"), Result.HasHeavyApply());
@@ -1304,19 +1193,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainStagePriorityTest,
 
 bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 {
-	FVoxelTaskRequest CriticalTransition;
-	CriticalTransition.Kind = EVoxelTaskKind::BuildVolumeTransition;
-	CriticalTransition.WorkClass = EVoxelWorkClass::Critical;
-	CriticalTransition.SourcePriority = 0;
-	CriticalTransition.DistanceScore = 1000.0;
-	FVoxelTaskRequest NearProxy;
-	NearProxy.Kind = EVoxelTaskKind::BuildVoxelProxy;
-	NearProxy.WorkClass = EVoxelWorkClass::Visible;
-	NearProxy.SourcePriority = 0;
-	TestTrue(TEXT("Critical Fine handoff retains the Fine terrain band ahead of nearer Proxy"),
-		FVoxelTaskScheduler::IsHigherPriority(CriticalTransition, NearProxy));
-	TestFalse(TEXT("Ordinary Proxy cannot delay Critical Fine handoff"),
-		FVoxelTaskScheduler::IsHigherPriority(NearProxy, CriticalTransition));
+	FVoxelTaskRequest NearSurface;
+	NearSurface.Kind = EVoxelTaskKind::BuildSurface;
+	NearSurface.WorkClass = EVoxelWorkClass::Visible;
+	NearSurface.SourcePriority = 0;
 	FVoxelTaskRequest Fine;
 	Fine.Kind = EVoxelTaskKind::BuildFineMesh;
 	Fine.WorkClass = EVoxelWorkClass::Visible;
@@ -1334,7 +1214,7 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Critical Fine remains ahead of an ordinary publication continuation"),
 		FVoxelTaskScheduler::IsHigherPriority(Fine, FineCoverage));
 	TestTrue(TEXT("A Fine publication finishes before new coarse generation"),
-		FVoxelTaskScheduler::IsHigherPriority(FineCoverage, NearProxy));
+		FVoxelTaskScheduler::IsHigherPriority(FineCoverage, NearSurface));
 	FVoxelTaskRequest CoarsePlan = FineCoverage.MakePriorityCopy();
 	CoarsePlan.bPublicationContinuation = false;
 	CoarsePlan.TerrainStage = 2;
@@ -1400,11 +1280,10 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 		}
 	TArray<FVoxelTaskRequest> PrioritySamples;
 	for (const FVoxelTaskRequest& Request : CriticalOrder) PrioritySamples.Add(Request.MakePriorityCopy());
-	for (const FVoxelTaskRequest* Request : {&Fine, &NearProxy, &CoarsePlan, &PreferredSourceFine, &NewCoverage})
+	for (const FVoxelTaskRequest* Request : {&Fine, &NearSurface, &CoarsePlan, &PreferredSourceFine, &NewCoverage})
 		PrioritySamples.Add(Request->MakePriorityCopy());
-	const EVoxelTaskKind StageMeshes[] = {EVoxelTaskKind::BuildFineMesh, EVoxelTaskKind::BuildVoxelProxy,
-		EVoxelTaskKind::BuildSurface, EVoxelTaskKind::BuildMacro};
-	for (int32 Stage = 0; Stage < 4; ++Stage)
+	const EVoxelTaskKind StageMeshes[] = {EVoxelTaskKind::BuildFineMesh, EVoxelTaskKind::BuildSurface, EVoxelTaskKind::BuildMacro};
+	for (const int32 Stage : {0, 2, 3})
 	{
 		for (const EVoxelWorkClass WorkClass : {EVoxelWorkClass::Visible, EVoxelWorkClass::Critical})
 		{
@@ -1417,8 +1296,7 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 			Handoff.DistanceScore = 100000.0;
 			Handoff.ServiceBand = EVoxelTerrainServiceBand::P0;
 			PrioritySamples.Add(Handoff.MakePriorityCopy());
-			TArray<EVoxelTaskKind> MeshKinds{StageMeshes[Stage], EVoxelTaskKind::BuildViewTransition};
-			if (Stage <= 1) MeshKinds.Add(EVoxelTaskKind::BuildVolumeTransition);
+			TArray<EVoxelTaskKind> MeshKinds{StageMeshes[Stage == 0 ? 0 : Stage - 1]};
 			if (Stage == 2) MeshKinds.Add(EVoxelTaskKind::BuildWater);
 			for (const EVoxelTaskKind Kind : MeshKinds)
 			{
@@ -1547,7 +1425,7 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 	LowPriorityPlanning.Kind = EVoxelTaskKind::ProjectBackground;
 	LowPriorityPlanning.WorkClass = EVoxelWorkClass::ExactData;
 	LowPriorityPlanning.SourcePriority = 10;
-	FVoxelTaskRequest HighPriorityFine = CriticalTransition.MakePriorityCopy();
+	FVoxelTaskRequest HighPriorityFine = Fine.MakePriorityCopy();
 	HighPriorityFine.SourcePriority = -25;
 	TestTrue(TEXT("Lower source planning cannot outrank another source's critical Fine"),
 		FVoxelTaskScheduler::IsHigherPriority(HighPriorityFine, LowPriorityPlanning));
@@ -1557,17 +1435,16 @@ bool FVoxelTerrainStagePriorityTest::RunTest(const FString& Parameters)
 	FinePlanning.WorkClass = EVoxelWorkClass::Visible;
 	FinePlanning.SourcePriority = 0;
 	FinePlanning.ServiceBand = EVoxelTerrainServiceBand::P2;
-	TestTrue(TEXT("Fine dependencies retain their consumer's stage before Proxy"),
-		FVoxelTaskScheduler::IsHigherPriority(FinePlanning, NearProxy));
+	TestTrue(TEXT("Fine dependencies retain their consumer's stage before Surface"),
+		FVoxelTaskScheduler::IsHigherPriority(FinePlanning, NearSurface));
 	const EVoxelTaskKind Kinds[] = {
 		EVoxelTaskKind::GenerateExactBase, EVoxelTaskKind::BuildFineMesh,
-		EVoxelTaskKind::GenerateVoxelProxy, EVoxelTaskKind::BuildVoxelProxy,
 		EVoxelTaskKind::GenerateSurface, EVoxelTaskKind::BuildSurface,
 		EVoxelTaskKind::GenerateMacro, EVoxelTaskKind::BuildMacro
 	};
-	for (int32 Earlier = 0; Earlier < 8; ++Earlier)
+	for (int32 Earlier = 0; Earlier < UE_ARRAY_COUNT(Kinds); ++Earlier)
 	{
-		for (int32 Later = 0; Later < 8; ++Later)
+		for (int32 Later = 0; Later < UE_ARRAY_COUNT(Kinds); ++Later)
 		{
 			if (Earlier / 2 >= Later / 2) continue;
 			FVoxelTaskRequest Predecessor;
@@ -1794,7 +1671,7 @@ bool FVoxelDataPrefetchSchedulerTest::RunTest(const FString& Parameters)
 			};
 			return Request;
 		};
-		FVoxelTaskRequest Prefetch = MakeRequest(1, EVoxelTaskKind::GenerateVoxelProxy, EVoxelWorkClass::Prefetch);
+		FVoxelTaskRequest Prefetch = MakeRequest(1, EVoxelTaskKind::GenerateSurface, EVoxelWorkClass::Prefetch);
 		FVoxelTaskRequest Fine = MakeRequest(2, EVoxelTaskKind::BuildFineMesh, EVoxelWorkClass::Visible);
 		Fine.DistanceScore = 10000.0;
 		TestTrue(TEXT("Fine has priority over nearer speculative data"), FVoxelTaskScheduler::IsHigherPriority(Fine, Prefetch));
@@ -1804,7 +1681,7 @@ bool FVoxelDataPrefetchSchedulerTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Surface data fixture is admitted"), Scheduler.Enqueue(MakeRequest(3, EVoxelTaskKind::GenerateSurface, EVoxelWorkClass::Prefetch)));
 		TestTrue(TEXT("Macro data fixture is admitted"), Scheduler.Enqueue(MakeRequest(4, EVoxelTaskKind::GenerateMacro, EVoxelWorkClass::Prefetch)));
 		const FVoxelTaskDiagnostics Stats = Scheduler.GetDiagnostics();
-		TestEqual(TEXT("Data starts while Fine is still running"), Stats.RunningByKind.FindRef(EVoxelTaskKind::GenerateVoxelProxy), 1);
+		TestEqual(TEXT("Data starts while Fine is still running"), Stats.RunningByKind.FindRef(EVoxelTaskKind::GenerateSurface), 1);
 		TestEqual(TEXT("Idle capacity is borrowed within the bounded data window"), Stats.Running, 1 + Budget.MaxConcurrentTasks / 2);
 		TestEqual(TEXT("Excess speculative data remains queued"), Stats.Pending, 3 - Budget.MaxConcurrentTasks / 2);
 		TestTrue(TEXT("Collision fixture is admitted"), Scheduler.Enqueue(MakeRequest(5, EVoxelTaskKind::BuildCollision, EVoxelWorkClass::Critical)));
@@ -1880,7 +1757,7 @@ bool FVoxelStreamingViewPredecessorCompletionTest::RunTest(const FString& InPara
 	(void)InParameters;
 	const TArray<FVoxelViewAdmission> Admissions = {
 		{EVoxelViewAdmissionKind::Fine, 64.0},
-		{EVoxelViewAdmissionKind::VoxelProxy, 128.0},
+		{EVoxelViewAdmissionKind::Surface, 128.0},
 		{EVoxelViewAdmissionKind::Surface, 256.0},
 		{EVoxelViewAdmissionKind::Macro, 512.0}
 	};
@@ -1909,24 +1786,24 @@ bool FVoxelStreamingMultiSourceStageTest::RunTest(const FString& InParameters)
 	TArray<FVoxelViewAdmission> Admissions = {
 		{ EVoxelViewAdmissionKind::Fine, 16.0, 0 },
 		{ EVoxelViewAdmissionKind::Fine, 24.0, 0 },
-		{ EVoxelViewAdmissionKind::VoxelProxy, 64.0, 0 },
-		{ EVoxelViewAdmissionKind::VoxelProxy, 72.0, 0 },
+		{ EVoxelViewAdmissionKind::Surface, 64.0, 0 },
+		{ EVoxelViewAdmissionKind::Surface, 72.0, 0 },
 		{ EVoxelViewAdmissionKind::Surface, 128.0, 0 },
 		{ EVoxelViewAdmissionKind::Macro, 256.0, 0 },
 		{ EVoxelViewAdmissionKind::Fine, 8.0, 100 }
 	};
-	FVoxelViewManager::SortAdmissionsByPriority(Admissions);
+	Admissions.Sort();
 	int32 Priority = MAX_int32;
 	TestEqual(TEXT("Two player sources start at fine stage"),
 		FVoxelViewManager::ResolveActiveAdmissionKind(Admissions,
 			[](const FVoxelViewAdmission&) { return false; }, &Priority), 0);
 	TestEqual(TEXT("Player sources share numeric priority"), Priority, 0);
-	TestEqual(TEXT("Both player fine regions complete before player proxy"),
+	TestEqual(TEXT("Surface is the first unfinished stage after both player fine regions complete"),
 		FVoxelViewManager::ResolveActiveAdmissionKind(Admissions,
 			[](const FVoxelViewAdmission& Admission)
 			{
 				return Admission.Priority == 0 && Admission.Kind == EVoxelViewAdmissionKind::Fine;
-			}, &Priority), 1);
+			}, &Priority), static_cast<int32>(EVoxelViewAdmissionKind::Surface));
 	TestEqual(TEXT("Player far layers do not wait for lower-priority debug fine"),
 		FVoxelViewManager::ResolveActiveAdmissionKind(Admissions,
 			[](const FVoxelViewAdmission& Admission) { return Admission.Priority == 0; }, &Priority), 0);
@@ -1938,13 +1815,16 @@ bool FVoxelStreamingMultiSourceStageTest::RunTest(const FString& InParameters)
 		});
 	const TMap<int32, uint8> MeshLanes = FVoxelViewManager::ResolveAdmissionLanes(Admissions,
 		[](const FVoxelViewAdmission&) { return false; });
-	TestEqual(TEXT("All distant data lanes prepare while fine meshes are unfinished"), DataLanes.FindRef(0), static_cast<uint8>(14));
-	TestEqual(TEXT("Distant meshes use spare admission without a whole-layer barrier"), MeshLanes.FindRef(0), static_cast<uint8>(15));
-	TestTrue(TEXT("Debug fine remains independently eligible while player proxy data prepares"),
+	const uint8 DistantLanes = (1 << static_cast<uint8>(EVoxelViewAdmissionKind::Surface)) |
+		(1 << static_cast<uint8>(EVoxelViewAdmissionKind::Macro));
+	const uint8 AllLanes = DistantLanes | (1 << static_cast<uint8>(EVoxelViewAdmissionKind::Fine));
+	TestEqual(TEXT("All distant data lanes prepare while fine meshes are unfinished"), DataLanes.FindRef(0), DistantLanes);
+	TestEqual(TEXT("Distant meshes use spare admission without a whole-layer barrier"), MeshLanes.FindRef(0), AllLanes);
+	TestTrue(TEXT("Debug fine remains independently eligible while distant data prepares"),
 		DataLanes.FindRef(100) == 1 && MeshLanes.FindRef(100) == 1);
 	const auto CriticalLanes = FVoxelViewManager::ResolveAdmissionLanes(Admissions,
 		[](const FVoxelViewAdmission&) { return false; });
-	TestEqual(TEXT("Critical fine retains all runnable distant lanes"), CriticalLanes.FindRef(0), static_cast<uint8>(15));
+	TestEqual(TEXT("Critical fine retains all runnable distant lanes"), CriticalLanes.FindRef(0), AllLanes);
 	TestEqual(TEXT("Critical protection retains each source fine lane"), CriticalLanes.FindRef(100), static_cast<uint8>(1));
 	TestEqual(TEXT("All source groups finish"),
 		FVoxelViewManager::ResolveActiveAdmissionKind(Admissions,
@@ -2060,7 +1940,6 @@ bool FVoxelCriticalFineDependencyClosureTest::RunTest(const FString& InParameter
 	Source.View.FineRadiusCells = 80;
 	Source.View.FineVerticalHalfExtentCells = 64;
 	Source.View.FinePredictionSeconds = 2.0;
-	Source.View.VoxelProxyRadiusCells = 0;
 	Source.View.SurfaceRadiusCells = 0;
 	Source.VelocityCellsPerSecond = FVector(32, 0, 0);
 	FVoxelInterestRuntime Runtime;

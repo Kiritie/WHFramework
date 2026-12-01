@@ -72,18 +72,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelFineRenderInputIdentityTest,
 bool FVoxelFineRenderInputIdentityTest::RunTest(const FString&)
 {
 	auto Geometry = MakeShared<FVoxelFineShardGeometry, ESPMode::ThreadSafe>();
-	auto Boundary = MakeShared<FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe>();
 	auto& Input = Geometry->Attempt.Input;
 	Input.WorldEpoch = 7; Input.Incarnation = 11; Input.GeneratorIdentity = 13;
 	Input.RegistryRevision = 17; Input.ShapeRevision = 19; Input.DataRevision = 23;
 	Input.OverlayRevision = 29; Input.MeshRevision = 31;
+	Input.Shard = {FIntVector::ZeroValue, VoxelBlock::Size};
 	Geometry->GeometryIdentity = FGuid::NewGuid();
 	Geometry->bCoverageValidated = true;
-	Boundary->Input = Input;
-	Geometry->Boundary = Boundary;
 	FVoxelTerrainRenderAtom Atom;
 	Atom.FineGeometry = Geometry;
-	Atom.Boundaries.Add(Boundary);
 	Atom.Evidence.GeometryLease = Geometry;
 	Atom.Evidence.Owner = {EVoxelFineOwnerKind::F1Plus, FGuid::NewGuid(), Input.Incarnation};
 	auto& Content = Atom.Evidence.Content;
@@ -92,7 +89,7 @@ bool FVoxelFineRenderInputIdentityTest::RunTest(const FString&)
 	Content.DataRevision = Input.DataRevision; Content.OverlayRevision = Input.OverlayRevision;
 	Content.MeshRevision = Input.MeshRevision; Content.GeometryIdentity = Geometry->GeometryIdentity;
 	Content.SampleStepCells = 1;
-	TestTrue(TEXT("Exact geometry and boundary retain the full frozen input"), Atom.HasMatchingFineInputs());
+	TestTrue(TEXT("Exact geometry retains the full frozen input"), Atom.HasMatchingFineInputs());
 	for (auto Member : {&FVoxelFineContentIdentity::WorldEpoch, &FVoxelFineContentIdentity::GeneratorIdentity,
 		&FVoxelFineContentIdentity::RegistryRevision, &FVoxelFineContentIdentity::ShapeRevision,
 		&FVoxelFineContentIdentity::DataRevision, &FVoxelFineContentIdentity::OverlayRevision,
@@ -102,9 +99,6 @@ bool FVoxelFineRenderInputIdentityTest::RunTest(const FString&)
 		TestFalse(TEXT("Each stale content field rejects publication"), Atom.HasMatchingFineInputs());
 		--(Content.*Member);
 	}
-	++Boundary->Input.OverlayRevision;
-	TestFalse(TEXT("Same geometry with a stale boundary is rejected"), Atom.HasMatchingFineInputs());
-	--Boundary->Input.OverlayRevision;
 	++Atom.Evidence.Owner.Incarnation;
 	TestFalse(TEXT("Same coordinate with another incarnation is rejected"), Atom.HasMatchingFineInputs());
 	--Atom.Evidence.Owner.Incarnation;

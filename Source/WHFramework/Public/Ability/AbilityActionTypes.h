@@ -67,6 +67,13 @@ struct WHFRAMEWORK_API FAbilityActionRequest
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	FVector AimDirection = FVector::ForwardVector;
 
+	// Optional local view origin supplied with aimed actions; authority validates before use.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	FVector AimViewOrigin = FVector::ZeroVector;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	bool bHasAimViewOrigin = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	FVector MovementDirection = FVector::ZeroVector;
 

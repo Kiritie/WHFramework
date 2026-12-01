@@ -58,7 +58,9 @@ struct FVoxelCollisionPresenter::FControlState
 		uint64 Candidates[4] = {};
 		uint64 WaitingCook = 0;
 		uint64 WaitingPhysics = 0;
+		uint64 WaitingFineGeometry = 0;
 		uint64 AdvanceCalls = 0;
+		uint64 EmptySyncBatchedOnRequest = 0;
 		uint64 TicksPast16 = 0;
 		uint64 ExtraAdvanceCalls = 0;
 		uint64 ExitBeforeCollection = 0;
@@ -77,7 +79,9 @@ struct FVoxelCollisionPresenter::FControlState
 			}
 			WaitingCook += InWindow.WaitingCook;
 			WaitingPhysics += InWindow.WaitingPhysics;
+			WaitingFineGeometry += InWindow.WaitingFineGeometry;
 			AdvanceCalls += InWindow.AdvanceCalls;
+			EmptySyncBatchedOnRequest += InWindow.EmptySyncBatchedOnRequest;
 			TicksPast16 += InWindow.TicksPast16;
 			ExtraAdvanceCalls += InWindow.ExtraAdvanceCalls;
 			ExitBeforeCollection += InWindow.ExitBeforeCollection;
@@ -89,6 +93,9 @@ struct FVoxelCollisionPresenter::FControlState
 	};
 
 	FServiceWindow ServiceWindow;
+	uint64 ExactAirGroupsPrepared = 0;
+	uint64 SharedMeshGroupsPrepared = 0;
+	uint64 SnapshotGroupsSubmitted = 0;
 #endif
 
 	void Activate(FBodyRecord& InBody)
@@ -126,6 +133,38 @@ struct FVoxelCollisionPresenter::FControlState
 
 namespace
 {
+	bool HasCollisionGroupDemand(const TMap<FIntVector, FVoxelExactDemand>& InDemand, const FIntVector& InAnchor)
+	{
+		for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+		{
+			const auto* Demand = InDemand.Find(VoxelCollisionGroup::Member(InAnchor, Index));
+			if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision)) return false;
+		}
+		return true;
+	}
+
+	bool IsCollisionSectionCurrent(const FVoxelSection* InSection, const bool bInFromFineGeometry)
+	{
+		return InSection && (InSection->Status == EVoxelSectionStatus::DataReady || (bInFromFineGeometry &&
+			(InSection->Status == EVoxelSectionStatus::Allocated || InSection->Status == EVoxelSectionStatus::BaseReady)));
+	}
+
+	bool HasCollisionGroupSections(const FVoxelWorldRuntime& InRuntime, const FIntVector& InAnchor,
+		const bool bInFromFineGeometry)
+	{
+		for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+		{
+			const auto* Data = InRuntime.FindSection(VoxelCollisionGroup::Member(InAnchor, Index));
+			if (!IsCollisionSectionCurrent(Data, bInFromFineGeometry)) return false;
+		}
+		return true;
+	}
+
+	bool RequiresImmediateCollision(const FVoxelExactDemand& InDemand)
+	{
+		return InDemand.bMovementCriticalCollision || InDemand.bWarmupCollision || InDemand.bSimulation;
+	}
+
 	using FNodePtr = TSharedPtr<const FVoxelCollisionEvidenceNode, ESPMode::ThreadSafe>;
 	uint8 CollisionBranch(const FIntVector& InKey, const int32 InBit)
 	{
@@ -230,7 +269,12 @@ bool FVoxelCollisionPresenter::EnsureNavigationDemand(const FIntVector& InSectio
 	auto* Body = FindOrAddBody(Consumer);
 	if (!Body) return false;
 	if (Body->RequestedStamp.OwnerIncarnation == 0) Body->RequestedStamp = CaptureInputStamp(InSection);
-	if (!IsReady(InSection)) Control->Activate(*Body);
+	if (!IsReady(InSection))
+	{
+		if (Body->GroupAnchor) Body = FindBody(Body->GroupAnchor.GetValue());
+		check(Body);
+		Control->Activate(*Body);
+	}
 	return true;
 }
 
@@ -295,20 +339,26 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	const auto Snapshot = Module.GetCurrentInterestSnapshot();
 	if (!Snapshot || !Snapshot->PublicationInputs) return;
 	const auto& Keys = Snapshot->PublicationInputs->RuntimeSections;
-	const double Deadline = Module.GetTerrainFrameContext().Deadline(0.5);
+	const bool bFixedGroups = Module.GetViewSettings().Fine.MaximumPageLevel == 1;
+	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+	const double Deadline = Module.GetTerrainFrameContext().Deadline(bFixedGroups ? 1.0 : 0.5);
 #if !UE_BUILD_SHIPPING
 	if (FPlatformTime::Seconds() >= NextActiveDiagnostic)
 	{
-		UE_LOG(LogTemp, Display, TEXT("Voxel collision work: records=%d active=%d emptyBuilds=%llu nonemptyBuilds=%llu sharedMeshBuilds=%llu emptyReceipts=%llu nonemptyReceipts=%llu"),
+		UE_LOG(LogTemp, Display, TEXT("Voxel collision work: records=%d active=%d emptyBuilds=%llu nonemptyBuilds=%llu sharedMeshBuilds=%llu emptyReceipts=%llu nonemptyReceipts=%llu exactAirGroups=%llu sharedMeshGroups=%llu snapshotGroups=%llu"),
 			Control ? Control->Index.Num() : 0, Control ? Control->ActiveCount : 0,
-			EmptyBuilds, NonemptyBuilds, SharedMeshBuilds, EmptyReceipts, NonemptyReceipts);
+			EmptyBuilds, NonemptyBuilds, SharedMeshBuilds, EmptyReceipts, NonemptyReceipts,
+			Control ? Control->ExactAirGroupsPrepared : uint64(0),
+			Control ? Control->SharedMeshGroupsPrepared : uint64(0),
+			Control ? Control->SnapshotGroupsSubmitted : uint64(0));
 		if (Control)
 		{
 			const auto& Window = Control->ServiceWindow;
-			UE_LOG(LogTemp, Display, TEXT("Voxel collision service window: preControlTicksExcluded=1 ticks=%llu criticalScans=%llu criticalCandidates=%llu demandScans=%llu demandCandidates=%llu activeScans=%llu activeCandidates=%llu indexScans=%llu indexCandidates=%llu waitingCook=%llu waitingPhysics=%llu advanceCalls=%llu ticksPast16=%llu extraAdvanceCalls=%llu exitBeforeCollection=%llu exitAfterCollection=%llu exitSelectNoRunnable=%llu exitStepLimit=%llu exitOther=%llu"),
+			UE_LOG(LogTemp, Display, TEXT("Voxel collision service window: preControlTicksExcluded=1 ticks=%llu criticalScans=%llu criticalCandidates=%llu demandScans=%llu demandCandidates=%llu activeScans=%llu activeCandidates=%llu indexScans=%llu indexCandidates=%llu waitingCook=%llu waitingPhysics=%llu waitingFineGeometry=%llu advanceCalls=%llu emptySyncBatchedOnRequest=%llu ticksPast16=%llu extraAdvanceCalls=%llu exitBeforeCollection=%llu exitAfterCollection=%llu exitSelectNoRunnable=%llu exitStepLimit=%llu exitOther=%llu"),
 				Window.Ticks, Window.Scans[0], Window.Candidates[0], Window.Scans[1], Window.Candidates[1],
 				Window.Scans[2], Window.Candidates[2], Window.Scans[3], Window.Candidates[3], Window.WaitingCook,
-				Window.WaitingPhysics, Window.AdvanceCalls, Window.TicksPast16, Window.ExtraAdvanceCalls,
+				Window.WaitingPhysics, Window.WaitingFineGeometry, Window.AdvanceCalls, Window.EmptySyncBatchedOnRequest,
+				Window.TicksPast16, Window.ExtraAdvanceCalls,
 				Window.ExitBeforeCollection, Window.ExitAfterCollection, Window.ExitNoCandidate, Window.ExitStepLimit, Window.ExitOther);
 			Control->ServiceWindow = {};
 		}
@@ -334,7 +384,40 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	};
 	TArray<FVoxelTerrainServiceCandidate, TInlineAllocator<128>> Candidates;
 	TArray<FOperation, TInlineAllocator<128>> Operations;
+	TSet<FIntVector, DefaultKeyFuncs<FIntVector>, TInlineSetAllocator<128>> CapturedSections;
 	const double QueuedAt = FPlatformTime::Seconds();
+	// 轮询候选与实际推进共享同一时间片，给已找到的工作留出执行时间。
+	const double CollectionDeadline = bFixedGroups ? FMath::Lerp(QueuedAt, Deadline, 0.5) : Deadline;
+	const double ReceiptDeadline = FMath::Min(CollectionDeadline, QueuedAt + 0.0002);
+	int32 EmptyReceiptsRemaining = 16;
+	const auto CompleteEmptyReceipt = [&](FBodyRecord& Body)
+	{
+		if (EmptyReceiptsRemaining == 0 || FPlatformTime::Seconds() >= ReceiptDeadline ||
+			!Body.Sync || !Body.Sync->bComplete.Load() || !Body.SyncPrepared || !Body.bInstalledEmpty ||
+			(Body.GroupAnchor && Body.GroupAnchor.GetValue() != Body.Section) ||
+			Body.bRetiring || Body.Component || Body.RetiringComponent || Body.Prepared) return false;
+		// 空结果只剩回执发布，保留逐区块的版本复核，无需再与物理体构建争用候选择优。
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionCompleteEmptyReceipt);
+		--EmptyReceiptsRemaining;
+		AdvanceBody(Body.Section, Body, EmptySync);
+		if (IsReady(Body.Section) && Body.OcclusionRefreshMask == 0) Control->Deactivate(Body);
+		return true;
+	};
+	const auto BatchPreparedEmpty = [&](const FIntVector& Key)
+	{
+		auto* Body = FindBody(Key);
+		if (!Body || !Body->Prepared || !Body->Prepared->IsEmpty() || Body->PreparingComponent || Body->Component ||
+			Body->Sync || Body->bRetiring || FPlatformTime::Seconds() + StepCostMicroseconds * 0.000001 >= Deadline) return;
+		// 空结果加入本批物理确认，各区块仍保留独立回执。
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionBatchNewEmpty);
+		AdvanceBody(Key, *Body, EmptySync);
+#if !UE_BUILD_SHIPPING
+		if (const auto* Batched = FindBody(Key); Batched && Batched->Sync && Batched->Sync == EmptySync)
+			++TickWindow.EmptySyncBatchedOnRequest;
+#endif
+	};
+	double EmptySubmissionDeadline = 0.0;
+	int32 EmptySubmissionsRemaining = 8;
 	const auto NeighborsReadyForBackground = [&](const FIntVector& Key, const FVoxelExactDemand& Demand)
 	{
 		if (Demand.bMovementCriticalCollision || Demand.bWarmupCollision || Demand.bSimulation) return true;
@@ -354,27 +437,61 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		}
 		return true;
 	};
-	const auto HasSharedFineGeometry = [&](const FIntVector& Key)
+	const auto* View = Module.GetViewManager();
+	const auto CanRequestCollision = [&](const FIntVector& Key, const FVoxelExactDemand* Demand, bool* OutKnownEmpty = nullptr)
 	{
-		const auto* View = Module.GetViewManager();
-		if (!View) return false;
-		bool bExpected = false;
-		const auto Geometry = View->FindFineCollisionGeometry(Key, bExpected);
+		const FIntVector Anchor = VoxelCollisionGroup::Anchor(Key);
+		const bool bGroup = bFixedGroups && HasCollisionGroupDemand(InDemand, Anchor);
+		if (bGroup && Key != Anchor) return false;
+		const auto& Runtime = *Module.GetRuntime();
+		const bool bSnapshotInputReady = bGroup ? HasCollisionGroupSections(Runtime, Anchor, false) :
+			IsCollisionSectionCurrent(Runtime.FindSection(Key), false);
+		if (!bSnapshotInputReady && !bCanUseEarlyFineGeometry) return false;
+		bool bFineGeometryExpected = false;
+		const auto Geometry = View ? View->FindFineCollisionGeometry(Key, bFineGeometryExpected) : nullptr;
+		if (bCanUseEarlyFineGeometry)
+		{
+#if !UE_BUILD_SHIPPING
+			if (!Geometry) ++TickWindow.WaitingFineGeometry;
+#endif
+			if (!Geometry || (bGroup && !HasCollisionGroupSections(Runtime, Anchor, true))) return false;
+			FVoxelSectionCollisionResult Probe;
+			if (!Probe.BindFineGeometry(Geometry, Key, bGroup ? VoxelCollisionGroup::SideCells : VoxelBlock::Size)) return false;
+			if (OutKnownEmpty) *OutKnownEmpty = Probe.IsEmpty();
+			return true;
+		}
+		if (bFineGeometryExpected && !Geometry && !(bGroup && Demand && RequiresImmediateCollision(*Demand)))
+		{
+#if !UE_BUILD_SHIPPING
+			++TickWindow.WaitingFineGeometry;
+#endif
+			return false;
+		}
+		if (OutKnownEmpty && Geometry && Geometry->bKnownEmpty)
+		{
+			*OutKnownEmpty = !Geometry->Pieces.ContainsByPredicate(
+				[](const FVoxelFineMeshPiece& Piece) { return !Piece.bCollisionMeshCompatible; });
+		}
+		if (!Demand || NeighborsReadyForBackground(Key, *Demand)) return true;
 		FVoxelSectionCollisionResult Probe;
 		return Geometry && Probe.BindFineGeometry(Geometry, Key);
 	};
 	const auto AddDemandCandidate = [&](const FIntVector& Key)
 	{
+		if (CapturedSections.Contains(Key)) return;
 		const auto* Demand = InDemand.Find(Key);
 		const auto* Data = Module.GetRuntime()->FindSection(Key);
-		const FBodyRecord* Body = FindBody(Key);
-		if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision) || !Data ||
-			Data->Status != EVoxelSectionStatus::DataReady ||
+		FBodyRecord* Body = FindBody(Key);
+		if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision) ||
+			!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) ||
+			(Body && Body->GroupAnchor) ||
 			(IsReady(Key, Data, Body) && (!Body || Body->OcclusionRefreshMask == 0))) return;
 		if (Body && (Body->Prepared || Body->Sync))
 		{
+			if (CompleteEmptyReceipt(*Body)) return;
 			if ((Body->Sync && !Body->Sync->bComplete.Load()) ||
 				(Body->PreparingComponent && Body->PreparingComponent->IsDetachedCookRunning())) return;
+			CapturedSections.Add(Key);
 			auto& Candidate = Candidates.AddDefaulted_GetRef();
 			Candidate.Index = Operations.Add({Key, true});
 			Candidate.Priority = Demand->ServicePriority;
@@ -387,7 +504,8 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		const auto Stamp = CaptureInputStamp(Key);
 		if (Scheduler.Has(Stamp, EVoxelTaskKind::BuildCollision) ||
 			(Body && Body->bHasFailure && Body->FailedStamp == Stamp)) return;
-		if (!NeighborsReadyForBackground(Key, *Demand) && !HasSharedFineGeometry(Key)) return;
+		if (!CanRequestCollision(Key, Demand)) return;
+		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, false});
 		Candidate.Priority = Demand->ServicePriority;
@@ -398,7 +516,9 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	};
 	const auto AddBodyCandidate = [&](FBodyRecord* Body)
 	{
-		if (!Body) return;
+		if (!Body || CapturedSections.Contains(Body->Section)) return;
+		if (Body->GroupAnchor && Body->GroupAnchor.GetValue() != Body->Section) return;
+		if (CompleteEmptyReceipt(*Body)) return;
 		if (Body->Sync && !Body->Sync->bComplete.Load())
 		{
 #if !UE_BUILD_SHIPPING
@@ -414,11 +534,19 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			return;
 		}
 		const FIntVector Key = Body->Section;
-		const bool bGenerate = !Body->Prepared && !Body->Sync && !Body->bRetiring && IsDemanded(Key);
+		const auto* Demand = InDemand.Find(Key);
+		if (Body->GroupAnchor && !Body->Prepared && !Body->Sync && !Body->bGroupInvalidated &&
+			Scheduler.Has(Body->PreparedStamp, EVoxelTaskKind::BuildCollision)) return;
+		if (Body->GroupAnchor && !Body->Prepared && !Body->Sync && IsReady(Key) && IsGroupCurrent(*Body))
+		{
+			Control->Deactivate(*Body);
+			return;
+		}
+		const bool bGenerate = !Body->GroupAnchor && !Body->Prepared && !Body->Sync && !Body->bRetiring && IsDemanded(Key);
 		if (bGenerate)
 		{
 			const auto* Data = Module.GetRuntime()->FindSection(Key);
-			if (!Data || Data->Status != EVoxelSectionStatus::DataReady) return;
+			if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry)) return;
 			if (IsReady(Key, Data, Body) && Body->OcclusionRefreshMask == 0)
 			{
 				Control->Deactivate(*Body);
@@ -431,12 +559,25 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 				return;
 			}
 			if (Scheduler.Has(Stamp, EVoxelTaskKind::BuildCollision)) return;
-			if (const auto* Demand = InDemand.Find(Key); Demand &&
-				!NeighborsReadyForBackground(Key, *Demand) && !HasSharedFineGeometry(Key)) return;
+			const bool bCanBatchEmpty = Body->bActive && EmptySubmissionsRemaining > 0 && Demand && Demand->bCollision &&
+				Demand->ServicePriority.Band > EVoxelTerrainServiceBand::P1 &&
+				!Body->bInstalled && !Body->Component && FPlatformTime::Seconds() < EmptySubmissionDeadline;
+			bool bKnownEmpty = false;
+			if (!CanRequestCollision(Key, Demand, bCanBatchEmpty ? &bKnownEmpty : nullptr)) return;
+			if (bKnownEmpty && FPlatformTime::Seconds() < EmptySubmissionDeadline)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionSubmitKnownEmpty);
+				--EmptySubmissionsRemaining;
+				CapturedSections.Add(Key);
+				RequestCollision(Key, Data->CommittedRevision, *Demand);
+				BatchPreparedEmpty(Key);
+				return;
+			}
 		}
+		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, !bGenerate});
-		if (const auto* Demand = InDemand.Find(Key)) Candidate.Priority = Demand->ServicePriority;
+		if (Demand) Candidate.Priority = Demand->ServicePriority;
 		else if (bGenerate) Candidate.Priority = {EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 		else Candidate.Priority = {EVoxelTerrainServiceBand::P6, 0.0, 0.0, MAX_int32, OwnerId};
 		Candidate.FirstQueuedSeconds = Body->QueuedAt;
@@ -463,7 +604,10 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		TickWindow.Candidates[0] = Candidates.Num() - PreviousCandidates;
 		PreviousCandidates = Candidates.Num();
 #endif
-		for (int32 Scan = 0; Scan < FMath::Min(32, Keys.Num()); ++Scan)
+		const bool bCriticalCandidates = !Candidates.IsEmpty();
+		const int32 DemandScanLimit = bFixedGroups && Control && Control->ActiveCount > 0 ? 8 : 32;
+		for (int32 Scan = 0; Scan < FMath::Min(DemandScanLimit, Keys.Num()) &&
+			(!bFixedGroups || FPlatformTime::Seconds() < CollectionDeadline); ++Scan)
 		{
 #if !UE_BUILD_SHIPPING
 			++TickWindow.Scans[1];
@@ -476,8 +620,11 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		PreviousCandidates = Candidates.Num();
 #endif
 		// 已提交的碰撞工作直接参与同一个服务选择，避免被数万个已安装记录淹没。
+		if (!bCriticalCandidates)
+			EmptySubmissionDeadline = FMath::Min(CollectionDeadline, FPlatformTime::Seconds() + 0.00012);
 		const int32 ActiveScans = Control ? FMath::Min(32, Control->ActiveCount) : 0;
-		for (int32 Scan = 0; Control && Scan < ActiveScans && Control->ActiveCount > 0; ++Scan)
+		for (int32 Scan = 0; Control && Scan < ActiveScans && Control->ActiveCount > 0 &&
+			(!bFixedGroups || FPlatformTime::Seconds() < CollectionDeadline); ++Scan)
 		{
 #if !UE_BUILD_SHIPPING
 			++TickWindow.Scans[2];
@@ -490,7 +637,8 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		TickWindow.Candidates[2] = Candidates.Num() - PreviousCandidates;
 		PreviousCandidates = Candidates.Num();
 #endif
-		for (int32 Scan = 0; Control && Scan < FMath::Min(32, Control->Index.Num()); ++Scan)
+		for (int32 Scan = 0; Control && Scan < FMath::Min(DemandScanLimit, Control->Index.Num()) &&
+			(!bFixedGroups || FPlatformTime::Seconds() < CollectionDeadline); ++Scan)
 		{
 #if !UE_BUILD_SHIPPING
 			++TickWindow.Scans[3];
@@ -546,11 +694,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
 		const double Start = FPlatformTime::Seconds();
 		const auto Operation = Operations[Chosen];
-		for (auto& Candidate : Candidates)
-		{
-			if (Candidate.bRunnable && Operations[Candidate.Index].Section == Operation.Section)
-				Candidate.bRunnable = false;
-		}
+		Candidates[Chosen].bRunnable = false;
 		if (Operation.bBody)
 		{
 			if (auto* Body = FindBody(Operation.Section))
@@ -576,6 +720,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			NavigationDemand.ServicePriority = {EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 			RequestCollision(Operation.Section, Data->CommittedRevision,
 				Demand && (Demand->bCollision || Demand->bWarmupCollision) ? *Demand : NavigationDemand);
+			BatchPreparedEmpty(Operation.Section);
 		}
 		const double Cost = FMath::Max(1.0, (FPlatformTime::Seconds() - Start) * 1000000.0);
 		verify(Selection.Settle(Charge.Serial, Cost));
@@ -593,9 +738,10 @@ bool FVoxelCollisionPresenter::OnTask(FVoxelTaskResult&& InResult)
 	if (InResult.Kind != EVoxelTaskKind::BuildCollision) return false;
 	const auto* Data = Module.GetRuntime()->FindSection(InResult.Stamp.Section);
 	auto* Body = FindBody(InResult.Stamp.Section);
-	if (!Body || !IsDemanded(InResult.Stamp.Section) || InResult.bCanceled ||
+	if (!Body || Body->bRetiring || !IsDemanded(InResult.Stamp.Section) || InResult.bCanceled ||
 		InResult.Stamp.WorldEpoch != WorldEpoch || InResult.Stamp.OwnerId != OwnerId || !Data ||
-		InResult.Stamp != Body->RequestedStamp || InResult.Stamp != CaptureInputStamp(InResult.Stamp.Section)) return true;
+		InResult.Stamp != Body->RequestedStamp || InResult.Stamp != CaptureInputStamp(InResult.Stamp.Section) ||
+		(Body->GroupAnchor && !IsGroupCurrent(*Body))) return true;
 	if (!InResult.bSuccess || !InResult.Collision || InResult.Collision->Stamp != InResult.Stamp)
 	{
 		Body->FailedStamp = InResult.Stamp;
@@ -624,38 +770,44 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 	TSharedPtr<FPhysicsSync, ESPMode::ThreadSafe>& InOutEmptySync)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionAdvanceBody);
+	const bool bGroup = InBody.GroupAnchor.IsSet();
+	if (bGroup && InBody.GroupAnchor.GetValue() != InSection) return;
 	if (InBody.Sync)
 	{
 		if (!InBody.Sync->bComplete.Load()) return;
 		const auto* Data = Module.GetRuntime()->FindSection(InSection);
-		const bool bCurrent = !InBody.bRetiring && InBody.Sync->bCommitted.Load() && InBody.SyncPrepared && Data &&
-			Data->Status == EVoxelSectionStatus::DataReady && InBody.InstalledStamp == CaptureInputStamp(InSection) &&
-			(!InBody.SyncPrepared->FineGeometry || Module.IsOverlayVersionCurrent(InBody.SyncPrepared->FineGeometry->OverlayVersion));
+		const bool bCurrent = !InBody.bRetiring && InBody.Sync->bCommitted.Load() && InBody.SyncPrepared &&
+			IsCollisionSectionCurrent(Data, InBody.SyncPrepared->FineGeometry.IsValid()) &&
+			InBody.InstalledStamp == CaptureInputStamp(InSection) &&
+			(!InBody.SyncPrepared->FineGeometry || Module.IsOverlayVersionCurrent(InBody.SyncPrepared->FineGeometry->OverlayVersion)) &&
+			(!bGroup || IsGroupCurrent(InBody));
 		if (bCurrent)
 		{
 			InBody.InstalledOverlayVersion = InBody.SyncPrepared->FineGeometry ? InBody.SyncPrepared->FineGeometry->OverlayVersion : nullptr;
-			InBody.Receipt = {WorldEpoch, SceneEpoch, InBody.Sync->Step.Load(), InSection,
-				InBody.InstalledStamp.Token, InBody.InstalledStamp.Revision,
-				InBody.InstalledStamp.GeometryRevision,
-				InBody.InstalledStamp.RegistryRevision, InBody.InstalledStamp.ShapeRevision, ++NextBodyGeneration,
-				InBody.InstalledStamp.OwnerIncarnation, OwnerId};
-			InBody.Receipt.NeighborRevision = InBody.InstalledStamp.NeighborRevision;
+			SetReceipt(InBody, InBody.Sync->Step.Load());
 			if (InBody.SyncPrepared)
 			{
 				InBody.InstalledUnknownHaloMask = InBody.SyncPrepared->UnknownHaloMask;
 				InBody.RequestedUnknownHaloMask = InBody.InstalledUnknownHaloMask;
 				InBody.OcclusionRefreshMask &= InBody.InstalledUnknownHaloMask;
 #if !UE_BUILD_SHIPPING
-				if (InBody.SyncPrepared->IsEmpty()) ++EmptyReceipts;
+				if (InBody.bInstalledEmpty) ++EmptyReceipts;
 				else ++NonemptyReceipts;
 #endif
 			}
+			InBody.bInstalledFromFineGeometry = InBody.SyncPrepared->FineGeometry.IsValid();
 			InBody.bInstalled = true;
 			if (InBody.Component) InBody.Component->MarkPhysicsCommitted();
 			if (InBody.SyncPrepared && InBody.SyncPrepared->WorkReceipt) InBody.SyncPrepared->WorkReceipt->Resolve(true);
 		}
 		else InBody.bInstalled = false;
 		InstallEvidence(InSection, InBody, !bCurrent);
+		if (bGroup)
+		{
+			ApplyGroupReceipts(InBody, bCurrent);
+			if (InBody.bRetiring) ResetGroup(InBody);
+			else if (!bCurrent) InBody.bGroupInvalidated = true;
+		}
 		InBody.Sync.Reset();
 		if (InBody.RetiringComponent) InBody.RetiringComponent->ReleasePreparedInputs(InBody.RetiringLease);
 		InBody.RetiringComponent.Reset();
@@ -670,6 +822,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 				InBody.bHasFailure = false;
 				InBody.RequestedStamp = {};
 				InBody.InstalledStamp = {};
+				InBody.bInstalledFromFineGeometry = false;
 				InBody.Receipt = {};
 				InBody.QueuedAt = FPlatformTime::Seconds();
 				check(NextBodyQueueSerial < MAX_uint64);
@@ -679,10 +832,19 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 		}
 		return;
 	}
+	if (bGroup && (!IsGroupCurrent(InBody) ||
+			(InBody.Prepared && InBody.Prepared->FineGeometry &&
+				!Module.IsOverlayVersionCurrent(InBody.Prepared->FineGeometry->OverlayVersion)) ||
+		(InBody.InstalledOverlayVersion && !Module.IsOverlayVersionCurrent(InBody.InstalledOverlayVersion))))
+	{
+		BeginRetirement(InBody);
+		return;
+	}
 	if (!IsDemanded(InSection)) { BeginRetirement(InBody); return; }
 	if (!InBody.Prepared) return;
 	const auto* Data = Module.GetRuntime()->FindSection(InSection);
-	if (!Data || Data->Status != EVoxelSectionStatus::DataReady || InBody.PreparedStamp != InBody.RequestedStamp ||
+	if (!IsCollisionSectionCurrent(Data, InBody.Prepared->FineGeometry.IsValid()) ||
+		InBody.PreparedStamp != InBody.RequestedStamp ||
 		InBody.PreparedStamp != CaptureInputStamp(InSection) ||
 		(InBody.Prepared->FineGeometry && !Module.IsOverlayVersionCurrent(InBody.Prepared->FineGeometry->OverlayVersion)))
 	{
@@ -694,6 +856,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, InSection, ++NextLeaseSerial);
 	if (!InBody.EvidenceLease && !Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Resident,
 		33 * EvidenceNodeBytes() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelCollisionCoverageSnapshot>(), InBody.EvidenceLease, 34)) return;
+	if (bGroup && !ReserveGroupEvidence(InBody)) return;
 	if (InBody.Prepared->IsEmpty() && !InBody.PreparingComponent)
 	{
 		FPhysScene* Scene = Module.GetWorld()->GetPhysicsScene();
@@ -732,7 +895,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 		auto* Component = NewObject<UVoxelCollisionComponent>(Owner);
 		Component->SetTerrainCollision();
 		InBody.PreparingComponent.Reset(Component);
-		Component->SetWorldLocation(FVector(InSection * 16) * Module.BlockSize());
+		Component->SetWorldLocation(FVector(InSection * VoxelBlock::Size) * Module.BlockSize());
 		Component->RegisterComponent();
 		if (!Component->BeginPrepareTriangles(InBody.Prepared, Module.BlockSize(), InBody.PreparingLease)) return;
 	}
@@ -765,6 +928,8 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 		{
 			UE_LOG(LogTemp, Error, TEXT("Native collision cook failed: section=%s epoch=%llu token=%llu revision=%llu"),
 				*InSection.ToString(), WorldEpoch, InBody.PreparedStamp.Token, InBody.PreparedStamp.Revision);
+			if (bGroup && Module.GetViewSettings().Fine.MaximumPageLevel > 1)
+				ResetGroup(InBody, InBody.Prepared->FineGeometry->GeometryIdentity);
 			InBody.Prepared.Reset();
 		}
 		return;
@@ -793,7 +958,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 	InBody.InstalledStamp = InBody.PreparedStamp;
 	InBody.SyncPrepared = MoveTemp(InBody.Prepared);
 	InBody.bInstalled = false;
-	InBody.bInstalledEmpty = false;
+	InBody.bInstalledEmpty = bGroup && (InBody.SyncPrepared->FineNonemptyAtoms & 1u) == 0;
 	InBody.Sync = MoveTemp(NewSync);
 	Module.NotifyCollisionChanged(InSection);
 	const auto Sync = InBody.Sync;
@@ -823,15 +988,12 @@ void FVoxelCollisionPresenter::InstallEvidence(const FIntVector& InSection, FBod
 void FVoxelCollisionPresenter::BeginRetirement(FBodyRecord& InBody)
 {
 	if (InBody.bRetiring) return;
-	InBody.AdmissionRequest.Reset();
-	InBody.AdmissionSnapshot.Reset();
-	InBody.AdmissionInputLease.Reset();
-	InBody.AdmissionOutputLease.Reset();
 	InBody.bCapacityBlocked = false;
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId,
 		InBody.RequestedStamp.OwnerIncarnation, InBody.Section, ++NextLeaseSerial);
 	if (!InBody.EvidenceLease && !Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Resident,
 		33 * EvidenceNodeBytes() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelCollisionCoverageSnapshot>(), InBody.EvidenceLease, 34)) return;
+	if (InBody.GroupAnchor && !ReserveGroupEvidence(InBody)) return;
 	FPhysScene* Scene = Module.GetWorld()->GetPhysicsScene();
 	if (!Scene || !Scene->GetSolver()) return;
 	auto NewSync = PreparePhysicsSync(InBody.Section);
@@ -853,12 +1015,252 @@ void FVoxelCollisionPresenter::BeginRetirement(FBodyRecord& InBody)
 	Scene->GetSolver()->EnqueueCommandImmediate(FPhysicsSyncCommand{Sync, Scene->GetSolver()});
 }
 
+bool FVoxelCollisionPresenter::TryPrepareGroup(const FIntVector& InSection,
+	const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe>& InGeometry,
+	const FVoxelExactDemand& InDemand)
+{
+	const FIntVector Anchor = VoxelCollisionGroup::Anchor(InSection);
+	const bool bFixedGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1;
+	for (int32 Index = 0; bFixedGroup && Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		if (!IsDemanded(VoxelCollisionGroup::Member(Anchor, Index))) return false;
+	}
+	FVoxelSectionCollisionResult GroupInput;
+	const bool bSharedMesh = InGeometry && InGeometry->Attempt.Input.Shard.SideCells >= VoxelCollisionGroup::SideCells &&
+		GroupInput.BindFineGeometry(InGeometry, Anchor, VoxelCollisionGroup::SideCells);
+	if (bFixedGroup && !HasCollisionGroupSections(*Module.GetRuntime(), Anchor, bSharedMesh))
+		return HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, Anchor);
+	if (!bFixedGroup && (!Module.IsAuthority() || !bSharedMesh ||
+		(GroupInput.FineNonemptyAtoms & (GroupInput.FineNonemptyAtoms - 1)) == 0)) return false;
+	const auto* View = Module.GetViewManager();
+	bool bAwaitingFineGeometry = false;
+	if (!bSharedMesh && Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone) return bFixedGroup;
+	if (bFixedGroup && Module.IsAuthority() && !InGeometry && View && !RequiresImmediateCollision(InDemand))
+	{
+		const auto AvailableGeometry = View->FindFineCollisionGeometry(Anchor, bAwaitingFineGeometry);
+		bAwaitingFineGeometry = bAwaitingFineGeometry && !AvailableGeometry;
+	}
+	const bool bProveExactAir = bAwaitingFineGeometry;
+	FVoxelTaskStamp Stamps[VoxelCollisionGroup::MemberCount];
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		const FIntVector Section = VoxelCollisionGroup::Member(Anchor, Index);
+		const auto* Data = Module.GetRuntime()->FindSection(Section);
+		if (!IsDemanded(Section)) return false;
+		if (!IsCollisionSectionCurrent(Data, bSharedMesh)) return bFixedGroup;
+		if (bProveExactAir)
+		{
+			if (!Data->HasMaterializedBase()) return false;
+			for (int32 Cell = 0; Cell < VoxelBlock::Volume; ++Cell)
+				if (!Data->GetMaterializedBlock(Cell).IsAir()) return false;
+		}
+		if (const auto* Existing = FindBody(Section); Existing &&
+			(Existing->GroupAnchor || Existing->Component || Existing->PreparingComponent || Existing->Sync ||
+				Existing->Prepared ||
+				(InGeometry && Existing->RejectedGroupGeometry == InGeometry->GeometryIdentity)))
+			return bFixedGroup;
+		bool bExpected = false;
+		if (bSharedMesh && View->FindFineCollisionGeometry(Section, bExpected) != InGeometry) return bFixedGroup;
+		Stamps[Index] = CaptureInputStamp(Section);
+		if (Scheduler.Has(Stamps[Index], EVoxelTaskKind::BuildCollision)) return bFixedGroup;
+	}
+	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Stamps[0].OwnerIncarnation, Anchor, ++NextLeaseSerial);
+	FBodyRecord* Members[VoxelCollisionGroup::MemberCount];
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		const auto MemberConsumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Stamps[Index].OwnerIncarnation,
+			Stamps[Index].Section, ++NextLeaseSerial);
+		Members[Index] = FindOrAddBody(MemberConsumer);
+		if (!Members[Index]) return bFixedGroup;
+	}
+	const auto Resources = Scheduler.GetTerrainResources();
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+	TSharedPtr<FVoxelSectionCollisionResult, ESPMode::ThreadSafe> Shared;
+	uint8 UnknownHalos[VoxelCollisionGroup::MemberCount] = {};
+	if (bSharedMesh || bProveExactAir)
+	{
+		// 全组当前版本的最终方块均为空气。跨格模型的碰撞仍由原始所属格构建。
+		GroupInput.FineSideCells = VoxelCollisionGroup::SideCells;
+		if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged,
+			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionCollisionResult>(), Lease)) return bFixedGroup;
+		Shared = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionCollisionResult>(Lease, MoveTemp(GroupInput));
+		Shared->ResourceLease = MoveTemp(Lease);
+		Shared->Stamp = Stamps[0];
+	}
+	else
+	{
+		using FGroupSnapshots = TArray<FVoxelSectionSnapshot, TInlineAllocator<VoxelCollisionGroup::MemberCount>>;
+		const uint64 InputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FGroupSnapshots>() +
+			VoxelCollisionGroup::MemberCount * (VoxelBoundedAllocation::ArrayBytes<uint32>(VoxelBlock::Volume) +
+				6 * VoxelBoundedAllocation::ArrayBytes<uint32>(VoxelBlock::FaceArea));
+		const uint64 OutputBytes = FVoxelCollisionBuilder::MaximumOutputBytes();
+		const auto& Priority = InDemand.ServicePriority;
+		FVoxelTaskRequest Request;
+		Request.Kind = EVoxelTaskKind::BuildCollision;
+		Request.Stamp = Stamps[0];
+		Request.ServiceBand = Priority.Band;
+		Request.SourceStableKey = Priority.SourceStableKey;
+		Request.SourcePriority = Priority.SourcePriority;
+		Request.DistanceScore = Priority.DistanceCells;
+		Request.ForwardScore = Priority.ForwardScore;
+		Request.WorkClass = FVoxelTerrainWorkSelection::IsNear(Priority.Band) ?
+			EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
+		Request.FirstRunnableSeconds = FPlatformTime::Seconds();
+		Request.InputBytes = InputBytes;
+		Request.SetRequiredBindingInput(InputBytes, 2);
+		Request.ReservedBytes = OutputBytes;
+		if (!Scheduler.HasCompletionCapacity(FVoxelTaskScheduler::ResolveServicePriority(Request).Band) ||
+			!Scheduler.CanEnqueue(Request)) return true;
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease;
+		if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, InputBytes, InputLease) ||
+			Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Staged, OutputBytes, Lease, 0, InputBytes, 1) !=
+				EVoxelTerrainResourceAdmission::Granted) return true;
+		auto Snapshots = VoxelBoundedAllocation::MakeWorkerShared<FGroupSnapshots>(InputLease);
+		Snapshots->SetNum(VoxelCollisionGroup::MemberCount);
+		for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+		{
+			if (!Module.GetRuntime()->CaptureSnapshot(Stamps[Index].Section, (*Snapshots)[Index], InputLease)) return true;
+			for (int32 Face = 0; Face < 6; ++Face)
+				if (!(*Snapshots)[Index].Known[Face]) UnknownHalos[Index] |= uint8(1u << Face);
+		}
+		auto Execute = [Snapshots, InputLease, Lease, Stamp = Stamps[0], Registry = Module.GetRegistry(),
+			Shapes = Module.GetShapes(), BlockSizeCm = Module.BlockSize()](const TAtomic<bool>& InCancel)
+		{
+			FVoxelTaskResult Result;
+			Result.Collision = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionCollisionResult>(Lease);
+			Result.Collision->ResourceLease = Lease;
+			Result.Collision->Stamp = Stamp;
+			Result.bSuccess = Registry && Shapes && FVoxelCollisionBuilder::BuildGroup(
+				*Snapshots, *Registry, *Shapes, *Result.Collision, InCancel, BlockSizeCm);
+			verify(Lease->Resize(Result.Collision->Bytes()));
+			return Result;
+		};
+		FString Error;
+		if (!Request.BindExecute(Resources, Scheduler.GetControlConsumer(), MoveTemp(Execute), Error) ||
+			!Scheduler.Enqueue(MoveTemp(Request))) return true;
+	}
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		auto& Member = *Members[Index];
+		Member.GroupAnchor = Anchor;
+		Member.RequestedStamp = Stamps[Index];
+		Member.PreparedStamp = Stamps[Index];
+		Member.bHasFailure = false;
+		Member.bCapacityBlocked = false;
+		Member.AdmissionConsumer = {};
+		Member.RequestedUnknownHaloMask = UnknownHalos[Index];
+		Control->Deactivate(Member);
+	}
+	auto& Owner = *Members[0];
+	Owner.Prepared = MoveTemp(Shared);
+	Control->Activate(Owner);
+#if !UE_BUILD_SHIPPING
+	if (bProveExactAir) ++Control->ExactAirGroupsPrepared;
+	else if (bSharedMesh) ++Control->SharedMeshGroupsPrepared;
+	else ++Control->SnapshotGroupsSubmitted;
+#endif
+	return true;
+}
+
+bool FVoxelCollisionPresenter::IsGroupCurrent(const FBodyRecord& InOwner) const
+{
+	if (InOwner.bGroupInvalidated) return false;
+	const bool bFromFineGeometry = InOwner.Prepared ? InOwner.Prepared->FineGeometry.IsValid() :
+		InOwner.SyncPrepared ? InOwner.SyncPrepared->FineGeometry.IsValid() : InOwner.bInstalledFromFineGeometry;
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		const FIntVector Section = VoxelCollisionGroup::Member(InOwner.Section, Index);
+		const auto* Data = Module.GetRuntime()->FindSection(Section);
+		const auto* Member = FindBody(Section);
+		if (!IsCollisionSectionCurrent(Data, bFromFineGeometry) || !IsDemanded(Section) || !Member ||
+			Member->PreparedStamp != CaptureInputStamp(Section)) return false;
+	}
+	return true;
+}
+
+bool FVoxelCollisionPresenter::ReserveGroupEvidence(const FBodyRecord& InOwner)
+{
+	const auto Resources = Scheduler.GetTerrainResources();
+	for (int32 Index = 1; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		auto* Member = FindBody(VoxelCollisionGroup::Member(InOwner.Section, Index));
+		check(Member);
+		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId,
+			Member->PreparedStamp.OwnerIncarnation, Member->Section, ++NextLeaseSerial);
+		if (!Member->EvidenceLease && !Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Resident,
+			33 * EvidenceNodeBytes() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelCollisionCoverageSnapshot>(),
+			Member->EvidenceLease, 34)) return false;
+	}
+	return true;
+}
+
+void FVoxelCollisionPresenter::SetReceipt(FBodyRecord& InBody, const int32 InPhysicsStep)
+{
+	const auto& Stamp = InBody.InstalledStamp;
+	InBody.Receipt = {WorldEpoch, SceneEpoch, InPhysicsStep, InBody.Section, Stamp.Token, Stamp.Revision,
+		Stamp.GeometryRevision, Stamp.RegistryRevision, Stamp.ShapeRevision, ++NextBodyGeneration, Stamp.OwnerIncarnation, OwnerId};
+	InBody.Receipt.NeighborRevision = Stamp.NeighborRevision;
+}
+
+void FVoxelCollisionPresenter::ApplyGroupReceipts(FBodyRecord& InOwner, const bool bInCurrent)
+{
+	const uint8 Nonempty = bInCurrent ? InOwner.SyncPrepared->FineNonemptyAtoms : 0;
+	for (int32 Index = 1; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		auto* Member = FindBody(VoxelCollisionGroup::Member(InOwner.Section, Index));
+		check(Member);
+		Member->bInstalled = bInCurrent;
+		if (bInCurrent)
+		{
+			Member->InstalledStamp = Member->PreparedStamp;
+			Member->bInstalledFromFineGeometry = InOwner.bInstalledFromFineGeometry;
+			Member->InstalledOverlayVersion = InOwner.InstalledOverlayVersion;
+			Member->bInstalledEmpty = (Nonempty & (1u << Index)) == 0;
+			Member->InstalledUnknownHaloMask = InOwner.SyncPrepared->GroupUnknownHaloMasks[Index];
+			Member->RequestedUnknownHaloMask = Member->InstalledUnknownHaloMask;
+			Member->OcclusionRefreshMask = 0;
+			SetReceipt(*Member, InOwner.Sync->Step.Load());
+#if !UE_BUILD_SHIPPING
+			if (Member->bInstalledEmpty) ++EmptyReceipts;
+			else ++NonemptyReceipts;
+#endif
+		}
+		InstallEvidence(Member->Section, *Member, !bInCurrent);
+	}
+#if !UE_BUILD_SHIPPING
+	if (bInCurrent)
+	{
+		static uint64 CommitCount = 0;
+		if (++CommitCount <= 8 || CommitCount % 64 == 0)
+			UE_LOG(LogTemp, Display, TEXT("Voxel collision group committed: groups=%llu sideCells=%d nonemptyMask=%u input=%s anchor=%s"),
+				CommitCount, VoxelCollisionGroup::SideCells, uint32(Nonempty),
+				InOwner.SyncPrepared->FineGeometry ? TEXT("shared") : TEXT("exact"), *InOwner.Section.ToString());
+	}
+#endif
+}
+
+void FVoxelCollisionPresenter::ResetGroup(FBodyRecord& InOwner, const FGuid& InRejectedGeometry)
+{
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		auto* Member = FindBody(VoxelCollisionGroup::Member(InOwner.Section, Index));
+		check(Member);
+		Member->GroupAnchor.Reset();
+		Member->bGroupInvalidated = false;
+		Member->RejectedGroupGeometry = InRejectedGeometry;
+		Member->bHasFailure = false;
+		Member->EvidenceLease.Reset();
+		Control->Activate(*Member);
+	}
+}
+
 void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, const uint64 InRevision,
 	const FVoxelExactDemand& InDemand)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionRequest);
 	const auto* Data = Module.GetRuntime()->FindSection(InSection);
-	if (!Data || Data->Status != EVoxelSectionStatus::DataReady) return;
+	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry)) return;
 	if (!Module.IsAuthority())
 	{
 		const auto* Replica = Module.GetOverlayReplica();
@@ -879,17 +1281,18 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	bool bFineGeometryExpected = false;
 	const auto* View = Module.GetViewManager();
 	const auto FineGeometry = View ? View->FindFineCollisionGeometry(InSection, bFineGeometryExpected) : nullptr;
-	if (bFineGeometryExpected && !FineGeometry) return;
+	const bool bRequiresFineGeometry = bCanUseEarlyFineGeometry;
+	if (!FineGeometry && (bRequiresFineGeometry || Data->Status != EVoxelSectionStatus::DataReady)) return;
+	const bool bCanBuildCriticalGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1 &&
+		RequiresImmediateCollision(InDemand) &&
+		HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, VoxelCollisionGroup::Anchor(InSection));
+	if (bFineGeometryExpected && !FineGeometry && !bCanBuildCriticalGroup) return;
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, InSection, ++NextLeaseSerial);
 	const auto Resources = Scheduler.GetTerrainResources();
 	FBodyRecord* Body = FindOrAddBody(Consumer);
-	if (!Body) return;
+	if (!Body || Body->GroupAnchor) return;
 	if (Body->RequestedStamp != Stamp)
 	{
-		Body->AdmissionRequest.Reset();
-		Body->AdmissionSnapshot.Reset();
-		Body->AdmissionInputLease.Reset();
-		Body->AdmissionOutputLease.Reset();
 		Body->bCapacityBlocked = false;
 		Body->AdmissionConsumer = {};
 		Body->RequestedStamp = Stamp;
@@ -898,6 +1301,7 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	}
 	if ((Body->Prepared && Body->PreparedStamp == Stamp) ||
 		(Body->SyncPrepared && Body->InstalledStamp == Stamp)) return;
+	if (TryPrepareGroup(InSection, FineGeometry, InDemand)) return;
 	if (FineGeometry)
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
@@ -908,10 +1312,6 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 		Shared->Stamp = Stamp;
 		if (Shared->BindFineGeometry(FineGeometry, InSection))
 		{
-			Body->AdmissionRequest.Reset();
-			Body->AdmissionSnapshot.Reset();
-			Body->AdmissionInputLease.Reset();
-			Body->AdmissionOutputLease.Reset();
 			Body->AdmissionConsumer = {};
 			Body->bCapacityBlocked = false;
 			Body->RequestedUnknownHaloMask = 0;
@@ -928,6 +1328,7 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 			return;
 		}
 	}
+	if (bRequiresFineGeometry || Data->Status != EVoxelSectionStatus::DataReady) return;
 	if (!Body->AdmissionConsumer.IsValid()) Body->AdmissionConsumer = Consumer;
 	if (Body->bCapacityBlocked)
 	{
@@ -935,66 +1336,64 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 		if (!Resources->TryGetReleaseVersionExcludingOwner(Body->CapacityConsumer, Current) || Current <= Body->CapacityVersion) return;
 		Body->bCapacityBlocked = false;
 	}
-	const uint64 InputBytes = VoxelBoundedAllocation::InitialGrowBytes<uint32>(4096) +
-		6 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(256) + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionSnapshot>();
+	const uint64 InputBytes = VoxelBoundedAllocation::InitialGrowBytes<uint32>(VoxelBlock::Volume) +
+		6 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(VoxelBlock::FaceArea) + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionSnapshot>();
 	const uint64 OutputBytes = FVoxelCollisionBuilder::MaximumOutputBytes();
-	if (!Body->AdmissionSnapshot)
+	FVoxelTaskRequest Request;
+	Request.Kind = EVoxelTaskKind::BuildCollision;
+	Request.Stamp = Stamp;
+	Request.ServiceBand = InDemand.ServicePriority.Band;
+	Request.SourceStableKey = InDemand.ServicePriority.SourceStableKey;
+	Request.SourcePriority = InDemand.ServicePriority.SourcePriority;
+	Request.DistanceScore = InDemand.ServicePriority.DistanceCells;
+	Request.ForwardScore = InDemand.ServicePriority.ForwardScore;
+	Request.WorkClass = FVoxelTerrainWorkSelection::IsNear(Request.ServiceBand) ? EVoxelWorkClass::Critical :
+		Request.ServiceBand == EVoxelTerrainServiceBand::P6 ? EVoxelWorkClass::Background : EVoxelWorkClass::Interactive;
+	Request.FirstRunnableSeconds = Body->QueuedAt;
+	Request.InputBytes = InputBytes;
+	Request.ReservedBytes = OutputBytes;
+	if (!Scheduler.HasCompletionCapacity(FVoxelTaskScheduler::ResolveServicePriority(Request).Band)) return;
+	if (!Scheduler.CanEnqueue(Request))
 	{
-		const uint64 BeforeInput = Resources->ReleaseVersionExcludingOwner(Body->AdmissionConsumer);
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease, OutputLease;
-		auto Admission = Resources->TryAcquire(Body->AdmissionConsumer, EVoxelTerrainResourcePool::Input, InputBytes, InputLease);
-		if (Admission == EVoxelTerrainResourceAdmission::Granted)
+		if (Scheduler.IsTerminal({Request.Kind, Stamp}))
 		{
-			Admission = Resources->TryAcquire(Body->AdmissionConsumer, EVoxelTerrainResourcePool::Staged,
-				OutputBytes, OutputLease, 0, InputLease->Bytes(), 1);
+			Body->FailedStamp = Stamp;
+			Body->bHasFailure = true;
 		}
-		if (Admission != EVoxelTerrainResourceAdmission::Granted)
-		{
-			if (Admission == EVoxelTerrainResourceAdmission::CapacityBlocked)
-			{
-				Body->bCapacityBlocked = true;
-				Body->CapacityConsumer = Body->AdmissionConsumer;
-				Body->CapacityVersion = BeforeInput;
-			}
-			else
-			{
-				Body->FailedStamp = Stamp;
-				Body->bHasFailure = true;
-			}
-			return;
-		}
-		auto Snapshot = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionSnapshot>(InputLease);
-		if (!Module.GetRuntime()->CaptureSnapshot(InSection, *Snapshot, InputLease)) return;
-		Body->RequestedUnknownHaloMask = 0;
-		for (int32 Face = 0; Face < 6; ++Face)
-		{
-			if (!Snapshot->Known[Face]) Body->RequestedUnknownHaloMask |= uint8(1u << Face);
-		}
-		// 邻区已再次卸载时不循环重建；下次真实就绪通知会重新唤醒。
-		Body->OcclusionRefreshMask &= uint8(~Body->RequestedUnknownHaloMask);
-		Body->AdmissionSnapshot = MoveTemp(Snapshot);
-		Body->AdmissionInputLease = MoveTemp(InputLease);
-		Body->AdmissionOutputLease = MoveTemp(OutputLease);
-		Body->AdmissionRequest.Emplace();
-		auto& Request = Body->AdmissionRequest.GetValue();
-		Request.Kind = EVoxelTaskKind::BuildCollision;
-		Request.Stamp = Stamp;
-		Request.ServiceBand = InDemand.ServicePriority.Band;
-		Request.SourceStableKey = InDemand.ServicePriority.SourceStableKey;
-		Request.SourcePriority = InDemand.ServicePriority.SourcePriority;
-		Request.DistanceScore = InDemand.ServicePriority.DistanceCells;
-		Request.ForwardScore = InDemand.ServicePriority.ForwardScore;
-		Request.WorkClass = FVoxelTerrainWorkSelection::IsNear(Request.ServiceBand) ? EVoxelWorkClass::Critical :
-			Request.ServiceBand == EVoxelTerrainServiceBand::P6 ? EVoxelWorkClass::Background : EVoxelWorkClass::Interactive;
-		Request.FirstRunnableSeconds = Body->QueuedAt;
-		Request.InputBytes = InputBytes;
-		Request.SetRequiredBindingInput(Body->AdmissionInputLease->Bytes(), 2);
-		Request.ReservedBytes = OutputBytes;
+		return;
 	}
-	auto& Request = Body->AdmissionRequest.GetValue();
-	const auto Snapshot = Body->AdmissionSnapshot;
-	const auto InputLease = Body->AdmissionInputLease;
-	const auto OutputLease = Body->AdmissionOutputLease;
+	const auto AdmissionConsumer = Body->AdmissionConsumer;
+	const uint64 BeforeInput = Resources->ReleaseVersionExcludingOwner(AdmissionConsumer);
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease, OutputLease;
+	auto Admission = Resources->TryAcquire(AdmissionConsumer, EVoxelTerrainResourcePool::Input, InputBytes, InputLease);
+	if (Admission == EVoxelTerrainResourceAdmission::Granted)
+	{
+		Admission = Resources->TryAcquire(AdmissionConsumer, EVoxelTerrainResourcePool::Staged,
+			OutputBytes, OutputLease, 0, InputLease->Bytes(), 1);
+	}
+	if (Admission != EVoxelTerrainResourceAdmission::Granted)
+	{
+		if (Admission == EVoxelTerrainResourceAdmission::CapacityBlocked)
+		{
+			Body->bCapacityBlocked = true;
+			Body->CapacityConsumer = AdmissionConsumer;
+			Body->CapacityVersion = BeforeInput;
+		}
+		else
+		{
+			Body->FailedStamp = Stamp;
+			Body->bHasFailure = true;
+		}
+		return;
+	}
+	auto Snapshot = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionSnapshot>(InputLease);
+	if (!Module.GetRuntime()->CaptureSnapshot(InSection, *Snapshot, InputLease)) return;
+	uint8 UnknownHaloMask = 0;
+	for (int32 Face = 0; Face < 6; ++Face)
+	{
+		if (!Snapshot->Known[Face]) UnknownHaloMask |= uint8(1u << Face);
+	}
+	Request.SetRequiredBindingInput(InputLease->Bytes(), 2);
 	auto Execute = [Snapshot, Registry = Module.GetRegistry(), Shapes = Module.GetShapes(), BlockSizeCm = Module.BlockSize(), InputLease, OutputLease, Stamp]
 		(const TAtomic<bool>& InCancel)
 	{
@@ -1008,39 +1407,34 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	FString BindingError;
 	const auto BindingConsumer = Scheduler.GetControlConsumer();
 	const uint64 BeforeBinding = Resources->ReleaseVersionExcludingOwner(BindingConsumer);
-	const bool bBound = Request.bExecuteBound || Request.BindExecute(Resources, BindingConsumer, MoveTemp(Execute), BindingError);
-	if (bBound)
+	const bool bBound = Request.BindExecute(Resources, BindingConsumer, MoveTemp(Execute), BindingError);
+	const bool bAccepted = bBound && Scheduler.Enqueue(MoveTemp(Request));
+	Body = FindBody(InSection);
+	if (!Body || Body->RequestedStamp != Stamp || Body->AdmissionConsumer != AdmissionConsumer) return;
+	if (bAccepted)
 	{
-		FVoxelTaskRequest AdmissionRequest = MoveTemp(Request);
-		Body->AdmissionRequest.Reset();
-		const bool bAccepted = Scheduler.Enqueue(MoveTemp(AdmissionRequest));
-		Body = FindBody(InSection);
-		if (!Body || Body->RequestedStamp != Stamp || Body->AdmissionSnapshot != Snapshot) return;
-		if (bAccepted)
-		{
-			Body->AdmissionSnapshot.Reset();
-			Body->AdmissionInputLease.Reset();
-			Body->AdmissionOutputLease.Reset();
-			return;
-		}
-		Body->AdmissionRequest.Emplace(MoveTemp(AdmissionRequest));
+		Body->RequestedUnknownHaloMask = UnknownHaloMask;
+		// 邻区已再次卸载时不循环重建；下次真实就绪通知会重新唤醒。
+		Body->OcclusionRefreshMask &= uint8(~UnknownHaloMask);
+		return;
 	}
-	const auto Reason = Body->AdmissionRequest->Blocked;
-	if (BindingError.StartsWith(TEXT("CapacityBlocked")) || (bBound &&
-		(Reason == EVoxelTaskBlockReason::InputMemory || Reason == EVoxelTaskBlockReason::Memory)))
+	// 未入队的快照和租约随本次尝试释放。
+	if (BindingError.StartsWith(TEXT("CapacityBlocked")))
 	{
 		Body->bCapacityBlocked = true;
 		Body->CapacityConsumer = BindingConsumer;
 		Body->CapacityVersion = BeforeBinding;
 	}
-	else if (!bBound || Reason == EVoxelTaskBlockReason::Oversized || Reason == EVoxelTaskBlockReason::TerminalFailure)
+	else if (Request.Blocked == EVoxelTaskBlockReason::InputMemory || Request.Blocked == EVoxelTaskBlockReason::Memory)
+	{
+		Body->bCapacityBlocked = true;
+		Body->CapacityConsumer = AdmissionConsumer;
+		Body->CapacityVersion = BeforeInput;
+	}
+	else if (!bBound || Request.Blocked == EVoxelTaskBlockReason::Oversized || Request.Blocked == EVoxelTaskBlockReason::TerminalFailure)
 	{
 		Body->FailedStamp = Stamp;
 		Body->bHasFailure = true;
-		Body->AdmissionRequest.Reset();
-		Body->AdmissionSnapshot.Reset();
-		Body->AdmissionInputLease.Reset();
-		Body->AdmissionOutputLease.Reset();
 	}
 }
 
@@ -1048,11 +1442,20 @@ void FVoxelCollisionPresenter::InvalidateSection(const FIntVector& InSection)
 {
 	if (auto* Body = FindBody(InSection))
 	{
+		if (Body->GroupAnchor)
+		{
+			auto* Owner = FindBody(Body->GroupAnchor.GetValue());
+			check(Owner);
+			Owner->bGroupInvalidated = true;
+			Control->Activate(*Owner);
+			const FIntVector Anchor = Owner->Section;
+			Scheduler.CancelMatching([&Anchor](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
+			{
+				return Kind == EVoxelTaskKind::BuildCollision && Stamp.Section == Anchor;
+			});
+			return;
+		}
 		Body->bHasFailure = false;
-		Body->AdmissionRequest.Reset();
-		Body->AdmissionSnapshot.Reset();
-		Body->AdmissionInputLease.Reset();
-		Body->AdmissionOutputLease.Reset();
 		Body->AdmissionConsumer = {};
 		Body->bCapacityBlocked = false;
 		Control->Activate(*Body);
@@ -1095,6 +1498,11 @@ void FVoxelCollisionPresenter::NotifySectionDataReady(const FIntVector& InSectio
 		auto* Body = FindBody(Neighbor);
 		const uint8 Mask = uint8(1u << Face);
 		if (!Body || !((Body->RequestedUnknownHaloMask | Body->InstalledUnknownHaloMask) & Mask)) continue;
+		if (Body->GroupAnchor)
+		{
+			InvalidateSection(Neighbor);
+			continue;
+		}
 		Body->OcclusionRefreshMask |= Mask;
 		Control->Activate(*Body);
 	}
@@ -1105,6 +1513,12 @@ void FVoxelCollisionPresenter::NotifyFineGeometryReady(const FVoxelFineShardKey&
 	const int32 Side = InKey.SideCells / VoxelBlock::Size;
 	if (Side <= 0 || Side > 4 || InKey.SideCells % VoxelBlock::Size != 0) return;
 	const FIntVector First = InKey.Min / VoxelBlock::Size;
+	if (InKey.SideCells == VoxelCollisionGroup::SideCells && Module.GetViewSettings().Fine.MaximumPageLevel == 1 &&
+		HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, First))
+	{
+		QueueReadySection(First);
+		return;
+	}
 	for (int32 Z = 0; Z < Side; ++Z)
 		for (int32 Y = 0; Y < Side; ++Y)
 			for (int32 X = 0; X < Side; ++X)
@@ -1113,19 +1527,32 @@ void FVoxelCollisionPresenter::NotifyFineGeometryReady(const FVoxelFineShardKey&
 
 void FVoxelCollisionPresenter::QueueReadySection(const FIntVector& InSection)
 {
-	const auto* Data = Module.GetRuntime()->FindSection(InSection);
-	if (!Data || Data->Status != EVoxelSectionStatus::DataReady || !IsDemanded(InSection)) return;
-	if (const auto* Existing = FindBody(InSection); IsReady(InSection, Data, Existing) && Existing->OcclusionRefreshMask == 0) return;
+	const auto& Demands = Module.GetCurrentInterest().Exact;
+	const FIntVector Anchor = VoxelCollisionGroup::Anchor(InSection);
+	const bool bGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1 && HasCollisionGroupDemand(Demands, Anchor);
+	const FIntVector Key = bGroup ? Anchor : InSection;
+	const auto* Data = Module.GetRuntime()->FindSection(Key);
+	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) || !IsDemanded(Key) ||
+		(bGroup && !HasCollisionGroupSections(*Module.GetRuntime(), Anchor, bCanUseEarlyFineGeometry))) return;
+	if (const auto* Existing = FindBody(Key); Existing &&
+		(Existing->bActive || Existing->GroupAnchor || (IsReady(Key, Data, Existing) && Existing->OcclusionRefreshMask == 0))) return;
 	if (const auto* View = Module.GetViewManager())
 	{
 		bool bExpected = false;
-		const auto Geometry = View->FindFineCollisionGeometry(InSection, bExpected);
-		if (bExpected && !Geometry) return;
+		const auto Geometry = View->FindFineCollisionGeometry(Key, bExpected);
+		const auto* Demand = bGroup ? Demands.Find(Key) : nullptr;
+		if (!Geometry && (bCanUseEarlyFineGeometry || (bExpected && !(Demand && RequiresImmediateCollision(*Demand)))))
+		{
+			// 先尝试完成有完整 Exact 空气证据的组；其他组仍等待正常的近景几何输入。
+			if (!bCanUseEarlyFineGeometry && Demand && Module.IsAuthority()) TryPrepareGroup(Key, nullptr, *Demand);
+			return;
+		}
 	}
-	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, InSection, ++NextLeaseSerial);
+	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, Key, ++NextLeaseSerial);
 	if (auto* Body = FindOrAddBody(Consumer))
 	{
-		if (Body->RequestedStamp.OwnerIncarnation == 0) Body->RequestedStamp = CaptureInputStamp(InSection);
+		if (Body->RequestedStamp.OwnerIncarnation == 0) Body->RequestedStamp = CaptureInputStamp(Key);
 		Control->Activate(*Body);
 	}
 }
@@ -1176,9 +1603,16 @@ bool FVoxelCollisionPresenter::IsReadyEmpty(const FIntVector& InSection) const
 
 bool FVoxelCollisionPresenter::IsReady(const FIntVector& InSection, const FVoxelSection* InData, const FBodyRecord* InBody) const
 {
-	if (!InData || InData->Status != EVoxelSectionStatus::DataReady || !InBody || !InBody->bInstalled ||
-		(InBody->InstalledOverlayVersion && !Module.IsOverlayVersionCurrent(InBody->InstalledOverlayVersion)) ||
-		!((InBody->bInstalledEmpty && !InBody->Component) || (InBody->Component && InBody->Component->HasInstalledPhysics()))) return false;
+	if (!InBody || !InBody->bInstalled || !IsCollisionSectionCurrent(InData, InBody->bInstalledFromFineGeometry) ||
+		(InBody->InstalledOverlayVersion && !Module.IsOverlayVersionCurrent(InBody->InstalledOverlayVersion))) return false;
+	if (InBody->GroupAnchor)
+	{
+		const auto* Owner = FindBody(InBody->GroupAnchor.GetValue());
+		if (!Owner || Owner->bGroupInvalidated || !Owner->bInstalled) return false;
+		if (Owner->Component ? !Owner->Component->HasInstalledPhysics() : !Owner->bInstalledEmpty) return false;
+	}
+	else if (!((InBody->bInstalledEmpty && !InBody->Component) ||
+		(InBody->Component && InBody->Component->HasInstalledPhysics()))) return false;
 	// 同一个 PT 回执同步写入 Body 和不可变 Coverage；热路径无需再次遍历覆盖树。
 	return InBody->Receipt.MatchesInput(CaptureInputStamp(InSection), SceneEpoch);
 }

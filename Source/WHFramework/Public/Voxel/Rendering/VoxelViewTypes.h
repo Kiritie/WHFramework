@@ -24,7 +24,6 @@ struct WHFRAMEWORK_API FVoxelFrameTimings
 struct WHFRAMEWORK_API FVoxelRepresentationReadiness
 {
 	int32 PresentedFine = 0;
-	int32 PresentedVoxelProxy = 0;
 	int32 PresentedSurface = 0;
 	int32 PresentedMacro = 0;
 };
@@ -76,9 +75,8 @@ FORCEINLINE uint32 GetTypeHash(const FVoxelMacroTileKey& InKey)
 enum class EVoxelViewAdmissionKind : uint8
 {
 	Fine = 0,
-	VoxelProxy,
-	Surface,
-	Macro
+	Surface = 2,
+	Macro = 3
 };
 
 struct FVoxelViewAdmission
@@ -87,7 +85,6 @@ struct FVoxelViewAdmission
 	double DistanceCells = 0.0;
 	int32 Priority = 0;
 	FIntVector FineKey = FIntVector::ZeroValue;
-	FVoxelViewKey ProxyKey;
 	FVoxelSurfaceTileKey SurfaceKey;
 	FVoxelMacroTileKey MacroKey;
 

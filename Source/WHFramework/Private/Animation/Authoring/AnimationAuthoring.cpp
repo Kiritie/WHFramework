@@ -588,9 +588,20 @@ bool FAnimationAuthoring::RemoveKey(FAnimationAuthoringClip& InOutClip, const FG
 	return true;
 }
 
-bool FAnimationAuthoring::MoveKeys(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, int32 InFirstFrame, int32 InLastFrame, int32 InOffset, bool bInCopy, FString& OutError)
+bool FAnimationAuthoring::MoveKeys(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, int32 InFirstFrame, int32 InLastFrame, int32 InOffset, bool bInCopy, FString& OutError, const FGuid& InLayer)
 {
-	FAnimationAuthoringTrack* Track = InOutClip.Tracks.FindByPredicate([&InBone](const FAnimationAuthoringTrack& Entry) { return Entry.Bone == InBone; });
+	TArray<FAnimationAuthoringTrack>* Tracks = &InOutClip.Tracks;
+	if (InLayer.IsValid())
+	{
+		FAnimationAuthoringLayer* Layer = InOutClip.Layers.FindByPredicate([&InLayer](const FAnimationAuthoringLayer& Entry) { return Entry.Id == InLayer; });
+		if (!Layer || Layer->bLocked)
+		{
+			OutError = TEXT("Missing or locked animation layer.");
+			return false;
+		}
+		Tracks = &Layer->Tracks;
+	}
+	FAnimationAuthoringTrack* Track = Tracks->FindByPredicate([&InBone](const FAnimationAuthoringTrack& Entry) { return Entry.Bone == InBone; });
 	if (InOutClip.bLocked || !Track || InFirstFrame < 0 || InLastFrame < InFirstFrame || InLastFrame > InOutClip.NumFrames)
 	{
 		OutError = TEXT("Invalid key range or locked clip.");

@@ -23,7 +23,7 @@ public:
 	static bool SolvePosition(const TArray<FAnimationAuthoringBone>& InBones, const FGuid& InEffector, int32 InChainLength, const FVector& InTargetCm, float InWeight, TArray<FTransform>& InOutLocal, FString& OutError);
 	static bool SetKey(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, const FAnimationAuthoringKey& InKey, FString& OutError);
 	static bool RemoveKey(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, int32 InFrame, FString& OutError);
-	static bool MoveKeys(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, int32 InFirstFrame, int32 InLastFrame, int32 InOffset, bool bInCopy, FString& OutError);
+	static bool MoveKeys(FAnimationAuthoringClip& InOutClip, const FGuid& InBone, int32 InFirstFrame, int32 InLastFrame, int32 InOffset, bool bInCopy, FString& OutError, const FGuid& InLayer = FGuid());
 	static bool Retime(FAnimationAuthoringClip& InOutClip, int32 InNumFrames, FString& OutError);
 	static bool MirrorPose(const FAnimationAuthoringRig& InRig, const TMap<FGuid, FGuid>& InPairs, const TArray<FTransform>& InLocal, TArray<FTransform>& OutLocal, FString& OutError);
 	static bool SetLayerKey(FAnimationAuthoringClip& InOutClip, const FGuid& InLayer, const FGuid& InBone, const FAnimationAuthoringKey& InKey, FString& OutError);

@@ -37,11 +37,10 @@ bool UVoxelModuleNetworkComponent::IsRepresentationInRangeForView(
 	FVoxelStreamingSource Source;
 	Source.View = InView;
 	const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
-	const double Radius = InType == EVoxelRepresentationWireType::VoxelProxy ? Ranges.Proxy :
-		(InType == EVoxelRepresentationWireType::SurfaceProxy ? Ranges.Surface : Ranges.Macro);
+	if (InType != EVoxelRepresentationWireType::SurfaceProxy && InType != EVoxelRepresentationWireType::MacroTerrain) return false;
+	const double Radius = InType == EVoxelRepresentationWireType::SurfaceProxy ? Ranges.Surface : Ranges.Macro;
 	const FVector Nearest = FBox(FVector(InBounds.Min), FVector(InBounds.Max)).GetClosestPointTo(InObserverCell);
-	return FVector2D::DistSquared(FVector2D(InObserverCell), FVector2D(Nearest)) <= FMath::Square(Radius) &&
-		(InType != EVoxelRepresentationWireType::VoxelProxy || FMath::Abs(InObserverCell.Z - Nearest.Z) <= Source.View.VoxelProxyVerticalHalfExtentCells);
+	return FVector2D::DistSquared(FVector2D(InObserverCell), FVector2D(Nearest)) <= FMath::Square(Radius);
 }
 
 UVoxelModuleNetworkComponent::UVoxelModuleNetworkComponent()
@@ -1347,8 +1346,7 @@ void UVoxelModuleNetworkComponent::Handle(
 			return;
 		}
 		const auto& Lod = VoxelModule->GetViewSettings().Lod;
-		const uint8 MaximumLevel = Request.Type == EVoxelRepresentationWireType::VoxelProxy ? Lod.MaximumVoxelProxyLevel :
-			Request.Type == EVoxelRepresentationWireType::SurfaceProxy ? Lod.MaximumSurfaceSpatialLevel : Lod.MaximumMacroSpatialLevel;
+		const uint8 MaximumLevel = Request.Type == EVoxelRepresentationWireType::SurfaceProxy ? Lod.MaximumSurfaceSpatialLevel : Lod.MaximumMacroSpatialLevel;
 		const uint64 Samples = Request.Geometry.Key.SideCells() / Request.Geometry.SampleStepCells;
 		const uint64 Cells = Request.Geometry.Key.IsColumn() ? (Samples + 1) * (Samples + 1) : Samples * Samples * Samples;
 		const uint64 ShardSide = Request.Geometry.Key.IsColumn() ? 64 : 16;
@@ -1395,7 +1393,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		Task.bResumable = true; Task.Kind = EVoxelTaskKind::NetworkRepresentation; Task.WorkClass = EVoxelWorkClass::Exploration;
 		Task.Stamp.WorldEpoch = VoxelModule->GetWorldEpoch(); Task.Stamp.OwnerId = TaskOwnerId; Task.Stamp.OwnerIncarnation = TaskOwnerIncarnation;
 		check(NextTaskSerial < MAX_uint64); Task.Stamp.Token = ++NextTaskSerial;
-		const FVoxelGenerationConsumerKey Consumer{Request.Geometry.Key.IsColumn() ? EVoxelGenerationConsumerKind::Heightfield : EVoxelGenerationConsumerKind::VoxelProxy,
+		const FVoxelGenerationConsumerKey Consumer{EVoxelGenerationConsumerKind::Heightfield,
 			Task.Stamp.WorldEpoch, Task.Stamp.OwnerId, Task.Stamp.OwnerIncarnation, EVoxelGenerationSpatialKind::Bounds,
 			GeometryMin, GeometryMax, Task.Stamp.Token};
 		FVoxelRepresentationBuildInput BuildInput;
@@ -1446,11 +1444,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		Task.Stamp.Revision = CurrentRevision;
 		Task.Stamp.bHasGeometryIdentity = true;
 		Task.Stamp.GeometryIdentity = Request.Geometry;
-		if (Request.Type == EVoxelRepresentationWireType::VoxelProxy)
-		{
-			Task.Stamp.ViewKey = { Request.Key.Coordinate, Request.Key.Level };
-		}
-		else if (Request.Type == EVoxelRepresentationWireType::SurfaceProxy)
+		if (Request.Type == EVoxelRepresentationWireType::SurfaceProxy)
 		{
 			Task.Stamp.SurfaceKey = {
 				FIntPoint(Request.Key.Coordinate.X, Request.Key.Coordinate.Y),

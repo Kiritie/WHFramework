@@ -10,6 +10,10 @@ class UAssetSourceEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** 根据实际发布目标刷新引用面板数据。 */
+	UFUNCTION(meta = (AICallable))
+	static FString RefreshPublicationReferences();
+
 	/** 预检或删除指定发布记录及其独占产物。 */
 	UFUNCTION(meta = (AICallable))
 	static FString DeletePublication(const FString& PublicationId, bool bApply);

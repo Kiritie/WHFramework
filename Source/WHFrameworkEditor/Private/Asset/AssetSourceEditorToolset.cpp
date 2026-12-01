@@ -23,6 +23,12 @@
 #include "UObject/ObjectRedirector.h"
 #include "UObject/UnrealType.h"
 
+FString UAssetSourceEditorToolset::RefreshPublicationReferences()
+{
+	FString Error;
+	return FAssetCreationPlan::SyncReferences(Error) ? TEXT("Publication references refreshed.") : TEXT("Error: ") + Error;
+}
+
 FString UAssetSourceEditorToolset::DeletePublication(const FString& PublicationId, bool bApply)
 {
 	FGuid Id;

@@ -8,7 +8,7 @@
 
 uint64 FVoxelChangeHierarchySnapshot::GetSectionRevision(const FIntVector& InSection) const
 {
-	const auto Record = SectionChanges.Find({EVoxelTerrainRepresentation::Fine, InSection, 0});
+	const auto Record = SectionChanges.Find(FVoxelTerrainSpatialKey::FineSection(InSection));
 	return Record ? Record->Stamp.ContentRevision : 0;
 }
 
@@ -102,7 +102,6 @@ FVoxelAffectedRepresentationKeys& FVoxelAffectedRepresentationKeys::operator=(FV
 		Reset();
 		Storage = MoveTemp(InOther.Storage);
 		FineShards = MoveTemp(InOther.FineShards);
-		Proxy = MoveTemp(InOther.Proxy);
 		Surface = MoveTemp(InOther.Surface);
 		Macro = MoveTemp(InOther.Macro);
 	}
@@ -112,7 +111,6 @@ FVoxelAffectedRepresentationKeys& FVoxelAffectedRepresentationKeys::operator=(FV
 void FVoxelAffectedRepresentationKeys::Reset()
 {
 	FineShards.Empty();
-	Proxy.Empty();
 	Surface.Empty();
 	Macro.Empty();
 	Storage.Release();
@@ -122,8 +120,9 @@ namespace
 {
 	bool SectionBounds(const FIntVector& InSection, FVoxelGenerationBounds& OutBounds)
 	{
-		const FInt64Vector Min(int64(InSection.X) * 16, int64(InSection.Y) * 16, int64(InSection.Z) * 16);
-		return VoxelGeneration::ClipWorldBounds(Min, Min + FInt64Vector(16), OutBounds);
+		const FInt64Vector Min(int64(InSection.X) * VoxelBlock::Size, int64(InSection.Y) * VoxelBlock::Size,
+			int64(InSection.Z) * VoxelBlock::Size);
+		return VoxelGeneration::ClipWorldBounds(Min, Min + FInt64Vector(VoxelBlock::Size), OutBounds);
 	}
 
 	void VisitFineAffected(const FVoxelCoverageIndex& InIndex, const FVoxelGenerationBounds& InEdit,
@@ -150,8 +149,7 @@ namespace
 			FIntVector(Cell(int64(InEdit.Max.X) + Horizontal), Cell(int64(InEdit.Max.Y) + Horizontal), Cell(int64(InEdit.Max.Z) + InHalo + InUpward)),
 			[&](const FVoxelCoverageRecord& Record)
 			{
-				if (Record.Geometry.Key.Representation != EVoxelTerrainRepresentation::VoxelProxy &&
-					Record.Geometry.Key.Representation != EVoxelTerrainRepresentation::Surface &&
+				if (Record.Geometry.Key.Representation != EVoxelTerrainRepresentation::Surface &&
 					Record.Geometry.Key.Representation != EVoxelTerrainRepresentation::Macro) return false;
 				const int64 Step = int64(Record.Stamp.DependencyRevision);
 				const int64 Margin = Step + InHorizontal;
@@ -208,14 +206,10 @@ bool FVoxelChangeHierarchy::RegisterGeometry(const FVoxelTerrainGeometry& InGeom
 		!ReserveEntry(Storage, HaloStepCounts, RetainedStep, OutError)) return false;
 	if (OldStep != RetainedStep && HaloStepCounts.FindRef(RetainedStep) == MAX_int32)
 		return Storage.Fail(EVoxelTerrainResourceAdmission::CapacityUnachievable, OutError);
-	const FVoxelViewKey ProxyKey{InGeometry.Key.Coordinate, InGeometry.Key.Level};
 	const FVoxelSurfaceTileKey SurfaceKey{FIntPoint(InGeometry.Key.Coordinate.X, InGeometry.Key.Coordinate.Y), InGeometry.Key.Level};
 	const FVoxelMacroTileKey MacroKey{FIntPoint(InGeometry.Key.Coordinate.X, InGeometry.Key.Coordinate.Y), InGeometry.Key.Level};
 	switch (InGeometry.Key.Representation)
 	{
-	case EVoxelTerrainRepresentation::VoxelProxy:
-		if (!ReserveEntry(Storage, VoxelProxyRevision, ProxyKey, OutError)) return false;
-		break;
 	case EVoxelTerrainRepresentation::Surface:
 		if (!ReserveEntry(Storage, SurfaceRevision, SurfaceKey, OutError)) return false;
 		break;
@@ -240,9 +234,6 @@ bool FVoxelChangeHierarchy::RegisterGeometry(const FVoxelTerrainGeometry& InGeom
 	}
 	switch (InGeometry.Key.Representation)
 	{
-	case EVoxelTerrainRepresentation::VoxelProxy:
-		VoxelProxyRevision.FindOrAdd(ProxyKey) = FMath::Max(Revision, VoxelProxyRevision.FindRef(ProxyKey));
-		break;
 	case EVoxelTerrainRepresentation::Surface:
 		SurfaceRevision.FindOrAdd(SurfaceKey) = FMath::Max(Revision, SurfaceRevision.FindRef(SurfaceKey));
 		break;
@@ -389,7 +380,6 @@ bool FVoxelChangeHierarchy::GatherAffectedLocked(const FIntVector& InSection, co
 	FVoxelGenerationBounds Edit;
 	const bool bValid = SectionBounds(InSection, Edit);
 	int32 FineCount = 0;
-	int32 ProxyCount = 0;
 	int32 SurfaceCount = 0;
 	int32 MacroCount = 0;
 	if (bValid)
@@ -401,7 +391,6 @@ bool FVoxelChangeHierarchy::GatherAffectedLocked(const FIntVector& InSection, co
 			{
 				switch (Key.Representation)
 				{
-				case EVoxelTerrainRepresentation::VoxelProxy: ++ProxyCount; break;
 				case EVoxelTerrainRepresentation::Surface: ++SurfaceCount; break;
 				case EVoxelTerrainRepresentation::Macro: ++MacroCount; break;
 				default: break;
@@ -409,7 +398,6 @@ bool FVoxelChangeHierarchy::GatherAffectedLocked(const FIntVector& InSection, co
 			});
 	}
 	if (!Candidate.Storage.Reserve(Candidate.FineShards, FineCount, OutError) ||
-		!Candidate.Storage.Reserve(Candidate.Proxy, ProxyCount, OutError) ||
 		!Candidate.Storage.Reserve(Candidate.Surface, SurfaceCount, OutError) ||
 		!Candidate.Storage.Reserve(Candidate.Macro, MacroCount, OutError))
 		return Storage.Fail(Candidate.Storage.GetAdmission(), OutError);
@@ -422,7 +410,6 @@ bool FVoxelChangeHierarchy::GatherAffectedLocked(const FIntVector& InSection, co
 			{
 				switch (Key.Representation)
 				{
-				case EVoxelTerrainRepresentation::VoxelProxy: Candidate.Proxy.Add({Key.Coordinate, Key.Level}); break;
 				case EVoxelTerrainRepresentation::Surface: Candidate.Surface.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}); break;
 				case EVoxelTerrainRepresentation::Macro: Candidate.Macro.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}); break;
 				default: break;
@@ -473,7 +460,7 @@ bool FVoxelChangeHierarchy::PrepareInvalidations(const int32 InCount, TFunctionR
 	for (int32 Index = 0; Index < InCount; ++Index)
 	{
 		FVoxelCoverageRecord Edit;
-		Edit.Geometry.Key = {EVoxelTerrainRepresentation::Fine, InSection(Index), 0};
+		Edit.Geometry.Key = FVoxelTerrainSpatialKey::FineSection(InSection(Index));
 		Edit.Geometry.SampleStepCells = 1;
 		Edit.Stamp.ContentRevision = RevisionSerial + uint64(Index) + 1;
 		FVoxelGenerationBounds Bounds;
@@ -502,7 +489,7 @@ bool FVoxelChangeHierarchy::CommitInvalidations(FVoxelPreparedChangeInvalidation
 	}
 	for (int32 Index = 0; Index < InPrepared.Count; ++Index)
 	{
-		const auto Record = InPrepared.SectionChanges.Find({EVoxelTerrainRepresentation::Fine, InSection(Index), 0});
+		const auto Record = InPrepared.SectionChanges.Find(FVoxelTerrainSpatialKey::FineSection(InSection(Index)));
 		// 重复Section以最后一次出现的不可变记录版本为准。
 		int32 Last = Index;
 		for (int32 Later = Index + 1; Later < InPrepared.Count; ++Later)
@@ -527,7 +514,6 @@ bool FVoxelChangeHierarchy::CommitInvalidations(FVoxelPreparedChangeInvalidation
 			{
 				switch (Key.Representation)
 				{
-				case EVoxelTerrainRepresentation::VoxelProxy: VoxelProxyRevision.FindChecked({Key.Coordinate, Key.Level}) = Revision; break;
 				case EVoxelTerrainRepresentation::Surface: SurfaceRevision.FindChecked({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) = Revision; break;
 				case EVoxelTerrainRepresentation::Macro: MacroRevision.FindChecked({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) = Revision; break;
 				default: break;
@@ -614,13 +600,6 @@ uint64 FVoxelChangeHierarchy::GetContentRevision() const
 	return RevisionSerial;
 }
 
-uint64 FVoxelChangeHierarchy::GetVoxelProxyRevision(const FVoxelViewKey& InProxyKey) const
-{
-	FReadScopeLock Scope(Lock);
-	const uint64* Found = VoxelProxyRevision.Find(InProxyKey);
-	return Found ? *Found : 0;
-}
-
 uint64 FVoxelChangeHierarchy::GetSurfaceRevision(const FVoxelSurfaceTileKey& InSurfaceTile) const
 {
 	FReadScopeLock Scope(Lock);
@@ -633,18 +612,6 @@ uint64 FVoxelChangeHierarchy::GetMacroRevision(const FVoxelMacroTileKey& InMacro
 	FReadScopeLock Scope(Lock);
 	const uint64* Found = MacroRevision.Find(InMacroTile);
 	return Found ? *Found : 0;
-}
-
-bool FVoxelChangeHierarchy::SetVoxelProxyRevision(const FVoxelViewKey& InKey, const uint64 InRevision, FString& OutError)
-{
-	FWriteScopeLock Scope(Lock);
-	if (!PrepareStorageRequirements(OutError)) return false;
-	if (!ReserveEntry(Storage, VoxelProxyRevision, InKey, OutError)) return false;
-	VoxelProxyRevision.FindOrAdd(InKey) = InRevision;
-	RevisionSerial = FMath::Max(RevisionSerial, InRevision);
-	Storage.Succeed();
-	OutError.Reset();
-	return true;
 }
 
 bool FVoxelChangeHierarchy::SetSurfaceRevision(const FVoxelSurfaceTileKey& InKey, const uint64 InRevision, FString& OutError)
@@ -669,12 +636,6 @@ bool FVoxelChangeHierarchy::SetMacroRevision(const FVoxelMacroTileKey& InKey, co
 	Storage.Succeed();
 	OutError.Reset();
 	return true;
-}
-
-bool FVoxelChangeHierarchy::AffectsVoxelProxy(const FVoxelViewKey& InKey, const FIntVector& InSection) const
-{
-	FReadScopeLock Scope(Lock);
-	return AffectsGeometry({EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level}, InSection);
 }
 
 bool FVoxelChangeHierarchy::AffectsSurface(const FVoxelSurfaceTileKey& InKey, const FIntVector& InSection) const
@@ -1028,7 +989,6 @@ void FVoxelChangeHierarchy::Reset()
 	MaximumHaloStep = 1;
 	RevisionSerial = 0;
 	SectionRevision.Empty();
-	VoxelProxyRevision.Empty();
 	SurfaceRevision.Empty();
 	MacroRevision.Empty();
 	Storage.Release();
@@ -1086,12 +1046,6 @@ uint64 FVoxelChangeHierarchy::InvalidateSection(const FIntVector& InSection)
 	uint64 Revision = 0;
 	check(InvalidateSection(InSection, Revision, Error));
 	return Revision;
-}
-
-void FVoxelChangeHierarchy::SetVoxelProxyRevision(const FVoxelViewKey& InKey, const uint64 InRevision)
-{
-	FString Error;
-	check(SetVoxelProxyRevision(InKey, InRevision, Error));
 }
 
 void FVoxelChangeHierarchy::SetSurfaceRevision(const FVoxelSurfaceTileKey& InKey, const uint64 InRevision)

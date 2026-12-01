@@ -47,6 +47,8 @@ public class WHFramework : ModuleRules
 				"ChaosCore",
 				"Slate",
 				"Projects",
+				"ToolsetCore",
+				"ToolsetRegistry",
 				"Paper2D",
 				"Sockets",
 				"Media",
@@ -59,7 +61,9 @@ public class WHFramework : ModuleRules
 				"ImageWriteQueue",
 				"LevelSequence",
 				"MovieScene",
-				"CinematicCamera"
+				"CinematicCamera",
+				"CascadeRuntime",
+				"Niagara"
 			});
 		if (Target.bCompileRecast)
 		{

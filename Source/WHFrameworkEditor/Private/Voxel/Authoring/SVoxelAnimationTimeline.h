@@ -13,6 +13,10 @@ public:
 	SLATE_BEGIN_ARGS(SVoxelAnimationTimeline) {}
 		SLATE_ARGUMENT(TFunction<TOptional<FAnimationAuthoringClip>()>, ReadClip)
 		SLATE_ARGUMENT(TFunction<FGuid()>, ReadBone)
+		SLATE_ARGUMENT(TFunction<double()>, ReadFrame)
+		SLATE_ARGUMENT(TFunction<FGuid()>, ReadLayer)
+		SLATE_ARGUMENT(TFunction<void(FGuid)>, SelectLayer)
+		SLATE_ARGUMENT(TFunction<bool()>, CanEditTrack)
 		SLATE_ARGUMENT(TFunction<FTransform()>, ReadReference)
 		SLATE_ARGUMENT(TFunction<FGuid()>, ReadRevision)
 		SLATE_ARGUMENT(TFunction<bool(const FAnimationAuthoringClip&, const FGuid&)>, CommitClip)
@@ -38,7 +42,8 @@ private:
 	FReply MoveLayer(int32 InDirection);
 	FReply EditLayerWeight(float InWeight);
 	FReply ToggleBlend();
-	FReply SetRange(bool bInEnabled);
+	TOptional<int32> GetRangeFrame(bool bInStart) const;
+	FReply SetRange(bool bInEnabled, bool bInStart = false, int32 InFrame = 0);
 	FReply EditSelected(double InValue, int32 InField);
 	FText GetCaption() const;
 	TOptional<double> GetSelected(int32 InField) const;
@@ -54,15 +59,17 @@ private:
 private:
 	TFunction<TOptional<FAnimationAuthoringClip>()> ReadClip;
 	TFunction<FGuid()> ReadBone;
+	TFunction<double()> ReadFrame;
+	TFunction<FGuid()> ReadLayer;
+	TFunction<void(FGuid)> SelectLayer;
+	TFunction<bool()> CanEditTrack;
 	TFunction<FTransform()> ReadReference;
 	TFunction<FGuid()> ReadRevision;
 	TFunction<bool(const FAnimationAuthoringClip&, const FGuid&)> CommitClip;
 	TFunction<void(double)> Scrub;
-	FGuid LayerId;
 	int32 Channel = 0;
-	int32 SelectedFrame = INDEX_NONE;
-	int32 RangeStart = 0;
-	int32 RangeEnd = 30;
+	FGuid RangeFeedbackClip;
+	FText RangeFeedback;
 	bool bDragging = false;
 	FGuid DragRevision;
 	FGuid DragBone;

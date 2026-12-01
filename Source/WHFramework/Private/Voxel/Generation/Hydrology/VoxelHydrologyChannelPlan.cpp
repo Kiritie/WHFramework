@@ -38,7 +38,7 @@ FVoxelHydrologyChannelPlanBuild::~FVoxelHydrologyChannelPlanBuild()
 }
 
 bool FVoxelHydrologyChannelPlanBuild::Initialize(const FIntPoint& InCoordinate, const int32 InCellSize,
-	const int32 InRegionSide, const uint64 InGeneration, FString& OutError)
+	const int32 InRegionSide, const uint64 InGeneration, FString& OutError, const EVoxelHydrologyChannelDetail InDetail)
 {
 	if (Stage != EStage::None || InCellSize <= 0 || InRegionSide <= 0 || InRegionSide > 4096 || !InGeneration)
 	{
@@ -55,6 +55,7 @@ bool FVoxelHydrologyChannelPlanBuild::Initialize(const FIntPoint& InCoordinate, 
 	}
 	Minimum = FIntPoint(int32(Lower), int32(Lower));
 	Maximum = FIntPoint(int32(Upper), int32(Upper));
+	bBuildWaterProfile = InDetail == EVoxelHydrologyChannelDetail::WaterProfile;
 	Result.Coordinate = InCoordinate;
 	Result.Generation = InGeneration;
 	CellSize = InCellSize;
@@ -136,6 +137,11 @@ EVoxelHydrologyClosureRead FVoxelHydrologyChannelPlanBuild::ReadContribution(con
 			const uint32 Begin = (1u << 30) + uint32(Edge.ProfileOffset);
 			const uint32 SplitLocation = Begin + uint32(Split.FirstProfileCount);
 			const uint32 End = Begin + uint32(Edge.ProfileCount);
+			if (!bBuildWaterProfile)
+			{
+				OutContribution.bActive = Inputs.Sources->HasSourceInRange(Begin, End);
+				return EVoxelHydrologyClosureRead::Ready;
+			}
 			OutContribution.WaterCap = FMath::Min(
 				Inputs.Sources->GetSourceWaterCap(Begin, SplitLocation, *Inputs.Graph, true),
 				Inputs.Sources->GetSourceWaterCap(SplitLocation, End, *Inputs.Graph, false));
@@ -144,11 +150,16 @@ EVoxelHydrologyClosureRead FVoxelHydrologyChannelPlanBuild::ReadContribution(con
 		}
 		const int32 Begin = bFirst ? 0 : Split.FirstProfileCount;
 		const int32 End = bFirst ? Split.FirstProfileCount : Edge.ProfileCount;
-		OutContribution.WaterCap = Inputs.Sources->GetSourceWaterCap((1u << 30) + uint32(Edge.ProfileOffset + Begin),
-			(1u << 30) + uint32(Edge.ProfileOffset + End), *Inputs.Graph, bFirst);
-		OutContribution.bActive = OutContribution.WaterCap != MAX_int32;
-		OutContribution.ChildWaterCap = Edge.ProfileCount > 0
-			? Inputs.Graph->Profiles[Edge.ProfileOffset + Edge.ProfileCount - 1].FirstMinimumGroundZ : MAX_int32;
+		const uint32 FirstLocation = (1u << 30) + uint32(Edge.ProfileOffset + Begin);
+		const uint32 EndLocation = (1u << 30) + uint32(Edge.ProfileOffset + End);
+		if (bBuildWaterProfile)
+		{
+			OutContribution.WaterCap = Inputs.Sources->GetSourceWaterCap(FirstLocation, EndLocation, *Inputs.Graph, bFirst);
+			OutContribution.bActive = OutContribution.WaterCap != MAX_int32;
+			OutContribution.ChildWaterCap = Edge.ProfileCount > 0
+				? Inputs.Graph->Profiles[Edge.ProfileOffset + Edge.ProfileCount - 1].FirstMinimumGroundZ : MAX_int32;
+		}
+		else OutContribution.bActive = Inputs.Sources->HasSourceInRange(FirstLocation, EndLocation);
 		OutContribution.bHasChild = Other->Control.bHasParent && Other->Control.ParentCell == (bFirst ? Edge.LastStep : Edge.FirstStep);
 		OutContribution.Child = OtherCell;
 		OutContribution.Fingerprint = VoxelGeneration::Mix(Inputs.Sources->Fingerprint ^ uint64(EdgeIndex));
@@ -282,21 +293,25 @@ EVoxelHydrologyRegionStep FVoxelHydrologyChannelPlanBuild::Advance(const uint64 
 					return Failure(OutError);
 				}
 				Node.Control = Flow->Control;
-				if (Node.Control.ReceiverFloorZ == MIN_int32 ||
-					(Node.ReceiverFloorZ != MIN_int32 && Node.ReceiverFloorZ != Node.Control.ReceiverFloorZ))
+				if (bBuildWaterProfile && (Node.Control.ReceiverFloorZ == MIN_int32 ||
+					(Node.ReceiverFloorZ != MIN_int32 && Node.ReceiverFloorZ != Node.Control.ReceiverFloorZ)))
 				{
 					OutError = TEXT("HydrologyComponentConflict: canonical receiver floor is missing or inconsistent");
 					return Failure(OutError);
 				}
-				Node.ReceiverFloorZ = Node.Control.ReceiverFloorZ;
+				if (bBuildWaterProfile) Node.ReceiverFloorZ = Node.Control.ReceiverFloorZ;
 				Node.GraphFingerprint = Inputs.Graph->Fingerprint;
 				Node.RunoffFingerprint = Inputs.Runoff->Fingerprint;
 				Node.SourceFingerprint = Inputs.Sources->Fingerprint;
-				const auto& Facts = Inputs.Graph->Nodes[Node.LocalIndex];
-				Node.GroundCap = Facts.IsReceiver() ? Facts.WaterZ : Facts.GroundZ;
-				Node.ReceiverWaterZ = Facts.WaterZ;
-				Node.WaterZ = Inputs.Sources->GetSourceWaterCap(uint32(Node.LocalIndex), uint32(Node.LocalIndex + 1), *Inputs.Graph, false);
-				Node.bActive = Node.WaterZ != MAX_int32;
+				if (bBuildWaterProfile)
+				{
+					const auto& Facts = Inputs.Graph->Nodes[Node.LocalIndex];
+					Node.GroundCap = Facts.IsReceiver() ? Facts.WaterZ : Facts.GroundZ;
+					Node.ReceiverWaterZ = Facts.WaterZ;
+					Node.WaterZ = Inputs.Sources->GetSourceWaterCap(uint32(Node.LocalIndex), uint32(Node.LocalIndex + 1), *Inputs.Graph, false);
+					Node.bActive = Node.WaterZ != MAX_int32;
+				}
+				else Node.bActive = Inputs.Sources->HasSourceInRange(uint32(Node.LocalIndex), uint32(Node.LocalIndex + 1));
 				Node.State = ENodeState::Visiting;
 				Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ Node.SourceFingerprint ^ Node.RunoffFingerprint ^
 					((uint64(uint32(Node.Cell.X)) << 32) | uint32(Node.Cell.Y)));
@@ -308,7 +323,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyChannelPlanBuild::Advance(const uint64 
 				const auto& Child = Nodes[Node.Child];
 				check(Child.State == ENodeState::Done);
 				Node.bActive |= Child.bActive;
-				if (Child.bActive) Node.WaterZ = FMath::Min(Node.WaterZ, FMath::Min(Child.WaterZ, Node.ChildWaterCap));
+				if (bBuildWaterProfile && Child.bActive) Node.WaterZ = FMath::Min(Node.WaterZ, FMath::Min(Child.WaterZ, Node.ChildWaterCap));
 				if (Node.bExternalChild) Node.bIncomingActive |= Child.bActive;
 				Node.Child = INDEX_NONE;
 				Node.bExternalChild = false;
@@ -321,7 +336,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyChannelPlanBuild::Advance(const uint64 
 			if (Contribution.bAtEnd)
 			{
 				auto& Node = Nodes[Current];
-				if (Node.bActive)
+				if (bBuildWaterProfile && Node.bActive)
 				{
 					Node.WaterZ = FMath::Min(Node.WaterZ, Node.GroundCap);
 					if (Node.ReceiverFloorZ == MIN_int32)
@@ -354,7 +369,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyChannelPlanBuild::Advance(const uint64 
 			}
 			auto& Node = Nodes[Current];
 			Node.bActive |= Contribution.bActive;
-			Node.WaterZ = FMath::Min(Node.WaterZ, Contribution.WaterCap);
+			if (bBuildWaterProfile) Node.WaterZ = FMath::Min(Node.WaterZ, Contribution.WaterCap);
 			Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ Contribution.Fingerprint);
 			if (Child != INDEX_NONE)
 			{

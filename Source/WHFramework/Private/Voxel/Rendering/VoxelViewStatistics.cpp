@@ -21,41 +21,43 @@ FVoxelTerrainMetricEvidence FVoxelViewManager::SampleTerrainMetric(const FVoxelT
 	{
 		const FVoxelFineShardKey Key{InTarget.Min, Side};
 		const auto* Slot = FineShardSlots.Find(Key);
-		if (Side == 16)
+		const auto* ShardDemand = Interest.FineShardDemands.Find(Key);
+		const bool bVisualShardWanted = ShardDemand && !ShardDemand->bCollisionOnly;
+		if (Side == VoxelBlock::Size)
 		{
-			const auto* Demand = Interest.Exact.Find(Key.Min / 16);
-			Evidence.bWanted = Demand && Demand->bFineRender;
-			const auto* Data = Module.GetRuntime()->FindSection(Key.Min / 16);
+			const auto* Demand = Interest.Exact.Find(Key.Min / VoxelBlock::Size);
+			Evidence.bWanted = (Demand && Demand->bFineRender) || bVisualShardWanted;
+			const auto* Data = Module.GetRuntime()->FindSection(Key.Min / VoxelBlock::Size);
 			Evidence.bDataReady = Data && Data->Status == EVoxelSectionStatus::DataReady;
-			Evidence.bCollisionReady = Module.IsCollisionReady(Key.Min / 16);
+			Evidence.bCollisionReady = Module.IsCollisionReady(Key.Min / VoxelBlock::Size);
 		}
 		else
 		{
-			Evidence.bWanted = Interest.FineShardDemands.Contains(Key);
+			Evidence.bWanted = bVisualShardWanted;
 			Evidence.bDataReady = Slot && Slot->SubmittedStamp.GeometryRevision ==
 				Module.GetRuntime()->GetChangeHierarchy().GetFineShardRevision(Key) && Slot->SamplesReady && Slot->SamplesReady->Load();
 		}
 		Evidence.bMeshReady = Slot && Slot->Build.IsMeshReady() && Slot->Build.GetInput().DataRevision ==
 			Module.GetRuntime()->GetChangeHierarchy().GetFineShardRevision(Key) &&
-			Module.IsOverlayVersionCurrent(Slot->Build.GetPreparedGeometry()->OverlayVersion);
+			Module.IsOverlayVersionCurrent(Slot->Build.GetPreparedEvidence()->OverlayVersion);
 		Evidence.bDataReady |= Evidence.bMeshReady;
 		if (Evidence.bMeshReady)
 		{
-			const auto Geometry = Slot->Build.GetPreparedGeometry();
+			const auto Geometry = Slot->Build.GetPreparedEvidence();
 			Evidence.Vertices = Geometry->VertexCount;
 			Evidence.Triangles = Geometry->TriangleCount;
-			Evidence.MeshBytes = Geometry->MeshCapacityBytes;
+			Evidence.MeshBytes = Slot->Build.GetPreparedGeometry() ? Geometry->MeshCapacityBytes : 0;
 		}
 		const auto Presented = CapturePresentedSnapshot();
-		const int32 AtomsPerSide = Side / 16;
+		const int32 AtomsPerSide = Side / VoxelBlock::Size;
 		Evidence.OwnershipAtoms = 0;
 		int32 LatestAtoms = 0;
 		for (int32 Z = 0; Z < AtomsPerSide; ++Z)
 			for (int32 Y = 0; Y < AtomsPerSide; ++Y)
 				for (int32 X = 0; X < AtomsPerSide; ++X)
 				{
-					const FIntVector Section = Key.Min / 16 + FIntVector(X, Y, Z);
-					if (Section.Z * 16 >= Module.GetManifest().Settings.MaxZ || Section.Z * 16 + 16 <= Module.GetManifest().Settings.MinZ) continue;
+					const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(X, Y, Z);
+					if (Section.Z * VoxelBlock::Size >= Module.GetManifest().Settings.MaxZ || Section.Z * VoxelBlock::Size + VoxelBlock::Size <= Module.GetManifest().Settings.MinZ) continue;
 					++Evidence.OwnershipAtoms;
 					const auto* Actual = Presented ? Presented->Find(Section) : nullptr;
 					if (Actual && Actual->Content.WorldEpoch == WorldEpoch && Actual->Content.SampleStepCells == 1 &&
@@ -72,15 +74,7 @@ FVoxelTerrainMetricEvidence FVoxelViewManager::SampleTerrainMetric(const FVoxelT
 		const FVoxelTerrainGeometry* Geometry = nullptr;
 		FVoxelViewSourceId SourceId;
 		uint8 Level = uint8(FMath::FloorLog2(uint32(FMath::Max(16, Side) / 16)));
-		if (InTarget.Representation == EVoxelTerrainMetricRepresentation::Proxy)
-		{
-			Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-			Admission.ProxyKey = {InTarget.Min / Side, Level};
-			Evidence.bWanted = Interest.VoxelProxy.Contains(Admission.ProxyKey);
-			SourceId = VoxelProxySources.FindRef(Admission.ProxyKey);
-			Geometry = Interest.FindGeometry(Admission.ProxyKey);
-		}
-		else if (InTarget.Representation == EVoxelTerrainMetricRepresentation::Surface)
+		if (InTarget.Representation == EVoxelTerrainMetricRepresentation::Surface)
 		{
 			Admission.Kind = EVoxelViewAdmissionKind::Surface;
 			Admission.SurfaceKey = {FIntPoint(InTarget.Min.X / Side, InTarget.Min.Y / Side), Level};
@@ -110,7 +104,8 @@ FVoxelTerrainMetricEvidence FVoxelViewManager::SampleTerrainMetric(const FVoxelT
 		}
 		Evidence.bPresented = SourceId && Publisher->IsPresented(SourceId);
 		Evidence.bLatestPresented = IsAdmissionPresented(Admission);
-		Evidence.OwnershipAtoms = int64(Side / 16) * (Side / 16) * FMath::Max(1, (InTarget.Max.Z - InTarget.Min.Z) / 16);
+		Evidence.OwnershipAtoms = int64(Side / VoxelBlock::Size) * (Side / VoxelBlock::Size) *
+			FMath::Max(1, (InTarget.Max.Z - InTarget.Min.Z) / VoxelBlock::Size);
 		Evidence.PresentedOwnershipAtoms = Evidence.bPresented ? Evidence.OwnershipAtoms : 0;
 	}
 	if (!Evidence.OwnershipAtoms || (!Evidence.bWanted && !Evidence.PresentedOwnershipAtoms)) Evidence.Target.WorldEpoch = 0;
@@ -142,8 +137,8 @@ void FVoxelViewManager::RefreshTerrainStatistics()
 		{
 			if (StatisticsInputPhase == 0 && Inputs.Fine.IsValidIndex(StatisticsInputCursor))
 			{
-				Target.Min = Inputs.Fine[StatisticsInputCursor++] * 16;
-				Target.Max = Target.Min + FIntVector(16);
+				Target.Min = Inputs.Fine[StatisticsInputCursor++] * VoxelBlock::Size;
+				Target.Max = Target.Min + FIntVector(VoxelBlock::Size);
 				Target.Representation = EVoxelTerrainMetricRepresentation::F0;
 			}
 			else if (StatisticsInputPhase == 1 && Inputs.FineShards.IsValidIndex(StatisticsInputCursor))
@@ -158,8 +153,7 @@ void FVoxelViewManager::RefreshTerrainStatistics()
 			{
 				const auto& Geometry = Inputs.Geometry[StatisticsInputCursor++];
 				if (!Geometry.Key.TryBounds(Geometry.WorldMinZ, Geometry.WorldMaxZ, Target.Min, Target.Max)) Target.WorldEpoch = 0;
-				Target.Representation = Geometry.Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelTerrainMetricRepresentation::Proxy :
-					Geometry.Key.Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTerrainMetricRepresentation::Surface : EVoxelTerrainMetricRepresentation::Macro;
+				Target.Representation = Geometry.Key.Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTerrainMetricRepresentation::Surface : EVoxelTerrainMetricRepresentation::Macro;
 			}
 			else { StatisticsInputPhase = (StatisticsInputPhase + 1) % 3; StatisticsInputCursor = 0; Target.WorldEpoch = 0; }
 			if (Target.IsValid())

@@ -107,7 +107,8 @@ public:
 		TConstArrayView<FVoxelGenerationPlanDependency> InDependencies,
 		EVoxelWorkClass InWorkClass, const FVoxelTerrainServicePriority& InPriority,
 		const FVoxelGenerationConsumerKey& InConsumer,
-		const FVoxelGenerationCacheRetentionLease* InRetainedDependencies = nullptr);
+		const FVoxelGenerationCacheRetentionLease* InRetainedDependencies = nullptr,
+		bool bInGatheredBoundsClosure = false);
 	FVoxelGenerationDependencyStatus Ensure(
 		TConstArrayView<FVoxelGenerationPlanDependency> InDependencies,
 		EVoxelWorkClass InWorkClass,

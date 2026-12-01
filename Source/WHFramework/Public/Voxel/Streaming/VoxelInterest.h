@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "Voxel/Authoring/VoxelViewProfile.h"
@@ -18,12 +18,10 @@ struct FVoxelChangeHierarchySnapshot;
 struct WHFRAMEWORK_API FVoxelSourceInterest
 {
 	FVoxelStreamingSource Source;
-	int32 FirstSideCells[3] = {};
-	FIntVector StageCenters[3];
+	int32 FirstSideCells[VoxelStreamingGeometry::CoarseStageCount] = {};
+	FIntVector StageCenters[VoxelStreamingGeometry::CoarseStageCount];
 	bool bHasStageCenters = false;
 	TSet<FIntVector> DataSections;
-	TSet<FIntVector> FineDataSections;
-	TSet<FIntVector> F0CoreSections;
 	FVoxelGenerationBounds FineBounds;
 	TSet<FIntVector> CollisionSections;
 	TSet<FIntVector> SimulationSections;
@@ -53,6 +51,7 @@ struct WHFRAMEWORK_API FVoxelFineShardDemand
 	double FirstQueuedSeconds = 0.0;
 	uint64 QueueSequence = 0;
 	int32 SourceReferences = 0;
+	bool bCollisionOnly = false;
 	bool bCriticalDependency = false;
 };
 
@@ -64,7 +63,6 @@ struct WHFRAMEWORK_API FVoxelExactDemand
 	bool bCollision = false;
 	bool bSimulation = false;
 	bool bFineRender = false;
-	bool bFineData = false;
 	bool bWarmupData = false;
 	bool bWarmupCollision = false;
 	bool bMovementCriticalCollision = false;
@@ -83,11 +81,11 @@ struct WHFRAMEWORK_API FVoxelTerrainPublicationInputs
 	TArray<FVoxelTerrainGeometry> Geometry;
 	TArray<FIntVector> Fine;
 	TArray<FIntVector> RuntimeSections;
-	TArray<FVoxelViewKey> Proxy;
 	TArray<FVoxelSurfaceTileKey> Surface;
 	TArray<FVoxelMacroTileKey> Macro;
 	TArray<FVoxelFinePageKey> FinePages;
 	TArray<FVoxelFineShardKey> FineShards;
+	int32 CriticalFineShardCount = 0;
 	TArray<TPair<FIntVector, FVoxelFinePageKey>> FineOwners;
 	TArray<FVoxelViewAdmission> Admissions;
 	TArray<int32> AdmissionPriorities;
@@ -96,7 +94,7 @@ struct WHFRAMEWORK_API FVoxelTerrainPublicationInputs
 	{
 		return AdmissionLanes[0].GetAllocatedSize() + AdmissionLanes[1].GetAllocatedSize() + AdmissionLanes[2].GetAllocatedSize() +
 			   AdmissionLanes[3].GetAllocatedSize() + Geometry.GetAllocatedSize() + Fine.GetAllocatedSize() +
-			   Proxy.GetAllocatedSize() + Surface.GetAllocatedSize() + Macro.GetAllocatedSize() + FinePages.GetAllocatedSize() + FineOwners.GetAllocatedSize() +
+			   Surface.GetAllocatedSize() + Macro.GetAllocatedSize() + FinePages.GetAllocatedSize() + FineOwners.GetAllocatedSize() +
 			   Admissions.GetAllocatedSize() + AdmissionPriorities.GetAllocatedSize() + FineShards.GetAllocatedSize() + RuntimeSections.GetAllocatedSize();
 	}
 };
@@ -117,7 +115,7 @@ struct WHFRAMEWORK_API FVoxelInterestSet
 	uint64 RenderCoverageSerial = 0;
 	uint64 PhysicsCoverageSerial = 0;
 	int32 CoarseFailedRootCount = 0;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CoarsePlanLeases[3];
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CoarsePlanLeases[VoxelStreamingGeometry::CoarseStageCount];
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> DemandLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CompositionLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CopyLease;
@@ -144,16 +142,12 @@ struct WHFRAMEWORK_API FVoxelInterestSet
 	TSet<FVoxelFinePageKey> CriticalFinePages;
 	TArray<FIntVector> ExactOrder;
 	TArray<int32> ExactAdmissionLanes[2];
-	TArray<FIntVector> PlayableFineKeys;
 	TMap<FIntVector, FVoxelExactDemand> Warmup;
-	TSet<FVoxelViewKey> VoxelProxy;
 	TSet<FVoxelSurfaceTileKey> Surface;
 	TSet<FVoxelMacroTileKey> Macro;
-	TMap<FVoxelViewKey, int32> VoxelProxyPriorities;
 	TMap<FVoxelSurfaceTileKey, int32> SurfacePriorities;
 	TMap<FVoxelMacroTileKey, int32> MacroPriorities;
 
-	const FVoxelTerrainGeometry* FindGeometry(const FVoxelViewKey& InKey) const;
 	const FVoxelTerrainGeometry* FindGeometry(const FVoxelSurfaceTileKey& InKey) const;
 	const FVoxelTerrainGeometry* FindGeometry(const FVoxelMacroTileKey& InKey) const;
 	uint64 GetOwnedAllocatedBytes() const;

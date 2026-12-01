@@ -88,15 +88,11 @@ bool FVoxelTerrainPreparationInputTest::RunTest(const FString&)
 			{
 				const FIntVector Section(Index * 3, 0, 0);
 				const auto Consumer = FVoxelGenerationConsumerKey::Section(71, FGuid::NewGuid(), 1, Section, 1);
-				TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> GeometryLease, BoundaryLease, AtomLease;
-				const uint64 BoundaryBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineBoundarySnapshot>() +
-					VoxelBoundedAllocation::ArrayBytes<FVoxelFineAtomBoundary>(1) + 24 * VoxelBoundedAllocation::ArrayBytes<uint32>(1);
-				const uint64 AtomBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderAtom>() +
-					VoxelBoundedAllocation::ArrayBytes<TSharedPtr<const FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe>>(1);
+				TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> GeometryLease, AtomLease;
+				const uint64 AtomBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderAtom>();
 				if (!Test->TestTrue(TEXT("Frozen bodies use original grants before allocation"),
 					Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged,
 						VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardGeometry>(), GeometryLease) &&
-					Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, BoundaryBytes, BoundaryLease) &&
 					Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, AtomBytes, AtomLease))) co_return;
 				auto Geometry = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineShardGeometry>(GeometryLease);
 				Geometry->MetadataLease = GeometryLease;
@@ -106,30 +102,11 @@ bool FVoxelTerrainPreparationInputTest::RunTest(const FString&)
 				Input.WorldEpoch = 71; Input.Incarnation = 1; Input.GeneratorIdentity = 1;
 				Input.RegistryRevision = Module->GetRegistry()->Hash; Input.ShapeRevision = Shapes->GetContentHash();
 				Input.DataRevision = Input.OverlayRevision = Input.MeshRevision = 1;
-				Input.Shard = {Section * 16, 16};
-				auto Boundary = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineBoundarySnapshot>(BoundaryLease);
-				Boundary->ResourceLease = BoundaryLease;
-				Boundary->Input = Input;
-				Boundary->Atoms.Reserve(1);
-				auto& BoundaryAtom = Boundary->Atoms.AddDefaulted_GetRef();
-				BoundaryAtom.Section = Section;
-				for (int32 Face = 0; Face < 6; ++Face)
-				{
-					for (auto* Values : {&Boundary->Owned[Face], &Boundary->Halo[Face],
-						&BoundaryAtom.Owned[Face], &BoundaryAtom.Halo[Face]})
-					{
-						Values->Reserve(1);
-						Values->Add(0);
-					}
-				}
-				if (!Test->TestTrue(TEXT("Frozen all-air boundary validates its actual funded arrays"), Boundary->Validate())) co_return;
-				Geometry->Boundary = Boundary;
+				Input.Shard = {Section * VoxelBlock::Size, VoxelBlock::Size};
 				auto Atom = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderAtom>(AtomLease);
 				Atom->MetadataLease = AtomLease;
 				Atom->Section = Section;
 				Atom->FineGeometry = Geometry;
-				Atom->Boundaries.Reserve(1);
-				Atom->Boundaries.Add(Boundary);
 				Atom->Evidence.Owner = {EVoxelFineOwnerKind::F1Plus, FGuid::NewGuid(), Input.Incarnation};
 				auto& Content = Atom->Evidence.Content;
 				Content.WorldEpoch = Input.WorldEpoch; Content.GeneratorIdentity = Input.GeneratorIdentity;

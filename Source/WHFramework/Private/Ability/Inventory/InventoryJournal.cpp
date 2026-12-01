@@ -175,7 +175,7 @@ void FInventoryJournal::ReleaseStoreLock()
 bool FInventoryJournal::EncodeRecord(const FInventoryJournalRecord& InRecord, TArray<uint8>& OutBytes, FString& OutError)
 {
     if(!InRecord.WorldId.IsValid() || !InRecord.TransactionId.IsValid() || InRecord.Sequence == 0 ||
-       InRecord.Inventories.Num() > 64 || InRecord.Domains.Num() > 256 ||
+       InRecord.Inventories.Num() > 64 || InRecord.Domains.Num() > MaximumDomainChanges ||
        (InRecord.Inventories.IsEmpty() && InRecord.Domains.IsEmpty()))
     {
         OutError = TEXT("Inventory.JournalRecordInvalid");
@@ -277,7 +277,7 @@ bool FInventoryJournal::DecodeRecord(TConstArrayView<uint8> InBytes, FInventoryJ
         Record.Inventories.Add(MoveTemp(Change));
     }
     const uint32 DomainCount = Reader.U32();
-    if(DomainCount > 256 || (InventoryCount == 0 && DomainCount == 0))
+    if(DomainCount > MaximumDomainChanges || (InventoryCount == 0 && DomainCount == 0))
     {
         Reader.Reject();
     }

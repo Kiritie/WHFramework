@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Voxel/Runtime/VoxelBlockState.h"
 #include "VoxelGenerationTypes.generated.h"
 
 UENUM(BlueprintType)
@@ -14,7 +15,7 @@ enum class EVoxelTerrainType : uint8
 namespace VoxelGeneration
 {
 	constexpr int32 SuperflatSurfaceZ = -1;
-	constexpr int32 SuperflatMinZ = -16;
+	constexpr int32 SuperflatMinZ = -VoxelBlock::Size;
 }
 
 UENUM(BlueprintType)

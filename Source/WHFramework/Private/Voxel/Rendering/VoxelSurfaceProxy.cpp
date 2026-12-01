@@ -9,7 +9,7 @@
 
 namespace
 {
-	constexpr int32 SectionSide = 16;
+	constexpr int32 SectionSide = VoxelBlock::Size;
 
 	FIntPoint ResolveWorldXY(
 		const FIntPoint& InOrigin,

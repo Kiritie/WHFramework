@@ -6,6 +6,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -14,22 +15,31 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 {
 	ReadClip = InArgs._ReadClip;
 	ReadBone = InArgs._ReadBone;
+	ReadFrame = InArgs._ReadFrame;
+	ReadLayer = InArgs._ReadLayer;
+	SelectLayer = InArgs._SelectLayer;
+	CanEditTrack = InArgs._CanEditTrack;
 	ReadReference = InArgs._ReadReference;
 	ReadRevision = InArgs._ReadRevision;
 	CommitClip = InArgs._CommitClip;
 	Scrub = InArgs._Scrub;
 	TSharedRef<SVerticalBox> Body = SNew(SVerticalBox);
-	auto Row = [&Body]()
+	auto Row = [&Body](const FText& Label)
 	{
 		TSharedRef<SHorizontalBox> Result = SNew(SHorizontalBox);
-		Body->AddSlot().AutoHeight().Padding(2)[SNew(SScrollBox).Orientation(Orient_Horizontal) + SScrollBox::Slot()[Result]];
+		Body->AddSlot().AutoHeight().Padding(2)
+		[
+			SNew(SExpandableArea).InitiallyCollapsed(true)
+			.HeaderContent()[SNew(STextBlock).Text(Label)]
+			.BodyContent()[SNew(SScrollBox).Orientation(Orient_Horizontal) + SScrollBox::Slot()[Result]]
+		];
 		return Result;
 	};
 	auto Button = [](const TSharedRef<SHorizontalBox>& InRow, const FText& InText, FOnClicked InAction)
 	{
 		InRow->AddSlot().AutoWidth().Padding(2)[SNew(SButton).Text(InText).OnClicked(InAction)];
 	};
-	TSharedRef<SHorizontalBox> Layers = Row();
+	TSharedRef<SHorizontalBox> Layers = Row(LOCTEXT("LayerTools", "Layers"));
 	Button(Layers, LOCTEXT("PreviousLayer", "Previous Layer"), FOnClicked::CreateLambda([this]
 	{
 		return ChangeLayer(-1);
@@ -64,7 +74,7 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 		{
 			for (const auto& Layer : Clip->Layers)
 			{
-				if (Layer.Id == LayerId)
+				if (Layer.Id == ReadLayer())
 				{
 					return Layer.Weight;
 				}
@@ -76,25 +86,35 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 	{
 		EditLayerWeight(InValue);
 	})];
-	TSharedRef<SHorizontalBox> Range = Row();
-	Range->AddSlot().FillWidth(1)[SNew(SNumericEntryBox<int32>).MinValue(0).Value_Lambda([this]
+	TSharedRef<SHorizontalBox> Range = Row(LOCTEXT("PlaybackRangeTools", "Playback range and channels"));
+	for (const bool bStart : {true, false})
 	{
-		return TOptional<int32>(RangeStart);
-	}).OnValueChanged_Lambda([this](int32 InValue)
-	{
-		RangeStart = InValue;
-	})];
-	Range->AddSlot().FillWidth(1)[SNew(SNumericEntryBox<int32>).MinValue(0).Value_Lambda([this]
-	{
-		return TOptional<int32>(RangeEnd);
-	}).OnValueChanged_Lambda([this](int32 InValue)
-	{
-		RangeEnd = InValue;
-	})];
-	Button(Range, LOCTEXT("SetRange", "Set Playback Range"), FOnClicked::CreateLambda([this]
-	{
-		return SetRange(true);
-	}));
+		Range->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)
+		[SNew(STextBlock).Text(bStart ? LOCTEXT("PlaybackStart", "Start frame") : LOCTEXT("PlaybackEnd", "End frame"))];
+		Range->AddSlot().AutoWidth().Padding(4)
+		[SNew(SBox).WidthOverride(72)
+		[
+			SNew(SNumericEntryBox<int32>).MinValue(0)
+			.Value_Lambda([this, bStart] { return GetRangeFrame(bStart); })
+			.IsEnabled_Lambda([this] { const auto Clip = ReadClip(); return Clip.IsSet() && !Clip->bLocked; })
+			.OnValueCommitted_Lambda([this, bStart](int32 InValue, ETextCommit::Type InCommit)
+			{
+				const TOptional<int32> Current = GetRangeFrame(bStart);
+				if (InCommit != ETextCommit::OnCleared && Current.IsSet() && Current.GetValue() != InValue)
+				{
+					SetRange(true, bStart, InValue);
+				}
+			})
+		]];
+	}
+	Body->AddSlot().AutoHeight().Padding(4)
+	[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this] { return RangeFeedback; })
+		.Visibility_Lambda([this]
+		{
+			const auto Clip = ReadClip();
+			return Clip.IsSet() && Clip->Id == RangeFeedbackClip && !RangeFeedback.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+		})];
+
 	Button(Range, LOCTEXT("AllRange", "Full Range"), FOnClicked::CreateLambda([this]
 	{
 		return SetRange(false);
@@ -104,7 +124,7 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 		Channel = (Channel + 1) % 9;
 		return FReply::Handled();
 	}));
-	TSharedRef<SHorizontalBox> Key = Row();
+	TSharedRef<SHorizontalBox> Key = Row(LOCTEXT("SelectedKeyTools", "Selected key"));
 	for (int32 Field = 0; Field < 3; ++Field)
 	{
 		Key->AddSlot().FillWidth(1).Padding(2)[SNew(SNumericEntryBox<double>).Value_Lambda([this, Field]
@@ -135,11 +155,11 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(FAnimationAuthoringClip& InClip) const
 {
 	TArray<FAnimationAuthoringTrack>* Tracks = &InClip.Tracks;
-	if (LayerId.IsValid())
+	if (ReadLayer().IsValid())
 	{
 		auto* Layer = InClip.Layers.FindByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (!Layer)
 		{
@@ -157,11 +177,11 @@ FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(FAnimationAuthoringClip
 const FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(const FAnimationAuthoringClip& InClip) const
 {
 	const TArray<FAnimationAuthoringTrack>* Tracks = &InClip.Tracks;
-	if (LayerId.IsValid())
+	if (ReadLayer().IsValid())
 	{
 		const auto* Layer = InClip.Layers.FindByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (!Layer)
 		{
@@ -183,11 +203,10 @@ FReply SVoxelAnimationTimeline::ChangeLayer(int32 InDirection)
 	{
 		int32 Index = Clip->Layers.IndexOfByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		}) + 1;
 		Index = (Index + InDirection + Clip->Layers.Num() + 1) % (Clip->Layers.Num() + 1);
-		LayerId = Index == 0 ? FGuid() : Clip->Layers[Index - 1].Id;
-		SelectedFrame = INDEX_NONE;
+		SelectLayer(Index == 0 ? FGuid() : Clip->Layers[Index - 1].Id);
 	}
 	return FReply::Handled();
 }
@@ -213,8 +232,8 @@ FReply SVoxelAnimationTimeline::AddLayer()
 		Clip->Layers.Add(Layer);
 		if (CommitClip(Clip.GetValue(), ReadRevision()))
 		{
-			LayerId = Layer.Id;
-			SelectedFrame = 0;
+			SelectLayer(Layer.Id);
+			Scrub(0);
 		}
 	}
 	return FReply::Handled();
@@ -227,7 +246,7 @@ FReply SVoxelAnimationTimeline::ToggleLayer(bool bInSolo)
 	{
 		for (auto& Layer : Clip->Layers)
 		{
-			if (Layer.Id == LayerId && !Layer.bLocked)
+			if (Layer.Id == ReadLayer() && !Layer.bLocked)
 			{
 				if (bInSolo)
 				{
@@ -252,7 +271,7 @@ FReply SVoxelAnimationTimeline::MoveLayer(int32 InDirection)
 	{
 		const int32 Index = Clip->Layers.IndexOfByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (Clip->Layers.IsValidIndex(Index) && Clip->Layers.IsValidIndex(Index + InDirection) && !Clip->Layers[Index].bLocked && !Clip->Layers[Index + InDirection].bLocked)
 		{
@@ -270,7 +289,7 @@ FReply SVoxelAnimationTimeline::EditLayerWeight(float InWeight)
 	{
 		for (auto& Layer : Clip->Layers)
 		{
-			if (Layer.Id == LayerId && !Layer.bLocked)
+			if (Layer.Id == ReadLayer() && !Layer.bLocked)
 			{
 				Layer.Weight = FMath::Clamp(InWeight, 0.f, 1.f);
 				CommitClip(Clip.GetValue(), ReadRevision());
@@ -288,7 +307,7 @@ FReply SVoxelAnimationTimeline::ToggleBlend()
 	{
 		for (auto& Layer : Clip->Layers)
 		{
-			if (Layer.Id == LayerId && !Layer.bLocked)
+			if (Layer.Id == ReadLayer() && !Layer.bLocked)
 			{
 				Layer.Blend = Layer.Blend == EAnimationAuthoringLayerBlend::Additive ? EAnimationAuthoringLayerBlend::Override : EAnimationAuthoringLayerBlend::Additive;
 				CommitClip(Clip.GetValue(), ReadRevision());
@@ -299,13 +318,36 @@ FReply SVoxelAnimationTimeline::ToggleBlend()
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::SetRange(bool bInEnabled)
+TOptional<int32> SVoxelAnimationTimeline::GetRangeFrame(bool bInStart) const
+{
+	const auto Clip = ReadClip();
+	if (!Clip.IsSet())
+	{
+		return {};
+	}
+	return bInStart ? (Clip->bUsePlaybackRange ? Clip->PlaybackStartFrame : 0)
+		: (Clip->bUsePlaybackRange ? Clip->PlaybackEndFrame : Clip->NumFrames);
+}
+
+FReply SVoxelAnimationTimeline::SetRange(bool bInEnabled, bool bInStart, int32 InFrame)
 {
 	auto Clip = ReadClip();
-	FString Error;
-	if (Clip.IsSet() && FAnimationAuthoring::SetPlaybackRange(Clip.GetValue(), bInEnabled, RangeStart, RangeEnd, Error))
+	if (!Clip.IsSet() || (!bInEnabled && !Clip->bUsePlaybackRange))
 	{
-		CommitClip(Clip.GetValue(), ReadRevision());
+		return FReply::Handled();
+	}
+	const int32 Start = bInStart ? InFrame : GetRangeFrame(true).GetValue();
+	const int32 End = bInStart ? GetRangeFrame(false).GetValue() : InFrame;
+	RangeFeedbackClip = Clip->Id;
+	FString Error;
+	if (!FAnimationAuthoring::SetPlaybackRange(Clip.GetValue(), bInEnabled, Start, End, Error))
+	{
+		RangeFeedback = FText::FromString(Error);
+	}
+	else
+	{
+		RangeFeedback = CommitClip(Clip.GetValue(), ReadRevision()) ? FText::GetEmpty()
+			: LOCTEXT("RangeCommitFailed", "The playback range could not be applied.");
 	}
 	return FReply::Handled();
 }
@@ -322,7 +364,7 @@ FText SVoxelAnimationTimeline::GetCaption() const
 	{
 		for (const auto& Layer : Clip->Layers)
 		{
-			if (Layer.Id == LayerId)
+			if (Layer.Id == ReadLayer())
 			{
 				LayerName = Layer.Name.ToString();
 			}
@@ -398,7 +440,7 @@ TOptional<double> SVoxelAnimationTimeline::GetSelected(int32 InField) const
 	{
 		for (const auto& Key : CurrentTrack->Keys)
 		{
-			if (Key.Frame == SelectedFrame)
+			if (Key.Frame == FMath::RoundToInt(ReadFrame()))
 			{
 				return InField == 0 ? Value(Key, Channel) : Tangent(Key, Channel, InField == 1);
 			}
@@ -410,15 +452,15 @@ TOptional<double> SVoxelAnimationTimeline::GetSelected(int32 InField) const
 FReply SVoxelAnimationTimeline::EditSelected(double InValue, int32 InField)
 {
 	auto Clip = ReadClip();
-	if (!Clip.IsSet() || Clip->bLocked || !FMath::IsFinite(InValue))
+	if (!Clip.IsSet() || !CanEditTrack() || !FMath::IsFinite(InValue))
 	{
 		return FReply::Handled();
 	}
-	if (LayerId.IsValid())
+	if (ReadLayer().IsValid())
 	{
 		const auto* Layer = Clip->Layers.FindByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (!Layer || Layer->bLocked)
 		{
@@ -432,7 +474,7 @@ FReply SVoxelAnimationTimeline::EditSelected(double InValue, int32 InField)
 	}
 	const int32 Index = CurrentTrack->Keys.IndexOfByPredicate([this](const auto& InKey)
 	{
-		return InKey.Frame == SelectedFrame;
+		return InKey.Frame == FMath::RoundToInt(ReadFrame());
 	});
 	if (Index == INDEX_NONE)
 	{
@@ -509,7 +551,7 @@ int32 SVoxelAnimationTimeline::OnPaint(const FPaintArgs& InArgs, const FGeometry
 	{
 		const auto& StartKey = CurrentTrack->Keys[Index];
 		const FVector2D KeyPosition = Point(InGeometry, StartKey.Frame, Value(StartKey, Channel), Clip->NumFrames, Min, Max);
-		const FLinearColor Color = StartKey.Frame == SelectedFrame ? FLinearColor::Yellow : FLinearColor::White;
+		const FLinearColor Color = StartKey.Frame == FMath::RoundToInt(ReadFrame()) ? FLinearColor::Yellow : FLinearColor::White;
 		FSlateDrawElement::MakeBox(OutElements, Layer + 1, InGeometry.ToPaintGeometry(FVector2D(7,7), FSlateLayoutTransform(KeyPosition - FVector2D(3.5,3.5))), FAppStyle::GetBrush("WhiteBrush"), ESlateDrawEffect::None, Color);
 		if (Index + 1 == CurrentTrack->Keys.Num())
 		{
@@ -547,15 +589,15 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDown(const FGeometry& InGeometry, c
 	const double Frame = FMath::Clamp((Local.X-12)/FMath::Max(1.0,InGeometry.GetLocalSize().X-24)*Clip->NumFrames,0.0,static_cast<double>(Clip->NumFrames));
 	Scrub(Frame);
 	auto* CurrentTrack = Track(Clip.GetValue());
-	if (!CurrentTrack || Clip->bLocked)
+	if (!CurrentTrack || !CanEditTrack())
 	{
 		return FReply::Handled();
 	}
-	if (LayerId.IsValid())
+	if (ReadLayer().IsValid())
 	{
 		const auto* SelectedLayer = Clip->Layers.FindByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (!SelectedLayer || SelectedLayer->bLocked)
 		{
@@ -568,12 +610,12 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDown(const FGeometry& InGeometry, c
 		const auto& Key = CurrentTrack->Keys[Index];
 		if ((Point(InGeometry,Key.Frame,Value(Key,Channel),Clip->NumFrames,DragMin,DragMax)-Local).SizeSquared() < 100)
 		{
-			SelectedFrame = Key.Frame;
+			Scrub(Key.Frame);
 			DragKey = Index;
 			DragClip = Clip;
 			DragRevision = ReadRevision();
 			DragBone = ReadBone();
-			DragLayer = LayerId;
+			DragLayer = ReadLayer();
 			bDragging = true;
 			return FReply::Handled().CaptureMouse(SharedThis(this)).SetUserFocus(SharedThis(this));
 		}
@@ -591,16 +633,16 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeom
 	CancelDrag();
 	const FGuid Revision = ReadRevision();
 	auto Clip = ReadClip();
-	if (!Clip.IsSet() || Clip->bLocked || !ReadBone().IsValid())
+	if (!Clip.IsSet() || !CanEditTrack())
 	{
 		return FReply::Handled().ReleaseMouseCapture();
 	}
 	TArray<FAnimationAuthoringTrack>* Tracks = &Clip->Tracks;
-	if (LayerId.IsValid())
+	if (ReadLayer().IsValid())
 	{
 		auto* Layer = Clip->Layers.FindByPredicate([this](const auto& InLayer)
 		{
-			return InLayer.Id == LayerId;
+			return InLayer.Id == ReadLayer();
 		});
 		if (!Layer || Layer->bLocked || (!Layer->BoneMask.IsEmpty() && !Layer->BoneMask.Contains(ReadBone())))
 		{
@@ -621,7 +663,7 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeom
 		return InKey.Frame == Frame;
 	}))
 	{
-		SelectedFrame = Frame;
+		Scrub(Frame);
 		return FReply::Handled().ReleaseMouseCapture();
 	}
 	FAnimationAuthoringKey Key;
@@ -634,7 +676,6 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeom
 	});
 	if (CommitClip(Clip.GetValue(), Revision))
 	{
-		SelectedFrame = Frame;
 		Scrub(Frame);
 	}
 	return FReply::Handled().ReleaseMouseCapture();
@@ -647,7 +688,7 @@ FReply SVoxelAnimationTimeline::OnMouseMove(const FGeometry& InGeometry, const F
 		return FReply::Unhandled();
 	}
 	const auto ActiveClip = ReadClip();
-	if (ReadRevision() != DragRevision || ReadBone() != DragBone || LayerId != DragLayer || !ActiveClip.IsSet() || ActiveClip->Id != DragClip->Id)
+	if (ReadRevision() != DragRevision || ReadBone() != DragBone || ReadLayer() != DragLayer || !ActiveClip.IsSet() || ActiveClip->Id != DragClip->Id)
 	{
 		CancelDrag();
 		return FReply::Handled().ReleaseMouseCapture();
@@ -665,7 +706,6 @@ FReply SVoxelAnimationTimeline::OnMouseMove(const FGeometry& InGeometry, const F
 	Key.Frame = FMath::Clamp(FMath::RoundToInt((Local.X - 12) / FMath::Max(1.0, InGeometry.GetLocalSize().X - 24) * DragClip->NumFrames), FirstFrame, LastFrame);
 	const float Top = GraphTop(InGeometry);
 	SetValue(Key,Channel,DragMin+(1-(Local.Y-Top)/FMath::Max(1.0,InGeometry.GetLocalSize().Y-Top-12))*(DragMax-DragMin));
-	SelectedFrame = Key.Frame;
 	Scrub(Key.Frame);
 	return FReply::Handled();
 }
@@ -677,7 +717,7 @@ FReply SVoxelAnimationTimeline::OnMouseButtonUp(const FGeometry& InGeometry, con
 		return FReply::Unhandled();
 	}
 	const auto ActiveClip = ReadClip();
-	if (DragClip.IsSet() && ReadRevision() == DragRevision && ReadBone() == DragBone && LayerId == DragLayer && ActiveClip.IsSet() && ActiveClip->Id == DragClip->Id)
+	if (DragClip.IsSet() && CanEditTrack() && ReadRevision() == DragRevision && ReadBone() == DragBone && ReadLayer() == DragLayer && ActiveClip.IsSet() && ActiveClip->Id == DragClip->Id)
 	{
 		auto* CurrentTrack = Track(DragClip.GetValue());
 		if (CurrentTrack)

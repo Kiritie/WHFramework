@@ -185,6 +185,7 @@ void AInventoryPickupActor::RefreshVisual()
         MeshPresentation = Visual.CreateComponent(this);
         if (MeshPresentation)
         {
+            MeshPresentation->SetCastShadow(bCastPresentationShadow);
             MeshPresentation->SetupAttachment(VisualRoot);
             MeshPresentation->RegisterComponent();
         }

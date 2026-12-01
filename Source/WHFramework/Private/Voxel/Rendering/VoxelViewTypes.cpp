@@ -1,4 +1,5 @@
 #include "Voxel/Rendering/VoxelViewTypes.h"
+#include "Voxel/Rendering/VoxelStreamingGeometry.h"
 
 int32 FVoxelViewKey::GetStep() const
 {
@@ -7,7 +8,7 @@ int32 FVoxelViewKey::GetStep() const
 
 int32 FVoxelViewKey::GetSide() const
 {
-	return 16 * GetStep();
+	return VoxelBlock::Size * GetStep();
 }
 
 FVoxelGenerationBounds FVoxelViewKey::GetBounds() const

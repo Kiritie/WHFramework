@@ -82,8 +82,8 @@ void FVoxelViewManager::AdvanceCoverageIndexRecovery(const double InDeadline)
 		const double Start = FPlatformTime::Seconds();
 		if (!TerrainFrameBudget.TryStart(EVoxelPublishPhase::Plan, Start, InterestMicrostepEstimateMilliseconds)) break;
 		const auto Key = Entry.Key;
-		if (Key.Representation == EVoxelTerrainRepresentation::Fine || Key.Representation == EVoxelTerrainRepresentation::VoxelProxy)
-			IndexCoverage(FVoxelViewKey{Key.Coordinate, Key.Level});
+		if (Key.Representation == EVoxelTerrainRepresentation::Fine)
+			IndexCoverage(FVoxelViewKey{Key.Coordinate, 0});
 		else if (Key.Representation == EVoxelTerrainRepresentation::Surface)
 			IndexCoverage(FVoxelSurfaceTileKey{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 		else IndexCoverage(FVoxelMacroTileKey{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});

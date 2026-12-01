@@ -5,6 +5,7 @@
 #include "Voxel/Geometry/VoxelSectionMesher.h"
 
 struct FVoxelFineShardGeometry;
+struct FVoxelFineShardEvidence;
 
 struct WHFRAMEWORK_API FVoxelFineMeshInput
 {
@@ -51,6 +52,7 @@ public:
 	void NotifyDataChanged(uint64 InDataRevision, uint64 InOverlayRevision);
 	void NotifyMeshPolicyChanged(uint64 InRegistryRevision, uint64 InShapeRevision);
 	void NotifyTopologyChanged();
+	void InvalidateExternalModels();
 	bool IsCurrent(const FVoxelFineBuildAttempt& InAttempt) const;
 	bool IsMeshReady() const;
 	bool IsKnownEmpty() const;
@@ -58,6 +60,9 @@ public:
 	const TOptional<FVoxelFineBuildAttempt>& GetPendingAttempt() const;
 	const TOptional<FVoxelFineBuildAttempt>& GetPreparedAttempt() const;
 	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> GetPreparedGeometry() const;
+	TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> GetPreparedEvidence() const;
+	void ReleasePreparedGeometry(TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> InEvidence);
+	void RequestPreparedGeometry();
 	const FString& GetFailure() const;
 	uint64 GetTopologyRevision() const;
 
@@ -67,6 +72,7 @@ private:
 	TOptional<FVoxelFineBuildAttempt> Pending;
 	TOptional<FVoxelFineBuildAttempt> Prepared;
 	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> PreparedGeometry;
+	TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> ReleasedGeometryEvidence;
 	uint64 NextAttempt = 0;
 	uint64 TopologyRevision = 0;
 	bool bPreparedEmpty = false;

@@ -2,6 +2,24 @@
 
 #include "Voxel/Generation/Hydrology/VoxelHydrologySourcePlan.h"
 
+enum class EVoxelHydrologyChannelDetail : uint8
+{
+	Connectivity,
+	WaterProfile
+};
+
+struct FVoxelHydrologyChannelKey
+{
+	FIntPoint Coordinate;
+	EVoxelHydrologyChannelDetail Detail;
+
+	bool operator==(const FVoxelHydrologyChannelKey& Other) const = default;
+	friend uint32 GetTypeHash(const FVoxelHydrologyChannelKey& Key)
+	{
+		return HashCombineFast(GetTypeHash(Key.Coordinate), uint32(Key.Detail));
+	}
+};
+
 struct WHFRAMEWORK_API FVoxelHydrologyChannelCell
 {
 	FIntPoint Cell = FIntPoint::ZeroValue;
@@ -41,7 +59,8 @@ public:
 
 	FVoxelHydrologyChannelPlanBuild();
 	~FVoxelHydrologyChannelPlanBuild();
-	bool Initialize(const FIntPoint& InCoordinate, int32 InCellSize, int32 InRegionSide, uint64 InGeneration, FString& OutError);
+	bool Initialize(const FIntPoint& InCoordinate, int32 InCellSize, int32 InRegionSide, uint64 InGeneration, FString& OutError,
+		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile);
 	EVoxelHydrologyRegionStep Advance(uint64 InGeneration, FReadRegion InReadRegion, int32 InWorkBudget,
 		FString& OutError, const TAtomic<bool>* InCancel = nullptr);
 	const FVoxelHydrologyChannelPlan& GetResult() const;
@@ -113,6 +132,7 @@ private:
 	FIntPoint Minimum = FIntPoint::ZeroValue;
 	FIntPoint Maximum = FIntPoint::ZeroValue;
 	EStage Stage = EStage::None;
+	bool bBuildWaterProfile = true;
 	int32 CellSize = 0;
 	int32 RegionSide = 0;
 	int32 MapCapacity = 0;

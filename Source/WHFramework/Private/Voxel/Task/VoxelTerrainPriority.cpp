@@ -16,14 +16,15 @@ bool FVoxelTerrainPriority::Resolve(const FVoxelTerrainGeometry& InGeometry, con
 	Best.DistanceCells = MAX_dbl;
 	bool bHasBest = false;
 	TSet<FGuid> SourceIds;
+	const bool bCheckDuplicates = InSources.Num() > 1;
 	for (const FVoxelStreamingSource& Source : InSources)
 	{
-		if (!Source.Id.IsValid() || SourceIds.Contains(Source.Id) || Source.Direction.ContainsNaN())
+		if (!Source.Id.IsValid() || (bCheckDuplicates && SourceIds.Contains(Source.Id)) || Source.Direction.ContainsNaN())
 		{
 			OutError = TEXT("地形优先级Source身份重复、无效或方向非有限");
 			return false;
 		}
-		SourceIds.Add(Source.Id);
+		if (bCheckDuplicates) SourceIds.Add(Source.Id);
 		FVector Position(Source.Center);
 		FVector Nearest(FMath::Clamp(Position.X, double(Minimum.X), double(Maximum.X)),
 			FMath::Clamp(Position.Y, double(Minimum.Y), double(Maximum.Y)),
@@ -57,9 +58,6 @@ bool FVoxelTerrainPriority::Resolve(const FVoxelTerrainGeometry& InGeometry, con
 		{
 		case EVoxelTerrainRepresentation::Fine:
 			Best.Band = EVoxelTerrainServiceBand::P2;
-			break;
-		case EVoxelTerrainRepresentation::VoxelProxy:
-			Best.Band = EVoxelTerrainServiceBand::P3;
 			break;
 		case EVoxelTerrainRepresentation::Surface:
 			Best.Band = EVoxelTerrainServiceBand::P4;

@@ -889,7 +889,7 @@ DWORD FWindowsPlatformManager::GetProcessIDByName(string pName)
 	return dProcessID;
 }
 
-bool CALLBACK lpEnumFunc(HWND hwnd, LPARAM lParam)
+BOOL CALLBACK lpEnumFunc(HWND hwnd, LPARAM lParam)
 {
 	FHWndsArg *pArg = (LPHWndsArg)lParam;
 	DWORD  processId;
@@ -906,7 +906,7 @@ void FWindowsPlatformManager::GetHWndsByProcessID(DWORD pID, vector<HWND> &hWnds
 	FHWndsArg wi;
 	wi.dwProcessId = pID;
 	wi.vecHWnds = &hWnds;
-	EnumWindows((WNDENUMPROC)lpEnumFunc, (LPARAM)&wi);
+	EnumWindows(lpEnumFunc, (LPARAM)&wi);
 }
 
 void FWindowsPlatformManager::SendCustomMessage(HWND hWnd, string sMsg)
@@ -1040,9 +1040,9 @@ bool IsRunAsAdministrator()
 	return fIsRunAsAdmin;
 }
 
-void ElevateNow()
+DWORD WINAPI ElevateNow(LPVOID)
 {
-	if(IsRunAsAdministrator()) return;
+	if(IsRunAsAdministrator()) return 0;
 
 	WCHAR szFilePath[MAX_PATH];
 	memset(szFilePath, 0, MAX_PATH);
@@ -1063,10 +1063,14 @@ void ElevateNow()
 			if (dwError == ERROR_CANCELLED)
 			{
 				//Annoys you to Elevate it LOL
-				CreateThread(0, 0, (LPTHREAD_START_ROUTINE)ElevateNow, 0, 0, 0);
+				if (HANDLE Thread = CreateThread(nullptr, 0, ElevateNow, nullptr, 0, nullptr))
+				{
+					CloseHandle(Thread);
+				}
 			}
 		}
 	}
+	return 0;
 }
 
 bool FWindowsPlatformManager::IsAdministrator()
@@ -1076,7 +1080,7 @@ bool FWindowsPlatformManager::IsAdministrator()
 
 void FWindowsPlatformManager::AsAdministrator()
 {
-	ElevateNow();
+	ElevateNow(nullptr);
 }
 
 bool FWindowsPlatformManager::ExecElevatedProcess(const TCHAR* URL, const TCHAR* Params)

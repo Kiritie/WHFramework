@@ -43,7 +43,7 @@ namespace
 			Admission == EVoxelTerrainResourceAdmission::InvalidRequest ? TEXT("InvalidRequest: Voxel原生codec资源来源") :
 			TEXT("Voxel原生codec或冻结计数失败");
 	}
-	constexpr uint32 DeltaMagic = 0x34445856;
+	constexpr uint32 DeltaMagic = 0x35445856;
 	constexpr int32 MaxRawBytes = FVoxelDeltaCodec::MaximumRawBytes;
 	bool DecodeRaw(TConstArrayView<uint8> InRaw, const FVoxelWorldManifest& InWorld,
 		const FVoxelRegistrySnapshot& InRegistry, FVoxelPersistentSection& OutSection);
@@ -64,13 +64,13 @@ namespace
 	bool MeasureDeltaEncode(const FVoxelRegistrySnapshot& InRegistry, const FVoxelDeltaEncodeView& InSection,
 		FVoxelDeltaEncodeMeasure& OutMeasure)
 	{
-		if (InSection.Blocks.Num() > 4096 || InSection.Entities.Num() > FVoxelDeltaCodec::MaximumEntityCount) return false;
+		if (InSection.Blocks.Num() > VoxelBlock::Volume || InSection.Entities.Num() > FVoxelDeltaCodec::MaximumEntityCount) return false;
 		FVoxelDeltaEncodeMeasure Measure;
 		Measure.RawBytes += InSection.Blocks.Num() * 6;
 		uint64 TypeMask[1024] = {};
 		for (const auto& Pair : InSection.Blocks)
 		{
-			if (Pair.Key < 0 || Pair.Key >= 4096 || !InRegistry.IsValid(Pair.Value)) return false;
+			if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume || !InRegistry.IsValid(Pair.Value)) return false;
 			const uint64 Bit = 1ull << (Pair.Value.TypeId % 64);
 			uint64& Word = TypeMask[Pair.Value.TypeId / 64];
 			if (Word & Bit) continue;
@@ -86,7 +86,7 @@ namespace
 		int32 EntityBytes = 0;
 		for (const auto& Pair : InSection.Entities)
 		{
-			if (Pair.Key < 0 || Pair.Key >= 4096 || !FVoxelBlockEntityCodec::Validate(Pair.Value)) return false;
+			if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume || !FVoxelBlockEntityCodec::Validate(Pair.Value)) return false;
 			EntityBytes += Pair.Value.Payload.Num();
 			Measure.RawBytes += 10 + Pair.Value.Payload.Num();
 			if (EntityBytes > 256 * 1024 || Measure.RawBytes > MaxRawBytes) return false;
@@ -183,14 +183,14 @@ namespace
 		if (Reader.U32() != DeltaMagic || Reader.Guid() != InWorld.WorldId || Reader.U64() != InWorld.RecipeHash) return false;
 		Reader.I32(); Reader.I32(); Reader.I32(); Reader.U64();
 		const uint16 PaletteCount = Reader.U16();
-		if (PaletteCount > 4096) return false;
+		if (PaletteCount > VoxelBlock::Volume) return false;
 		for (uint16 Index = 0; Index < PaletteCount; ++Index)
 		{
 			const auto Name = Reader.BlobView(256);
 			if (!Reader.IsValid() || Name.IsEmpty()) return false;
 		}
 		const uint16 BlockCount = Reader.U16();
-		if (BlockCount > 4096 || !Reader.IsValid()) return false;
+		if (BlockCount > VoxelBlock::Volume || !Reader.IsValid()) return false;
 		Reader.View(int32(BlockCount) * 6);
 		const uint16 EntityCount = Reader.U16();
 		if (EntityCount > FVoxelDeltaCodec::MaximumEntityCount || !Reader.IsValid()) return false;
@@ -322,7 +322,7 @@ bool DecodeRaw(const TConstArrayView<uint8> InRaw, const FVoxelWorldManifest& In
 	Section.Section = FIntVector(SectionX, SectionY, SectionZ);
 	Section.Revision = Reader.U64();
 	const uint16 PaletteCount = Reader.U16();
-	if (PaletteCount > 4096)
+	if (PaletteCount > VoxelBlock::Volume)
 	{
 		return false;
 	}
@@ -349,14 +349,14 @@ bool DecodeRaw(const TConstArrayView<uint8> InRaw, const FVoxelWorldManifest& In
 		Palette.Add(Definition->TypeId);
 	}
 	const uint16 BlockCount = Reader.U16();
-	if (BlockCount > 4096) return false;
+	if (BlockCount > VoxelBlock::Volume) return false;
 	Section.Blocks.Reserve(BlockCount);
 	for (uint16 Index = 0; Index < BlockCount; ++Index)
 	{
 		const int32 Cell = Reader.U16();
 		const uint16 PaletteIndex = Reader.U16();
 		const uint16 StateValue = Reader.U16();
-		if (Cell >= 4096 || PaletteIndex >= Palette.Num() || Section.Blocks.Contains(Cell))
+		if (Cell >= VoxelBlock::Volume || PaletteIndex >= Palette.Num() || Section.Blocks.Contains(Cell))
 		{
 			return false;
 		}
@@ -379,7 +379,7 @@ bool DecodeRaw(const TConstArrayView<uint8> InRaw, const FVoxelWorldManifest& In
 		Entity.Schema = Reader.U16();
 		Entity.Payload = Reader.Blob(32768);
 		EntityBytes += Entity.Payload.Num();
-		if (Cell >= 4096 ||
+		if (Cell >= VoxelBlock::Volume ||
 			Section.Entities.Contains(Cell) ||
 			EntityBytes > 256 * 1024 ||
 			!FVoxelBlockEntityCodec::Validate(Entity))

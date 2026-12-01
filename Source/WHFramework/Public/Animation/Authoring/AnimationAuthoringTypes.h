@@ -212,6 +212,9 @@ struct WHFRAMEWORK_API FAnimationAuthoringClip
 	bool bRootMotion = false;
 
 	UPROPERTY(EditAnywhere)
+	bool bIncludeInBuild = true;
+
+	UPROPERTY(EditAnywhere)
 	bool bLocked = false;
 
 	UPROPERTY(EditAnywhere)

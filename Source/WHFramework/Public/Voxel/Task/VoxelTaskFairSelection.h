@@ -9,12 +9,9 @@ enum class EVoxelTaskServiceLane : uint8
 	Critical,
 	Exact,
 	Fine,
-	ProxyData,
 	SurfaceData,
 	MacroData,
 	Coverage,
-	Transition,
-	ProxyMesh,
 	SurfaceMesh,
 	MacroMesh,
 	Other,
@@ -34,7 +31,8 @@ enum class EVoxelTaskBlockReason : uint16
 	RetryDelay = 1 << 7,
 	TerminalFailure = 1 << 8,
 	PendingCapacity = 1 << 9,
-	Oversized = 1 << 10
+	Oversized = 1 << 10,
+	CompletionBackpressure = 1 << 11
 };
 ENUM_CLASS_FLAGS(EVoxelTaskBlockReason)
 

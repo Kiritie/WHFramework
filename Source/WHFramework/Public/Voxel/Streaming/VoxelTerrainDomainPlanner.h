@@ -29,10 +29,10 @@ private:
 	bool AccumulateRetainedInput(const FVoxelTerrainResources& InResources, const FVoxelTerrainDomainPlanner* InOther,
 		TConstArrayView<uint64> InExcludedSerials, int32 InSkipStage, uint64& InOutBytes, int32& InOutLeaseCount) const;
 	FVoxelCoverageIndex FinePredecessor;
-	FVoxelCoverageIndex Predecessors[3];
-	uint64 PrefixAppliedVersions[3] = {};
-	FVoxelTerrainStageCache Stages[3];
-	TSharedPtr<const FVoxelTerrainDomainSourceBatch, ESPMode::ThreadSafe> Sources[3];
+	FVoxelCoverageIndex Predecessors[VoxelStreamingGeometry::CoarseStageCount];
+	uint64 PrefixAppliedVersions[VoxelStreamingGeometry::CoarseStageCount] = {};
+	FVoxelTerrainStageCache Stages[VoxelStreamingGeometry::CoarseStageCount];
+	TSharedPtr<const FVoxelTerrainDomainSourceBatch, ESPMode::ThreadSafe> Sources[VoxelStreamingGeometry::CoarseStageCount];
 	uint64 AdditionalRequiredInput = 0, AdditionalRequiredWorking = 0;
 	int32 AdditionalRequiredCount = 0;
 	bool bCapacityBlocked = false;

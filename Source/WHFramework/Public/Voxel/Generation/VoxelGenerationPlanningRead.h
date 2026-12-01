@@ -41,9 +41,12 @@ public:
 	static const FVoxelTaskStamp* GetTaskStamp();
 	static const FVoxelGenerationConsumerKey* GetConsumerKey();
 	static void Missing(EVoxelGenerationPlanKind InKind, const FIntVector& InCoordinate);
+	static void Prefetch(EVoxelGenerationPlanKind InKind, const FIntVector& InCoordinate);
+	void SetPrefetchObserver(const FObserver& InObserver);
 
 private:
 	const FObserver* Observer = nullptr;
+	const FObserver* PrefetchObserver = nullptr;
 	const FVoxelTaskStamp* Stamp = nullptr;
 	const TAtomic<bool>* Cancel = nullptr;
 	const FVoxelGenerationConsumerKey* Consumer = nullptr;
@@ -63,6 +66,8 @@ struct WHFRAMEWORK_API FVoxelGenerationPlanningServices
 	TFunction<FVoxelGenerationDependencyStatus(TConstArrayView<FVoxelGenerationPlanDependency>,
 		EVoxelWorkClass, const FVoxelTerrainServicePriority&, const FVoxelGenerationConsumerKey&)> Ensure;
 	TFunction<void(const FVoxelGenerationConsumerKey&)> Release;
+	TFunction<bool(const FVoxelGenerationConsumerKey&, EVoxelWorkClass,
+		const FVoxelTerrainServicePriority&, FVoxelGenerationDependencyStatus&)> ReadSubscribedHydrology;
 	TFunction<void(const FVoxelTaskStamp&)> Cancel;
 	TFunction<bool(TConstArrayView<FVoxelGenerationPlanDependency>, const FIntPoint&, const FVoxelGenerationConsumerKey&,
 		TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe>&, FString&)> Retain;

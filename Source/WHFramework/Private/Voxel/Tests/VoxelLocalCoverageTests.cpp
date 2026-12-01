@@ -7,11 +7,8 @@
 #include "Main/MainModule.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
-#include "Voxel/Rendering/VoxelVolumeTransitionPlanner.h"
-#include "Voxel/Rendering/VoxelHeightfieldTransitionBuilder.h"
 #include "Voxel/VoxelModule.h"
 #include "Voxel/Streaming/VoxelInterestRuntime.h"
 #include "Voxel/Streaming/VoxelInterestManager.h"
@@ -21,418 +18,6 @@
 #include "Voxel/Task/VoxelTerrainResources.h"
 #include "Voxel/Generation/VoxelManifestCodec.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCoverageRegionHaloTest,
-	"WHFramework.Voxel.Rendering.CoverageRegionHalo",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelCoverageRegionHaloTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	for (const int32 Offset : {0, -64})
-	{
-		const FVoxelViewKey Owner{FIntVector(31 + Offset / 2, 0, 0), 1};
-		const FVoxelViewKey Boundary{FIntVector(64 + Offset, 0, 0), 0};
-		const FVoxelViewKey Interior{FIntVector(80 + Offset, 0, 0), 0};
-		const TSet<FVoxelViewKey> Nodes{Owner, Boundary, Interior};
-		TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Regions;
-		FVoxelVolumeTransitionPlanner::GatherCoverageRegions(Nodes, 6, Regions);
-		FVoxelViewKey Region = Owner;
-		while (Region.Level < 6) Region = Region.GetParent();
-		const auto& Local = Regions.FindChecked(Region);
-		TestTrue(TEXT("Local closure retains the owned node and the adjacent fine face"), Local.Contains(Owner) && Local.Contains(Boundary));
-		TestFalse(TEXT("Neighbor interior does not invalidate local topology"), Local.Contains(Interior));
-		TArray<FVoxelVolumeTransitionFace> GlobalFaces;
-		TArray<FVoxelVolumeTransitionFace> LocalFaces;
-		FVoxelVolumeTransitionPlanner::Build(Nodes, 6, GlobalFaces);
-		FVoxelVolumeTransitionPlanner::Build(Local, 6, LocalFaces);
-		TestEqual(TEXT("Thin halo produces every global mixed LOD face"), LocalFaces.Num(), GlobalFaces.Num());
-		TestEqual(TEXT("Fixture crosses a region boundary"), GlobalFaces.Num(), 1);
-		for (int32 Index = 0; Index < FMath::Min(GlobalFaces.Num(), LocalFaces.Num()); ++Index)
-		{
-			TestTrue(TEXT("Local seam retains owner, neighbor and direction"),
-				LocalFaces[Index].Owner == GlobalFaces[Index].Owner && LocalFaces[Index].Neighbor == GlobalFaces[Index].Neighbor &&
-				LocalFaces[Index].Direction == GlobalFaces[Index].Direction);
-		}
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelVolumeRegionFaceFilterTest,
-	"WHFramework.Voxel.Rendering.VolumeRegionFaceFilter",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelVolumeRegionFaceFilterTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	// The old production path built every face, sorted it, and only then removed
-	// owners outside the region. Compare the full ordered payload, not a hash.
-	const auto CompareToPrevious = [this](const FString& Case, const TSet<FVoxelViewKey>& Nodes,
-		const uint8 MaximumLevel, const TMap<FVoxelViewKey, int32>* Steps, const FVoxelViewKey* Region)
-	{
-		TArray<FVoxelVolumeTransitionFace> Expected;
-		TArray<FVoxelVolumeTransitionFace> Actual;
-		FVoxelVolumeTransitionPlanner::Build(Nodes, MaximumLevel, Expected, Steps, nullptr);
-		if (Region)
-		{
-			Expected.RemoveAll([Region](const FVoxelVolumeTransitionFace& Face)
-			{
-				FVoxelViewKey Owner = Face.Owner;
-				while (Owner.Level < Region->Level) Owner = Owner.GetParent();
-				return !(Owner == *Region);
-			});
-		}
-		FVoxelVolumeTransitionPlanner::Build(Nodes, MaximumLevel, Actual, Steps, Region);
-		TestEqual(Case + TEXT(" ordered face count"), Actual.Num(), Expected.Num());
-		for (int32 Index = 0; Index < FMath::Min(Actual.Num(), Expected.Num()); ++Index)
-		{
-			const auto& A = Actual[Index];
-			const auto& E = Expected[Index];
-			TestTrue(FString::Printf(TEXT("%s ordered face %d retains every field"), *Case, Index),
-				A.Owner == E.Owner && A.Neighbor == E.Neighbor && A.Direction == E.Direction &&
-				A.Min == E.Min && A.Max == E.Max && A.Ratio == E.Ratio);
-		}
-		return Actual;
-	};
-	const auto HasFace = [](const TArray<FVoxelVolumeTransitionFace>& Faces,
-		const FVoxelViewKey& Owner, const FVoxelViewKey& Neighbor)
-	{
-		return Faces.ContainsByPredicate([&](const FVoxelVolumeTransitionFace& Face)
-		{
-			return Face.Owner == Owner && Face.Neighbor == Neighbor;
-		});
-	};
-
-	for (int32 Axis = 0; Axis < 3; ++Axis)
-	{
-		const FVoxelViewKey Owner{FIntVector(-1, -1, -1), 1};
-		FIntVector NeighborCoordinate(-1, -1, -1);
-		NeighborCoordinate[Axis] = 0;
-		const FVoxelViewKey Neighbor{NeighborCoordinate, 1};
-		const FVoxelViewKey OwnerRegion{FIntVector(-1, -1, -1), 2};
-		FIntVector OtherRegionCoordinate(-1, -1, -1);
-		OtherRegionCoordinate[Axis] = 0;
-		const FVoxelViewKey OtherRegion{OtherRegionCoordinate, 2};
-		const TSet<FVoxelViewKey> Nodes{Owner, Neighbor};
-		const TMap<FVoxelViewKey, int32> Steps{{Owner, 4}, {Neighbor, 2}};
-		const FString Case = FString::Printf(TEXT("negative coordinate axis %d"), Axis);
-		const auto Faces = CompareToPrevious(Case, Nodes, 2, &Steps, &OwnerRegion);
-		if (TestEqual(Case + TEXT(" produces an actual same-level face"), Faces.Num(), 1))
-		{
-			const FVoxelGenerationBounds Bounds = Neighbor.GetBounds();
-			TestTrue(Case + TEXT(" has the expected owner, neighbor, direction, bounds and ratio"),
-				Faces[0].Owner == Owner && Faces[0].Neighbor == Neighbor &&
-				static_cast<uint8>(Faces[0].Direction) == uint8(Axis * 2) &&
-				Faces[0].Min == Bounds.Min && Faces[0].Max == Bounds.Max && Faces[0].Ratio == 1);
-		}
-		TestTrue(Case + TEXT(" excludes the other owner region"),
-			CompareToPrevious(Case + TEXT(" outside"), Nodes, 2, &Steps, &OtherRegion).IsEmpty());
-		const TMap<FVoxelViewKey, int32> EqualSteps{{Owner, 2}, {Neighbor, 2}};
-		TestTrue(Case + TEXT(" equal steps do not produce a transition"),
-			CompareToPrevious(Case + TEXT(" equal steps"), Nodes, 2, &EqualSteps, &OwnerRegion).IsEmpty());
-		const TMap<FVoxelViewKey, int32> MissingStep{{Owner, 4}};
-		TestTrue(Case + TEXT(" missing neighbor step does not produce a transition"),
-			CompareToPrevious(Case + TEXT(" missing step"), Nodes, 2, &MissingStep, &OwnerRegion).IsEmpty());
-	}
-
-	const FVoxelViewKey Fine{FIntVector(-1, 0, 0), 0};
-	const FVoxelViewKey FirstCoarse{FIntVector::ZeroValue, 1};
-	const FVoxelViewKey LaterCoarse{FIntVector::ZeroValue, 2};
-	const FVoxelViewKey CoarseRegion{FIntVector::ZeroValue, 2};
-	const FVoxelViewKey OutsideRegion{FIntVector(-1, 0, 0), 2};
-	TSet<FVoxelViewKey> Mixed{Fine, FirstCoarse, LaterCoarse};
-	const auto MixedFaces = CompareToPrevious(TEXT("first cross-LOD neighbor"), Mixed, 2, nullptr, &CoarseRegion);
-	TestTrue(TEXT("The first cross-LOD owner produces a real transition"), HasFace(MixedFaces, FirstCoarse, Fine));
-	TestFalse(TEXT("A later overlapping coarse candidate does not replace the first"), HasFace(MixedFaces, LaterCoarse, Fine));
-	const auto FilteredMixed = CompareToPrevious(TEXT("first cross-LOD owner filtered"), Mixed, 2, nullptr, &OutsideRegion);
-	TestFalse(TEXT("A first owner outside the region contributes no fine transition"),
-		HasFace(FilteredMixed, FirstCoarse, Fine) || HasFace(FilteredMixed, LaterCoarse, Fine));
-	TestTrue(TEXT("An owner coarser than the requested region is not included"),
-		CompareToPrevious(TEXT("owner above region level"), Mixed, 2, nullptr, &Fine).IsEmpty());
-	Mixed.Add({FIntVector::ZeroValue, 0});
-	const auto SameLevelFirst = CompareToPrevious(TEXT("same-level neighbor precedes coarse search"), Mixed, 2, nullptr, &CoarseRegion);
-	TestFalse(TEXT("A same-level neighbor suppresses the coarse candidates for that fine node"),
-		HasFace(SameLevelFirst, FirstCoarse, Fine) || HasFace(SameLevelFirst, LaterCoarse, Fine));
-
-	TSet<FVoxelViewKey> Neighborhood;
-	TMap<FVoxelViewKey, int32> NeighborhoodSteps;
-	const FVoxelViewKey Center{FIntVector::ZeroValue, 6};
-	for (int32 Z = -1; Z <= 1; ++Z)
-		for (int32 Y = -1; Y <= 1; ++Y)
-			for (int32 X = -1; X <= 1; ++X)
-			{
-				const FVoxelViewKey Key{FIntVector(X, Y, Z), 6};
-				Neighborhood.Add(Key);
-				NeighborhoodSteps.Add(Key, Key == Center ? 4 : 2);
-			}
-	TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Regions;
-	FVoxelVolumeTransitionPlanner::GatherCoverageRegions(Neighborhood, 6, Regions);
-	const TSet<FVoxelViewKey>* CenterLocal = Regions.Find(Center);
-	if (TestNotNull(TEXT("The central region exists"), CenterLocal))
-	{
-		TestEqual(TEXT("The central region retains all 26 touching neighbors"), CenterLocal->Num(), 27);
-		const auto CenterFaces = CompareToPrevious(TEXT("26 neighboring regions"), *CenterLocal, 6, &NeighborhoodSteps, &Center);
-		TestEqual(TEXT("Six face neighbors yield six central owner transitions"), CenterFaces.Num(), 6);
-		for (const auto& Face : CenterFaces)
-		{
-			const FIntVector Delta = Face.Neighbor.Coordinate - Center.Coordinate;
-			TestTrue(TEXT("Each central transition reaches one face neighbor"), Face.Owner == Center &&
-				FMath::Abs(Delta.X) + FMath::Abs(Delta.Y) + FMath::Abs(Delta.Z) == 1 && Face.Ratio == 1);
-		}
-	}
-	for (const auto& Pair : Regions)
-	{
-		CompareToPrevious(TEXT("each neighboring owner region"), Pair.Value, 6, &NeighborhoodSteps, &Pair.Key);
-	}
-	const auto AllFaces = CompareToPrevious(TEXT("no owner filter"), Neighborhood, 6, &NeighborhoodSteps, nullptr);
-	TestEqual(TEXT("Unfiltered neighborhood retains all six observable faces"), AllFaces.Num(), 6);
-	TArray<FVoxelVolumeTransitionFace> DefaultFaces;
-	FVoxelVolumeTransitionPlanner::Build(Neighborhood, 6, DefaultFaces, &NeighborhoodSteps);
-	TestEqual(TEXT("Omitting the region parameter preserves the default result count"), DefaultFaces.Num(), AllFaces.Num());
-	for (int32 Index = 0; Index < FMath::Min(DefaultFaces.Num(), AllFaces.Num()); ++Index)
-	{
-		const auto& A = DefaultFaces[Index];
-		const auto& E = AllFaces[Index];
-		TestTrue(TEXT("Default region preserves the ordered face payload"),
-			A.Owner == E.Owner && A.Neighbor == E.Neighbor && A.Direction == E.Direction &&
-			A.Min == E.Min && A.Max == E.Max && A.Ratio == E.Ratio);
-	}
-	const TSet<FVoxelViewKey> EmptyNodes;
-	TArray<FVoxelVolumeTransitionFace> ResetFaces = AllFaces;
-	FVoxelVolumeTransitionPlanner::Build(EmptyNodes, 6, ResetFaces, nullptr, &Center);
-	TestTrue(TEXT("Empty input clears previously produced output"), ResetFaces.IsEmpty());
-	TestTrue(TEXT("Empty input matches the previous region filter"),
-		CompareToPrevious(TEXT("empty input"), EmptyNodes, 6, nullptr, &Center).IsEmpty());
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelVolumeRegionPartitionTest,
-	"WHFramework.Voxel.Rendering.VolumeRegionPartition",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelVolumeRegionPartitionTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	const auto FaceIdentity = [](const FVoxelVolumeTransitionFace& Face)
-	{
-		return FString::Printf(TEXT("%s:%d/%s:%d/%d/%s/%s/%d"),
-			*Face.Owner.Coordinate.ToString(), int32(Face.Owner.Level), *Face.Neighbor.Coordinate.ToString(), int32(Face.Neighbor.Level),
-			int32(Face.Direction), *Face.Min.ToString(), *Face.Max.ToString(), Face.Ratio);
-	};
-	FRandomStream Random(20261027);
-	int32 ComparedFaces = 0;
-	for (const uint8 MaximumLevel : {uint8(2), uint8(5), uint8(7)})
-	{
-		TSet<FVoxelViewKey> Nodes;
-		TArray<FVoxelViewKey> Pending;
-		for (int32 Z = -1; Z <= 1; ++Z)
-			for (int32 Y = -2; Y <= 1; ++Y)
-				for (int32 X = -2; X <= 1; ++X)
-					Pending.Add({FIntVector(X, Y, Z), MaximumLevel});
-		while (!Pending.IsEmpty())
-		{
-			const FVoxelViewKey Node = Pending.Pop(EAllowShrinking::No);
-			if (Node.Level > 1 && Random.RandRange(0, 3) == 0)
-			{
-				for (int32 Z = 0; Z < 2; ++Z)
-					for (int32 Y = 0; Y < 2; ++Y)
-						for (int32 X = 0; X < 2; ++X)
-							Pending.Add({Node.Coordinate * 2 + FIntVector(X, Y, Z), uint8(Node.Level - 1)});
-			}
-			else
-			{
-				Nodes.Add(Node);
-			}
-		}
-		TMap<FVoxelViewKey, int32> Steps;
-		for (const auto& Node : Nodes) Steps.Add(Node, 1 << Random.RandRange(0, 3));
-		TArray<FVoxelVolumeTransitionFace> GlobalFaces;
-		FVoxelVolumeTransitionPlanner::Build(Nodes, MaximumLevel, GlobalFaces, &Steps);
-		TArray<FString> Expected;
-		for (const auto& Face : GlobalFaces) Expected.Add(FaceIdentity(Face));
-		Expected.Sort();
-		TestTrue(TEXT("混合级别夹具实际包含接缝"), !Expected.IsEmpty());
-		for (const uint8 RequestedLevel : {uint8(1), MaximumLevel, uint8(MaximumLevel + 1)})
-		{
-			TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Regions;
-			TMap<FVoxelViewKey, TSet<FVoxelViewKey>> ContinuedRegions;
-			FVoxelVolumeTransitionPlanner::GatherCoverageRegions(Nodes, RequestedLevel, Regions);
-			auto Gather = FVoxelVolumeTransitionPlanner::GatherCoverageRegionsSteps(Nodes, RequestedLevel, ContinuedRegions);
-			for (int32 Step = 0; Step < 1000000 && !Gather.IsComplete(); ++Step) Gather.Resume();
-			if (!TestTrue(TEXT("分区续作完整结束"), Gather.IsComplete())) return false;
-			TestEqual(TEXT("同步和续作分区数量一致"), ContinuedRegions.Num(), Regions.Num());
-			TArray<FString> Actual;
-			for (const auto& Pair : Regions)
-			{
-				const auto* Continued = ContinuedRegions.Find(Pair.Key);
-				TestTrue(TEXT("同步和续作拥有完全相同的区域及完整halo"), Continued &&
-					Continued->Num() == Pair.Value.Num() && Continued->Includes(Pair.Value));
-				TestTrue(TEXT("区域不能小于其最粗输入节点"), Pair.Key.Level >= MaximumLevel);
-				TArray<FVoxelVolumeTransitionFace> Faces;
-				FVoxelVolumeTransitionPlanner::Build(Pair.Value, Pair.Key.Level, Faces, &Steps, &Pair.Key);
-				for (const auto& Face : Faces) Actual.Add(FaceIdentity(Face));
-			}
-			Actual.Sort();
-			TestTrue(FString::Printf(TEXT("最大级别%d分区级别%d完整面集合含所有字段且无重复或遗漏"),
-				int32(MaximumLevel), int32(RequestedLevel)), Actual == Expected);
-			ComparedFaces += Actual.Num();
-		}
-	}
-	const FVoxelViewKey Local{FIntVector(2, 2, 2), 1};
-	const FVoxelViewKey Other{FIntVector(24, 2, 2), 1};
-	TSet<FVoxelViewKey> BeforeNodes{Local, Other};
-	TSet<FVoxelViewKey> AfterNodes = BeforeNodes;
-	AfterNodes.Add({FIntVector(25, 2, 2), 1});
-	for (const uint8 RegionLevel : {uint8(5), uint8(6)})
-	{
-		TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Before;
-		TMap<FVoxelViewKey, TSet<FVoxelViewKey>> After;
-		FVoxelVolumeTransitionPlanner::GatherCoverageRegions(BeforeNodes, RegionLevel, Before);
-		FVoxelVolumeTransitionPlanner::GatherCoverageRegions(AfterNodes, RegionLevel, After);
-		const FVoxelViewKey Region{FIntVector::ZeroValue, RegionLevel};
-		const auto& Initial = Before.FindChecked(Region);
-		const auto& Changed = After.FindChecked(Region);
-		const bool bSame = Initial.Num() == Changed.Num() && Initial.Includes(Changed);
-		TestEqual(TEXT("最粗Proxy级分区排除旧大区内远处变化，保留完整边界halo"), bSame, RegionLevel == 5);
-	}
-	AddInfo(FString::Printf(TEXT("逐字段比较%d个面，覆盖负坐标、三轴、混合级别、不同步长、超出请求级别的输入和同步/续作一致性"), ComparedFaces));
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelVolumePlanInputReuseTest,
-	"WHFramework.Voxel.Rendering.VolumePlanInputReuse",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelVolumePlanInputReuseTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	UVoxelModule* Module = NewObject<UVoxelModule>();
-	FString Error;
-	if (!Module->Registry.Build({}, false, Error)) return false;
-	const auto Shapes = MakeShared<FVoxelShapeRegistry, ESPMode::ThreadSafe>();
-	Shapes->BuildDefaults();
-	Module->Shapes = Shapes;
-	Module->Generator = VoxelTest::MakeGenerator();
-	Module->Epoch = 29;
-	Module->GenerationConfig = VoxelTest::MakeGenerationConfig();
-	Module->Manifest.WorldId = FGuid::NewGuid();
-	Module->Manifest.Settings = Module->GenerationConfig->Recipe->Settings;
-	Module->Manifest.BaseSampleHash = 29;
-	const auto Control = FVoxelGenerationConsumerKey::Section(29, FGuid::NewGuid(), 1, {}, 1);
-	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> GeometryResources;
-	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> FactResources;
-	TUniquePtr<FVoxelTaskScheduler> SchedulerOwner;
-	if (!TestTrue(TEXT("拓扑复用夹具使用原资源账本与调度器"),
-		FVoxelTerrainResources::Create({}, Control, GeometryResources, Error) &&
-		FVoxelTerrainResources::Create({}, Control, FactResources, Error) &&
-		FVoxelTaskScheduler::Create(GeometryResources.ToSharedRef(), FactResources.ToSharedRef(), Control, SchedulerOwner, Error) &&
-		SchedulerOwner->InitializeStatistics(29))) return false;
-	auto& Scheduler = *SchedulerOwner;
-	FVoxelTaskBudget Budget;
-	Budget.MaxConcurrentTasks = 2;
-	Budget.MaxCompletedResultsPerFrame = 8;
-	Scheduler.SetBudget(Budget);
-	FVoxelViewManager Manager(*Module, Scheduler, 29);
-	ON_SCOPE_EXIT { Scheduler.StopAndJoin(); Manager.Reset(); };
-	const uint64 BaselineResidentBytes = GeometryResources->Snapshot().Used[int32(EVoxelTerrainResourcePool::Resident)];
-	const FVoxelViewKey First{FIntVector(2, 0, 0), 1};
-	const FVoxelViewKey Second{FIntVector(3, 0, 0), 1};
-	Manager.GetInputRoot().MaximumProxyLevel = 5;
-	const FVoxelViewKey Region{FIntVector::ZeroValue, Manager.GetInputRoot().MaximumProxyLevel};
-	const TSet<FVoxelViewKey> Nodes{First, Second};
-	auto& Interest = const_cast<FVoxelInterestSet&>(Module->GetCurrentInterest());
-	for (const auto& Key : Nodes)
-	{
-		const FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}, 2,
-			Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ, 29, Module->GetRegistry()->Hash};
-		Interest.Geometry.Add(Geometry.Key, Geometry);
-	}
-	TMap<FVoxelViewKey, int32> Steps{{First, 2}, {Second, 2}};
-	TMap<FVoxelViewKey, int32> ChangedSteps = Steps;
-	ChangedSteps[Second] = 4;
-	TestFalse(TEXT("相同节点但采样步长变化不等价"), FVoxelVolumeTransitionPlanner::SameInputs(Nodes, Steps, Nodes, ChangedSteps));
-	ChangedSteps.Remove(Second);
-	TestFalse(TEXT("缺失采样项不能按默认值匹配"), FVoxelVolumeTransitionPlanner::SameInputs(Nodes, Steps, Nodes, ChangedSteps));
-	const TSet<FVoxelViewKey> ChangedNodes{First, {FIntVector(4, 0, 0), 1}};
-	TestFalse(TEXT("相同数量但节点变化不等价"), FVoxelVolumeTransitionPlanner::SameInputs(Nodes, Steps, ChangedNodes, Steps));
-	TestTrue(TEXT("集合插入次序不改变精确输入等价性"), FVoxelVolumeTransitionPlanner::SameInputs(
-		Nodes, Steps, TSet<FVoxelViewKey>{Second, First}, TMap<FVoxelViewKey, int32>{{Second, 2}, {First, 2}}));
-	FVoxelCoverageRecord Record;
-	Record.Geometry = {{EVoxelTerrainRepresentation::Fine, FIntVector(4, 0, 0), 0}, 1, -256, 256, 29, 1};
-	Record.Geometry.Key.TryBounds(-256, 256, Record.Min, Record.Max);
-	Record.Stamp.ContentRevision = 1;
-	Record.bReady = true;
-	if (!TestTrue(TEXT("在相同区域建立真实内容版本守卫"), Manager.CoverageIndex.Upsert(Record, Error))) return false;
-	const auto Drain = [&Scheduler]()
-	{
-		const double Deadline = FPlatformTime::Seconds() + 10.0;
-		do
-		{
-			Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-			if (Scheduler.ActiveCount() == 0) return true;
-			FPlatformProcess::Sleep(0.001f);
-		} while (FPlatformTime::Seconds() < Deadline);
-		return false;
-	};
-	const auto InvalidateContent = [&]()
-	{
-		++Record.Stamp.ContentRevision;
-		return Manager.CoverageIndex.Upsert(Record, Error);
-	};
-	Manager.RebuildVolumeTransitions(Nodes);
-	if (!TestTrue(TEXT("初始区域拓扑已入队"), Manager.VolumeCoveragePlans.FindChecked(Region).PendingSignature != 0) ||
-		!TestTrue(TEXT("回调前变更区域内容"), InvalidateContent()) || !TestTrue(TEXT("初始规划正常结束"), Drain())) return false;
-	auto& State = Manager.VolumeCoveragePlans.FindChecked(Region);
-	TestFalse(TEXT("旧守卫失效时不能直接接纳计划"), State.Plan.IsValid());
-	if (!TestTrue(TEXT("成功计算的纯拓扑作为候选保留"), State.Candidate.IsValid())) return false;
-	TestTrue(TEXT("候选结果保持原Resident租约"),
-		GeometryResources->Snapshot().Used[int32(EVoxelTerrainResourcePool::Resident)] > BaselineResidentBytes);
-	auto Candidate = State.Candidate;
-	const uint64 CompletedBefore = Scheduler.GetDiagnostics().ByKind.FindRef(EVoxelTaskKind::BuildViewCoverage).Completed;
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestTrue(TEXT("新覆盖步骤精确核验并复用原候选"), State.Plan == Candidate && !State.Candidate);
-	TestEqual(TEXT("精确复用不再次提交拓扑工作"), State.PendingSignature, uint64(0));
-	TestEqual(TEXT("精确复用没有增加后台拓扑完成数"),
-		Scheduler.GetDiagnostics().ByKind.FindRef(EVoxelTaskKind::BuildViewCoverage).Completed, CompletedBefore);
-	TestEqual(TEXT("复用计数对应实际接纳"), Manager.VolumeCandidatesPromoted, uint64(1));
-	TestFalse(TEXT("只有拓扑证明仍不能越过真实网格与接缝门禁"), Manager.PendingVolumeHandoffBoxes.IsEmpty());
-	Interest.Geometry.FindChecked({EVoxelTerrainRepresentation::VoxelProxy, Second.Coordinate, Second.Level}).SampleStepCells = 4;
-	Manager.RebuildVolumeTransitions(Nodes);
-	if (!TestTrue(TEXT("步长变化启动独立规划"), State.PendingSignature != 0) ||
-		!InvalidateContent() || !TestTrue(TEXT("步长规划完成并保留候选"), Drain())) return false;
-	if (!TestTrue(TEXT("新步长候选尚未接纳"), State.Candidate.IsValid())) return false;
-	auto OriginalPlan = State.Plan;
-	Interest.Geometry.FindChecked({EVoxelTerrainRepresentation::VoxelProxy, Second.Coordinate, Second.Level}).SampleStepCells = 8;
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestTrue(TEXT("当前步长不匹配时丢弃候选且保留旧覆盖计划"), !State.Candidate && State.Plan == OriginalPlan && State.PendingSignature != 0);
-	TestEqual(TEXT("拒绝计数记录真实输入变化"), Manager.VolumeCandidatesRejected, uint64(1));
-	if (!TestTrue(TEXT("最新步长规划正常完成"), Drain())) return false;
-	TestTrue(TEXT("通过当前守卫的最新结果可接纳"), State.Plan != OriginalPlan);
-	auto CurrentPlan = State.Plan;
-	const auto Capacity = GeometryResources->Snapshot();
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Blocker;
-	if (!TestTrue(TEXT("夹具实际占满原Resident额度"), GeometryResources->Acquire(Control, EVoxelTerrainResourcePool::Resident,
-		Capacity.Limits.ResidentBytes - Capacity.Limits.OverlapBytes - Capacity.Used[int32(EVoxelTerrainResourcePool::Resident)], Blocker))) return false;
-	Interest.Geometry.FindChecked({EVoxelTerrainRepresentation::VoxelProxy, Second.Coordinate, Second.Level}).SampleStepCells = 4;
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestTrue(TEXT("真实额度不足不能替换旧计划或发布未完成结果"), State.Plan == CurrentPlan && !State.Candidate && State.PendingSignature == 0);
-	Blocker.Reset();
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestTrue(TEXT("归还原额度后可重新准入"), State.PendingSignature != 0);
-	Manager.Reset();
-	if (!TestTrue(TEXT("换代后的旧任务正常收尾"), Drain())) return false;
-	TestTrue(TEXT("旧代结果不能重新建立区域状态"), Manager.VolumeCoveragePlans.IsEmpty());
-	Scheduler.StopAndJoin();
-	Candidate.Reset();
-	OriginalPlan.Reset();
-	CurrentPlan.Reset();
-	const double RetirementDeadline = FPlatformTime::Seconds() + 2.0;
-	while (GeometryResources->Snapshot().Used[int32(EVoxelTerrainResourcePool::Resident)] != BaselineResidentBytes &&
-		FPlatformTime::Seconds() < RetirementDeadline) FPlatformProcess::Sleep(0.001f);
-	TestEqual(TEXT("重置和后台销毁后全部拓扑候选及计划Resident归还"),
-		GeometryResources->Snapshot().Used[int32(EVoxelTerrainResourcePool::Resident)], BaselineResidentBytes);
-	return true;
-}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelManagerLocalCoverageTest,
 	"WHFramework.Voxel.Rendering.ManagerLocalCoverage",
@@ -470,186 +55,8 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	TUniquePtr<FVoxelTaskScheduler> SchedulerOwner;
 	if (!CreateScheduler(7, SchedulerOwner)) return false;
 	auto& Scheduler = *SchedulerOwner;
-	FVoxelTaskBudget Budget;
-	Budget.MaxConcurrentTasks = 2;
-	Budget.MaxCompletedResultsPerFrame = 1;
-	Scheduler.SetBudget(Budget);
 	FVoxelViewManager Manager(*Module, Scheduler, 7);
-	Manager.GetInputRoot().MaximumProxyLevel = 5;
-	const auto EnsureProxyInputs = [this, Module, &Scheduler, &Manager](const TSet<FVoxelViewKey>& InNodes)
-	{
-		auto& Interest = const_cast<FVoxelInterestSet&>(Module->GetCurrentInterest());
-		for (const auto& Key : InNodes)
-		{
-			if (Manager.VoxelProxyData.Contains(Key)) continue;
-			const auto Consumer = FVoxelGenerationConsumerKey::Section(7, FGuid::NewGuid(), 1, Key.Coordinate, 1);
-			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
-			const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() +
-				VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(4096) +
-				6 * VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(256);
-			if (!TestTrue(TEXT("Frozen coarse cells and halos acquire their original resident lease"),
-				Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Resident, Bytes, Lease))) return false;
-			auto Data = VoxelBoundedAllocation::MakeWorkerShared<FVoxelVoxelProxyData>(Lease);
-			Data->ResourceLease = Lease;
-			Data->Key = Key;
-			Data->Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}, 2,
-				Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ,
-				Module->Manifest.BaseSampleHash, Module->GetRegistry()->Hash};
-			Data->Revision = 1;
-			Data->Cells.Init(FVoxelBlockState(), 4096);
-			for (int32 Face = 0; Face < 6; ++Face)
-			{
-				Data->Known[Face] = true;
-				Data->Halo[Face].Init(FVoxelBlockState(), 256);
-			}
-			Interest.Geometry.Add(Data->Geometry.Key, Data->Geometry);
-			Manager.VoxelProxyData.Add(Key, MoveTemp(Data));
-		}
-		return true;
-	};
-	const auto PrepareTransitions = [this, Module, &Scheduler, &Manager](const TSet<FVoxelViewKey>& InNodes)
-	{
-		const double PrepareDeadline = FPlatformTime::Seconds() + 10.0;
-		while (FPlatformTime::Seconds() < PrepareDeadline)
-		{
-			Manager.RebuildVolumeTransitions(InNodes);
-			bool bPrepared = true;
-			for (const auto& Key : InNodes)
-			{
-				const uint64 Desired = Manager.DesiredVolumeSignatures.FindRef(Key);
-				bPrepared &= Desired != 0 && Manager.PreparedVolumeSignatures.FindRef(Key) == Desired &&
-					Manager.PreparedVolumeMeshes.Contains(Key);
-			}
-			if (bPrepared) return true;
-			auto& Frame = Module->GetTerrainFrameContext();
-			Frame.Begin(7, Frame.GetFrameCounter() + 1, FPlatformTime::Seconds(), {});
-			Manager.PumpVolumeTransitions();
-			Frame.End(FPlatformTime::Seconds());
-			Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-			FPlatformProcess::Sleep(0.001f);
-		}
-		return TestTrue(TEXT("Actual frozen coarse inputs prepare every local body and boundary through the scheduler"), false);
-	};
-	const TSet<FVoxelViewKey> FineNodes{{FIntVector::ZeroValue, 0}, {FIntVector(1000, 0, 0), 0}};
-	Manager.RebuildVolumeTransitions(FineNodes);
-	TestTrue(TEXT("Native Fine ownership does not enqueue redundant coarse topology plans"), Manager.VolumeCoveragePlans.IsEmpty());
-	TestEqual(TEXT("Fine-only topology does not occupy a coarse planning worker"), Scheduler.ActiveCount(), 0);
-	const TSet<FVoxelViewKey> Nodes{{FIntVector(2, 0, 0), 1}, {FIntVector(1000, 0, 0), 1}};
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestEqual(TEXT("Distant regions have independent coverage jobs"), Manager.VolumeCoveragePlans.Num(), 2);
-	int32 Ready = 0;
-	const double Deadline = FPlatformTime::Seconds() + 10.0;
-	while (Ready == 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		Ready = 0;
-		for (const auto& Pair : Manager.VolumeCoveragePlans) Ready += Pair.Value.Plan.IsValid() ? 1 : 0;
-		if (Ready == 0) FPlatformProcess::Sleep(0.001f);
-	}
-	if (!TestEqual(TEXT("One completion can be applied while the other remains pending"), Ready, 1))
-	{
-		Scheduler.StopAndJoin();
-		return false;
-	}
-	Manager.RebuildVolumeTransitions(Nodes);
-	for (const auto& Pair : Manager.VolumeCoveragePlans)
-	{
-		const FVoxelGenerationBounds Bounds = Pair.Key.GetBounds();
-		const FVoxelCoverageBox Box{Bounds.Min, Bounds.Max};
-		TestTrue(TEXT("A topology proof alone cannot release a region with missing frozen coarse inputs"),
-			VoxelCoverage::IntersectsAny3D(Box, Manager.PendingVolumeHandoffBoxes));
-	}
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	Manager.RebuildVolumeTransitions(Nodes);
-	TestFalse(TEXT("Completed topology still waits for actual body and frozen boundary preparation"), Manager.PendingVolumeHandoffBoxes.IsEmpty());
-	if (!EnsureProxyInputs(Nodes) || !PrepareTransitions(Nodes)) { Scheduler.StopAndJoin(); return false; }
-	TestTrue(TEXT("Prepared regions release all local handoff waits"), Manager.PendingVolumeHandoffBoxes.IsEmpty());
-	const uint8 RegionLevel = Manager.GetInputRoot().MaximumProxyLevel;
-	const auto GetRegion = [RegionLevel](FVoxelViewKey Key)
-	{
-		while (Key.Level < RegionLevel) Key = Key.GetParent();
-		return Key;
-	};
-	const FVoxelViewKey ReadOnlyRegion = GetRegion({FIntVector(1000, 0, 0), 1});
-	const uint64 DistantSignature = Manager.VolumeCoveragePlans.FindChecked(ReadOnlyRegion).DesiredSignature;
-	Manager.bActiveCoverageFull = false;
-	Manager.ActiveDirtyCoverageRects = {{FIntPoint::ZeroValue, FIntPoint(1024, 1024)}};
-	TSet<FVoxelViewKey> WithReadOnlyNeighbors = Nodes;
-	WithReadOnlyNeighbors.Add({FIntVector(1001, 0, 0), 1});
-	Manager.RebuildVolumeTransitions(WithReadOnlyNeighbors);
-	TestEqual(TEXT("Read-only neighboring input cannot replace a region outside the update scope"),
-		Manager.VolumeCoveragePlans.FindChecked(ReadOnlyRegion).DesiredSignature, DistantSignature);
-	TestEqual(TEXT("Unchanged neighboring ownership does not enqueue another plan"),
-		Manager.VolumeCoveragePlans.FindChecked(ReadOnlyRegion).PendingSignature, uint64(0));
-	Manager.bActiveCoverageFull = true;
-	Manager.ActiveDirtyCoverageRects.Reset();
-	TMap<FVoxelViewKey, TSet<FVoxelViewKey>> Before, After;
-	FVoxelVolumeTransitionPlanner::GatherCoverageRegions(Nodes, RegionLevel, Before);
-	TSet<FVoxelViewKey> Changed = Nodes;
-	Changed.Add({FIntVector(1, 0, 0), 1});
-	FVoxelVolumeTransitionPlanner::GatherCoverageRegions(Changed, RegionLevel, After);
-	const FVoxelViewKey Distant = ReadOnlyRegion;
-	TestTrue(TEXT("A local edit preserves distant planning inputs"),
-		Before.Contains(Distant) && After.Contains(Distant) && Before[Distant].Includes(After[Distant]) && Before[Distant].Num() == After[Distant].Num());
-	const FVoxelViewKey LocalRegion{FIntVector::ZeroValue, RegionLevel};
-	const auto InitialPlan = Manager.VolumeCoveragePlans.FindChecked(LocalRegion).Plan;
-	Changed = Nodes;
-	Changed.Add({FIntVector(8, 0, 0), 1});
-	Manager.RebuildVolumeTransitions(Changed);
-	const uint64 PendingSignature = Manager.VolumeCoveragePlans.FindChecked(LocalRegion).PendingSignature;
-	Changed.Add({FIntVector(9, 0, 0), 1});
-	Manager.RebuildVolumeTransitions(Changed);
-	TestTrue(TEXT("Changing topology retains its in-flight immutable plan"), PendingSignature != 0 &&
-		Manager.VolumeCoveragePlans.FindChecked(LocalRegion).PendingSignature == PendingSignature);
-	TestFalse(TEXT("Unchanged local Fine remains independent of topology changes"),
-		VoxelCoverage::IntersectsAny3D(Manager.FineCoverageBox(FIntVector::ZeroValue), Manager.PendingVolumeHandoffBoxes));
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	TestTrue(TEXT("Completed immutable input is accepted after desired topology changes"),
-		Manager.VolumeCoveragePlans.FindChecked(LocalRegion).Plan != InitialPlan);
-	Manager.RebuildVolumeTransitions(Changed);
-	TestFalse(TEXT("Completed inputs do not block the unchanged local Fine"),
-		VoxelCoverage::IntersectsAny3D(Manager.FineCoverageBox(FIntVector::ZeroValue), Manager.PendingVolumeHandoffBoxes));
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	Manager.RebuildVolumeTransitions(Changed);
-	if (!EnsureProxyInputs(Changed) || !PrepareTransitions(Changed)) { Scheduler.StopAndJoin(); return false; }
-	TestTrue(TEXT("Coalesced latest topology eventually releases all handoffs"), Manager.PendingVolumeHandoffBoxes.IsEmpty());
-	Changed.Add({FIntVector(0, 0, 16), 1});
-	Manager.RebuildVolumeTransitions(Changed);
-	TestFalse(TEXT("A topology change at another height cannot block ground Fine at the same XY"),
-		VoxelCoverage::IntersectsAny3D(Manager.FineCoverageBox(FIntVector::ZeroValue), Manager.PendingVolumeHandoffBoxes));
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	const TSet<FVoxelViewKey> Column{{FIntVector(0, 0, 0), 1}, {FIntVector(0, 0, 1), 1}};
-	if (!EnsureProxyInputs(Column)) { Scheduler.StopAndJoin(); return false; }
-	Manager.RebuildVolumeTransitions(Column);
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	Manager.RebuildVolumeTransitions(Column);
-	TestEqual(TEXT("Same-column owners can all prepare before any publication"), Manager.DesiredVolumeSignatures.Num(), 2);
-	const FVoxelViewKey Prepared{FIntVector(0, 0, 0), 1};
-	if (!PrepareTransitions(Column)) { Scheduler.StopAndJoin(); return false; }
-	Manager.RebuildVolumeTransitions(Column);
-	TestTrue(TEXT("Another unpublished owner cannot discard a prepared column result"), Manager.PreparedVolumeSignatures.Contains(Prepared));
 	Scheduler.StopAndJoin();
-	Manager.Reset();
 	const FVoxelPublishGroupKey ColumnOwner{0, FIntPoint(-7, 5), 0};
 	const FVoxelPublishGroupKey DistantOwner{0, FIntPoint(1000, 5), 0};
 	const FVoxelViewKey Original{FIntVector(-7, 5, 0), 0};
@@ -767,7 +174,7 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	VisualDelta.bVisualPartitionChanged = true;
 	VisualDelta.AddedFine.Add(FIntVector(-2, -2, 0));
 	VisualDelta.RemovedFine.Add(FIntVector(-2, -2, 1));
-	VisualDelta.AddedProxy.Add({FIntVector(1000, 0, 0), 1});
+	VisualDelta.AddedSurface.Add({FIntPoint(1000, 0), 1});
 	VisualDelta.RemovedSurface.Add({FIntPoint(4000, 0), 0});
 	VisualDelta.AddedMacro.Add({FIntPoint(100, 0), 0});
 	Manager.ApplyInterestDelta(VisualDelta);
@@ -782,10 +189,10 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Independent space between sparse changes is not refreshed"),
 		Manager.CoverageAffects(Manager.FineCoverageRect(FIntVector(100, 100, 0))));
 	Manager.ActiveDirtyCoverageRects = {{FIntPoint::ZeroValue, FIntPoint(16, 16)}};
-	Manager.ExpandActiveCoverage(Manager.VoxelProxyCoverageRect({FIntVector(1000, 0, 0), 1}));
+	Manager.ExpandActiveCoverage(Manager.SurfaceCoverageRect({FIntPoint(1000, 0), 1}));
 	TestTrue(TEXT("A discovered distant handoff extends the active scope without a global refresh"),
 		!Manager.bActiveCoverageFull && Manager.CoverageAffects(Manager.FineCoverageRect(FIntVector::ZeroValue)) &&
-		Manager.CoverageAffects(Manager.VoxelProxyCoverageRect({FIntVector(1000, 0, 0), 1})));
+		Manager.CoverageAffects(Manager.SurfaceCoverageRect({FIntPoint(1000, 0), 1})));
 	TestFalse(TEXT("Extending a distant handoff preserves unrelated intermediate space"),
 		Manager.CoverageAffects(Manager.FineCoverageRect(FIntVector(100, 100, 0))));
 	Manager.Reset();
@@ -814,7 +221,7 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	for (const FVoxelViewKey& Root : {NearRoot, FarRoot})
 	{
 		auto Record = MakeShared<FVoxelCoverageRecord, ESPMode::ThreadSafe>();
-		Record->Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Root.Coordinate, Root.Level}, 2,
+		Record->Geometry = {{EVoxelTerrainRepresentation::Surface, Root.Coordinate, Root.Level}, 2,
 			Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ, Module->Manifest.BaseSampleHash, Module->GetRegistry()->Hash};
 		Interest.Geometry.Add(Record->Geometry.Key, Record->Geometry);
 		const auto Bounds = Root.GetBounds(); Record->Min = Bounds.Min; Record->Max = Bounds.Max;
@@ -823,7 +230,7 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	ScopedManager.CommitTerrainOwnership({1, FIntPoint(FarRoot.Coordinate.X, FarRoot.Coordinate.Y), FarRoot.Level}, MakeArrayView(&FarRoot, 1));
 	ScopedManager.bActiveCoverageFull = false;
 	ScopedManager.ActiveDirtyCoverageRects = {{FIntPoint::ZeroValue, FIntPoint(16, 16)}};
-	ScopedManager.ResolveTransitionVisibility();
+	ScopedManager.ResolveCoverageVisibility();
 	ScopedManager.Publisher->Tick();
 	TestTrue(TEXT("Prepared children retain the coarse parent until their Native Atom receipts"), ScopedManager.VisibleTerrainNodes.Contains(NearRoot));
 	for (const auto& Child : NearChildren)
@@ -856,119 +263,14 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	ScopedManager.CommitTerrainOwnership({1, FIntPoint(FarRoot.Coordinate.X, FarRoot.Coordinate.Y), FarRoot.Level}, MakeArrayView(&FarRoot, 1));
 	ScopedManager.bActiveCoverageFull = false;
 	ScopedManager.ActiveDirtyCoverageRects = {{FIntPoint::ZeroValue, FIntPoint(16, 16)}};
-	ScopedManager.ResolveTransitionVisibility();
+	ScopedManager.ResolveCoverageVisibility();
 	ScopedManager.Publisher->Tick();
-	TestTrue(TEXT("Fixture has a pending heightfield topology plan"), !ScopedManager.PendingHeightfieldPlanOwners.IsEmpty());
-	for (const auto& Child : NearChildren)
-		TestFalse(TEXT("A pending heightfield plan cannot substitute for a Native Fine receipt"), ScopedManager.VisibleTerrainNodes.Contains(Child));
-	const FVoxelHeightfieldNodeKey SurfaceOwner{EVoxelHeightfieldRepresentation::Surface, SurfaceKey.Coordinate, SurfaceKey.Level};
-	const auto* FirstPlan = ScopedManager.HeightfieldCoveragePlans.Find(SurfaceOwner);
-	if (!TestNotNull(TEXT("The actual Surface owner has an immutable local coverage plan"), FirstPlan))
-	{
-		AddInfo(FString::Printf(TEXT("Surface: level=%d ready=%d wanted=%d actor=%d plans=%d pendingOwners=%d full=%d scopes=%d"),
-			SurfaceKey.Level, ScopedManager.SurfaceReady.Contains(SurfaceKey), ScopedManager.GetInputRoot().SurfaceWanted.Contains(SurfaceKey),
-			ScopedManager.SurfaceSources.FindRef(SurfaceKey).IsValid(), ScopedManager.HeightfieldCoveragePlans.Num(),
-			ScopedManager.PendingHeightfieldPlanOwners.Num(), ScopedManager.bActiveCoverageFull, ScopedManager.ActiveDirtyCoverageRects.Num()));
-		for (const auto& Pair : ScopedManager.HeightfieldCoveragePlans)
-			AddInfo(FString::Printf(TEXT("Plan: rep=%d coordinate=%s level=%d"), int32(Pair.Key.Representation), *Pair.Key.Coordinate.ToString(), Pair.Key.Level));
-		ScopedScheduler.StopAndJoin();
-		return false;
-	}
-	const uint64 FirstPending = FirstPlan->PendingSignature;
-	auto RevisedSurface = MakeShared<FVoxelSurfaceTileData, ESPMode::ThreadSafe>(*Surface);
-	RevisedSurface->Revision = 2;
-	ScopedManager.SurfaceData.Add(SurfaceKey, RevisedSurface);
-	ScopedManager.SurfaceRevisions.Add(SurfaceKey, 2);
-	ScopedManager.IndexCoverage(SurfaceKey);
-	ScopedManager.RebuildHeightfieldTransitions({});
-	const auto& PendingState = ScopedManager.HeightfieldCoveragePlans.FindChecked(SurfaceOwner);
-	TestTrue(TEXT("Heightfield changes coalesce without canceling the in-flight immutable plan"),
-		FirstPending != 0 && PendingState.PendingSignature == FirstPending && PendingState.DesiredSignature != FirstPending);
-	const double HeightfieldDeadline = FPlatformTime::Seconds() + 10.0;
-	while (ScopedScheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < HeightfieldDeadline)
-	{
-		ScopedScheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	TestTrue(TEXT("A changed local input rejects the completed stale heightfield proof"),
-		!ScopedManager.HeightfieldCoveragePlans.FindChecked(SurfaceOwner).Plan.IsValid() &&
-		ScopedManager.HeightfieldCoveragePlans.FindChecked(SurfaceOwner).PendingSignature == 0);
-	ScopedManager.RebuildHeightfieldTransitions({});
-	while (ScopedScheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < HeightfieldDeadline)
-	{
-		ScopedScheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	ScopedManager.RebuildHeightfieldTransitions({});
-	TestTrue(TEXT("The coalesced heightfield revision eventually releases its topology wait"), ScopedManager.PendingHeightfieldPlanOwners.IsEmpty());
-	ScopedManager.PendingVolumeHandoffBoxes.Add({FIntVector(-1000000), FIntVector(1000000)});
-	TestTrue(TEXT("动态高度场保留真实体积交接等待"), ScopedManager.VolumeHandoffAffectsHeightfield(SurfaceOwner));
-	ScopedManager.GetInputRoot().bInitialLayout = true;
-	TestFalse(TEXT("固定初始分区不等待其他表示的旧覆盖交接"), ScopedManager.VolumeHandoffAffectsHeightfield(SurfaceOwner));
 	ScopedScheduler.StopAndJoin();
 	ScopedManager.Reset();
 	FixtureWorld->DestroyWorld(false);
 	GEngine->DestroyWorldContext(FixtureWorld);
 	return true;
 }
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHeightfieldLocalDependenciesTest,
-	"WHFramework.Voxel.Rendering.HeightfieldLocalDependencies",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelHeightfieldLocalDependenciesTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	TArray<int32> Ground, Water;
-	TArray<FVoxelBlockState> Materials;
-	TArray<uint8> WaterKinds;
-	WaterKinds.Init(0, 33 * 33);
-	Ground.Init(32, 33 * 33);
-	Water.Init(MIN_int32, 33 * 33);
-	Materials.Init(FVoxelBlockState(0, 0), 33 * 33);
-	TArray<FVoxelHeightfieldTileView> Views;
-	const auto AddView = [&](FIntPoint Coordinate, FIntPoint Origin, int32 Step)
-	{
-		auto& View = Views.AddDefaulted_GetRef();
-		View.Key = {EVoxelHeightfieldRepresentation::Surface, Coordinate, static_cast<uint8>(Step == 2 ? 1 : 0)};
-		View.Origin = Origin;
-		View.Side = 33;
-		View.Step = Step;
-		View.Revision = 1;
-		View.Ground = Ground;
-		View.Water = Water;
-		View.WaterKind = WaterKinds;
-		View.SurfaceStates = Materials;
-	};
-	AddView({-1, 0}, {-32, 0}, 1);
-	AddView({0, 0}, {0, 0}, 2);
-	AddView({-1, 1}, {-32, 32}, 1);
-	AddView({1000, 0}, {32000, 0}, 1);
-	const FVoxelHeightfieldNodeKey PendingKey{EVoxelHeightfieldRepresentation::Surface, {2, 0}, 0};
-	const TArray<FVoxelHeightfieldTileFootprint> Pending{{PendingKey, {64, 0}, 32, 1}};
-	TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldNodeKey>> Dependencies;
-	FVoxelHeightfieldTransitionBuilder::GatherOwnerDependencies(Views, Pending, Dependencies);
-	TestTrue(TEXT("A coarse owner retains its adjacent pending tile"), Dependencies[Views[1].Key].Contains(PendingKey));
-	TestEqual(TEXT("Distant owner remains independent of local waits"), Dependencies[Views[3].Key].Num(), 1);
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	FString Error;
-	if (!TestTrue(TEXT("The full heightfield transition reference builds"),
-		FVoxelHeightfieldTransitionBuilder::BuildEdges(Views, Edges, Error))) return false;
-	TestTrue(TEXT("Fixture contains mixed LOD seams"), !Edges.IsEmpty());
-	for (const auto& Edge : Edges)
-	{
-		TestTrue(TEXT("Local dependency closure includes every full-plan seam"), Dependencies[Edge.Owner].Contains(Edge.Neighbor));
-	}
-	TMap<FVoxelHeightfieldNodeKey, TArray<FVoxelHeightfieldNodeKey>> Reordered;
-	Algo::Reverse(Views);
-	FVoxelHeightfieldTransitionBuilder::GatherOwnerDependencies(Views, Pending, Reordered);
-	for (const auto& Pair : Dependencies)
-	{
-		TestTrue(TEXT("Dependency order is independent of input loading order"), Reordered[Pair.Key] == Pair.Value);
-	}
-	return true;
-}
-
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelInterestInputBudgetTest,
 	"WHFramework.Voxel.Rendering.InterestInputBudget",
@@ -1159,7 +461,7 @@ bool FVoxelInterestInputBudgetTest::RunTest(const FString& InParameters)
 	const FVoxelPublishGroupKey RetryKey{2, FIntVector::ZeroValue, 0};
 	const FGuid RetryGroup = Manager.BeginPublishGroup(RetryKey);
 	Manager.ActiveCoveragePublishGroups = MoveTemp(Manager.OpenPublishGroups);
-	Manager.CoverageContinuation = Manager.ResolveTransitionVisibilitySteps();
+	Manager.CoverageContinuation = Manager.ResolveCoverageVisibilitySteps();
 	{
 		TGuardValue<bool> ReadScope(Manager.bCoverageReadScope, true);
 		for (int32 Step = 0; Step < 16384 && !Manager.CoverageContinuation.IsComplete(); ++Step)
@@ -1308,113 +610,7 @@ bool FVoxelInterestInputBudgetTest::RunTest(const FString& InParameters)
 	for (int32 Slice = 0; Slice < 4096 && Manager.CommittedWorkspaceEvents; ++Slice) Advance(9);
 	if (!TestFalse(TEXT("冻结拓扑域前完成旧发布事件"), Manager.CommittedWorkspaceEvents.IsValid())) return false;
 	const FVoxelViewKey LocalProxy{FIntVector(2, 0, 0), 1};
-	const FVoxelViewKey UnreadyProxy{FIntVector(4, 0, 0), 3};
-	auto ProxyInputs = MakeShared<FVoxelTerrainPublicationInputs, ESPMode::ThreadSafe>(*Interest.PublicationInputs);
-	for (const auto& Key : {LocalProxy, UnreadyProxy})
-	{
-		Interest.VoxelProxy.Add(Key);
-		ProxyInputs->Proxy.Add(Key);
-		const FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}, 2,
-			Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ, Module->Manifest.BaseSampleHash, Module->GetRegistry()->Hash};
-		Interest.Geometry.Add(Geometry.Key, Geometry);
-		ProxyInputs->Geometry.Add(Geometry);
-	}
-	Interest.PublicationInputs = ProxyInputs;
-	Interest.PublicationRevision = 10;
-	QueueDesired(Interest);
-	if (!TestTrue(TEXT("冻结拓扑域使用正式发布输入工作区"),
-		Manager.BeginInterestWorkspace(Module->GetDesiredInterestSnapshot()))) return false;
-	Manager.AdvanceInterestWorkspace(FPlatformTime::Seconds());
-	TestEqual(TEXT("已到截止但未提交的游标不能提前替换拓扑域"), Manager.GetInputRoot().MaximumProxyLevel, uint8(0));
-	for (int32 Slice = 0; Slice < 4096 && Manager.AppliedInterestRevision != 10; ++Slice) Advance(10);
-	if (!TestEqual(TEXT("完整Proxy需求与原输入根一起接纳"), Manager.AppliedInterestRevision, uint64(10))) return false;
-	TestEqual(TEXT("尚未就绪的最高级别仍属于冻结拓扑域"), Manager.GetInputRoot().MaximumProxyLevel, uint8(3));
-	TestFalse(TEXT("冻结需求级别不伪造远端Proxy就绪"), Manager.VoxelProxyReady.Contains(UnreadyProxy));
-	Manager.bActiveCoverageFull = true;
-	Manager.RebuildVolumeTransitions({LocalProxy});
-	TestTrue(TEXT("只有低级节点就绪仍按完整冻结需求分区"),
-		Manager.VolumeCoveragePlans.Contains({FIntVector::ZeroValue, 3}));
-	const auto HeldCoverageRoot = Manager.AppliedInputRoot;
-	for (int32 Slice = 0; Slice < 4096 && Manager.CommittedWorkspaceEvents; ++Slice) Advance(10);
-	ProxyInputs = MakeShared<FVoxelTerrainPublicationInputs, ESPMode::ThreadSafe>(*Interest.PublicationInputs);
-	Interest.VoxelProxy.Remove(UnreadyProxy);
-	Interest.Geometry.Remove({EVoxelTerrainRepresentation::VoxelProxy, UnreadyProxy.Coordinate, UnreadyProxy.Level});
-	ProxyInputs->Proxy.Remove(UnreadyProxy);
-	ProxyInputs->Geometry.RemoveAll([UnreadyProxy](const FVoxelTerrainGeometry& Geometry)
-	{
-		return Geometry.Key == FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, UnreadyProxy.Coordinate, UnreadyProxy.Level};
-	});
-	Interest.PublicationInputs = ProxyInputs;
-	Interest.PublicationRevision = 11;
-	QueueDesired(Interest);
-	for (int32 Slice = 0; Slice < 4096 && Manager.AppliedInterestRevision != 11; ++Slice) Advance(11);
-	if (!TestEqual(TEXT("删除最高需求后新输入根可接纳"), Manager.AppliedInterestRevision, uint64(11))) return false;
-	TestEqual(TEXT("新需求重新计算拓扑域而不沿用已删上限"), Manager.GetInputRoot().MaximumProxyLevel, uint8(1));
-	Manager.CoverageInputRoot = HeldCoverageRoot;
-	{
-		TGuardValue<bool> ReadScope(Manager.bCoverageReadScope, true);
-		TestEqual(TEXT("旧覆盖续作仍读取其原冻结拓扑域"), Manager.GetInputRoot().MaximumProxyLevel, uint8(3));
-	}
-	Manager.CoverageInputRoot.Reset();
 	Manager.Reset();
-	const FVoxelViewKey DirectKey{FIntVector::ZeroValue, 1};
-	const FVoxelViewKey LaterKey{FIntVector(1000, 0, 0), 1};
-	Module->MaterialSet = NewObject<UVoxelMaterialSet>(Module);
-	FVoxelInterestSet DirectInterest;
-	const FVoxelTerrainGeometry DirectGeometry{{EVoxelTerrainRepresentation::VoxelProxy, DirectKey.Coordinate, DirectKey.Level}, 2,
-		Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ, Module->Manifest.BaseSampleHash, Module->GetRegistry()->Hash};
-	DirectInterest.Geometry.Add(DirectGeometry.Key, DirectGeometry);
-	DirectInterest.VoxelProxy = {DirectKey, LaterKey};
-	Module->CurrentInterest = MakeShared<const FVoxelInterestSet, ESPMode::ThreadSafe>(MoveTemp(DirectInterest));
-	Manager.AppliedInterestSnapshot = Module->CurrentInterest;
-	Manager.GetInputRoot().bInitialLayout = true;
-	Manager.GetInputRoot().MaximumProxyLevel = 1;
-	Manager.GetInputRoot().ProxyWanted = {DirectKey, LaterKey};
-	const uint64 DirectBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() +
-		VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(4096) + 6 * VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(256);
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> DirectLease;
-	if (!TestTrue(TEXT("首次直出数据沿用原常驻租约"), GeometryResources->Acquire(Control,
-		EVoxelTerrainResourcePool::Resident, DirectBytes, DirectLease))) return false;
-	auto DirectData = VoxelBoundedAllocation::MakeWorkerShared<FVoxelVoxelProxyData>(DirectLease);
-	DirectData->ResourceLease = DirectLease;
-	DirectData->Key = DirectKey;
-	DirectData->Geometry = DirectGeometry;
-	DirectData->Revision = Module->Runtime->GetChangeHierarchy().GetVoxelProxyRevision(DirectKey);
-	DirectData->Cells.Init(FVoxelBlockState(), 4096);
-	for (int32 Face = 0; Face < 6; ++Face)
-	{
-		DirectData->Known[Face] = true;
-		DirectData->Halo[Face].Init(FVoxelBlockState(), 256);
-	}
-	bool bSurfaceCoverageComplete = false;
-	if (!TestTrue(TEXT("直出夹具经正式入口完成表面覆盖采集"),
-		DirectData->AdvanceSurfaceCoverage(16, bSurfaceCoverageComplete, FixtureError) && bSurfaceCoverageComplete)) return false;
-	auto DirectPrepared = MakeShared<FVoxelTaskResult, ESPMode::ThreadSafe>();
-	DirectPrepared->Kind = EVoxelTaskKind::GenerateVoxelProxy;
-	DirectPrepared->Stamp = Manager.MakeRepresentationStamp(DirectGeometry, DirectData->Revision);
-	DirectPrepared->VoxelProxy = DirectData;
-	DirectPrepared->PreparedRevisionAdmission = EVoxelTerrainResourceAdmission::Granted;
-	const FVoxelTaskKey DirectDataKey{DirectPrepared->Kind, DirectPrepared->Stamp};
-	Manager.PreparedData.Add(DirectDataKey, DirectPrepared);
-	Manager.PreparedDataBytes = DirectPrepared->ResultBytes() + sizeof(FVoxelTaskResult) + sizeof(FVoxelTaskKey);
-	Manager.VoxelProxyData.Add(DirectKey, DirectData);
-	TestFalse(TEXT("首次直出不提交无接缝基础网格"), Manager.RequestVoxelProxy(DirectKey, 0, false));
-	TestFalse(TEXT("数据到达不冒充网格就绪"), Manager.VoxelProxyReady.Contains(DirectKey));
-	const double DirectDeadline = FPlatformTime::Seconds() + 10.0;
-	while (!Manager.VoxelProxyReady.Contains(DirectKey) && FPlatformTime::Seconds() < DirectDeadline)
-	{
-		verify(BeginFrame());
-		Manager.RebuildVolumeTransitions({});
-		Manager.PumpVolumeTransitions(FPlatformTime::Seconds() + 0.05);
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		EndFrame();
-		FPlatformProcess::Sleep(0.001f);
-	}
-	TestTrue(TEXT("没有临时基础网格仍可通过真实调度器完成最终网格"), Manager.VoxelProxyReady.Contains(DirectKey));
-	TestTrue(TEXT("最终网格保留接缝准备签名"), Manager.PreparedVolumeSignatures.Contains(DirectKey));
-	TestFalse(TEXT("最终网格接纳后归还原数据准备队列额度"), Manager.PreparedData.Contains(DirectDataKey));
-	TestFalse(TEXT("远端尚无数据的目标不会阻止无关区域直出，也不伪造其就绪"), Manager.VoxelProxyReady.Contains(LaterKey));
-	TestEqual(TEXT("首次邻接计划包含尚无数据的完整目标域"), Manager.VolumeCoveragePlans.Num(), 2);
 	Scheduler.StopAndJoin();
 	Manager.Reset();
 	return true;

@@ -89,7 +89,7 @@ bool FVoxelNetworkRepresentationInvalidateCodecTest::RunTest(const FString& InPa
 {
 	(void)InParameters;
 	FVoxelRepresentationInvalidate Source;
-	Source.Entries.Add({{{EVoxelTerrainRepresentation::VoxelProxy, FIntVector(-5, 4, 2), 1}, 2, -128, 128, 17, 23}, 123});
+	Source.Entries.Add({{{EVoxelTerrainRepresentation::Surface, FIntVector(-5, 4, 2), 1}, 2, -128, 128, 17, 23}, 123});
 	Source.Entries.Add({{{EVoxelTerrainRepresentation::Surface, FIntVector(8, -7, 0), 3}, 4, -128, 128, 17, 23}, 91});
 	TArray<uint8> Bytes;
 	FString Error;
@@ -120,41 +120,6 @@ bool FVoxelNetworkRepresentationDataCodecTest::RunTest(const FString& InParamete
 	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(3, FGuid::NewGuid(), 1, {}, 1);
 	FVoxelBinaryBuffer Bytes;
-
-	FVoxelVoxelProxyData Proxy;
-	Proxy.Key = { FIntVector(-3, 2, 1), 2 };
-	Proxy.Revision = 17;
-	Proxy.RequestId = 1;
-	Proxy.Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Proxy.Key.Coordinate, Proxy.Key.Level},
-		2, -128, 128, 17, 23};
-	Proxy.GridSide = int32(Proxy.Geometry.Key.SideCells() / Proxy.Geometry.SampleStepCells);
-	Proxy.Cells.Init(FVoxelBlockState { 3, 9 }, Proxy.GridSide * Proxy.GridSide * Proxy.GridSide);
-	if (!TestTrue(TEXT("Encode voxel proxy data"), FVoxelRepresentationSync::EncodeVoxelProxy(Proxy, Bytes, Error, Resources, Consumer))) return false;
-	FVoxelVoxelProxyData DecodedProxy;
-	if (!TestTrue(TEXT("Decode voxel proxy data"), FVoxelRepresentationSync::DecodeVoxelProxy(Bytes.Bytes, DecodedProxy, Error, Resources, Consumer)) ||
-		!TestEqual(TEXT("Voxel proxy complete cell count"), DecodedProxy.Cells.Num(), Proxy.Cells.Num())) return false;
-	TestEqual(TEXT("Voxel proxy key"), DecodedProxy.Key.Coordinate, Proxy.Key.Coordinate);
-	TestEqual(TEXT("Voxel proxy revision"), DecodedProxy.Revision, Proxy.Revision);
-	TestEqual(TEXT("Voxel proxy cell"), DecodedProxy.Cells[2048].Pack(), Proxy.Cells[2048].Pack());
-	const FVoxelTerrainSpatialKey SpatialKey = Proxy.Geometry.Key;
-	for (const int32 Step : {4, 8})
-	{
-		Proxy.Geometry.SampleStepCells = Step;
-		Proxy.GridSide = int32(Proxy.Geometry.Key.SideCells() / Step);
-		Proxy.Cells.Init(FVoxelBlockState{3, 9}, Proxy.GridSide * Proxy.GridSide * Proxy.GridSide);
-		if (!TestTrue(TEXT("Same spatial key encodes a different valid sampling identity"),
-			FVoxelRepresentationSync::EncodeVoxelProxy(Proxy, Bytes, Error, Resources, Consumer)) ||
-			!TestTrue(TEXT("Actual sampling identity decodes"), FVoxelRepresentationSync::DecodeVoxelProxy(Bytes.Bytes, DecodedProxy, Error, Resources, Consumer))) return false;
-		TestTrue(TEXT("Spatial identity is preserved independently of sampling"), DecodedProxy.Geometry.Key == SpatialKey);
-		TestTrue(TEXT("Complete sampling identity survives network roundtrip"), DecodedProxy.Geometry == Proxy.Geometry);
-		TestEqual(TEXT("Decoded grid follows actual geometry"), DecodedProxy.GridSide, Proxy.GridSide);
-	}
-	Proxy.Geometry.SampleStepCells = 1;
-	TestFalse(TEXT("Fine step cannot enter a Proxy response"), FVoxelRepresentationSync::EncodeVoxelProxy(Proxy, Bytes, Error, Resources, Consumer));
-	Proxy.Geometry.SampleStepCells = 8;
-	Proxy.GridSide = 16;
-	Proxy.Cells.SetNum(4096);
-	TestFalse(TEXT("Wrong proxy sampling resolution cannot encode"), FVoxelRepresentationSync::EncodeVoxelProxy(Proxy, Bytes, Error, Resources, Consumer));
 
 	FVoxelSurfaceTileData Surface;
 	Surface.Key = { FIntPoint(4, -5), 1 };
@@ -208,64 +173,6 @@ bool FVoxelNetworkRepresentationDataCodecTest::RunTest(const FString& InParamete
 		TestTrue(TEXT("Macro distant tree identity"),
 			DecodedMacro.DistantCells[0].SourceTreeId == Macro.DistantCells[0].SourceTreeId);
 	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelNetworkNaturalFarRepresentationTest,
-	"WHFramework.Voxel.Network.NaturalFarRepresentation",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelNetworkNaturalFarRepresentationTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	const TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config =
-		VoxelTest::MakeGenerationConfig();
-	const TSharedRef<FVoxelGenerationPlanCache, ESPMode::ThreadSafe> Cache =
-		MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
-	const TSharedRef<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator =
-		MakeShared<const FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache);
-	FVoxelWorldRuntime Runtime(3, true, VoxelTest::MakeRegistry(), Generator);
-	const int32 ResidentBefore = Runtime.NumSections();
-
-	FVoxelRepresentationBuildInput Input;
-	Input.Request.Type = EVoxelRepresentationWireType::VoxelProxy;
-	Input.Request.Key.Coordinate = FIntVector(8, -4, 1);
-	Input.Request.Key.Level = 1;
-	Input.Settings = Config->Recipe->Settings;
-	Input.Config = Config;
-	Input.Cache = Cache;
-	Input.Generator = Generator;
-	Input.Registry = VoxelTest::MakeRegistry();
-	Input.Request.Serial = 1;
-	Input.Request.Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Input.Request.Key.Coordinate, Input.Request.Key.Level},
-		2, Input.Settings.MinZ, Input.Settings.MaxZ, 17, 23};
-	Input.OverlayCapture.WorldEpoch = Runtime.Epoch();
-	Input.OverlayCapture.Bounds = FVoxelViewKey{Input.Request.Key.Coordinate, Input.Request.Key.Level}.GetBounds();
-	Input.OverlayCapture.Manifest.Settings = Input.Settings;
-	Input.OverlayCapture.Registry = Input.Registry;
-	Input.OverlayCapture.ReadLeaseSet = FVoxelRegionStore::CreateOverlayReadLeaseSet(Input.OverlayCapture);
-	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
-	const auto Consumer = FVoxelGenerationConsumerKey::Section(3, FGuid::NewGuid(), 1, {}, 1);
-	FVoxelBinaryBuffer Bytes;
-	FString Error;
-	const FVoxelTerrainGeometry ExpectedGeometry = Input.Request.Geometry;
-	FVoxelRepresentationPageBuild Build(Resources, Consumer);
-	if (!TestTrue(TEXT("Natural far representation initializes"), Build.Initialize(MoveTemp(Input), Error))) return false;
-	bool bComplete = false;
-	for (int32 StepIndex = 0; StepIndex < 4096 && !bComplete; ++StepIndex)
-	{
-		if (!TestTrue(TEXT("Natural far representation advances"), Build.Advance(Bytes, bComplete, Error))) return false;
-	}
-	if (!TestTrue(TEXT("Natural far representation completes bounded page work"), bComplete)) return false;
-	TestEqual(TEXT("Natural far build does not allocate exact runtime"), Runtime.NumSections(), ResidentBefore);
-
-	FVoxelVoxelProxyData Decoded;
-	if (!TestTrue(TEXT("Natural far representation decodes"), FVoxelRepresentationSync::DecodeVoxelProxy(Bytes.Bytes, Decoded, Error, Resources, Consumer))) return false;
-	const FVoxelViewKey ExpectedKey{ExpectedGeometry.Key.Coordinate, ExpectedGeometry.Key.Level};
-	const int32 Side = ExpectedKey.GetSide() / ExpectedGeometry.SampleStepCells;
-	TestTrue(TEXT("Network response retains requested sampling identity"), Decoded.Geometry == ExpectedGeometry);
-	TestEqual(TEXT("Natural far representation has complete proxy cells"), Decoded.Cells.Num(), Side * Side * Side);
 	return true;
 }
 
@@ -349,16 +256,17 @@ bool FVoxelNetworkFrozenPageCodecRetryTest::RunTest(const FString& InParameters)
 	Limits.WorkingBytes = 64 * 1024;
 	if (!Resources->Configure(Limits)) return false;
 	FVoxelRepresentationBuildInput Input;
-	Input.Request.Type = EVoxelRepresentationWireType::VoxelProxy;
-	Input.Request.Key = {FIntVector(8, -4, 1), 1};
+	Input.Request.Type = EVoxelRepresentationWireType::SurfaceProxy;
+	Input.Request.Key = {FIntVector(8, -4, 0), 1};
 	Input.Request.Serial = 37;
 	Input.Settings = Config->Recipe->Settings;
 	Input.Config = Config; Input.Cache = Cache; Input.Generator = Generator; Input.Registry = VoxelTest::MakeRegistry();
-	Input.Request.Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Input.Request.Key.Coordinate, 1},
-		2, Input.Settings.MinZ, Input.Settings.MaxZ, 17, 23};
+	Input.Request.Geometry = {{EVoxelTerrainRepresentation::Surface, Input.Request.Key.Coordinate, 1},
+		1, Input.Settings.MinZ, Input.Settings.MaxZ, 17, 23};
 	Input.Revision = 19;
 	Input.OverlayCapture.WorldEpoch = 72;
-	Input.OverlayCapture.Bounds = FVoxelViewKey{Input.Request.Key.Coordinate, 1}.GetBounds();
+	if (!Input.Request.Geometry.Key.TryBounds(Input.Settings.MinZ, Input.Settings.MaxZ,
+		Input.OverlayCapture.Bounds.Min, Input.OverlayCapture.Bounds.Max)) return false;
 	Input.OverlayCapture.Manifest.Settings = Input.Settings;
 	Input.OverlayCapture.Registry = Input.Registry;
 	Input.OverlayCapture.ReadLeaseSet = FVoxelRegionStore::CreateOverlayReadLeaseSet(Input.OverlayCapture);
@@ -386,8 +294,8 @@ bool FVoxelNetworkFrozenPageCodecRetryTest::RunTest(const FString& InParameters)
 	if (!TestTrue(TEXT("One retry encodes the retained generated body"), Build.Advance(Encoded, bComplete, Error)) ||
 		!TestTrue(TEXT("Retry completes without rebuilding/taking page twice"), bComplete)) return false;
 	TestTrue(TEXT("Retry retains original overlay proof"), Build.GetOverlayReadResult().Snapshot == OriginalSnapshot);
-	FVoxelVoxelProxyData Decoded;
-	if (!TestTrue(TEXT("Retained encoded page decodes"), FVoxelRepresentationSync::DecodeVoxelProxy(
+	FVoxelSurfaceTileData Decoded;
+	if (!TestTrue(TEXT("Retained encoded page decodes"), FVoxelRepresentationSync::DecodeSurface(
 		Encoded.Bytes, Decoded, Error, Resources, Consumer))) return false;
 	TestTrue(TEXT("Retry preserves complete geometry"), Decoded.Geometry == ExpectedGeometry);
 	TestEqual(TEXT("Retry preserves request serial"), Decoded.RequestId, uint64(37));
@@ -403,7 +311,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FVoxelNetworkRemoteAdmissionCapacityTest::RunTest(const FString& InParameters)
 {
 	(void)InParameters;
-	FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::VoxelProxy, {}, 1}, 2, -128, 128, 17, 23};
+	FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::Surface, {}, 1}, 2, -128, 128, 17, 23};
 	TestTrue(TEXT("Actual Proxy geometry is admitted"), FVoxelRemotePageBuild::RawCapacity(Geometry) > 0);
 	Geometry.SampleStepCells = 0;
 	TestEqual(TEXT("Zero sampling rejected before division"), FVoxelRemotePageBuild::RawCapacity(Geometry), uint64(0));

@@ -97,7 +97,7 @@ bool FVoxelKnownSamplingTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("Coverage and sampling are independent"), VoxelStreamingGeometry::BuildShards(Geometry, 64, 4096, Shards, Error));
 	TestEqual(TEXT("512-cell coverage at step 1 is sharded, not coarsened"), Shards.Num(), 512);
 	TestEqual(TEXT("Sample step unchanged"), Geometry.SampleStepCells, 1);
-	Geometry.Key.Representation = EVoxelTerrainRepresentation::VoxelProxy;
+	Geometry.Key.Representation = EVoxelTerrainRepresentation::Surface;
 	TestFalse(TEXT("Proxy cannot claim exact sampling"), Geometry.Validate(Error));
 	Geometry.SampleStepCells = 2;
 	TestTrue(TEXT("Actual Proxy step is explicit"), Geometry.Validate(Error));

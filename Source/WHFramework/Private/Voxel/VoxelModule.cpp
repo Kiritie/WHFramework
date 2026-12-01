@@ -129,9 +129,9 @@ namespace
 			if (!Interest) return;
 			const FVoxelTerrainResourceLease* Leases[] = {MetadataLease.Get(), Interest->DemandLease.Get(), Interest->CompositionLease.Get(),
 				Interest->CopyLease.Get(), Interest->FinalizationLease.Get(), Interest->CoarseCompositionLease.Get(),
-				Interest->CoarsePlanLeases[0].Get(), Interest->CoarsePlanLeases[1].Get(), Interest->CoarsePlanLeases[2].Get(), Delta.ResourceLease.Get()};
+				Interest->CoarsePlanLeases[0].Get(), Interest->CoarsePlanLeases[1].Get(), Delta.ResourceLease.Get()};
 			const TCHAR* Names[] = {TEXT("metadata"), TEXT("demand"), TEXT("composition"), TEXT("copy"), TEXT("finalization"),
-				TEXT("coarseComposition"), TEXT("coarse0"), TEXT("coarse1"), TEXT("coarse2"), TEXT("delta")};
+				TEXT("coarseComposition"), TEXT("surface"), TEXT("macro"), TEXT("delta")};
 			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Leases); ++Index)
 			{
 				const auto* Lease = Leases[Index];
@@ -1125,9 +1125,27 @@ void UVoxelModule::NotifyCollisionChanged(const FIntVector& InSection)
 	WakeSimulationSection(InSection);
 }
 
+void UVoxelModule::ReleaseFineVoxelBase(const FIntVector& InSection)
+{
+	if (!Runtime || !ViewManager || !GetWorld() || GetWorld()->GetNetMode() != NM_Standalone) return;
+	bool bExpected = false;
+	if (IsCollisionReady(InSection) || ViewManager->IsFineGeometryPrepared(InSection) ||
+		ViewManager->FindFineCollisionGeometry(InSection, bExpected))
+		Runtime->ReleaseMaterializedBase(InSection);
+}
+
 void UVoxelModule::NotifyFineCollisionGeometryReady(const FVoxelFineShardKey& InKey)
 {
 	check(IsInGameThread());
+	if (GetWorld() && GetWorld()->GetNetMode() == NM_Standalone)
+	{
+		const int32 Side = InKey.SideCells / VoxelBlock::Size;
+		const FIntVector Base = InKey.Min / VoxelBlock::Size;
+		for (int32 Z = 0; Z < Side; ++Z)
+			for (int32 Y = 0; Y < Side; ++Y)
+				for (int32 X = 0; X < Side; ++X)
+					ReleaseFineVoxelBase(Base + FIntVector(X, Y, Z));
+	}
 	if (CollisionPresenter) CollisionPresenter->NotifyFineGeometryReady(InKey);
 }
 
@@ -1367,9 +1385,11 @@ FVoxelTerrainFrameContext& UVoxelModule::GetTerrainFrameContext()
 }
 
 FVoxelGenerationDependencyStatus UVoxelModule::EnsureGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer,
-	const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, const bool bInAllowContinuation)
+	const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, const bool bInAllowContinuation,
+	const double InDeadlineSeconds)
 {
-	return EmergeManager ? EmergeManager->EnsureGenerationFacts(InConsumer, InBounds, InPriority, bInAllowContinuation) :
+	return EmergeManager ? EmergeManager->EnsureGenerationFacts(InConsumer, InBounds, InPriority, bInAllowContinuation,
+		InDeadlineSeconds) :
 		FVoxelGenerationDependencyStatus{false, true, TEXT("地形事实Owner尚未初始化")};
 }
 
@@ -1556,24 +1576,11 @@ bool UVoxelModule::TryCountPublishedTerrainMeshes(int32& OutCount, uint64& OutSe
 }
 #endif
 
-FVoxelProxyPublicationState UVoxelModule::CaptureProxyPublicationState(const FVoxelViewKey& InKey, const uint64 InExpectedEpoch) const
-{
-	if (!IsInGameThread())
-	{
-		FVoxelProxyPublicationState State;
-		State.Error = TEXT("Proxy probe must be queried on the game thread");
-		return State;
-	}
-	if (ViewManager) return ViewManager->CaptureProxyPublicationState(InKey, InExpectedEpoch);
-	FVoxelProxyPublicationState State;
-	State.Error = TEXT("Proxy view manager is unavailable");
-	return State;
-}
-
 TMap<FName, FVoxelPlanDiagnostics> UVoxelModule::GetPlanDiagnostics() const
 {
 	TMap<FName, FVoxelPlanDiagnostics> Result;
-	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology")};
+	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology"), TEXT("HydrologyTopology"), TEXT("HydrologyPath")};
+	static_assert(UE_ARRAY_COUNT(Names) == static_cast<uint8>(EVoxelGenerationPlanKind::Count));
 	for (uint8 Index = 0; Index < UE_ARRAY_COUNT(Names); ++Index)
 	{
 		const auto Kind = static_cast<EVoxelGenerationPlanKind>(Index);
@@ -1740,7 +1747,7 @@ FIntPoint UVoxelModule::GetLocalFineRadiusLimits() const
 	const FVoxelStreamingSourceView& SourceView = ViewSettings.DefaultSourceView;
 	const int32 Minimum = ViewSettings.Fine.MinimumRadiusCells(SourceView);
 	const int32 Side = FMath::Max(1, ViewSettings.Fine.ShardSideCells);
-	return FIntPoint(Minimum, FMath::Max(Minimum, SourceView.VoxelProxyRadiusCells / Side * Side));
+	return FIntPoint(Minimum, FMath::Max(Minimum, FVoxelFineStreamingPolicy::MaximumLocalRadiusCells / Side * Side));
 }
 
 bool UVoxelModule::SetLocalFineRadiusCells(int32 InRadiusCells)
@@ -1827,6 +1834,21 @@ bool UVoxelModule::UpdateSource(const FGuid& InId, const FVoxelStreamingSource& 
 		return false;
 	}
 	FVoxelStreamingSource Updated = InSource;
+	if (Source->PlayerClaim.bPlayerOwned && Source->Value.InitialLayoutCenter)
+	{
+		const FIntVector Claimed = Source->PlayerClaim.Token.CandidateCell;
+		if (Updated.Center.X == Claimed.X && Updated.Center.Y == Claimed.Y &&
+			FMath::Abs(int64(Updated.Center.Z) - Claimed.Z) < VoxelBlock::Size)
+		{
+			Updated.InitialLayoutCenter = Source->Value.InitialLayoutCenter;
+			Updated.VerticalFovDegrees = Source->Value.VerticalFovDegrees;
+			Updated.ViewportHeightPixels = Source->Value.ViewportHeightPixels;
+		}
+		else
+		{
+			Updated.InitialLayoutCenter.Reset();
+		}
+	}
 	if (GetWorld()->GetNetMode() == NM_DedicatedServer)
 	{
 		Updated.Capabilities &= ~(EVoxelStreamingCapability::FineVisual |
@@ -2085,7 +2107,7 @@ bool UVoxelModule::RequestRemoteRepresentation(
 {
 	UWorld* World = GetWorld();
 	if (IsAuthority() || !World || World->bIsTearingDown || !FMath::IsFinite(BlockSize()) || BlockSize() <= 0.0 ||
-		InType == EVoxelRepresentationWireType::None || InType > EVoxelRepresentationWireType::MacroTerrain)
+		(InType != EVoxelRepresentationWireType::SurfaceProxy && InType != EVoxelRepresentationWireType::MacroTerrain))
 	{
 		return false;
 	}
@@ -2113,38 +2135,18 @@ bool UVoxelModule::RequestRemoteRepresentation(
 		const FSource* Live = Sources.Find(Pair.Key);
 		if (!Live || !Live->Owner.IsValid() || !Live->Value.bLocalView || !Source.bLocalView ||
 			!Source.Has(EVoxelStreamingCapability::FineVisual)) continue;
-		const bool bLocalOnly = Source.Has(EVoxelStreamingCapability::LocalRefinement) && !Source.Has(EVoxelStreamingCapability::WorldVisual);
-		if (!Source.Has(EVoxelStreamingCapability::WorldVisual) && !(bLocalOnly && InType == EVoxelRepresentationWireType::VoxelProxy)) continue;
-		const int32 StageIndex = int32(InType) - 1;
+		if (!Source.Has(EVoxelStreamingCapability::WorldVisual)) continue;
+		const int32 StageIndex = int32(InType) - int32(EVoxelRepresentationWireType::SurfaceProxy);
 		if (Accepted.bHasStageCenters) Source.Center = Accepted.StageCenters[StageIndex];
-		if (InType == EVoxelRepresentationWireType::VoxelProxy && Source.View.VoxelProxyVerticalHalfExtentCells <= 0) continue;
-		if (InType == EVoxelRepresentationWireType::VoxelProxy && !bLocalOnly && Source.View.VoxelProxyRadiusCells <= 0) continue;
 		if (InType == EVoxelRepresentationWireType::SurfaceProxy && Source.View.SurfaceRadiusCells <= 0) continue;
 		if (InType == EVoxelRepresentationWireType::MacroTerrain && Source.View.MacroRadiusCells <= 0) continue;
 		if (InType == EVoxelRepresentationWireType::MacroTerrain)
 		{
 			const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
-			const int32 Inner = Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface :
-				(Source.View.VoxelProxyRadiusCells > 0 ? Ranges.Proxy : Ranges.Fine);
+			const int32 Inner = Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface : Ranges.Fine;
 			const double FarX = FMath::Max(FMath::Abs(double(Minimum.X) - Source.Center.X), FMath::Abs(double(Maximum.X) - Source.Center.X));
 			const double FarY = FMath::Max(FMath::Abs(double(Minimum.Y) - Source.Center.Y), FMath::Abs(double(Maximum.Y) - Source.Center.Y));
 			if (Ranges.Macro <= Inner || (Inner > 0 && FarX * FarX + FarY * FarY <= FMath::Square(double(Inner)))) continue;
-		}
-		if (bLocalOnly)
-		{
-			const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
-			double Radius = double(Ranges.Fine) + double(Source.View.InitialChunkSideCells) * 2.0;
-			if (Accepted.FineBounds.IsValid())
-			{
-				const double X = FMath::Max(FMath::Abs(double(Accepted.FineBounds.Min.X) - Source.Center.X), FMath::Abs(double(Accepted.FineBounds.Max.X) - Source.Center.X));
-				const double Y = FMath::Max(FMath::Abs(double(Accepted.FineBounds.Min.Y) - Source.Center.Y), FMath::Abs(double(Accepted.FineBounds.Max.Y) - Source.Center.Y));
-				Radius = FMath::CeilToDouble(FMath::Sqrt(X * X + Y * Y)) + double(Source.View.InitialChunkSideCells) * 2.0;
-			}
-			if (!FMath::IsFinite(Radius) || Radius > MAX_int32) continue;
-			// 本地细化的外圈来自实际 FineBounds，不能再被配置中的 Fine 半径扩大。
-			Source.View.FineRadiusCells = 0;
-			Source.View.VoxelProxyRadiusCells = FMath::Max(0, int32(Radius));
-			if (Source.View.VoxelProxyRadiusCells == 0) continue;
 		}
 		if (!UVoxelModuleNetworkComponent::IsRepresentationInRangeForView(FVector(Source.Center), InType, Bounds, Source.View)) continue;
 		UObject* SourceOwner = Live->Owner.Get();
@@ -2396,27 +2398,20 @@ void UVoxelModule::RefreshInterest(
 	Request.Stamp = AttemptStamp;
 	const auto RenderRoot = ViewManager ? ViewManager->CapturePresentedSnapshot() : nullptr;
 	const auto PhysicsRoot = CollisionPresenter ? CollisionPresenter->CaptureSnapshot() : nullptr;
-	const bool bCaptureShards = InterestRuntime && InterestRuntime->HasPendingFineWindow();
-	const int32 ShardCount = bCaptureShards && CurrentInterest->PublicationInputs ? CurrentInterest->PublicationInputs->FineShards.Num() : 0;
-	const int32 MaximumRows = bCaptureShards && CurrentInterest->PublicationInputs ? CurrentInterest->PublicationInputs->MaximumFeedbackSections : 0;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FeedbackLease;
 	const uint64 FeedbackBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineResidencyFeedback>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineFeedbackCapture>() +
-		VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelFineSectionCoverage>(MaximumRows) +
-		VoxelBoundedAllocation::MapBytes<FVoxelFineShardKey, FVoxelFineShardReadiness>(ShardCount) +
 		VoxelBoundedAllocation::MapBytes<FGuid, FIntVector>(Sources.Num());
 	if (!AcceptAllocation(PlanningResources->TryAcquire(SourcesConsumer, EVoxelTerrainResourcePool::Input,
 		FeedbackBytes, FeedbackLease, 0, SourcesCapture->Lease->Bytes(), 1), TEXT("feedback capture"), FeedbackBytes, SourcesCapture->Lease->Bytes())) return;
 	auto Feedback = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineResidencyFeedback>(FeedbackLease);
-	Feedback->Sections.Reserve(MaximumRows);
-	Feedback->Shards.Reserve(ShardCount);
 	Feedback->LastAcceptedPositions.Reserve(Sources.Num());
 	Feedback->ResourceLease = MoveTemp(FeedbackLease);
-	Feedback->PreparationSeconds = ViewSettings.Fine.MinimumPreparationSeconds;
+	Feedback->PreparationSeconds = ViewSettings.Fine.MaximumPreparationSeconds;
 	for (const auto& Pair : Sources) Feedback->LastAcceptedPositions.Add(Pair.Key, Pair.Value.LastAcceptedPosition);
 	auto Capture = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineFeedbackCapture>(Feedback->ResourceLease, CurrentInterest.ToSharedRef(),
 		RenderRoot, PhysicsRoot, Runtime->GetChangeHierarchy(), Manifest, Shapes->GetContentHash(), ++SafetyCaptureSerial,
-		bCaptureShards, Feedback.ToSharedRef());
+		Feedback.ToSharedRef());
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> WorkLease;
 	const uint64 WorkBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestTaskPayload>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestRuntime>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestSet>() +
@@ -2462,6 +2457,7 @@ void UVoxelModule::RefreshInterest(
 		if (!Request.BindExecute((*Scheduler).GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : (*Scheduler).GetControlConsumer()),
 			[SourcesCapture, WorldManifest = Manifest, Settings = ViewSettings,
 		Runtime = InterestRuntime, Capture, Payload, ShapeRevision = Shapes->GetContentHash(), CustomModelPaddingCells,
+		bUseFineGeometryForCollision = GetWorld() && GetWorld()->GetNetMode() == NM_Standalone,
 		Resources = Scheduler->GetTerrainResources(), PlanningStamp = Request.Stamp, PlanningAge = Request.FirstRunnableSeconds](const TAtomic<bool>& Cancel)
 	{
 		FVoxelTaskResult Result;
@@ -2469,22 +2465,23 @@ void UVoxelModule::RefreshInterest(
 		{
 			return Result;
 		}
-		if (!Capture->Advance(128, Cancel))
-		{
-			Result.bSuccess = Result.bContinue = !Cancel.Load();
-			return Result;
-		}
 		Payload->bCapacityWaiting.Store(false);
 		if (!Payload->CandidateRuntime)
 			Payload->CandidateRuntime = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestRuntime>(Payload->MetadataLease, *Runtime);
 		Payload->CandidateRuntime->SetCustomModelPaddingCells(CustomModelPaddingCells);
+		if (bUseFineGeometryForCollision) Payload->CandidateRuntime->UseFineGeometryForCollision();
 		Payload->CandidateRuntime->BindPlanningResources(Resources, {EVoxelGenerationConsumerKind::WorldFact,
 			PlanningStamp.WorldEpoch, PlanningStamp.OwnerId, PlanningStamp.OwnerIncarnation,
 			EVoxelGenerationSpatialKind::Bounds, FIntVector(MIN_int32), FIntVector(MAX_int32), PlanningStamp.Token}, PlanningAge);
 		const auto ReadSection = [&Capture](const FIntVector& Key) { return Capture->ReadSection(Key); };
+		const auto ReadShard = [&Capture, &Cancel](const FVoxelFineShardKey& Key)
+		{
+			return Cancel.Load() ? FVoxelFineShardReadiness{} : Capture->ReadShard(Key);
+		};
 		const FVoxelFineSectionLookup SectionLookup(ReadSection);
+		const FVoxelFineShardLookup ShardLookup(ReadShard);
 		Payload->bChanged = Payload->CandidateRuntime->UpdateSnapshot(SourcesCapture->Values, WorldManifest, Settings,
-			Payload->Interest, Payload->Delta, Payload->bHasSnapshot, &Capture->GetFeedback().Get(), &SectionLookup);
+			Payload->Interest, Payload->Delta, Payload->bHasSnapshot, &Capture->GetFeedback().Get(), &SectionLookup, &ShardLookup);
 		if (!Payload->Interest) Payload->Interest = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestSet>(Payload->MetadataLease);
 		Payload->Interest->SafetyContentRevision = Capture->GetFeedback()->ContentRevision;
 		Payload->Interest->SafetyWorldEpoch = PlanningStamp.WorldEpoch;
@@ -2707,6 +2704,7 @@ void UVoxelModule::ApplyTask(FVoxelTaskResult&& InResult)
 				if (ViewManager)
 				{
 					ViewManager->InvalidateNeighbors(Section);
+					ReleaseFineVoxelBase(Section);
 				}
 				if (CollisionPresenter)
 				{
@@ -2730,7 +2728,6 @@ void UVoxelModule::ApplyTask(FVoxelTaskResult&& InResult)
 		}
 		return;
 	case EVoxelTaskKind::BuildFineMesh:
-	case EVoxelTaskKind::BuildVoxelProxy:
 	case EVoxelTaskKind::BuildSurface:
 	case EVoxelTaskKind::BuildWater:
 	case EVoxelTaskKind::BuildMacro:
@@ -2796,36 +2793,14 @@ void UVoxelModule::UpdateReadiness()
 			}
 		}
 	}
-	for (const FIntVector& Key : CurrentInterest->PlayableFineKeys)
-	{
-		CheckRequiredSection(Key);
-		for (int32 Face = 0; Face < 6; ++Face)
-		{
-			FIntVector Neighbor = Key;
-			Neighbor[Face / 2] += (Face & 1) ? -1 : 1;
-			if (CurrentInterest->Exact.Contains(Neighbor))
-			{
-				CheckRequiredSection(Neighbor);
-			}
-		}
-		if (WorldState == EVoxelWorldState::Failed)
-		{
-			break;
-		}
-	}
 	FVoxelPrimaryFineReadiness PrimaryFine;
-	FVoxelPrimaryFineReadiness PlayableFine;
 	if (ViewManager)
 	{
 		PrimaryFine = ViewManager->GetPrimaryFineReadiness(CurrentInterest->Warmup);
-		PlayableFine = ViewManager->GetFineRadiusReadiness(CurrentInterest->PlayableFineKeys);
 	}
 	Snapshot.RequiredPrimaryFineSections = PrimaryFine.Required;
 	Snapshot.ReadyPrimaryFineSections = PrimaryFine.Ready;
 	Snapshot.RenderablePrimaryFineSections = PrimaryFine.Renderable;
-	Snapshot.RequiredPlayableFineSections = PlayableFine.Required;
-	Snapshot.ReadyPlayableFineSections = PlayableFine.Ready;
-	Snapshot.PresentedPlayableFineSections = PlayableFine.Presented;
 	Snapshot.RequiredPrimaryRepresentations = PrimaryFine.Required;
 	Snapshot.ReadyPrimaryRepresentations = PrimaryFine.Ready;
 	Snapshot.PendingCriticalDependencies =
@@ -2835,12 +2810,10 @@ void UVoxelModule::UpdateReadiness()
 		Snapshot.ReadySpawnSections >= Snapshot.RequiredSpawnSections;
 	const bool bSpawnCollisionReady = bSpawnDataReady &&
 		Snapshot.ReadyCollisionSections >= Snapshot.RequiredCollisionSections;
-	// A preview source may request a playable fine radius without marking any
-	// warmup sections for fine rendering. In that case the warmup fine gate is
-	// vacuously satisfied, while the playable radius still must be presented.
+	const bool bPlayableVisualReady = ViewManager && ViewManager->HasPrimaryRepresentation();
 	const bool bPrimaryViewReady = bSpawnCollisionReady &&
-		(PrimaryFine.Required == 0 || PrimaryFine.IsComplete()) && PlayableFine.IsComplete();
-	if (WorldState == EVoxelWorldState::Failed || PrimaryFine.bFailed || PlayableFine.bFailed)
+		(PrimaryFine.Required == 0 || PrimaryFine.IsComplete()) && bPlayableVisualReady;
+	if (WorldState == EVoxelWorldState::Failed || PrimaryFine.bFailed)
 	{
 		Snapshot.bFailed = true;
 		ReadyStage = EVoxelWorldReadyStage::Failed;
@@ -2878,7 +2851,7 @@ void UVoxelModule::UpdateReadiness()
 		UE_LOG(
 			LogTemp,
 			Display,
-			TEXT("Voxel readiness stage %d -> %d; warmup=%d/%d collision=%d/%d primary=%d/%d playableFine=%d/%d presented=%d critical=%d"),
+			TEXT("Voxel readiness stage %d -> %d; warmup=%d/%d collision=%d/%d primary=%d/%d critical=%d"),
 			static_cast<int32>(PreviousReadyStage),
 			static_cast<int32>(ReadyStage),
 			Snapshot.ReadySpawnSections,
@@ -2887,9 +2860,6 @@ void UVoxelModule::UpdateReadiness()
 			Snapshot.RequiredCollisionSections,
 			Snapshot.ReadyPrimaryRepresentations,
 			Snapshot.RequiredPrimaryRepresentations,
-			Snapshot.ReadyPlayableFineSections,
-			Snapshot.RequiredPlayableFineSections,
-			Snapshot.PresentedPlayableFineSections,
 			Snapshot.PendingCriticalDependencies);
 	}
 	ReadinessSnapshot = Snapshot;
@@ -3035,10 +3005,11 @@ bool UVoxelModule::IsTerrainSafeAt(const FGuid& InSource, const FBox& InWorldBou
 	}
 	// 来源位置或速度变化会使下一窗口暂未准入；实际移动仍以本次范围的最新物理和视觉回执为准。
 	if (bRequiresVisual && !ViewManager) return false;
-	const FVector Minimum = InWorldBounds.Min / BlockSize();
-	const FVector Maximum = InWorldBounds.Max / BlockSize();
-	const FIntVector First(FMath::FloorToInt(Minimum.X / 16.0), FMath::FloorToInt(Minimum.Y / 16.0), FMath::FloorToInt(Minimum.Z / 16.0));
-	const FIntVector Last(FMath::CeilToInt(Maximum.X / 16.0) - 1, FMath::CeilToInt(Maximum.Y / 16.0) - 1, FMath::CeilToInt(Maximum.Z / 16.0) - 1);
+	const double SectionSize = BlockSize() * VoxelBlock::Size;
+	const FVector Minimum = InWorldBounds.Min / SectionSize;
+	const FVector Maximum = InWorldBounds.Max / SectionSize;
+	const FIntVector First(FMath::FloorToInt(Minimum.X), FMath::FloorToInt(Minimum.Y), FMath::FloorToInt(Minimum.Z));
+	const FIntVector Last(FMath::CeilToInt(Maximum.X) - 1, FMath::CeilToInt(Maximum.Y) - 1, FMath::CeilToInt(Maximum.Z) - 1);
 	const FIntVector Count = Last - First + FIntVector(1);
 	if (Count.GetMin() <= 0 || Count.GetMax() > 64 || int64(Count.X) * Count.Y * Count.Z > 64) return false;
 	for (int32 Z = First.Z; Z <= Last.Z; ++Z)
@@ -3046,7 +3017,14 @@ bool UVoxelModule::IsTerrainSafeAt(const FGuid& InSource, const FBox& InWorldBou
 			for (int32 X = First.X; X <= Last.X; ++X)
 			{
 				const FIntVector Key(X, Y, Z);
-				if (!IsCollisionReady(Key) || (bRequiresVisual && !ViewManager->IsLatestFinePresented(Key))) return false;
+				const bool bCollisionReady = IsCollisionReady(Key);
+				const bool bVisualReady = !bRequiresVisual || ViewManager->IsLatestFinePresented(Key);
+				if (!bCollisionReady || !bVisualReady)
+				{
+					UE_CLOG(FParse::Param(FCommandLine::Get(), TEXT("TerrainStartupStageDetails")), LogTemp, Display, TEXT("Movement terrain unavailable: section=%s collision=%d fine=%d"),
+						*Key.ToString(), bCollisionReady, bVisualReady);
+					return false;
+				}
 			}
 	return true;
 }

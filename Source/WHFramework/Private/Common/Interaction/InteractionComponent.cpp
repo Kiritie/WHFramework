@@ -30,10 +30,16 @@ void UInteractionComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	bEndingPlay = true;
 	CancelInteractions();
+	TArray<TWeakObjectPtr<UObject>> RemainingOwners;
+	InteractionOwners.GetKeys(RemainingOwners);
+	for (const TWeakObjectPtr<UObject>& Owner : RemainingOwners)
+	{
+		if (Owner.IsValid()) EndInteraction(Owner.Get());
+	}
 	IInteractionAgentInterface* Agent = GetInteractionAgent();
 	if (Agent)
 	{
-		if (IInteractionAgentInterface* Other = Agent->GetInteractingAgent(); Other && Other != Agent) Other->GetInteractionComponent()->CancelInteractions();
+		if (IInteractionAgentInterface* Other = Agent->GetInteractingAgent(); Other && Other != Agent) Other->GetInteractionComponent()->CancelInteractionsFor(GetOwner());
 		const auto Targets = Agent->GetOverlappingAgents();
 		for (IInteractionAgentInterface* Target : Targets) OnAgentLeave(Target);
 		Agent->SetInteractingAgent(nullptr, true);
@@ -95,8 +101,8 @@ TArray<AActor*> UInteractionComponent::GetAvailableTargets() const
 	{
 		AActor* Actor = Cast<AActor>(Target);
 		if (!IsValid(Actor) || !Agent->IsInteractable(Target)) continue;
-		if (Target->GetInteractingAgent() && Target->GetInteractingAgent() != Agent) continue;
-		if (UInteractionComponent* Component = Target->GetInteractionComponent(); Component && !Component->GetOptions(GetOwner()).IsEmpty()) Targets.Add(Actor);
+		if (UInteractionComponent* Component = Target->GetInteractionComponent(); Component &&
+			Component->CanBeginInteraction(GetOwner()) && !Component->GetOptions(GetOwner()).IsEmpty()) Targets.Add(Actor);
 	}
 	return Targets;
 }
@@ -141,8 +147,18 @@ bool UInteractionComponent::BeginInteraction(AActor* InInteractor, UObject* InOw
 	IInteractionAgentInterface* Agent = Cast<IInteractionAgentInterface>(InInteractor);
 	IInteractionAgentInterface* Target = GetInteractionAgent();
 	if (!IsValid(InOwner) || !CanBeginInteraction(InInteractor)) return false;
-	InteractionOwners.Add(InOwner);
-	if (!Target->GetInteractingAgent()) Target->SetInteractingAgent(Agent);
+	if (const TWeakObjectPtr<AActor>* Existing = InteractionOwners.Find(InOwner); Existing && Existing->Get() != InInteractor) return false;
+	InteractionOwners.Add(InOwner, InInteractor);
+	if (bAllowConcurrentInteractions && Agent != Target)
+	{
+		if (!Agent->InteractingAgent)
+		{
+			Agent->InteractingAgent = Target;
+			Agent->OnEnterInteract(Target);
+			Target->OnEnterInteract(Agent);
+		}
+	}
+	else if (!Target->GetInteractingAgent()) Target->SetInteractingAgent(Agent);
 	NotifyAvailabilityChanged();
 	return true;
 }
@@ -154,12 +170,45 @@ bool UInteractionComponent::CanBeginInteraction(AActor* InInteractor) const
 	return IsValid(InInteractor) && Agent && Target && IsInteractable() && !bEndingPlay && !bCancelling &&
 		Agent->GetInteractionComponent()->IsInteractable() && !Agent->GetInteractionComponent()->bEndingPlay && !Agent->GetInteractionComponent()->bCancelling &&
 		(!Agent->GetInteractingAgent() || Agent->GetInteractingAgent() == Target) &&
-		(!Target->GetInteractingAgent() || Target->GetInteractingAgent() == Agent);
+		(!Target->GetInteractingAgent() || Target->GetInteractingAgent() == Agent) &&
+		(Agent != Target || InteractionOwners.IsEmpty() || HasInteractionFor(InInteractor));
+}
+
+bool UInteractionComponent::HasInteractionFor(const AActor* InInteractor) const
+{
+	if (!IsValid(InInteractor)) return false;
+	for (const auto& Owner : InteractionOwners)
+	{
+		if (Owner.Key.IsValid() && Owner.Value.Get() == InInteractor) return true;
+	}
+	return false;
 }
 
 void UInteractionComponent::EndInteraction(UObject* InOwner)
 {
-	if (!InteractionOwners.Remove(InOwner) || !InteractionOwners.IsEmpty()) return;
+	const TWeakObjectPtr<AActor>* Participant = InteractionOwners.Find(InOwner);
+	if (!Participant) return;
+	const TWeakObjectPtr<AActor> PreviousParticipant = *Participant;
+	InteractionOwners.Remove(InOwner);
+	if (bAllowConcurrentInteractions && PreviousParticipant.Get() != GetOwner())
+	{
+		AActor* ParticipantActor = PreviousParticipant.Get();
+		if (ParticipantActor && !HasInteractionFor(ParticipantActor))
+		{
+			IInteractionAgentInterface* ParticipantAgent = Cast<IInteractionAgentInterface>(ParticipantActor);
+			IInteractionAgentInterface* Target = GetInteractionAgent();
+			if (ParticipantAgent && ParticipantAgent != Target && ParticipantAgent->InteractingAgent == Target)
+			{
+				ParticipantAgent->InteractingAgent = nullptr;
+				ParticipantAgent->OnLeaveInteract(Target);
+				Target->OnLeaveInteract(ParticipantAgent);
+				ParticipantAgent->GetInteractionComponent()->RefreshTargets();
+			}
+		}
+		NotifyAvailabilityChanged();
+		return;
+	}
+	if (!InteractionOwners.IsEmpty()) return;
 	IInteractionAgentInterface* Agent = GetInteractionAgent()->GetInteractingAgent();
 	GetInteractionAgent()->SetInteractingAgent(nullptr, true);
 	if (Agent) Agent->GetInteractionComponent()->RefreshTargets();
@@ -179,7 +228,7 @@ void UInteractionComponent::SetInteractable(bool bValue)
 	{
 		IInteractionAgentInterface* Other = GetInteractionAgent()->GetInteractingAgent();
 		CancelInteractions();
-		if (Other && Other != GetInteractionAgent()) Other->GetInteractionComponent()->CancelInteractions();
+		if (Other && Other != GetInteractionAgent()) Other->GetInteractionComponent()->CancelInteractionsFor(GetOwner());
 	}
 	NotifyAvailabilityChanged();
 }
@@ -224,10 +273,12 @@ TArray<FInteractionOptionView> UInteractionComponent::GetOptions(AActor* InInter
 
 bool UInteractionComponent::ExecuteOption(AActor* InInteractor, FGameplayTag InOptionTag, FText& OutReason)
 {
-	if (!InInteractor || ExecutingOptions.Contains(InOptionTag) || GetRunningAction(InOptionTag) || !IsInteractable() || bEndingPlay) return false;
+	const TSet<FGameplayTag>* Executing = ExecutingOptions.Find(InInteractor);
+	if (!InInteractor || (Executing && Executing->Contains(InOptionTag)) || GetRunningAction(InOptionTag, InInteractor) || !IsInteractable() || bEndingPlay) return false;
 	IInteractionAgentInterface* InteractorAgent = Cast<IInteractionAgentInterface>(InInteractor);
 	IInteractionAgentInterface* TargetAgent = GetInteractionAgent();
-	if (!InteractorAgent || !TargetAgent || !TargetAgent->IsOverlapping(InteractorAgent))
+	if (!InteractorAgent || !TargetAgent || (InteractorAgent != TargetAgent && !TargetAgent->IsOverlapping(InteractorAgent) &&
+		TargetAgent->GetInteractingAgent() != InteractorAgent && !HasInteractionFor(InInteractor)))
 	{
 		OutReason = NSLOCTEXT("Interaction", "OutOfRange", "目标已离开交互范围。");
 		return false;
@@ -245,10 +296,12 @@ bool UInteractionComponent::ExecuteOption(AActor* InInteractor, FGameplayTag InO
 bool UInteractionComponent::ExecuteOptionObject(AActor* InInteractor, const UInteractionOptionBase* InOption, FText& OutReason)
 {
 	const FGameplayTag OptionTag = InOption ? InOption->OptionTag : FGameplayTag();
-	if (!InInteractor || !InOption || !OptionTag.IsValid() || ExecutingOptions.Contains(OptionTag) || GetRunningAction(OptionTag) || !IsInteractable() || bEndingPlay) return false;
+	const TSet<FGameplayTag>* Executing = ExecutingOptions.Find(InInteractor);
+	if (!InInteractor || !InOption || !OptionTag.IsValid() || (Executing && Executing->Contains(OptionTag)) || GetRunningAction(OptionTag, InInteractor) || !IsInteractable() || bEndingPlay) return false;
 	IInteractionAgentInterface* InteractorAgent = Cast<IInteractionAgentInterface>(InInteractor);
 	IInteractionAgentInterface* TargetAgent = GetInteractionAgent();
-	if (!InteractorAgent || !TargetAgent || !TargetAgent->IsOverlapping(InteractorAgent))
+	if (!InteractorAgent || !TargetAgent || (InteractorAgent != TargetAgent && !TargetAgent->IsOverlapping(InteractorAgent) &&
+		TargetAgent->GetInteractingAgent() != InteractorAgent && !HasInteractionFor(InInteractor)))
 	{
 		OutReason = NSLOCTEXT("Interaction", "OutOfRange", "目标已离开交互范围。");
 		return false;
@@ -275,10 +328,14 @@ bool UInteractionComponent::ExecuteOptionObject(AActor* InInteractor, const UInt
 	if(!ValidatedOption->IsEnabled(Context, OutReason)) return false;
 
 	bool bSucceeded = false;
-	ExecutingOptions.Add(OptionTag);
+	ExecutingOptions.FindOrAdd(InInteractor).Add(OptionTag);
 	ON_SCOPE_EXIT
 	{
-		ExecutingOptions.Remove(OptionTag);
+		if (TSet<FGameplayTag>* Active = ExecutingOptions.Find(InInteractor))
+		{
+			Active->Remove(OptionTag);
+			if (Active->IsEmpty()) ExecutingOptions.Remove(InInteractor);
+		}
 	};
 	TArray<UInteractionActionExecution*> Started;
 	bSucceeded = true;
@@ -303,11 +360,12 @@ bool UInteractionComponent::ExecuteOptionObject(AActor* InInteractor, const UInt
 	return bSucceeded;
 }
 
-UInteractionActionExecution* UInteractionComponent::GetRunningAction(FGameplayTag InOptionTag) const
+UInteractionActionExecution* UInteractionComponent::GetRunningAction(FGameplayTag InOptionTag, const AActor* InInteractor) const
 {
 	for (UInteractionActionExecution* Execution : ActiveActions)
 	{
-		if (Execution->GetOptionTag() == InOptionTag && Execution->GetState() == EInteractionActionState::Running) return Execution;
+		if (Execution->GetOptionTag() == InOptionTag && Execution->GetState() == EInteractionActionState::Running &&
+			(!InInteractor || Execution->GetContext().Interactor == InInteractor)) return Execution;
 	}
 	return nullptr;
 }
@@ -328,10 +386,36 @@ void UInteractionComponent::CancelInteractions()
 	OnInteractionCancelled.Broadcast();
 }
 
-void UInteractionComponent::FinishActions(FGameplayTag InOptionTag)
+void UInteractionComponent::CancelInteractionsFor(AActor* InInteractor)
+{
+	if (!InInteractor || bCancelling) return;
+	if (!bAllowConcurrentInteractions)
+	{
+		if (HasInteractionFor(InInteractor) || GetInteractionAgent()->GetInteractingAgent() == Cast<IInteractionAgentInterface>(InInteractor))
+		{
+			CancelInteractions();
+		}
+		return;
+	}
+	TGuardValue<bool> Guard(bCancelling, true);
+	const auto Actions = ActiveActions;
+	for (UInteractionActionExecution* Execution : Actions)
+	{
+		if (Execution && Execution->GetContext().Interactor == InInteractor) Execution->Cancel();
+	}
+	OnInteractionParticipantCancelled.Broadcast(InInteractor);
+}
+
+void UInteractionComponent::FinishActions(FGameplayTag InOptionTag, const AActor* InInteractor)
 {
 	const auto Actions = ActiveActions;
-	for (UInteractionActionExecution* Execution : Actions) if (Execution->GetOptionTag() == InOptionTag) Execution->Finish();
+	for (UInteractionActionExecution* Execution : Actions)
+	{
+		if (Execution->GetOptionTag() == InOptionTag && (!InInteractor || Execution->GetContext().Interactor == InInteractor))
+		{
+			Execution->Finish();
+		}
+	}
 }
 
 void UInteractionComponent::NotifyOptionsChanged()

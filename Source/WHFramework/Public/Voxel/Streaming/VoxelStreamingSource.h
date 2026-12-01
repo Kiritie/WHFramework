@@ -82,9 +82,9 @@ struct WHFRAMEWORK_API FVoxelStreamingSourceView
 	GENERATED_BODY()
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "16", UIMin = "16"))
-	int32 InitialChunkSideCells = 16;
+	int32 InitialChunkSideCells = 32;
 
-	// F0 交互核心的名义水平半径；实际 Section 覆盖包含安全扩展与对齐。
+	// 用于当前来源附近区段的调度优先级。
 	UPROPERTY(
 		EditAnywhere,
 		BlueprintReadWrite,
@@ -122,22 +122,6 @@ struct WHFRAMEWORK_API FVoxelStreamingSourceView
 		meta = (ClampMin = "0.0"))
 	float FinePredictionSeconds = 0.75f;
 
-	// VoxelProxy 的水平外半径。
-	UPROPERTY(
-		EditAnywhere,
-		BlueprintReadWrite,
-		Category = "Voxel|View",
-		meta = (ClampMin = "0"))
-	int32 VoxelProxyRadiusCells = 341;
-
-	// VoxelProxy 独立 Z 半高；禁止继续借 FineVerticalHalfExtentCells。
-	UPROPERTY(
-		EditAnywhere,
-		BlueprintReadWrite,
-		Category = "Voxel|View",
-		meta = (ClampMin = "0"))
-	int32 VoxelProxyVerticalHalfExtentCells = 43;
-
 	// Surface 外半径。
 	UPROPERTY(
 		EditAnywhere,
@@ -170,6 +154,8 @@ struct WHFRAMEWORK_API FVoxelStreamingSource
 		return SchedulingPriority == INDEX_NONE ? Priority : SchedulingPriority;
 	}
 	FIntVector Center = FIntVector::ZeroValue;
+	TOptional<FIntVector> InitialLayoutCenter;
+	FIntVector GetLayoutCenter() const { return InitialLayoutCenter.Get(Center); }
 	FVector Direction = FVector::ForwardVector;
 	FVector VelocityCellsPerSecond = FVector::ZeroVector;
 	float VerticalFovDegrees = 90.0f;

@@ -194,19 +194,23 @@ bool FVoxelAssetCuboidRoundTripTest::RunTest(const FString& InParameters)
 	if (!TestTrue(TEXT("Stage a legacy part conversion"), FVoxelAssetEditing::Stage(Source, {Pack}, Candidate, Error))) { AddError(Error); return false; }
 	TestEqual(TEXT("Contiguous legacy cells become one voxel"), Candidate.Parts[0].Cuboids.Num(), 1);
 	TestTrue(TEXT("Legacy cells are removed only from the staged result"), Candidate.Parts[0].Cells.IsEmpty() && Source.Parts[0].Cells.Num() == 4);
-	FVoxelAssetMeshResult BeforeLowPoly, AfterLowPoly;
-	if (!TestTrue(TEXT("Build original low-poly mesh"), FVoxelAssetMesh::Build(Source, BeforeLowPoly, Error, nullptr, {}, false, EVoxelAssetRenderMode::LowPoly))) { AddError(Error); return false; }
-	if (!TestTrue(TEXT("Build packed low-poly mesh"), FVoxelAssetMesh::Build(Candidate, AfterLowPoly, Error, nullptr, {}, false, EVoxelAssetRenderMode::LowPoly))) { AddError(Error); return false; }
-	TestEqual(TEXT("Packed low-poly mesh retains vertex count"), AfterLowPoly.VertexCount, BeforeLowPoly.VertexCount);
-	TestEqual(TEXT("Packed low-poly mesh retains section count"), AfterLowPoly.Sections.Num(), BeforeLowPoly.Sections.Num());
-	if (AfterLowPoly.Sections.Num() == BeforeLowPoly.Sections.Num())
+	FVoxelAssetEdit Unpack;
+	Unpack.Type = EVoxelAssetEdit::UnpackPartCuboids;
+	Unpack.Target = PartId;
+	FVoxelAssetData FixedGrid;
+	if (!TestTrue(TEXT("Switch aligned variable voxels back to fixed grid"), FVoxelAssetEditing::Stage(Candidate, {Unpack}, FixedGrid, Error)))
 	{
-		for (int32 Section = 0; Section < BeforeLowPoly.Sections.Num(); ++Section)
-		{
-			TestTrue(TEXT("Packed low-poly positions are unchanged"), AfterLowPoly.Sections[Section].Positions == BeforeLowPoly.Sections[Section].Positions);
-			TestTrue(TEXT("Packed low-poly triangles are unchanged"), AfterLowPoly.Sections[Section].Indices == BeforeLowPoly.Sections[Section].Indices);
-		}
+		AddError(Error);
+		return false;
 	}
+	TestFalse(TEXT("The switched part uses fixed grid"), FixedGrid.Parts[0].bVariableSizeVoxels);
+	TestEqual(TEXT("Switching restores the original number of cells"), FixedGrid.Parts[0].Cells.Num(), SourcePart.Cells.Num());
+	FVoxelAssetData OffGrid = Candidate;
+	OffGrid.Parts[0].Cuboids[0].SizeCm.X += 0.25 * SourcePart.CellSizeCm;
+	TestFalse(TEXT("Switching rejects dimensions that cannot be represented exactly"), FVoxelAssetEditing::Stage(OffGrid, {Unpack}, FixedGrid, Error));
+	FVoxelAssetMeshResult PackedPixel;
+	if (!TestTrue(TEXT("Build packed pixel mesh"), FVoxelAssetMesh::Build(Candidate, PackedPixel, Error))) { AddError(Error); return false; }
+	TestFalse(TEXT("Low Poly does not reconstruct a packed pixel model"), FVoxelAssetMesh::Build(Candidate, PackedPixel, Error, nullptr, {}, false, EVoxelAssetRenderMode::LowPoly));
 	FVoxelAssetEdit Carve;
 	Carve.Type = EVoxelAssetEdit::EraseCuboidRegion;
 	Carve.Target = PartId;

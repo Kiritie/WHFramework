@@ -29,7 +29,8 @@ enum class EVoxelCoverageSourceDisposition : uint8
 {
 	Include,
 	SuppressUnpresented,
-	WaitForPresentation
+	WaitForPresentation,
+	PreserveWithoutUpdate
 };
 
 class WHFRAMEWORK_API FVoxelViewPublisher
@@ -44,12 +45,11 @@ public:
 		const FVector& InLocation,
 		double InScale,
 		FVoxelSectionMeshResult&& InMesh,
-		int32 InTerrainStage,
-		bool bInTransition = false);
+		int32 InTerrainStage);
 	bool StageImmutable(const FGuid& InGroup, FVoxelViewSourceId& InOutSourceId,
 		const FVector& InLocation, double InScale,
 		TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> InMesh,
-		int32 InTerrainStage, bool bInTransition = false);
+		int32 InTerrainStage);
 	bool SetCoverage(const FGuid& InGroup, FVoxelViewSourceId InSourceId, TArray<FBox> InWorldCellBoxes,
 		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommonBoxes = nullptr);
 	bool SetSharedCoverage(const FGuid& InGroup, FVoxelViewSourceId InSourceId,
@@ -156,7 +156,6 @@ private:
 		TArray<FBox> Bounds;
 		uint64 Serial = 0;
 		int32 TerrainStage = 3;
-		bool bTransition = false;
 	};
 	using FPriorityBoundsPtr = TSharedPtr<const FDeferredPriorityDemand, ESPMode::ThreadSafe>;
 
@@ -181,7 +180,6 @@ private:
 		bool bHasDesiredExclusions = false;
 		TArray<FBox> LocalWorldBoxes;
 		TArray<TObjectPtr<UVoxelMeshComponent>> Components;
-		bool bTransition = false;
 		bool bDirty = true;
 		bool bPresented = false;
 		bool bHidden = false;
@@ -204,7 +202,6 @@ private:
 		TArray<FBox> ChangedBounds;
 		TArray<FBox> LocalWorldBoxes;
 		bool bSourceDirty = true;
-		bool bTransition = false;
 		bool bRetainSource = false;
 		bool bUnchanged = false;
 		int32 GroupIndex = INDEX_NONE;
@@ -237,9 +234,7 @@ private:
 		bool bNativeBootstrapWaiting = false;
 		FBox Bounds = FBox(ForceInit);
 		TArray<FBox> ChangedBounds;
-		// Proxy 接缝可能服务于 Fine 交接，实际更新阶段不能仅由 owner 类别推断。
 		int32 TerrainStage = 3;
-		bool bTransition = false;
 		bool bIndependentInitial = false;
 		TArray<int32> UpdateIndices;
 		TArray<FVoxelViewSourceId> VisibilitySources;

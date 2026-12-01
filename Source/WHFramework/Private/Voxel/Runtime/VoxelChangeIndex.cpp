@@ -303,10 +303,10 @@ bool FVoxelChangeIndex::VisitLocked(const FVoxelGenerationBounds& InBounds,
 {
 	if (InCancel && InCancel->Load()) return false;
 	if (!InBounds.IsValid()) return true;
-	const FIntVector MinSection(VoxelGeneration::FloorDivide(InBounds.Min.X, 16),
-		VoxelGeneration::FloorDivide(InBounds.Min.Y, 16), VoxelGeneration::FloorDivide(InBounds.Min.Z, 16));
-	const FIntVector MaxSection(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, 16),
-		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, 16), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, 16));
+	const FIntVector MinSection(VoxelGeneration::FloorDivide(InBounds.Min.X, VoxelBlock::Size),
+		VoxelGeneration::FloorDivide(InBounds.Min.Y, VoxelBlock::Size), VoxelGeneration::FloorDivide(InBounds.Min.Z, VoxelBlock::Size));
+	const FIntVector MaxSection(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, VoxelBlock::Size),
+		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, VoxelBlock::Size), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, VoxelBlock::Size));
 	auto VisitMask = [&](const FIntVector& InRegion, const TConstArrayView<uint64> InMask)
 	{
 		const FInt64Vector RegionMin(int64(InRegion.X) * 8, int64(InRegion.Y) * 8, int64(InRegion.Z) * 8);

@@ -19,6 +19,7 @@
 #include "Voxel/Authoring/VoxelAssetFactory.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
 #include "Voxel/Authoring/VoxelAssetThumbnailRenderer.h"
+#include "VoxelAssetIconSource.h"
 #include "Voxel/Authoring/SVoxelAssetAI.h"
 #include "Voxel/Authoring/SVoxelAssetPreset.h"
 
@@ -180,24 +181,34 @@ namespace VoxelAssetEditorRegistration
 				if ((Owner && Owner->IsAsset()) || FPackageName::DoesPackageExist(Entry.Key)) continue;
 				FString Placeholder;
 				if (!FPackageName::TryConvertLongPackageNameToFilename(Entry.Value.Directory / TEXT("Placeholder"), Placeholder, TEXT(".uasset"))) continue;
-				const FString Directory = FPaths::GetPath(Placeholder);
-				TArray<FString> Files;
-				IFileManager::Get().FindFilesRecursive(Files, *Directory, TEXT("*"), true, false);
-				bool bOnlyOwnedIconSources = true;
-				for (const FString& File : Files)
+				TArray<FString> DirectoriesToInspect = {FPaths::GetPath(Placeholder)};
+				FGuid SourceId;
+				FString IconPlaceholder;
+				if (FGuid::ParseExact(FPaths::GetCleanFilename(Entry.Value.Directory), EGuidFormats::Digits, SourceId) && SourceId.IsValid() &&
+					VoxelAssetIconSource::Resolve(Entry.Value.Directory / (SourceId.ToString(EGuidFormats::Digits) + TEXT(".png")), IconPlaceholder))
 				{
-					FGuid FileId;
-					if (FPaths::GetPath(File) != Directory || !FPaths::GetExtension(File).Equals(TEXT("png"), ESearchCase::IgnoreCase) ||
-						!FGuid::ParseExact(FPaths::GetBaseFilename(File), EGuidFormats::Digits, FileId) || !FileId.IsValid())
-					{
-						bOnlyOwnedIconSources = false;
-						break;
-					}
+					DirectoriesToInspect.AddUnique(FPaths::GetPath(IconPlaceholder));
 				}
-				if (bOnlyOwnedIconSources)
+				for (const FString& Directory : DirectoriesToInspect)
 				{
-					for (const FString& File : Files) IFileManager::Get().Delete(*File, false, true);
-					IFileManager::Get().DeleteDirectory(*Directory, false, false);
+					TArray<FString> Files;
+					IFileManager::Get().FindFilesRecursive(Files, *Directory, TEXT("*"), true, false);
+					bool bOnlyOwnedIconSources = true;
+					for (const FString& File : Files)
+					{
+						FGuid FileId;
+						if (FPaths::GetPath(File) != Directory || !FPaths::GetExtension(File).Equals(TEXT("png"), ESearchCase::IgnoreCase) ||
+							!FGuid::ParseExact(FPaths::GetBaseFilename(File), EGuidFormats::Digits, FileId) || !FileId.IsValid())
+						{
+							bOnlyOwnedIconSources = false;
+							break;
+						}
+					}
+					if (bOnlyOwnedIconSources)
+					{
+						for (const FString& File : Files) IFileManager::Get().Delete(*File, false, true);
+						IFileManager::Get().DeleteDirectory(*Directory, false, false);
+					}
 				}
 			}
 			return false;

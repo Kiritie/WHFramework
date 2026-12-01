@@ -40,7 +40,9 @@ public:
 	bool IsGliding() const;
 	bool IsSprinting() const;
 	bool IsWaitingForTerrain() const;
+	uint64 GetTerrainWaitCount() const;
 	bool IsHeadUnderWater() const;
+	const FCharacterMovementEnvironment& GetMovementEnvironment() const { return Environment; }
 	FSimpleMulticastDelegate OnWaterStateChanged;
 	const FCharacterMovementConstraint& GetMovementConstraint() const;
 	FOnCharacterMovementLanded OnMovementLanded;
@@ -97,6 +99,7 @@ private:
 	FCharacterMovementConstraint GetSimulationConstraint() const;
 	ICharacterMovementEnvironmentInterface* GetEnvironmentProvider() const;
 	void RefreshEnvironment();
+	void SetWaitingForTerrain(bool bInWaiting);
 	void SetMovementEnvironment(const FCharacterMovementEnvironment& InEnvironment);
 	void SelectEnvironmentMovement();
 	void PhysClimbing(float InDeltaSeconds, int32 InIterations);
@@ -131,4 +134,5 @@ private:
 	float BaseRotationSpeed = 360.f;
 	float ConfiguredStepHeight = -1.f;
 	uint64 ObservedWorldEpoch = 0;
+	uint64 TerrainWaitCount = 0;
 };

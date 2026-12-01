@@ -1,13 +1,17 @@
 #include "Voxel/Task/VoxelTaskScheduler.h"
 
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "Misc/IQueuedWork.h"
+#include "Misc/QueuedThreadPool.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
 
 #include "Voxel/Geometry/VoxelCollisionBuilder.h"
 #include "Voxel/Geometry/VoxelSectionMesher.h"
+#include "Voxel/Rendering/VoxelFineShardBuild.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Save/VoxelDeltaTypes.h"
@@ -17,11 +21,38 @@
 
 struct FVoxelTaskExecutionReservation
 {
+	struct FQueuedTerrainWork final : IQueuedWork
+	{
+		explicit FQueuedTerrainWork(FVoxelTaskScheduler::FTaskBody InBody)
+			: Body(MoveTemp(InBody)), Completion(TEXT("Voxel terrain worker completion"))
+		{
+		}
+
+		virtual void DoThreadedWork() override
+		{
+			Body();
+			UE::Tasks::FTaskEvent Done = MoveTemp(Completion);
+			// 先释放后台捕获，再通知主线程退休原生任务与授额。
+			delete this;
+			Done.Trigger();
+		}
+
+		virtual void Abandon() override
+		{
+			Body.Slot->Cancel.Store(true);
+			DoThreadedWork();
+		}
+
+		FVoxelTaskScheduler::FTaskBody Body;
+		UE::Tasks::FTaskEvent Completion;
+	};
+
 	// Slot 的函数、结果、错误缓冲与共享控制器沿原租约存活。
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NativeLease;
 	FVoxelGenerationConsumerKey Consumer;
 	uint64 ErrorBytes = 0;
+	bool bUseDedicatedWorker = false;
 	FVoxelTaskScheduler::FSlot Slot;
 };
 
@@ -32,13 +63,64 @@ namespace
 	constexpr TCHAR TaskReceiptRequestError[] = TEXT("InvalidRequest: voxel task receipt");
 	static_assert(UE_ARRAY_COUNT(TaskReceiptCapacityError) <= UE_ARRAY_COUNT(TaskBudgetError));
 	static_assert(UE_ARRAY_COUNT(TaskReceiptRequestError) <= UE_ARRAY_COUNT(TaskBudgetError));
+	TAutoConsoleVariable<int32> CVarVoxelDedicatedWorkerPool(TEXT("voxel.DedicatedWorkerPool"), 1,
+		TEXT("Use dedicated terrain computation threads for newly initialized voxel schedulers."));
+
 	struct FSchedulerAllocation
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+		TSharedPtr<FQueuedThreadPool> TerrainWorkers;
+		bool bTerrainBackendConfigured = false;
 	};
 
 	constexpr SIZE_T SchedulerAllocationOffset = Align(sizeof(FSchedulerAllocation), alignof(FVoxelTaskScheduler));
 	constexpr uint32 SchedulerAllocationAlignment = FMath::Max(alignof(FSchedulerAllocation), alignof(FVoxelTaskScheduler));
+	FSchedulerAllocation& GetSchedulerAllocation(FVoxelTaskScheduler& InScheduler)
+	{
+		return *reinterpret_cast<FSchedulerAllocation*>(reinterpret_cast<uint8*>(&InScheduler) - SchedulerAllocationOffset);
+	}
+
+	TSharedPtr<FQueuedThreadPool> AcquireTerrainWorkerPool()
+	{
+		check(IsInGameThread());
+		static TWeakPtr<FQueuedThreadPool> ProcessPool;
+		if (auto Existing = ProcessPool.Pin()) return Existing;
+		TSharedPtr<FQueuedThreadPool> Pool = MakeShareable(FQueuedThreadPool::Allocate());
+		const int32 Threads = FMath::Clamp(FPlatformMisc::NumberOfCoresIncludingHyperthreads(), 1, 4096);
+		if (!Pool->Create(Threads, 1024 * 1024, TPri_Normal, TEXT("VoxelTerrain")))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("Voxel terrain worker pool creation failed; using UE shared workers"));
+			return nullptr;
+		}
+		ProcessPool = Pool;
+		UE_LOG(LogTemp, Display, TEXT("Voxel terrain worker pool ready: threads=%d"), Pool->GetNumThreads());
+		return Pool;
+	}
+
+	bool IsDedicatedTerrainWork(const FVoxelTaskRequest& InRequest)
+	{
+		switch (InRequest.Kind)
+		{
+		case EVoxelTaskKind::GenerateExactBase:
+		case EVoxelTaskKind::BuildCollision:
+		case EVoxelTaskKind::BuildFineMesh:
+		case EVoxelTaskKind::BuildFineShard:
+		case EVoxelTaskKind::BuildSurface:
+		case EVoxelTaskKind::BuildWater:
+		case EVoxelTaskKind::BuildMacro:
+		case EVoxelTaskKind::BuildViewCoverage:
+		case EVoxelTaskKind::BuildInterest:
+		case EVoxelTaskKind::BuildGenerationPlan:
+		case EVoxelTaskKind::GenerateSurface:
+		case EVoxelTaskKind::GenerateMacro:
+			return true;
+		case EVoxelTaskKind::ProjectBackground:
+			return InRequest.bTerrainDataOnly;
+		default:
+			return false;
+		}
+	}
+
 	struct FReceiptDeleter
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
@@ -68,12 +150,9 @@ namespace
 		{
 		case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
-		case EVoxelTaskKind::BuildVoxelProxy:
 		case EVoxelTaskKind::BuildSurface:
 		case EVoxelTaskKind::BuildWater:
 		case EVoxelTaskKind::BuildMacro:
-		case EVoxelTaskKind::BuildViewTransition:
-		case EVoxelTaskKind::BuildVolumeTransition:
 			return true;
 		case EVoxelTaskKind::BuildViewCoverage:
 			return InRequest.bPublicationContinuation;
@@ -92,13 +171,9 @@ int32 TerrainLane(const FVoxelTaskRequest& Request)
 		case EVoxelTaskKind::DecodeOverlay: return static_cast<int32>(EVoxelTaskServiceLane::Exact);
 		case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh: return static_cast<int32>(EVoxelTaskServiceLane::Fine);
-		case EVoxelTaskKind::GenerateVoxelProxy: return static_cast<int32>(EVoxelTaskServiceLane::ProxyData);
 		case EVoxelTaskKind::GenerateSurface: return static_cast<int32>(EVoxelTaskServiceLane::SurfaceData);
 		case EVoxelTaskKind::GenerateMacro: return static_cast<int32>(EVoxelTaskServiceLane::MacroData);
 		case EVoxelTaskKind::BuildViewCoverage: return static_cast<int32>(EVoxelTaskServiceLane::Coverage);
-		case EVoxelTaskKind::BuildViewTransition:
-		case EVoxelTaskKind::BuildVolumeTransition: return static_cast<int32>(EVoxelTaskServiceLane::Transition);
-		case EVoxelTaskKind::BuildVoxelProxy: return static_cast<int32>(EVoxelTaskServiceLane::ProxyMesh);
 		case EVoxelTaskKind::BuildSurface:
 		case EVoxelTaskKind::BuildWater: return static_cast<int32>(EVoxelTaskServiceLane::SurfaceMesh);
 		case EVoxelTaskKind::BuildMacro: return static_cast<int32>(EVoxelTaskServiceLane::MacroMesh);
@@ -115,8 +190,19 @@ int32 TerrainLane(const FVoxelTaskRequest& Request)
 
 	bool IsRepresentationDataKind(const EVoxelTaskKind InKind)
 	{
-		return InKind == EVoxelTaskKind::GenerateVoxelProxy ||
-			InKind == EVoxelTaskKind::GenerateSurface || InKind == EVoxelTaskKind::GenerateMacro;
+		return InKind == EVoxelTaskKind::GenerateSurface || InKind == EVoxelTaskKind::GenerateMacro;
+	}
+
+	bool UsesStableExactAdmission(const EVoxelTaskKind InKind)
+	{
+		return InKind == EVoxelTaskKind::GenerateExactBase || InKind == EVoxelTaskKind::DecodeOverlay ||
+			InKind == EVoxelTaskKind::BuildCollision;
+	}
+
+	int64 CompletionCapacityPerBand(const FVoxelTaskBudget& InBudget)
+	{
+		// 每个服务带保留一帧提交缓冲和一批执行名额，前置接纳与后台开工共用此额度。
+		return int64(InBudget.MaxCompletedResultsPerFrame) + InBudget.MaxConcurrentTasks;
 	}
 
 	int32 TerrainPriorityBand(const FVoxelTaskRequest& Request)
@@ -130,9 +216,6 @@ int32 TerrainLane(const FVoxelTaskRequest& Request)
 		case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
 			return 0;
-		case EVoxelTaskKind::GenerateVoxelProxy:
-		case EVoxelTaskKind::BuildVoxelProxy:
-			return 1;
 		case EVoxelTaskKind::GenerateSurface:
 		case EVoxelTaskKind::BuildSurface:
 		case EVoxelTaskKind::BuildWater:
@@ -140,8 +223,6 @@ int32 TerrainLane(const FVoxelTaskRequest& Request)
 		case EVoxelTaskKind::GenerateMacro:
 		case EVoxelTaskKind::BuildMacro:
 			return 3;
-		case EVoxelTaskKind::BuildVolumeTransition:
-			return Request.WorkClass <= EVoxelWorkClass::Interactive ? 0 : 1;
 		default:
 			return Request.WorkClass >= EVoxelWorkClass::Critical &&
 				Request.WorkClass <= EVoxelWorkClass::Interactive ? -1 : 4;
@@ -158,13 +239,10 @@ int32 TerrainLane(const FVoxelTaskRequest& Request)
 		{
 		case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh: return 0;
-		case EVoxelTaskKind::BuildVoxelProxy: return InStage == INDEX_NONE ? 1 : InStage;
 		case EVoxelTaskKind::BuildSurface:
 		case EVoxelTaskKind::BuildWater: return 2;
 		case EVoxelTaskKind::BuildMacro: return 3;
 		case EVoxelTaskKind::BuildViewCoverage: return bInPublicationContinuation ? InStage : INDEX_NONE;
-		case EVoxelTaskKind::BuildViewTransition: return InStage;
-		case EVoxelTaskKind::BuildVolumeTransition: return InClass <= EVoxelWorkClass::Interactive ? 0 : 1;
 		default: return INDEX_NONE;
 		}
 	}
@@ -346,16 +424,10 @@ uint64 FVoxelTaskResult::ResultBytes() const
 
 	Bytes += Collision ? Collision->Bytes() : 0;
 	Bytes += FineMesh ? FineMesh->Bytes() : 0;
-	Bytes += VoxelProxyMesh ? VoxelProxyMesh->Bytes() : 0;
-	Bytes += VolumeBoundaryMesh ? VolumeBoundaryMesh->Bytes() : 0;
 	Bytes += SurfaceMesh ? SurfaceMesh->Bytes() : 0;
 	Bytes += WaterMesh ? WaterMesh->Bytes() : 0;
 	Bytes += MacroMesh ? MacroMesh->Bytes() : 0;
 
-	if (VoxelProxy)
-	{
-		Bytes += VoxelProxy->GetAllocatedBytes();
-	}
 	if (Surface)
 	{
 		Bytes += sizeof(FVoxelSurfaceTileData) + Surface->GroundZ.GetAllocatedSize() +
@@ -414,13 +486,10 @@ uint64 FVoxelTaskResult::GetResourceAccountedBytes() const
 	Add(InputResourceLease);
 	Add(OutputResourceLease);
 	if (PersistentSection) Add(PersistentSection->ResourceLease);
-	if (VoxelProxy) Add(VoxelProxy->ResourceLease);
 	if (Surface) Add(Surface->ResourceLease);
 	if (Water) Add(Water->ResourceLease);
 	if (Macro) Add(Macro->ResourceLease);
 	if (FineMesh) Add(FineMesh->ResourceLease);
-	if (VoxelProxyMesh) Add(VoxelProxyMesh->ResourceLease);
-	if (VolumeBoundaryMesh) Add(VolumeBoundaryMesh->ResourceLease);
 	if (SurfaceMesh) Add(SurfaceMesh->ResourceLease);
 	if (WaterMesh) Add(WaterMesh->ResourceLease);
 	if (MacroMesh) Add(MacroMesh->ResourceLease);
@@ -670,6 +739,7 @@ void FVoxelTaskScheduler::FreeBacking()
 	Running.Empty();
 	AwaitingApply.Empty();
 	Canceled.Empty();
+	FMemory::Memzero(OutstandingCompletionsByBand, sizeof(OutstandingCompletionsByBand));
 	WorkerCandidates.Empty();
 	CompletedCandidates.Empty();
 	DisplacedIndices.Empty();
@@ -787,7 +857,13 @@ EVoxelTerrainResourceAdmission FVoxelTaskScheduler::ReserveNativeExecution(FVoxe
 	using FEngineTask = UE::Tasks::Private::TExecutableTask<FTaskBody>;
 	static_assert(sizeof(FEngineTask) > UE::Tasks::Private::SmallTaskSize, "Scheduler task requires direct native allocation accounting");
 	const uint64 ErrorBytes = VoxelGenerationAllocation::Private::ArrayReserveBytes<TCHAR, FDefaultAllocator>(UE_ARRAY_COUNT(TaskBudgetError));
-	const uint64 NativeBytes = FMemory::QuantizeSize(sizeof(FEngineTask), alignof(FEngineTask)) + ErrorBytes;
+	using FQueuedTerrainWork = FVoxelTaskExecutionReservation::FQueuedTerrainWork;
+	const bool bUseDedicatedWorker = RootInputBytes != 0 && GetSchedulerAllocation(*this).TerrainWorkers && IsDedicatedTerrainWork(InRequest);
+	const uint64 TaskBytes = bUseDedicatedWorker ?
+		FMemory::QuantizeSize(sizeof(FQueuedTerrainWork), alignof(FQueuedTerrainWork)) +
+			Align(sizeof(UE::Tasks::Private::FTaskEventBase), PLATFORM_CACHE_LINE_SIZE) :
+		FMemory::QuantizeSize(sizeof(FEngineTask), alignof(FEngineTask));
+	const uint64 NativeBytes = TaskBytes + ErrorBytes;
 	const auto Consumer = ResolveNativeConsumer(InRequest);
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NativeLease;
@@ -810,6 +886,7 @@ EVoxelTerrainResourceAdmission FVoxelTaskScheduler::ReserveNativeExecution(FVoxe
 	Reservation->NativeLease = MoveTemp(NativeLease);
 	Reservation->Consumer = Consumer;
 	Reservation->ErrorBytes = ErrorBytes;
+	Reservation->bUseDedicatedWorker = bUseDedicatedWorker;
 	Reservation->Slot.SlotLease = Reservation->MetadataLease;
 	Reservation->Slot.BudgetErrorLease = Reservation->NativeLease;
 	Reservation->Slot.BudgetError.GetCharArray().Reserve(UE_ARRAY_COUNT(TaskBudgetError));
@@ -853,8 +930,25 @@ void FVoxelTaskScheduler::ChangedQueueAdmission()
 
 EVoxelTaskBlockReason FVoxelTaskScheduler::SelectPendingDisplacements(const FVoxelTaskRequest& InRequest, int32* OutPendingLimit)
 {
+	const FVoxelTerrainServicePriority IncomingPriority = ResolveServicePriority(InRequest);
+	if (!HasCompletionCapacity(IncomingPriority.Band))
+	{
+		++Diagnostics.CapacityDeferrals;
+		return EVoxelTaskBlockReason::PendingCapacity;
+	}
+
 	const int32 Lane = TerrainLane(InRequest);
 	constexpr int32 LaneCount = static_cast<int32>(EVoxelTaskServiceLane::Count);
+	constexpr int32 ServiceBandCount = int32(EVoxelTerrainServiceBand::Count) - int32(EVoxelTerrainServiceBand::P0);
+	const int32 ReservedPerLane = Budget.MaxPendingTasks >= LaneCount - 1 ? 1 : 0;
+	const int32 SharedPendingBudget = Budget.MaxPendingTasks - (LaneCount - 2) * ReservedPerLane;
+	const int32 BandIndex = int32(IncomingPriority.Band) - int32(EVoxelTerrainServiceBand::P0);
+	// 全局种类保留名额从共享容量中扣除，其余容量按服务带独立接纳。
+	const bool bPartitionPending = SharedPendingBudget >= ServiceBandCount;
+	int32 BandPendingLimit = SharedPendingBudget / ServiceBandCount + int32(BandIndex < SharedPendingBudget % ServiceBandCount);
+	const int32 ReservedPerBandLane = BandPendingLimit >= LaneCount - 1 ? 1 : 0;
+	int32 PendingInBand = 0;
+	int32 BandLaneCounts[LaneCount] = {};
 	int32 Counts[LaneCount] = {};
 	int32 CoarseCounts[LaneCount] = {};
 	int32 PendingCoarseTerrainTasks = 0;
@@ -862,19 +956,43 @@ EVoxelTaskBlockReason FVoxelTaskScheduler::SelectPendingDisplacements(const FVox
 	{
 		const int32 ExistingLane = TerrainLane(Existing);
 		++Counts[ExistingLane];
+		if (bPartitionPending && ResolveServicePriority(Existing).Band == IncomingPriority.Band)
+		{
+			++PendingInBand;
+			++BandLaneCounts[ExistingLane];
+		}
 		if (Existing.WorkClass != EVoxelWorkClass::Critical &&
-			(IsCoarseTerrainKind(Existing.Kind) || IsRepresentationDataKind(Existing.Kind) || Existing.Kind == EVoxelTaskKind::BuildVoxelProxy))
+			(IsCoarseTerrainKind(Existing.Kind) || IsRepresentationDataKind(Existing.Kind)))
 		{
 			++PendingCoarseTerrainTasks;
 			++CoarseCounts[ExistingLane];
 		}
 	}
-	if ((IsCoarseTerrainKind(InRequest.Kind) || IsRepresentationDataKind(InRequest.Kind) ||
-		InRequest.Kind == EVoxelTaskKind::BuildVoxelProxy) && InRequest.WorkClass != EVoxelWorkClass::Critical)
+	if (bPartitionPending)
+	{
+		for (const FRunning& Task : Running)
+		{
+			const FVoxelTaskRequest& Request = Task.Slot->Request;
+			if (Request.bResumable && ResolveServicePriority(Request).Band == IncomingPriority.Band)
+			{
+				// 续算退休可直接回到待执行队列，接纳阶段预留它原有的位置。
+				++PendingInBand;
+				++BandLaneCounts[TerrainLane(Request)];
+			}
+		}
+		for (int32 Index = 1; Index < LaneCount - 1; ++Index)
+			if (Index != Lane) BandPendingLimit -= FMath::Max(0, ReservedPerBandLane - BandLaneCounts[Index]);
+		if (PendingInBand >= BandPendingLimit)
+		{
+			++Diagnostics.CapacityDeferrals;
+			return EVoxelTaskBlockReason::PendingCapacity;
+		}
+	}
+	if ((IsCoarseTerrainKind(InRequest.Kind) || IsRepresentationDataKind(InRequest.Kind)) && InRequest.WorkClass != EVoxelWorkClass::Critical)
 	{
 		constexpr EVoxelTaskServiceLane CoarseLanes[] = {
-			EVoxelTaskServiceLane::ProxyData, EVoxelTaskServiceLane::SurfaceData, EVoxelTaskServiceLane::MacroData,
-			EVoxelTaskServiceLane::ProxyMesh, EVoxelTaskServiceLane::SurfaceMesh, EVoxelTaskServiceLane::MacroMesh};
+			EVoxelTaskServiceLane::SurfaceData, EVoxelTaskServiceLane::MacroData,
+			EVoxelTaskServiceLane::SurfaceMesh, EVoxelTaskServiceLane::MacroMesh};
 		const int32 ReservedPerCoarseLane = Budget.MaxPendingCoarseTerrainTasks >= UE_ARRAY_COUNT(CoarseLanes) ? 1 : 0;
 		int32 CoarseLimit = Budget.MaxPendingCoarseTerrainTasks;
 		for (const auto CoarseLane : CoarseLanes)
@@ -889,7 +1007,6 @@ EVoxelTaskBlockReason FVoxelTaskScheduler::SelectPendingDisplacements(const FVox
 	}
 
 	const bool bBackground = IsBackgroundTerrainWork(InRequest.Kind, InRequest.WorkClass, InRequest.TerrainStage);
-	const int32 ReservedPerLane = Budget.MaxPendingTasks >= LaneCount - 1 ? 1 : 0;
 	int32 PendingLimit = Budget.MaxPendingTasks;
 	for (int32 Index = 1; Index < LaneCount - 1; ++Index)
 		if (Index != Lane) PendingLimit -= FMath::Max(0, ReservedPerLane - Counts[Index]);
@@ -900,7 +1017,6 @@ EVoxelTaskBlockReason FVoxelTaskScheduler::SelectPendingDisplacements(const FVox
 	DisplacedIndices.Reset();
 	uint64 RemainingInput = QueuedInputBytes + RunningContinuationInputBytes;
 	const double AdmissionNow = FPlatformTime::Seconds();
-	const FVoxelTerrainServicePriority IncomingPriority = ResolveServicePriority(InRequest);
 	const bool bUrgent = FVoxelTerrainWorkSelection::IsNear(IncomingPriority.Band) ||
 		InRequest.WorkClass == EVoxelWorkClass::Critical || InRequest.WorkClass == EVoxelWorkClass::Interactive ||
 		InRequest.WorkClass == EVoxelWorkClass::Warmup || InRequest.Kind == EVoxelTaskKind::BuildCollision ||
@@ -919,20 +1035,34 @@ EVoxelTaskBlockReason FVoxelTaskScheduler::SelectPendingDisplacements(const FVox
 		{
 			if (DisplacedIndices.Contains(Index)) continue;
 			const FVoxelTaskRequest& Existing = Pending[Index];
+			const EVoxelTerrainServiceBand ExistingBand = ResolveServicePriority(Existing).Band;
+			// 接纳与执行使用同一服务带顺序。年龄与种类只在同带内影响替换。
+			if (IncomingPriority.Band > ExistingBand)
+			{
+				continue;
+			}
 			const int32 ExistingLane = TerrainLane(Existing);
 			const int32 Reserve = ExistingLane == static_cast<int32>(EVoxelTaskServiceLane::Other) ? 0 : ReservedPerLane;
 			if (ExistingLane != INDEX_NONE && ExistingLane != Lane && Counts[ExistingLane] <= Reserve)
 				continue;
-			if (!bUrgent && (IsRepresentationDataKind(Existing.Kind) ||
-				(Existing.bResumable && Existing.AccumulatedExecuteMilliseconds > 0.0)) &&
-				IncomingPriority.Band >= ResolveServicePriority(Existing).Band)
-				continue;
-			const bool bExistingBackground = IsBackgroundTerrainWork(Existing.Kind, Existing.WorkClass, Existing.TerrainStage);
-			const bool bMayReplace = (!bBackground && bExistingBackground) ||
-				(bBackground == bExistingBackground && ((IsHigherPriority(InRequest, Existing) && !HasAgePriority(Existing, InRequest)) ||
-					HasAgePriority(InRequest, Existing) ||
-					(Counts[Lane] == 0 && Counts[ExistingLane] > Reserve)));
-			if (bMayReplace && (Worst == INDEX_NONE || IsHigherPriority(Pending[Worst], Existing))) Worst = Index;
+			if (IncomingPriority.Band == ExistingBand)
+			{
+				// 精确请求与碰撞、以及同带的规划请求各自保留稳定排队。
+				const bool bStableExact = UsesStableExactAdmission(InRequest.Kind) && UsesStableExactAdmission(Existing.Kind);
+				const bool bStablePlan = InRequest.Kind == EVoxelTaskKind::BuildGenerationPlan &&
+					Existing.Kind == EVoxelTaskKind::BuildGenerationPlan;
+				if (bStableExact || bStablePlan || (!bUrgent && (IsRepresentationDataKind(Existing.Kind) ||
+					(Existing.bResumable && Existing.AccumulatedExecuteMilliseconds > 0.0))))
+				{
+					continue;
+				}
+				const bool bExistingBackground = IsBackgroundTerrainWork(Existing.Kind, Existing.WorkClass, Existing.TerrainStage);
+				const bool bMayReplace = (!bBackground && bExistingBackground) ||
+					(bBackground == bExistingBackground && ((IsHigherPriority(InRequest, Existing) && !HasAgePriority(Existing, InRequest)) ||
+						HasAgePriority(InRequest, Existing) || (Counts[Lane] == 0 && Counts[ExistingLane] > Reserve)));
+				if (!bMayReplace) continue;
+			}
+			if (Worst == INDEX_NONE || IsHigherPriority(Pending[Worst], Existing)) Worst = Index;
 		}
 		if (Worst == INDEX_NONE)
 		{
@@ -978,6 +1108,13 @@ bool FVoxelTaskScheduler::CanEnqueue(FVoxelTaskRequest& InRequest)
 		Attempt.Blocked = QueueBlock;
 	}
 	return QueueBlock == EVoxelTaskBlockReason::None;
+}
+
+bool FVoxelTaskScheduler::HasCompletionCapacity(const EVoxelTerrainServiceBand InBand) const
+{
+	check(IsInGameThread());
+	return InBand > EVoxelTerrainServiceBand::None && InBand < EVoxelTerrainServiceBand::Count &&
+		OutstandingCompletionsByBand[int32(InBand)] < CompletionCapacityPerBand(Budget);
 }
 
 bool FVoxelTaskScheduler::Enqueue(FVoxelTaskRequest&& InRequest)
@@ -1362,21 +1499,17 @@ void FVoxelTaskScheduler::Tick(
 	int32 Applied = 0;
 	int32 HeavyApplied = 0;
 	int32 FineApplied = 0;
-	int32 VoxelLODApplied = 0;
 	int32 SurfaceApplied = 0;
 	int32 MacroApplied = 0;
 
 	auto CanApplyTerrainKind =
-		[this, &FineApplied, &VoxelLODApplied, &SurfaceApplied, &MacroApplied](const EVoxelTaskKind Kind) -> bool
+		[this, &FineApplied, &SurfaceApplied, &MacroApplied](const EVoxelTaskKind Kind) -> bool
 		{
 			switch (Kind)
 			{
 			case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
 				return FineApplied < Budget.MaxFineApplyPerFrame;
-			case EVoxelTaskKind::BuildVoxelProxy:
-			case EVoxelTaskKind::BuildVolumeTransition:
-				return VoxelLODApplied < Budget.MaxVoxelLODApplyPerFrame;
 			case EVoxelTaskKind::BuildSurface:
 				return SurfaceApplied < Budget.MaxSurfaceApplyPerFrame;
 			case EVoxelTaskKind::BuildMacro:
@@ -1393,34 +1526,21 @@ void FVoxelTaskScheduler::Tick(
 		const int32 HeavyLimit = Budget.MaxHeavyCompletedResultsPerFrame;
 		Applied = 0;
 		HeavyApplied = 0;
-		while (!AwaitingApply.IsEmpty() && FPlatformTime::Seconds() <= EndTime)
+		while (Applied < ApplyLimit && !AwaitingApply.IsEmpty() && FPlatformTime::Seconds() <= EndTime)
 		{
 			CompletedCandidates.Reset();
 			for (int32 CandidateIndex = 0; CandidateIndex < AwaitingApply.Num(); ++CandidateIndex)
 			{
 				const FRunning& Task = AwaitingApply[CandidateIndex];
-				if (!Task.Task.CanRetire())
-				{
-					continue;
-				}
 				const FVoxelTaskResult& CandidateResult = Task.Slot->Result;
-				if (Applied >= ApplyLimit || !CanApplyTerrainKind(Task.Kind) ||
-					(CandidateResult.HasHeavyApply() && HeavyApplied >= HeavyLimit))
+				if (!CanApplyTerrainKind(Task.Kind) ||
+					(HeavyApplied >= HeavyLimit && CandidateResult.HasHeavyApply()))
 				{
 					continue;
 				}
-				FVoxelTaskRequest Identity;
-				Identity.Kind = Task.Kind;
-				Identity.WorkClass = Task.WorkClass;
-				Identity.SourcePriority = Task.SourcePriority;
-				Identity.DistanceScore = Task.DistanceScore;
-				Identity.ForwardScore = Task.ForwardScore;
-				Identity.SourceStableKey = Task.SourceStableKey;
-				Identity.ServiceBand = Task.ServiceBand;
-				Identity.TerrainStage = Task.TerrainStage;
 				FVoxelTerrainServiceCandidate& Candidate = CompletedCandidates.AddDefaulted_GetRef();
 				Candidate.Index = CandidateIndex;
-				Candidate.Priority = ResolveServicePriority(Identity);
+				Candidate.Priority = ResolveServicePriority(Task.Slot->Request);
 				Candidate.FirstQueuedSeconds = Task.QueuedAt;
 				Candidate.Sequence = Task.Sequence;
 				const double* Estimate = ApplyCostEstimates.Find(Task.Kind);
@@ -1445,7 +1565,12 @@ void FVoxelTaskScheduler::Tick(
 			FRunning Completed =
 				MoveTemp(AwaitingApply[Index]);
 
-			AwaitingApply.RemoveAt(Index, 1, EAllowShrinking::No);
+			AwaitingApply.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+			int32& OutstandingCompletions = OutstandingCompletionsByBand[int32(Completed.ExecutionBand)];
+			check(OutstandingCompletions > 0);
+			--OutstandingCompletions;
+			Diagnostics.MaximumResultApplyWaitMilliseconds = FMath::Max(
+				Diagnostics.MaximumResultApplyWaitMilliseconds, (ServiceStart - Completed.RetiredAt) * 1000.0);
 			ChangedQueueAdmission();
 			check(!Completed.Task.IsValid() && Completed.bServiceSettled);
 
@@ -1453,15 +1578,6 @@ void FVoxelTaskScheduler::Tick(
 				Completed.ReservedBytes;
 
 			FVoxelTaskRequest& OriginalRequest = Completed.Slot->Request;
-			if (OriginalRequest.bResumable)
-			{
-				RunningContinuationInputBytes -= OriginalRequest.InputBytes;
-			}
-			// 最后一次原生执行实际退休后才结算；续跑保留同一完整授额。
-			if (Completed.NativeLease)
-			{
-				verify(Completed.NativeLease->Resize(Completed.BudgetErrorBytes));
-			}
 			RemoveActive(
 				Completed.Stamp,
 				Completed.Kind,
@@ -1477,10 +1593,6 @@ void FVoxelTaskScheduler::Tick(
 			case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
 				++FineApplied;
-				break;
-			case EVoxelTaskKind::BuildVoxelProxy:
-			case EVoxelTaskKind::BuildVolumeTransition:
-				++VoxelLODApplied;
 				break;
 			case EVoxelTaskKind::BuildSurface:
 				++SurfaceApplied;
@@ -1500,7 +1612,7 @@ void FVoxelTaskScheduler::Tick(
 				verify(Result.WorkReceipt->Complete(Result.ExecuteMilliseconds));
 				if (Result.CustomPayload) Result.CustomPayload->WorkReceipt = Result.WorkReceipt;
 				if (Result.Collision) Result.Collision->WorkReceipt = Result.WorkReceipt;
-				FVoxelSectionMeshResult* Meshes[] = {Result.FineMesh.Get(), Result.VoxelProxyMesh.Get(), Result.VolumeBoundaryMesh.Get(),
+				FVoxelSectionMeshResult* Meshes[] = {Result.FineMesh.Get(),
 					Result.SurfaceMesh.Get(), Result.WaterMesh.Get(), Result.MacroMesh.Get()};
 				for (auto* Mesh : Meshes) if (Mesh) Mesh->WorkReceipt = Result.WorkReceipt;
 			}
@@ -1892,6 +2004,7 @@ void FVoxelTaskScheduler::StopAndJoin()
 	Running.Empty();
 	AwaitingApply.Empty();
 	Canceled.Empty();
+	if (RootInputBytes != 0) GetSchedulerAllocation(*this).TerrainWorkers.Reset();
 
 	ActiveKeys.Empty();
 	SectionTaskCounts.Empty();
@@ -1962,6 +2075,18 @@ void FVoxelTaskScheduler::SetBudget(
 	const FVoxelTaskBudget& InBudget)
 {
 	check(IsInGameThread());
+	if (!bStopped && RootInputBytes != 0)
+	{
+		auto& Allocation = GetSchedulerAllocation(*this);
+		if (!Allocation.bTerrainBackendConfigured)
+		{
+			Allocation.bTerrainBackendConfigured = true;
+			if (CVarVoxelDedicatedWorkerPool.GetValueOnGameThread() != 0 && FPlatformProcess::SupportsMultithreading())
+			{
+				Allocation.TerrainWorkers = AcquireTerrainWorkerPool();
+			}
+		}
+	}
 	const int32 PreviousPending = Budget.MaxPendingTasks;
 	const int32 PreviousCoarse = Budget.MaxPendingCoarseTerrainTasks;
 	const uint64 PreviousInput = Budget.MaxInputBytes;
@@ -2004,11 +2129,6 @@ void FVoxelTaskScheduler::SetBudget(
 	Budget.MaxFineApplyPerFrame =
 		FMath::Clamp(
 			InBudget.MaxFineApplyPerFrame,
-			1,
-			Budget.MaxCompletedResultsPerFrame);
-	Budget.MaxVoxelLODApplyPerFrame =
-		FMath::Clamp(
-			InBudget.MaxVoxelLODApplyPerFrame,
 			1,
 			Budget.MaxCompletedResultsPerFrame);
 	Budget.MaxSurfaceApplyPerFrame =
@@ -2180,11 +2300,6 @@ FVoxelTerrainServicePriority FVoxelTaskScheduler::ResolveServicePriority(const F
 	case EVoxelTaskKind::DecodeOverlay:
 		Result.Band = EVoxelTerrainServiceBand::P2;
 		break;
-	case EVoxelTaskKind::GenerateVoxelProxy:
-	case EVoxelTaskKind::BuildVoxelProxy:
-	case EVoxelTaskKind::BuildVolumeTransition:
-		Result.Band = EVoxelTerrainServiceBand::P3;
-		break;
 	case EVoxelTaskKind::GenerateSurface:
 	case EVoxelTaskKind::BuildSurface:
 	case EVoxelTaskKind::BuildWater:
@@ -2195,7 +2310,6 @@ FVoxelTerrainServicePriority FVoxelTaskScheduler::ResolveServicePriority(const F
 		Result.Band = EVoxelTerrainServiceBand::P5;
 		break;
 	case EVoxelTaskKind::BuildViewCoverage:
-	case EVoxelTaskKind::BuildViewTransition:
 		Result.Band = static_cast<EVoxelTerrainServiceBand>(static_cast<uint8>(EVoxelTerrainServiceBand::P2) +
 			FMath::Clamp(InRequest.TerrainStage, 0, 3));
 		break;
@@ -2224,10 +2338,15 @@ bool FVoxelTaskScheduler::IsHigherPriority(const FVoxelTaskRequest& InA, const F
 bool FVoxelTaskResult::HasHeavyApply() const
 {
 	if (bCanceled || !bSuccess || bContinue) return false;
-	if (Kind == EVoxelTaskKind::BuildFineMesh || Kind == EVoxelTaskKind::BuildVoxelProxy)
+	if (Kind == EVoxelTaskKind::BuildFineShard)
+	{
+		const auto Geometry = StaticCastSharedPtr<const FVoxelFineShardGeometry>(CustomPayload);
+		return !Geometry || !Geometry->bKnownEmpty;
+	}
+	if (Kind == EVoxelTaskKind::BuildFineMesh)
 	{
 		// 空网格只更新就绪/版本状态，不占据实体网格每帧一次的重发布配额。
-		const TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe>& Mesh = Kind == EVoxelTaskKind::BuildFineMesh ? FineMesh : VoxelProxyMesh;
+		const TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe>& Mesh = FineMesh;
 		return Mesh && Mesh->Batches.ContainsByPredicate([](const FVoxelRenderBatch& Batch)
 		{
 			return !Batch.Mesh.Triangles.IsEmpty();
@@ -2237,10 +2356,6 @@ bool FVoxelTaskResult::HasHeavyApply() const
 	{
 	case EVoxelTaskKind::BuildCollision:
 	case EVoxelTaskKind::BuildNavigation:
-	case EVoxelTaskKind::BuildFineShard:
-		case EVoxelTaskKind::BuildFineMesh:
-	case EVoxelTaskKind::BuildVoxelProxy:
-	case EVoxelTaskKind::BuildVolumeTransition:
 	case EVoxelTaskKind::BuildSurface:
 	case EVoxelTaskKind::BuildWater:
 	case EVoxelTaskKind::BuildMacro:
@@ -2283,8 +2398,7 @@ bool FVoxelTaskScheduler::CanStartKind(const EVoxelTaskKind InKind) const
 {
 	if (IsRepresentationDataKind(InKind))
 	{
-		const int32 DataRunning = RunningCount(EVoxelTaskKind::GenerateVoxelProxy) +
-			RunningCount(EVoxelTaskKind::GenerateSurface) + RunningCount(EVoxelTaskKind::GenerateMacro);
+		const int32 DataRunning = RunningCount(EVoxelTaskKind::GenerateSurface) + RunningCount(EVoxelTaskKind::GenerateMacro);
 		if (DataRunning >= FMath::Max(1, Budget.MaxConcurrentTasks / 2)) return false;
 	}
 	if (IsCoarseTerrainKind(InKind) &&
@@ -2330,6 +2444,9 @@ void FVoxelTaskScheduler::RetireCompletedTasks()
 		if (bContinue)
 		{
 			// 续算没有 Apply 正文，原生任务退休后直接归还后台调度；最终结果单独等待主线程接收。
+			int32& OutstandingCompletions = OutstandingCompletionsByBand[int32(Completed.ExecutionBand)];
+			check(OutstandingCompletions > 0);
+			--OutstandingCompletions;
 			ReservedBytes -= Completed.ReservedBytes;
 			RunningContinuationInputBytes -= Request.InputBytes;
 			QueuedInputBytes += Request.InputBytes;
@@ -2345,13 +2462,25 @@ void FVoxelTaskScheduler::RetireCompletedTasks()
 			++Diagnostics.ContinuationSlicesRetired;
 			continue;
 		}
-		if (!bContinue && Completed.NativeLease)
+		if (Request.bResumable)
+		{
+			check(RunningContinuationInputBytes >= Request.InputBytes);
+			RunningContinuationInputBytes -= Request.InputBytes;
+		}
+		// 执行结束到退休之间也可能取消续算，此时执行绑定还没有在后台释放。
+		if (Request.Execute || Request.GetBlockReason)
+		{
+			Request.ReleaseExecutionBindings();
+		}
+		if (Completed.NativeLease)
 		{
 			verify(Completed.NativeLease->Resize(Completed.BudgetErrorBytes));
 		}
-		// 结果与原授额继续存活；已预留的队列转移不执行 Apply，也不占后台并发槽。
+		// 提交绑定与结果授额继续存活；计算输入的接纳额度已归还。
 		check(AwaitingApply.Num() < AwaitingApply.Max());
+		Completed.RetiredAt = FPlatformTime::Seconds();
 		AwaitingApply.Add(MoveTemp(Completed));
+		Diagnostics.PeakCompletedAwaitingApply = FMath::Max(Diagnostics.PeakCompletedAwaitingApply, AwaitingApply.Num());
 	}
 }
 
@@ -2425,6 +2554,11 @@ void FVoxelTaskScheduler::Pump()
 			{
 				Request.Blocked |= EVoxelTaskBlockReason::LaneSlots;
 			}
+			const FVoxelTerrainServicePriority Priority = ResolveServicePriority(Request);
+			if (!HasCompletionCapacity(Priority.Band))
+			{
+				Request.Blocked |= EVoxelTaskBlockReason::CompletionBackpressure;
+			}
 			if (ReservedBytes > Budget.MaxReservedBytes || Request.ReservedBytes > Budget.MaxReservedBytes - ReservedBytes)
 			{
 				Request.Blocked = static_cast<EVoxelTaskBlockReason>(static_cast<uint16>(Request.Blocked) |
@@ -2445,7 +2579,7 @@ void FVoxelTaskScheduler::Pump()
 			}
 			FVoxelTerrainServiceCandidate& Candidate = WorkerCandidates.AddDefaulted_GetRef();
 			Candidate.Index = Index;
-			Candidate.Priority = ResolveServicePriority(Request);
+			Candidate.Priority = Priority;
 			Candidate.FirstQueuedSeconds = FMath::Max(0.0, Request.FirstRunnableSeconds);
 			Candidate.Sequence = Request.Sequence;
 			const double* Estimate = WorkerCostEstimates.Find(Request.Kind);
@@ -2571,6 +2705,8 @@ void FVoxelTaskScheduler::Pump()
 		RunningTask.ForwardScore = Request.ForwardScore;
 		RunningTask.SourceStableKey = Request.SourceStableKey;
 		RunningTask.ServiceBand = Request.ServiceBand;
+		RunningTask.ExecutionBand = Charge.Band;
+		++OutstandingCompletionsByBand[int32(Charge.Band)];
 		RunningTask.ServiceChargeSerial = Charge.Serial;
 		RunningTask.bServiceNear = FVoxelTerrainWorkSelection::IsNear(Charge.Band);
 		RunningTask.Sequence = Request.Sequence;
@@ -2597,7 +2733,19 @@ void FVoxelTaskScheduler::Pump()
 		RunningTask.Slot->WorkReceipt = Request.WorkReceipt;
 		if (Request.bResumable) RunningContinuationInputBytes += Request.InputBytes;
 		RunningTask.Slot->Request = MoveTemp(Request);
-		RunningTask.Task.Launch(UE_SOURCE_LOCATION, FTaskBody{RunningTask.Slot, RunningTask.Stamp}, UE::Tasks::ETaskPriority::Normal);
+		FTaskBody Body{RunningTask.Slot, RunningTask.Stamp};
+		if (RunningTask.ExecutionReservation && RunningTask.ExecutionReservation->bUseDedicatedWorker)
+		{
+			const auto& Pool = GetSchedulerAllocation(*this).TerrainWorkers;
+			check(Pool);
+			auto* Work = new FVoxelTaskExecutionReservation::FQueuedTerrainWork(MoveTemp(Body));
+			static_cast<UE::Tasks::FTask&>(RunningTask.Task) = Work->Completion;
+			Pool->AddQueuedWork(Work);
+		}
+		else
+		{
+			RunningTask.Task.Launch(UE_SOURCE_LOCATION, MoveTemp(Body), UE::Tasks::ETaskPriority::Normal);
+		}
 		if (bBorrowedKindSlot)
 		{
 			++Diagnostics.BorrowedKindSlots;

@@ -4,6 +4,7 @@
 #include "Asset/Creator/AssetCreator.h"
 #include "Asset/Creator/AssetCreationField.h"
 #include "Engine/DataAsset.h"
+#include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
 #include "AssetRegistry/AssetData.h"
 #include "Framework/Docking/TabManager.h"
@@ -227,7 +228,7 @@ void SAssetCreator::Rebuild()
 		Row(LOCTEXT("Name", "Asset name"), SNew(SEditableTextBox).IsEnabled(false).Text(FText::FromString(Request.Name)));
 		Row(LOCTEXT("Relative", "Relative Path"), SNew(SEditableTextBox).IsEnabled(false).Text(FText::FromString(Request.RelativePath)));
 	}
-	else if (Request.Target.IsNull())
+	else
 	{
 		Row(LOCTEXT("Name", "Asset name"), SNew(SEditableTextBox)
 			.Text(FText::FromString(Request.Name))
@@ -301,6 +302,10 @@ FReply SAssetCreator::Preview()
 	{
 		ShowPreview(Candidate);
 		Report = FText::FromString(Error);
+		if (Request.Target.IsNull() && Error.StartsWith(TEXT("Create target name conflicts with an existing asset:")))
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, Report);
+		}
 	}
 	return FReply::Handled();
 }

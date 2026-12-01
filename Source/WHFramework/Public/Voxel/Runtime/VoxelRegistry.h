@@ -17,6 +17,7 @@ struct WHFRAMEWORK_API FVoxelRegistrySnapshot
     const FVoxelRuntimeDefinition* Find(const FPrimaryAssetId& Asset)const;
     bool IsValid(FVoxelBlockState S)const;
 	bool GetCustomModelPaddingCells(int32 BlockSizeCm, int32& OutPadding, FString& OutError) const;
+	bool GetCustomModelOwnerRange(const FBox& InWorldBounds, double InBlockSizeCm, FIntVector& OutMin, FIntVector& OutMax) const;
 };
 class WHFRAMEWORK_API FVoxelRegistry
 {

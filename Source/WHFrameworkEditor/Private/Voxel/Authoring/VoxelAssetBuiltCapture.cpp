@@ -44,7 +44,7 @@ FString UVoxelAssetEditorToolset::CaptureBuiltStaticMesh(const FString& SourcePa
 	}
 	const UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
 	if (!Source || !Source->LastBuild.bSaved || Source->LastBuild.SourceId != Source->Data.Id ||
-		Source->LastBuild.SourceHash != FVoxelAssetEditing::Fingerprint(Source->Data))
+		Source->LastBuild.SourceHash != FVoxelAssetBaker::SourceFingerprint(*Source))
 	{
 		return TEXT("Error: the saved build does not match the current voxel source.");
 	}

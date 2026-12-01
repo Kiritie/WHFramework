@@ -48,23 +48,12 @@ bool FVoxelFinePresentationCapacityTest::RunTest(const FString& InParameters)
 	Geometry->Attempt = Attempt;
 	Geometry->GeometryIdentity = FGuid::NewGuid();
 	Geometry->bCoverageValidated = Geometry->bKnownEmpty = true;
-	auto Boundary = MakeShared<FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe>();
-	Boundary->Input = Input;
-	for (int32 Face = 0; Face < 6; ++Face) { Boundary->Owned[Face].Init(0, 1); Boundary->Halo[Face].Init(0, 1); }
-	for (int32 Index = 0; Index < 8; ++Index)
-	{
-		auto& Atom = Boundary->Atoms.AddDefaulted_GetRef();
-		Atom.Section = FIntVector(Index % 2, (Index / 2) % 2, Index / 4);
-		for (int32 Face = 0; Face < 6; ++Face) { Atom.Owned[Face].Init(0, 1); Atom.Halo[Face].Init(0, 1); }
-	}
 	auto Mesh = MakeShared<FVoxelSectionMeshResult, ESPMode::ThreadSafe>();
 	if (!TestTrue(TEXT("完整空网格证明通过原验证"), Mesh->ValidateAndCache())) return false;
-	if (!TestTrue(TEXT("完成几何、边界和网格持有真实 Staged 租约"),
+	if (!TestTrue(TEXT("完成几何和网格持有真实 Staged 租约"),
 		Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, 64 * 1024, Geometry->MetadataLease) &&
-		Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, 64 * 1024, Boundary->ResourceLease) &&
 		Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, 64 * 1024, Mesh->ResourceLease))) return false;
 	const uint64 OriginalGeometryLease = Geometry->MetadataLease->Serial();
-	Geometry->Boundary = Boundary;
 	Geometry->Pieces.Add({Key, Mesh});
 	if (!TestEqual(TEXT("几何只依据实际完成结果就绪"), Slot.Build.Complete(Attempt, false, Geometry, {}),
 		EVoxelFineAttemptDisposition::Accepted)) return false;
@@ -85,7 +74,6 @@ bool FVoxelFinePresentationCapacityTest::RunTest(const FString& InParameters)
 	}
 	const auto& Prepared = Manager.FineShardSlots.FindChecked(Key);
 	TestEqual(TEXT("满额时先迁移原几何正文"), Geometry->MetadataLease->GetPool(), EVoxelTerrainResourcePool::Resident);
-	TestEqual(TEXT("边界进入同一原 Resident 池"), Boundary->ResourceLease->GetPool(), EVoxelTerrainResourcePool::Resident);
 	TestEqual(TEXT("网格进入同一原 Resident 池"), Mesh->ResourceLease->GetPool(), EVoxelTerrainResourcePool::Resident);
 	TestEqual(TEXT("迁移保留原租约身份"), Geometry->MetadataLease->Serial(), OriginalGeometryLease);
 	TestTrue(TEXT("释放 Staged 后真实发布 Atom 能继续创建"), !Prepared.RenderAtoms.IsEmpty());

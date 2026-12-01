@@ -5,7 +5,7 @@
 #include "VoxelPrefab.generated.h"
 
 class UVoxelPrefabData;
-class UVoxelMeshComponent;
+class UMeshComponent;
 
 /** Display-only prefab host. World edits must use UVoxelModule::ApplyPrefab. */
 UCLASS()
@@ -26,5 +26,5 @@ protected:
     UPROPERTY(Transient) TObjectPtr<UVoxelPrefabData> PreviewAsset;
     UPROPERTY(Transient) FVoxelPrefabSaveData PreviewData;
     UPROPERTY(Transient) double PreviewBlockSize = 100.0;
-    UPROPERTY(Transient) TArray<TObjectPtr<UVoxelMeshComponent>> PreviewMeshes;
+    UPROPERTY(Transient) TArray<TObjectPtr<UMeshComponent>> PreviewMeshes;
 };

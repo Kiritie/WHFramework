@@ -1,6 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Voxel/Authoring/VoxelAssetAutoBinding.h"
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 
 namespace VoxelAssetCellsPrivate
@@ -305,50 +305,13 @@ bool FVoxelAssetEditing::EditCells(FVoxelAssetData& InOutData, const FVoxelAsset
 	}
 	else if (InEdit.Type == EVoxelAssetEdit::BindCells || InEdit.Type == EVoxelAssetEdit::AutoBind)
 	{
-		TArray<FTransform> BoneLocal;
-		TArray<FTransform> BoneComponent;
+		FVoxelAssetAutoBinding Binding;
 		TMap<FGuid, FTransform> PartTransforms;
-		if (InEdit.Type == EVoxelAssetEdit::AutoBind && (InOutData.Bones.IsEmpty() ||
-			!FAnimationAuthoring::Evaluate(InOutData.Bones, nullptr, 0.0, BoneLocal, BoneComponent, OutError) ||
-			!FVoxelAssetMesh::PartTransforms(InOutData, PartTransforms, OutError)))
+		if (InEdit.Type == EVoxelAssetEdit::AutoBind &&
+			(!Binding.Initialize(InOutData.Bones, InEdit.InfluenceBones, InEdit.Count, OutError) ||
+				!FVoxelAssetMesh::PartTransforms(InOutData, PartTransforms, OutError)))
 		{
-			if (OutError.IsEmpty())
-			{
-				OutError = TEXT("Automatic binding needs a valid skeleton");
-			}
 			return false;
-		}
-		TArray<TArray<FVector>> SegmentEnds;
-		TSet<FGuid> EligibleBones;
-		if (InEdit.Type == EVoxelAssetEdit::AutoBind)
-		{
-			for (const FGuid& Id : InEdit.InfluenceBones)
-			{
-				if (!Id.IsValid() || EligibleBones.Contains(Id) ||
-					!InOutData.Bones.ContainsByPredicate([&Id](const FAnimationAuthoringBone& Bone) { return Bone.Id == Id; }))
-				{
-					OutError = TEXT("Automatic binding bone selection contains an invalid or duplicate bone.");
-					return false;
-				}
-				EligibleBones.Add(Id);
-			}
-			if (EligibleBones.IsEmpty())
-			{
-				for (const FAnimationAuthoringBone& Bone : InOutData.Bones) EligibleBones.Add(Bone.Id);
-			}
-			for (int32 BoneIndex = 0; BoneIndex < InOutData.Bones.Num(); ++BoneIndex)
-			{
-				TArray<FVector>& Ends = SegmentEnds.AddDefaulted_GetRef();
-				for (int32 ChildIndex = 0; ChildIndex < InOutData.Bones.Num(); ++ChildIndex)
-				{
-					if (InOutData.Bones[ChildIndex].Parent == InOutData.Bones[BoneIndex].Id &&
-						EligibleBones.Contains(InOutData.Bones[ChildIndex].Id))
-					{
-						Ends.Add(BoneComponent[ChildIndex].GetTranslation());
-					}
-				}
-				if (Ends.IsEmpty()) Ends.Add(BoneComponent[BoneIndex].GetTranslation());
-			}
 		}
 		for (TPair<FIntVector, FVoxelAssetCell>& Pair : Cells)
 		{
@@ -367,43 +330,7 @@ bool FVoxelAssetEditing::EditCells(FVoxelAssetData& InOutData, const FVoxelAsset
 				continue;
 			}
 			const FVector Position = PartTransforms.FindChecked(Part->Id).TransformPosition((FVector(Pair.Key) + FVector(0.5)) * Part->CellSizeCm);
-			const int32 InfluenceCount = FMath::Clamp(InEdit.Count, 1, FMath::Min(4, EligibleBones.Num()));
-			TArray<TPair<int32, double>, TInlineAllocator<4>> Distances;
-			for (int32 BoneIndex = 0; BoneIndex < InOutData.Bones.Num(); ++BoneIndex)
-			{
-				if (!EligibleBones.Contains(InOutData.Bones[BoneIndex].Id)) continue;
-				double DistanceSquared = TNumericLimits<double>::Max();
-				for (const FVector& End : SegmentEnds[BoneIndex])
-				{
-					const FVector Nearest = FMath::ClosestPointOnSegment(Position, BoneComponent[BoneIndex].GetTranslation(), End);
-					DistanceSquared = FMath::Min(DistanceSquared, FVector::DistSquared(Position, Nearest));
-				}
-				int32 InsertIndex = 0;
-				while (InsertIndex < Distances.Num() &&
-					(Distances[InsertIndex].Value < DistanceSquared ||
-						(Distances[InsertIndex].Value == DistanceSquared && Distances[InsertIndex].Key < BoneIndex)))
-				{
-					++InsertIndex;
-				}
-				if (InsertIndex < InfluenceCount)
-				{
-					if (Distances.Num() == InfluenceCount) Distances.Pop(EAllowShrinking::No);
-					Distances.Insert(TPair<int32, double>(BoneIndex, DistanceSquared), InsertIndex);
-				}
-			}
-			Pair.Value.Weights.Reset();
-			float Total = 0.0f;
-			for (int32 InfluenceIndex = 0; InfluenceIndex < InfluenceCount; ++InfluenceIndex)
-			{
-				FVoxelAssetWeight& Influence = Pair.Value.Weights.AddDefaulted_GetRef();
-				Influence.Bone = InOutData.Bones[Distances[InfluenceIndex].Key].Id;
-				Influence.Weight = float(1.0 / FMath::Max(0.01, Distances[InfluenceIndex].Value));
-				Total += Influence.Weight;
-			}
-			for (FVoxelAssetWeight& Influence : Pair.Value.Weights)
-			{
-				Influence.Weight /= Total;
-			}
+			Binding.BindPoint(Position, Pair.Value.Weights);
 		}
 	}
 	else

@@ -1,9 +1,13 @@
 #include "VoxelAssetBuildMeshUpdate.h"
 
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionTextureCoordinate.h"
+#include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionVertexColor.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
 #include "Voxel/Authoring/VoxelAssetBaker.h"
 
 namespace VoxelMaterialBuildPrivate
@@ -27,7 +31,10 @@ namespace VoxelMaterialBuildPrivate
 		TSet<UClass*> ExpressionClasses;
 		for (UMaterialExpression* Original : Collection.Expressions)
 		{
-			if (!Original || (!Original->IsA<UMaterialExpressionVertexColor>() && !Original->IsA<UMaterialExpressionScalarParameter>() && !Original->IsA<UMaterialExpressionMultiply>()))
+			if (!Original || (!Original->IsA<UMaterialExpressionVertexColor>() &&
+				!Original->IsA<UMaterialExpressionScalarParameter>() && !Original->IsA<UMaterialExpressionMultiply>() &&
+				!Original->IsA<UMaterialExpressionTextureCoordinate>() && !Original->IsA<UMaterialExpressionTime>() &&
+				!Original->IsA<UMaterialExpressionWorldPosition>() && !Original->IsA<UMaterialExpressionCustom>()))
 			{
 				OutError = TEXT("The material contains an expression outside the generated voxel material format.");
 				return false;
@@ -83,13 +90,22 @@ namespace VoxelMaterialBuildPrivate
 			{
 				if (!Remap(Multiply->A) || !Remap(Multiply->B)) return false;
 			}
+			if (UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(Expression))
+			{
+				for (FCustomInput& Input : Custom->Inputs)
+				{
+					if (!Remap(Input.Input)) return false;
+				}
+			}
 		}
 		auto BaseColor = Source.GetEditorOnlyData()->BaseColor;
 		auto Roughness = Source.GetEditorOnlyData()->Roughness;
 		auto Metallic = Source.GetEditorOnlyData()->Metallic;
 		auto Emissive = Source.GetEditorOnlyData()->EmissiveColor;
 		auto Opacity = Source.GetEditorOnlyData()->Opacity;
-		if (!Remap(BaseColor) || !Remap(Roughness) || !Remap(Metallic) || !Remap(Emissive) || !Remap(Opacity)) return false;
+		auto WorldPositionOffset = Source.GetEditorOnlyData()->WorldPositionOffset;
+		if (!Remap(BaseColor) || !Remap(Roughness) || !Remap(Metallic) || !Remap(Emissive) ||
+			!Remap(Opacity) || !Remap(WorldPositionOffset)) return false;
 		Target.Modify();
 		Target.PreEditChange(nullptr);
 		Target.GetExpressionCollection().Empty();
@@ -99,8 +115,13 @@ namespace VoxelMaterialBuildPrivate
 		Target.GetEditorOnlyData()->Metallic = Metallic;
 		Target.GetEditorOnlyData()->EmissiveColor = Emissive;
 		Target.GetEditorOnlyData()->Opacity = Opacity;
+		Target.GetEditorOnlyData()->WorldPositionOffset = WorldPositionOffset;
 		Target.BlendMode = Source.BlendMode;
 		Target.TwoSided = Source.TwoSided;
+		if (Source.GetUsageByFlag(MATUSAGE_InstancedStaticMeshes))
+		{
+			Target.SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, true);
+		}
 		Target.PostEditChange();
 		return true;
 	}

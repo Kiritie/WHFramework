@@ -10,6 +10,7 @@
 #include "GameFramework/GameStateBase.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Ability/Character/AbilityCharacterBase.h"
 #include "Ability/Character/States/AbilityCharacterState_Spawn.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -148,7 +149,11 @@ void UAbilityCharacterState_Death::OnPresentationEnter(UFiniteStateBase* Last, c
 	{
 		const AGameStateBase* GameState = Character->GetWorld()->GetGameState();
 		const double Time = GameState ? GameState->GetServerWorldTimeSeconds() : Character->GetWorld()->GetTimeSeconds();
-		Character->GetMesh()->GetAnimInstance()->Montage_Play(DeathMontage, 1.f, EMontagePlayReturnType::MontageLength, FMath::Max(0.0, Time - State.StartedAt));
+		const float Elapsed = static_cast<float>(FMath::Max(0.0, Time - State.StartedAt));
+		const int32 Section = DeathMontageSection.IsNone() ? INDEX_NONE : DeathMontage->GetSectionIndex(DeathMontageSection);
+		const float SectionStart = Section == INDEX_NONE ? 0.f : DeathMontage->GetAnimCompositeSection(Section).GetTime();
+		const float Position = SectionStart + Elapsed * FMath::Max(DeathMontage->RateScale, 0.f);
+		Character->GetMesh()->GetAnimInstance()->Montage_Play(DeathMontage, 1.f, EMontagePlayReturnType::MontageLength, Position);
 	}
 }
 

@@ -21,15 +21,14 @@ int64 FVoxelTerrainSpatialKey::SideCells() const
 	{
 		return 0;
 	}
-	return int64(VoxelStreamingGeometry::SectionSideCells) << Level;
+	return int64(VoxelStreamingGeometry::SpatialBaseSideCells) << Level;
 }
 
 bool FVoxelTerrainSpatialKey::TryBounds(const int32 InWorldMinZ, const int32 InWorldMaxZ,
 	FIntVector& OutMin, FIntVector& OutMax) const
 {
 	const int64 Side = SideCells();
-	if (Side == 0 || Representation == EVoxelTerrainRepresentation::None ||
-		static_cast<uint8>(Representation) > static_cast<uint8>(EVoxelTerrainRepresentation::Macro) ||
+	if (Side == 0 || (Representation != EVoxelTerrainRepresentation::Fine && !IsColumn()) ||
 		(IsColumn() && (Coordinate.Z != 0 || InWorldMinZ >= InWorldMaxZ)))
 	{
 		return false;
@@ -58,8 +57,7 @@ bool FVoxelTerrainGeometry::Validate(FString& OutError) const
 	FIntVector Max;
 	if (WorldMinZ >= WorldMaxZ || !Key.TryBounds(WorldMinZ, WorldMaxZ, Min, Max) || SampleStepCells <= 0 ||
 		!FMath::IsPowerOfTwo(SampleStepCells) || Key.SideCells() % SampleStepCells != 0 ||
-		(Key.Representation == EVoxelTerrainRepresentation::Fine && SampleStepCells != 1) ||
-		(Key.Representation == EVoxelTerrainRepresentation::VoxelProxy && SampleStepCells < 2))
+		(Key.Representation == EVoxelTerrainRepresentation::Fine && SampleStepCells != 1))
 	{
 		OutError = TEXT("Invalid terrain geometry: representation, bounds, alignment or sampling");
 		return false;
@@ -106,13 +104,13 @@ int64 VoxelStreamingGeometry::FloorDivide(const int64 InValue, const int64 InDiv
 
 bool VoxelStreamingGeometry::TryLevel(const int32 InSide, uint8& OutLevel, FString& OutError)
 {
-	if (InSide < SectionSideCells || InSide % SectionSideCells != 0 ||
-		!FMath::IsPowerOfTwo(InSide / SectionSideCells))
+	if (InSide < SpatialBaseSideCells || InSide % SpatialBaseSideCells != 0 ||
+		!FMath::IsPowerOfTwo(InSide / SpatialBaseSideCells))
 	{
 		OutError = FString::Printf(TEXT("Chunk side %d must be 16 * 2^N"), InSide);
 		return false;
 	}
-	const uint32 Level = FMath::FloorLog2(static_cast<uint32>(InSide / SectionSideCells));
+	const uint32 Level = FMath::FloorLog2(static_cast<uint32>(InSide / SpatialBaseSideCells));
 	if (Level > MaximumSpatialLevel)
 	{
 		OutError = TEXT("Chunk side exceeds the supported coordinate range");
@@ -213,7 +211,7 @@ uint8 VoxelStreamingGeometry::ResolveCoverageLevel(const int32 InSampleStepCells
 	check(InRange.FirstLevel <= InRange.MaximumLevel && InRange.MaximumLevel <= MaximumSpatialLevel);
 	const int64 DesiredSide = int64(InSampleStepCells) * InPreferredSamples;
 	uint8 Level = InRange.FirstLevel;
-	while (Level < InRange.MaximumLevel && (int64(SectionSideCells) << (Level + 1)) <= DesiredSide)
+	while (Level < InRange.MaximumLevel && (int64(SpatialBaseSideCells) << (Level + 1)) <= DesiredSide)
 	{
 		++Level;
 	}

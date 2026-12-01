@@ -19,7 +19,6 @@ struct WHFRAMEWORK_API FVoxelAffectedRepresentationKeys
 	// 原生容器先销毁，原Input授额最后释放。
 	FVoxelChangeStorage Storage;
 	TSet<FVoxelFineShardKey> FineShards;
-	TSet<FVoxelViewKey> Proxy;
 	TSet<FVoxelSurfaceTileKey> Surface;
 	TSet<FVoxelMacroTileKey> Macro;
 };
@@ -83,7 +82,6 @@ public:
 	TSet<FVoxelFineShardKey> GatherAffectedFineShards(const FIntVector& InSection) const;
 	FVoxelAffectedRepresentationKeys GatherAffectedKeys(const FIntVector& InSection) const;
 	uint64 InvalidateSection(const FIntVector& InSection);
-	void SetVoxelProxyRevision(const FVoxelViewKey& InKey, uint64 InRevision);
 	void SetSurfaceRevision(const FVoxelSurfaceTileKey& InKey, uint64 InRevision);
 	void SetMacroRevision(const FVoxelMacroTileKey& InKey, uint64 InRevision);
 #endif
@@ -98,13 +96,10 @@ public:
 	FVoxelChangeHierarchySnapshot CaptureVersionSnapshot() const;
 	bool IsVersionSnapshotCurrent(const FVoxelChangeHierarchySnapshot& InSnapshot,
 		const FVoxelGenerationBounds& InBounds, int32 InHaloStep = 1) const;
-	uint64 GetVoxelProxyRevision(const FVoxelViewKey& InProxyKey) const;
 	uint64 GetSurfaceRevision(const FVoxelSurfaceTileKey& InSurfaceTile) const;
 	uint64 GetMacroRevision(const FVoxelMacroTileKey& InMacroTile) const;
-	bool SetVoxelProxyRevision(const FVoxelViewKey& InProxyKey, uint64 InRevision, FString& OutError);
 	bool SetSurfaceRevision(const FVoxelSurfaceTileKey& InSurfaceTile, uint64 InRevision, FString& OutError);
 	bool SetMacroRevision(const FVoxelMacroTileKey& InMacroTile, uint64 InRevision, FString& OutError);
-	bool AffectsVoxelProxy(const FVoxelViewKey& InKey, const FIntVector& InSection) const;
 	bool AffectsSurface(const FVoxelSurfaceTileKey& InKey, const FIntVector& InSection) const;
 	bool AffectsMacro(const FVoxelMacroTileKey& InKey, const FIntVector& InSection) const;
 	void ReleaseSection(const FIntVector& InSection);
@@ -139,7 +134,6 @@ private:
 	int32 NaturalHorizontalInfluence = 0;
 	int32 NaturalUpwardInfluence = 0;
 	TMap<FIntVector, uint64> SectionRevision;
-	TMap<FVoxelViewKey, uint64> VoxelProxyRevision;
 	TMap<FVoxelSurfaceTileKey, uint64> SurfaceRevision;
 	TMap<FVoxelMacroTileKey, uint64> MacroRevision;
 };

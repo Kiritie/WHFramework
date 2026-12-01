@@ -1,4 +1,3 @@
-#include "VoxelHeightfieldTransitionBuilder.h"
 #include "Voxel/Runtime/VoxelChangeHierarchy.h"
 
 namespace
@@ -32,14 +31,7 @@ namespace
 			Lease(Geometry->MetadataLease);
 			FVoxelChangeHierarchy::VisitFineRegistrationSources(Geometry->RegistrationLease, Resources, Visit);
 			if (Geometry->OverlayVersion) Lease(Geometry->OverlayVersion->ResourceLease);
-			if (Geometry->Boundary) Lease(Geometry->Boundary->ResourceLease);
 			for (const auto& Piece : Geometry->Pieces) if (Piece.Mesh) Mesh(*Piece.Mesh, &Current);
-		}
-
-		void FineBoundary(const FVoxelFineBoundarySource& Source) const
-		{
-			if (Source.Boundary) Lease(Source.Boundary->ResourceLease);
-			if (Source.OverlayVersion) Lease(Source.OverlayVersion->ResourceLease);
 		}
 
 		void Coarse(const FVoxelTerrainCoarseMesh* Geometry, const FVoxelRendererMeshSourcePath* Path) const
@@ -55,46 +47,10 @@ namespace
 			if (FVoxelRendererMeshSourcePath::Contains(Path, &InMesh)) return;
 			const FVoxelRendererMeshSourcePath Current{&InMesh, Path};
 			Lease(InMesh.ResourceLease);
-			if (InMesh.FrozenVoxelProxy) Lease(InMesh.FrozenVoxelProxy->ResourceLease);
 			if (InMesh.FrozenSurface) Lease(InMesh.FrozenSurface->ResourceLease);
 			if (InMesh.FrozenMacro) Lease(InMesh.FrozenMacro->ResourceLease);
 			if (InMesh.FrozenWater) Lease(InMesh.FrozenWater->ResourceLease);
-			if (const auto* Boundary = InMesh.FrozenBoundaryInputs.Get())
-			{
-				Lease(Boundary->ResourceLease);
-				if (Boundary->OwnerGeometry) Lease(Boundary->OwnerGeometry->ResourceLease);
-				FineBoundary(Boundary->FineOwnerSource);
-				for (const auto& Patch : Boundary->Patches)
-				{
-					if (Patch.Neighbor.ProxyGeometry) Lease(Patch.Neighbor.ProxyGeometry->ResourceLease);
-					FineBoundary(Patch.Neighbor.FineSource);
-				}
-				for (const auto& Source : Boundary->SuppressionSources) if (Source) Lease(Source->ResourceLease);
-			}
-			if (const auto* Heightfield = InMesh.FrozenHeightfieldInputs.Get())
-			{
-				Lease(Heightfield->ResourceLease);
-				for (const auto& Source : Heightfield->Sources)
-				{
-					if (Source.Surface) Lease(Source.Surface->ResourceLease);
-					if (Source.Macro) Lease(Source.Macro->ResourceLease);
-				}
-			}
-			if (InMesh.FrozenNativeInterfaceInputs)
-			{
-				const auto Inputs = StaticCastSharedPtr<const FNativeHeightfieldInputs>(InMesh.FrozenNativeInterfaceInputs);
-				Lease(Inputs->Lease);
-				FineBoundary(Inputs->FineSource);
-				if (Inputs->Surface) Lease(Inputs->Surface->ResourceLease);
-				if (Inputs->Macro) Lease(Inputs->Macro->ResourceLease);
-				if (Inputs->Water) Lease(Inputs->Water->ResourceLease);
-				if (Inputs->DistantSlice)
-				{
-					Lease(Inputs->DistantSlice->Lease);
-					if (Inputs->DistantSlice->Surface) Lease(Inputs->DistantSlice->Surface->ResourceLease);
-					if (Inputs->DistantSlice->Macro) Lease(Inputs->DistantSlice->Macro->ResourceLease);
-				}
-			}
+
 		}
 	};
 	struct FVoxelRendererCoarseSources

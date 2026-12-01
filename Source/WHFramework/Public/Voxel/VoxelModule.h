@@ -116,7 +116,6 @@ class WHFRAMEWORK_API UVoxelModule : public UModuleBase
 	friend class FVoxelConcurrentPublishCommitTest;
 	friend class FVoxelNetworkWorldControlTest;
 	friend class FVoxelEmptyTransitionConvergenceTest;
-	friend class FVoxelFineProxyDependenciesTest;
 	friend class FVoxelFinePageCoverageTest;
 	friend class FVoxelSaveSuspensionOwnershipTest;
 #endif
@@ -189,7 +188,6 @@ public:
 	bool TryCountPublishedTerrainMeshes(int32& OutCount, uint64& OutSerial, uint64& OutScratchBytes,
 		double& OutMilliseconds, FString& OutError) const;
 #endif
-	FVoxelProxyPublicationState CaptureProxyPublicationState(const FVoxelViewKey& InKey, uint64 InExpectedEpoch) const;
 	double BlockSize() const;
 	const FVoxelWorldManifest& GetManifest() const;
 	FGuid GetSessionId() const;
@@ -221,7 +219,8 @@ public:
 	FVoxelGenerationConsumerKey GetTerrainTaskControlConsumer() const;
 	TSharedPtr<FVoxelPhysicsRetirement, ESPMode::ThreadSafe> GetPhysicsRetirement();
 	FVoxelGenerationDependencyStatus EnsureGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer,
-		const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, bool bInAllowContinuation = false);
+		const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, bool bInAllowContinuation = false,
+		double InDeadlineSeconds = 0.0);
 	void ReleaseGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer);
 	bool HasGenerationFactConsumer(const FVoxelGenerationConsumerKey& InConsumer) const;
 	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> GetRegistry() const;
@@ -481,6 +480,7 @@ private:
 	};
 
 	void ApplyTask(FVoxelTaskResult&& InResult);
+	void ReleaseFineVoxelBase(const FIntVector& InSection);
 	void RefreshInterest(double InNow);
 	void RecordInterestBuildFailure(const FString& InError, uint64 InSourceRevision, uint64 InToken);
 	void QueueSimulationDemandEvents(TSharedPtr<const FVoxelResidencyDemandEvents, ESPMode::ThreadSafe> InEvents);

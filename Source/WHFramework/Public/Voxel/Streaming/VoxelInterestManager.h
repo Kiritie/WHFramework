@@ -40,19 +40,10 @@ public:
 		const FVoxelFineResidency& InResidency, FVoxelInterestSet& InOutInterest, FString& OutError) const;
 	bool BuildSimulationDemand(const FVoxelStreamingSource& InSource,
 		const FVoxelWorldManifest& InManifest, FVoxelInterestSet& InOutInterest, FString& OutError) const;
-	void BuildSourceProxy(const FVoxelStreamingSource& InSource,
-		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-		FVoxelInterestSet& OutInterest) const;
-	void BuildSourceSurface(const FVoxelStreamingSource& InSource,
-		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-		FVoxelInterestSet& OutInterest) const;
-	void BuildSourceMacro(const FVoxelStreamingSource& InSource,
-		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-		FVoxelInterestSet& OutInterest) const;
 	FVoxelInterestSet Finalize(TConstArrayView<FVoxelStreamingSource> InSources,
 		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
 		FVoxelInterestSet InPrepared, const FVoxelInterestSet* InPrevious = nullptr,
-		bool bInRebuildCoarse = true, FVoxelTerrainDomainPlanner* InPersistentCoarse = nullptr) const;
+bool bInRebuildCoarse = true, FVoxelTerrainDomainPlanner* InPersistentCoarse = nullptr, bool bAllowPendingCoarse = false) const;
 
 private:
 	bool ReserveFinalization(FVoxelInterestSet& InOutInterest, int32 InFineCount, FString& OutError) const;
@@ -69,12 +60,4 @@ private:
 		const FVoxelViewSettings& InViewSettings,
 		FVoxelInterestSet& InOutInterest,
 		const FVoxelInterestSet* InPrevious, const FVoxelFineResidency* InFineResidency) const;
-	void AddViewSource(
-		const FVoxelStreamingSource& InSource,
-		const FVoxelWorldManifest& InManifest,
-		const FVoxelViewSettings& InViewSettings,
-		FVoxelInterestSet& InOutInterest,
-		bool bBuildProxy,
-		bool bBuildSurface,
-		bool bBuildMacro) const;
 };

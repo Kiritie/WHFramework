@@ -19,12 +19,14 @@ public:
 private:
 	void Select(const TSharedPtr<FJsonObject>& InEntry);
 	FReply DeleteSelected();
+	FReply SaveOwnership();
 
 	TSharedPtr<SListView<TSharedPtr<FJsonObject>>> List;
 	TArray<TSharedPtr<FJsonObject>> Entries;
 	TArray<FName> AvailableTemplates;
 	TSharedPtr<SVerticalBox> Details;
 	TSharedPtr<FJsonObject> Selected;
+	TSet<FString> SelectedOwnedOutputs;
 	FName TemplateFilter;
 	FString SearchText;
 };

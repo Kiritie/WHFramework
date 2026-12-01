@@ -1117,7 +1117,7 @@ bool UAbilitySystemComponentBase::ValidateGrantedRequest(const FAbilityActionReq
 		OutReason = AbilityActionTags::NotReady;
 		return false;
 	}
-	if (!Request.AbilityHandle.IsValid() || !Request.DefinitionId.IsValid() || !Request.ActionTag.IsValid() || Request.TargetLocation.ContainsNaN() || Request.AimDirection.ContainsNaN() || Request.MovementDirection.ContainsNaN() || Request.MovementDirection.SizeSquared() > 1.01f || Request.AimDirection.IsNearlyZero() || Request.ComboIndex < INDEX_NONE || Request.ComboIndex > 255)
+	if (!Request.AbilityHandle.IsValid() || !Request.DefinitionId.IsValid() || !Request.ActionTag.IsValid() || Request.TargetLocation.ContainsNaN() || Request.AimDirection.ContainsNaN() || Request.MovementDirection.ContainsNaN() || (Request.bHasAimViewOrigin && Request.AimViewOrigin.ContainsNaN()) || Request.MovementDirection.SizeSquared() > 1.01f || Request.AimDirection.IsNearlyZero() || Request.ComboIndex < INDEX_NONE || Request.ComboIndex > 255)
 	{
 		OutReason = AbilityActionTags::InvalidRequest;
 		return false;

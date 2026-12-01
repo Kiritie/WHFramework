@@ -139,13 +139,12 @@ bool FVoxelFineHandoff::ValidateEvidence(const FVoxelFineOwnerEvidence& InEviden
 {
 	const bool bFine = InEvidence.Owner.Kind == EVoxelFineOwnerKind::F0 ||
 		InEvidence.Owner.Kind == EVoxelFineOwnerKind::F1Plus;
-	const bool bProxy = InEvidence.Owner.Kind == EVoxelFineOwnerKind::Proxy;
 	const bool bHeightfield = InEvidence.Owner.Kind == EVoxelFineOwnerKind::Surface ||
 		InEvidence.Owner.Kind == EVoxelFineOwnerKind::Macro;
 	const bool bRetirement = InEvidence.Owner.Kind == EVoxelFineOwnerKind::None && InEvidence.bKnownEmpty;
 	const bool bStepValid = bFine ? InEvidence.Content.SampleStepCells == 1 :
 		bRetirement ? InEvidence.Content.SampleStepCells == 0 :
-		(bProxy || bHeightfield) && InEvidence.Content.SampleStepCells >= (bProxy ? 2 : 1) &&
+		bHeightfield && InEvidence.Content.SampleStepCells >= 1 &&
 		FMath::IsPowerOfTwo(InEvidence.Content.SampleStepCells);
 	return bStepValid && InEvidence.Owner.Identity.IsValid() && InEvidence.Owner.Incarnation != 0 &&
 		InEvidence.Content.WorldEpoch == WorldEpoch && InEvidence.Content.GeneratorIdentity != 0 &&

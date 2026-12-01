@@ -20,9 +20,9 @@ struct WHFRAMEWORK_API FVoxelRuntimeDefinition
     uint16 EntityKind=0;uint8 EntityVariant=0;
     FVoxelRuntimeFaceRef Faces[6];
 	TArray<FVoxelBakedModelSection> BakedModel;
+	FSoftObjectPath WorldRenderMesh;
 	FVector ModelOffsetCm = FVector::ZeroVector;
 	FBox ModelBoundsCm = FBox(ForceInit);
-	FVoxelRuntimeFaceRef ModelFace;
     const FVoxelResolvedShape* FindShape(const FVoxelShapeRegistry& InShapes, uint16 InState) const;
     const FVoxelResolvedShape& GetShape(const FVoxelShapeRegistry& InShapes, uint16 InState) const;
     const FVoxelRuntimeFaceRef& Face(uint16 State,uint8 MaterialFace)const;

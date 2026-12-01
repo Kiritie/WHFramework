@@ -137,6 +137,8 @@ EVoxelHydrologyClosureRead FVoxelHydrologyNetworkSearch::ReadRegion(const FIntPo
 		}
 		OutRegion = *Existing;
 		Region.SliceGraph = OutGraph;
+		Region.NextSliceRegion = FirstSliceRegion;
+		FirstSliceRegion = OutRegion;
 		return EVoxelHydrologyClosureRead::Ready;
 	}
 	if (Regions.Num() == MAX_int32)
@@ -157,7 +159,8 @@ EVoxelHydrologyClosureRead FVoxelHydrologyNetworkSearch::ReadRegion(const FIntPo
 		}
 		RegionMapCapacity = Capacity;
 	}
-	OutRegion = Regions.Add({InCoordinate, OutGraph->InputFingerprint, OutGraph->Fingerprint, OutGraph});
+	OutRegion = Regions.Add({InCoordinate, OutGraph->InputFingerprint, OutGraph->Fingerprint, OutGraph, FirstSliceRegion});
+	FirstSliceRegion = OutRegion;
 	ByRegion.Add(InCoordinate, OutRegion);
 	Result.InputFingerprint ^= VoxelGeneration::Mix(OutGraph->Fingerprint ^ OutGraph->InputFingerprint ^
 		VoxelGeneration::Mix((uint64(uint32(InCoordinate.X)) << 32) | uint32(InCoordinate.Y)));
@@ -448,7 +451,13 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 	// 原读取者只保证本次 Advance 的冻结图有效；所有返回路径都归还借用指针。
 	ON_SCOPE_EXIT
 	{
-		for (FRegion& Region : Regions) Region.SliceGraph = nullptr;
+		while (FirstSliceRegion != INDEX_NONE)
+		{
+			FRegion& Region = Regions[FirstSliceRegion];
+			FirstSliceRegion = Region.NextSliceRegion;
+			Region.NextSliceRegion = INDEX_NONE;
+			Region.SliceGraph = nullptr;
+		}
 	};
 	// 续跑可能更换 Worker；跨线程共享的节流仅限制日志，不参与求解状态。
 	static TAtomic<uint64> NextDiagnosticMilliseconds{0};

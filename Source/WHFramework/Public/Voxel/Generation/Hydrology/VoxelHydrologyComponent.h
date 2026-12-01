@@ -22,6 +22,14 @@ enum class EVoxelHydrologyComponentStep : uint8
     Canceled
 };
 
+struct FVoxelHydrologyPathSegment
+{
+    FIntPoint From;
+    FIntPoint To;
+
+    bool operator==(const FVoxelHydrologyPathSegment& Other) const = default;
+};
+
 struct WHFRAMEWORK_API FVoxelHydrologyRiverComponent
 {
     TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
@@ -33,6 +41,8 @@ struct WHFRAMEWORK_API FVoxelHydrologyRiverComponent
     uint64 ReceivedRainWeight = 0;
     uint64 ExportedRainWeight = 0;
     TArray<FIntPoint> DrainageCells;
+    TArray<FVoxelHydrologyPathSegment> PathSegments;
+    EVoxelHydrologyChannelDetail Detail = EVoxelHydrologyChannelDetail::WaterProfile;
     FVoxelHydrologyPlan Plan;
 
     uint64 GetAllocatedBytes() const;
@@ -46,13 +56,12 @@ struct WHFRAMEWORK_API FVoxelHydrologyComponentNode
 {
     FIntPoint Cell = FIntPoint::ZeroValue;
     FIntPoint ParentCell = FIntPoint::ZeroValue;
-    FVoxelRiverRoutePoint RoutePoint;
+    uint64 Accumulation = 0;
+    int32 ChannelWaterZ = 0;
     int32 Parent = INDEX_NONE;
     int32 GroundZ = 0;
     uint64 RainWeight = 0;
     bool bChannelEligible = false;
-    int32 DesiredWaterHalfWidth = 0;
-    int32 DesiredDepth = 0;
     int32 ReceiverWaterZ = MIN_int32;
     FVoxelStableId ReceiverId;
     bool bHasParent = false;
@@ -69,7 +78,7 @@ public:
 
     FVoxelHydrologyComponentBuild(
         TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
-        FVoxelGenerationPlanCache& InCache, const FIntPoint& InSeedCell);
+        FVoxelGenerationPlanCache& InCache, const FIntPoint& InSeedCell, EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile);
     ~FVoxelHydrologyComponentBuild();
 
     EVoxelHydrologyComponentStep Advance(FTileLookup InLookup, int32 InWorkBudget,
@@ -79,10 +88,11 @@ public:
     const FVoxelHydrologyRiverComponent& GetResult() const;
     FVoxelHydrologyRiverComponent TakeResult();
 
-    static bool CollectCoverageSeeds(const FVoxelHydrologyRegionKey& InCoverage,
-        const FVoxelGenerationSettings& InSettings, FTileLookup InLookup,
-        TArray<FIntPoint>& OutSeeds, TArray<FVoxelHydrologyRegionKey>& OutMissingTiles,
-        FString& OutError);
+    static bool GetCoverageSeedRange(const FVoxelHydrologyRegionKey& InCoverage, const FVoxelGenerationSettings& InSettings,
+        FIntPoint& OutFirst, FIntPoint& OutLast, FString& OutError);
+
+    static bool GetCoverageRegionRange(const FVoxelHydrologyRegionKey& InCoverage, const FVoxelGenerationSettings& InSettings,
+        FIntPoint& OutFirst, FIntPoint& OutLast, FString& OutError);
 
     void VisitSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
 
@@ -103,7 +113,7 @@ private:
         FString& OutError, const TAtomic<bool>* InCancel);
     bool ReadExteriorNode(const FIntPoint& InCell, FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
         FVoxelHydrologyComponentNode& OutNode, FString& OutError, const TAtomic<bool>* InCancel);
-    void SetShape(FVoxelHydrologyComponentNode& InOutNode) const;
+    FVoxelRiverRoutePoint BuildProfilePoint(const FVoxelHydrologyComponentNode& InNode) const;
     bool BuildGeometry(FString& OutError, const TAtomic<bool>* InCancel);
     bool FinalizeProfileResult(FString& OutError, const TAtomic<bool>* InCancel);
     bool AddMissingTile(const FVoxelHydrologyRegionKey& InKey, FString& OutError);
@@ -148,6 +158,7 @@ private:
     int32 PrepareSourceCursor = 0;
     int32 PrepareActiveCount = 0;
     bool bProfilesSolved = false;
+    bool bNeedsBoundaryProfile = false;
     bool bNodesFiltered = false;
     bool bGeometryBuilt = false;
     bool bReady = false;

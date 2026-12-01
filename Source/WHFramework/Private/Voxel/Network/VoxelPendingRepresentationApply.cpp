@@ -221,9 +221,7 @@ bool UVoxelModuleNetworkComponent::TryApplyRepresentationReply(const uint64 InSe
 		return true;
 	}
 	const auto& Hierarchy = WorldModule->GetRuntime()->GetChangeHierarchy();
-	const uint64 RequiredRevision = Request.Type == EVoxelRepresentationWireType::VoxelProxy ?
-		Hierarchy.GetVoxelProxyRevision({Request.Key.Coordinate, Request.Key.Level}) :
-		Request.Type == EVoxelRepresentationWireType::SurfaceProxy ?
+	const uint64 RequiredRevision = Request.Type == EVoxelRepresentationWireType::SurfaceProxy ?
 		Hierarchy.GetSurfaceRevision({FIntPoint(Request.Key.Coordinate.X, Request.Key.Coordinate.Y), Request.Key.Level}) :
 		Hierarchy.GetMacroRevision({FIntPoint(Request.Key.Coordinate.X, Request.Key.Coordinate.Y), Request.Key.Level});
 	if ((Pending->Reply.Kind == EVoxelRepresentationReplyKind::Data || Pending->Reply.Kind == EVoxelRepresentationReplyKind::Unchanged) &&

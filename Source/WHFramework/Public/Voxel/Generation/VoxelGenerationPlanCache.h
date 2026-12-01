@@ -64,6 +64,7 @@ struct WHFRAMEWORK_API FVoxelGenerationCacheRetentionPoint
 	int32 NaturalRadiusCells = 0;
 	int32 PlanRadiusCells = 0;
 	int32 HydrologyRadiusCells = 0;
+	bool bKeepSharedHydrologyWhilePending = false;
 };
 
 struct WHFRAMEWORK_API FVoxelGenerationCacheRetention
@@ -255,12 +256,14 @@ public:
 		TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 		TSharedRef<const FVoxelClimateGenerator, ESPMode::ThreadSafe> InClimate,
 		TSharedRef<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> InTerrain,
-		FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
+		FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel = nullptr,
+		bool bInScheduleTopology = false);
 
 	void CancelHydrologyBuild(const FVoxelHydrologyRegionKey& InKey, uint64 InWorldEpoch,
 		const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId);
 
 	// 宏观拓扑输入与正式覆盖计划分别存储，由原 owner 续跑并发布。
+	bool FindHydrologyPath(const FVoxelHydrologyRegionKey& InKey, TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutPath) const;
 	bool FindHydrologyTopology(const FVoxelHydrologyRegionKey& InKey, FVoxelHydrologyPlanPtr& OutPlan) const;
 	bool GetOrBuildHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
 		TFunctionRef<bool(FVoxelHydrologyPlan&, FString&)> InBuild,
@@ -306,12 +309,14 @@ public:
 		TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 		FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
 		TSharedPtr<const FVoxelHydrologyChannelPlan, ESPMode::ThreadSafe>& OutResult,
-		FString& OutError, const TAtomic<bool>* InCancel = nullptr);
+		FString& OutError, const TAtomic<bool>* InCancel = nullptr,
+		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile);
 	bool AdvanceHydrologyComponent(const FVoxelHydrologyRegionKey& InKey,
 		TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 		FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
 		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutResult,
-		FString& OutError, const TAtomic<bool>* InCancel = nullptr);
+		FString& OutError, const TAtomic<bool>* InCancel = nullptr,
+		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile);
 
 	bool FindCave(
 		const FVoxelGenerationTileKey& InKey,
@@ -481,8 +486,8 @@ private:
 		THydrologyFactStorage<FVoxelHydrologyNetworkRunoff> HydrologyRunoff;
 		THydrologyFactStorage<FVoxelHydrologySourceBucket> HydrologySourceBucket;
 		THydrologyFactStorage<FVoxelHydrologySourcePlan> HydrologySources;
-		THydrologyFactStorage<FVoxelHydrologyChannelPlan> HydrologyChannels;
-		THydrologyFactStorage<FVoxelHydrologyRiverComponent> RiverComponents;
+		THydrologyFactStorage<FVoxelHydrologyChannelPlan, FVoxelHydrologyChannelKey> HydrologyChannels;
+		THydrologyFactStorage<FVoxelHydrologyRiverComponent, FVoxelHydrologyChannelKey> RiverComponents;
 		FBackingReservation HydrologyBacking;
 		FBackingReservation HydrologyTopologyBacking;
 		FBackingReservation HydrologyGraphBacking;
@@ -538,6 +543,7 @@ private:
 	int32 NaturalShardIndex(const FIntPoint& InKey) const;
 
 	int32 PlanShardIndex(const FVoxelHydrologyRegionKey& InKey) const;
+	int32 PlanShardIndex(const FVoxelHydrologyChannelKey& InKey) const { return PlanShardIndex(FVoxelHydrologyRegionKey{InKey.Coordinate}); }
 	int32 PlanShardIndex(const FVoxelHydrologyNetworkKey& InKey) const;
 	int32 PlanShardIndex(const FVoxelGenerationTileKey& InKey) const;
 	int32 PlanShardIndex(const FVoxelEcologyTileKey& InKey) const;
@@ -577,14 +583,16 @@ private:
 
 	TAtomic<uint64> GateWaitCount { 0 };
 	TAtomic<uint64> GateWaitMicroseconds { 0 };
-	mutable TAtomic<uint64> PlanHits[5];
-	mutable TAtomic<uint64> PlanMisses[5];
-	TAtomic<uint64> PlanDonations[5];
+	static constexpr int32 PlanKindCount = static_cast<int32>(EVoxelGenerationPlanKind::Count);
+	mutable TAtomic<uint64> PlanHits[PlanKindCount];
+	mutable TAtomic<uint64> PlanMisses[PlanKindCount];
+	TAtomic<uint64> PlanDonations[PlanKindCount];
 	mutable FRWLock PlanDiagnosticsLock;
-	FVoxelPlanDiagnostics PlanBuildDiagnostics[5];
+	FVoxelPlanDiagnostics PlanBuildDiagnostics[PlanKindCount];
 
 	TAtomic<uint64> HydrologyGeneration{1};
 	TAtomic<uint64> HydrologyRetirementRevision{1};
+	TAtomic<uint64> HydrologyControlPublicationRevision{0};
 	TAtomic<bool> bHydrologyResetting{false};
 	uint64 HydrologyRecipeHash = 0;
 	uint32 HydrologyAlgorithmVersion = 0;

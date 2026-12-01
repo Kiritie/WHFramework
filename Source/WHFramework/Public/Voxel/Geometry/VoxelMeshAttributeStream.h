@@ -58,6 +58,11 @@ public:
 	{
 		return IsPacked() ? Values[Indices[InIndex]] : Values[InIndex];
 	}
+	ValueType& EditUnpacked(const int32 InIndex)
+	{
+		check(!IsPacked());
+		return Values[InIndex];
+	}
 	void Reserve(const int32 InCount)
 	{
 		check(!IsPacked());
@@ -91,8 +96,13 @@ public:
 	void Append(const TVoxelMeshAttributeStream& InSource)
 	{
 		check(this != &InSource && !IsPacked());
+		if (!InSource.IsPacked())
+		{
+			Values.Append(InSource.Values);
+			return;
+		}
 		Values.Reserve(Values.Num() + InSource.Num());
-		for (int32 Index = 0; Index < InSource.Num(); ++Index) Values.Add(InSource[Index]);
+		for (const uint8 Index : InSource.Indices) Values.Add(InSource.Values[Index]);
 	}
 	struct FConstIterator
 	{

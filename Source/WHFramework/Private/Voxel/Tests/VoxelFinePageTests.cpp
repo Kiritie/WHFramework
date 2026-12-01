@@ -5,7 +5,6 @@
 #include "Engine/World.h"
 #include "Voxel/Geometry/VoxelSectionMesher.h"
 #include "Voxel/Rendering/VoxelFinePage.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 #include "Voxel/Rendering/VoxelTerrainStagePlanner.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
@@ -101,7 +100,9 @@ bool FVoxelFinePageMeshTest::RunTest(const FString& InParameters)
 		Batch.Mesh.Triangles = {0, 1, 2};
 		Batch.Mesh.Normals.Init(FVector::UpVector, 3);
 		Batch.Mesh.Tangents.Init(FProcMeshTangent(1, 0, 0), 3);
-		Batch.Mesh.UV0 = {FVector2D(0, 0), FVector2D(1, 0), FVector2D(0, 1)};
+		Batch.Mesh.UV0.Add(FVector2D(0, 0));
+		Batch.Mesh.UV0.Add(FVector2D(1, 0));
+		Batch.Mesh.UV0.Add(FVector2D(0, 1));
 		Batch.Mesh.UV1.Init(FVector2D(2, 3), 3);
 		Batch.Mesh.UV2.Init(FVector2D(4, 5), 3);
 		Batch.Mesh.Colors.Init(FLinearColor::Red, 3);
@@ -150,28 +151,22 @@ bool FVoxelLodPolicyTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::FineVisual | EVoxelStreamingCapability::WorldVisual;
 
 	FVoxelSourceInterest Accepted;
-	Accepted.FirstSideCells[0] = 64;
-	Accepted.FirstSideCells[1] = 256;
-	Accepted.FirstSideCells[2] = 2048;
+	Accepted.FirstSideCells[0] = 256;
+	Accepted.FirstSideCells[1] = 2048;
 
 	const auto Steps = VoxelViewLod::ResolveReplanSteps(Source, Settings, &Accepted);
 
 	TestEqual(TEXT("Fine replan is one Section"), Steps.Fine, 16);
-	TestEqual(TEXT("Proxy replan follows its own radius"), Steps.Proxy, 64);
 	TestEqual(TEXT("Surface replan uses nearest power of two"), Steps.Surface, 256);
 	TestEqual(TEXT("Macro replan no longer inherits accepted page side"), Steps.Macro, 1024);
-
-	Source.View.VoxelProxyRadiusCells *= 2;
-	TestEqual(TEXT("Changing radius automatically changes Proxy replan"), VoxelViewLod::ResolveReplanSteps(Source, Settings, &Accepted).Proxy, 128);
-	Source.View.VoxelProxyRadiusCells /= 2;
 
 	int32 NearStep = 0;
 	int32 FarStep = 0;
 	bool bResolutionFloor = false;
-	TestTrue(TEXT("Near Proxy sampling resolves independently of spatial level"),
+	TestTrue(TEXT("Near terrain sampling resolves independently of spatial level"),
 		VoxelStreamingGeometry::ResolveSampleStep(256, Source.VerticalFovDegrees, Source.ViewportHeightPixels,
 			Settings.Lod.TargetScreenErrorPixels, 1024, NearStep, bResolutionFloor, PlanningError, 2));
-	TestTrue(TEXT("Distant Proxy sampling resolves within its actual geometry bounds"),
+	TestTrue(TEXT("Distant terrain sampling resolves within its actual geometry bounds"),
 		VoxelStreamingGeometry::ResolveSampleStep(100000, Source.VerticalFovDegrees, Source.ViewportHeightPixels,
 			Settings.Lod.TargetScreenErrorPixels, 1024, FarStep, bResolutionFloor, PlanningError, 2));
 	TestTrue(TEXT("Increasing distance permits a coarser actual sample"), NearStep >= 2 && FarStep > NearStep);
@@ -187,43 +182,24 @@ bool FVoxelLodPolicyTest::RunTest(const FString& InParameters)
 	}
 
 	Settings.Budget.FineAdmissionPerFrame = 1;
-	Settings.Budget.VoxelProxyAdmissionPerFrame = 1;
 	Settings.Budget.MaxConcurrentSurfaceTasks = 1;
 	const auto Slow = Manager.Compute(Sources, Manifest, Settings);
 
-	TestTrue(TEXT("Throughput cannot change actual volume pages"),
-		Baseline.VoxelProxy.Num() == Slow.VoxelProxy.Num() && Baseline.VoxelProxy.Includes(Slow.VoxelProxy));
 	TestTrue(TEXT("Throughput cannot change heightfield topology"), Baseline.Surface.Num() == Slow.Surface.Num() && Baseline.Surface.Includes(Slow.Surface) &&
 																		Baseline.Macro.Num() == Slow.Macro.Num() && Baseline.Macro.Includes(Slow.Macro));
 
-	FVoxelInterestSet ProxyA;
-	FVoxelInterestSet ProxyB;
 	FVoxelInterestSet FineA;
 	FVoxelInterestSet FineB;
 	FVoxelFineResidency FineResidency;
 	if (!TestTrue(TEXT("Fine demand owns its explicit residency window"), FineResidency.Initialize(Source.Id,
-		Settings.Fine.WindowSettings(Source.View), Source.Center, Settings.DefaultSourceView.FineLevel0RadiusCells,
-		Settings.DefaultSourceView.FineLevel0VerticalHalfExtentCells, Settings.DefaultSourceView.CollisionGuardRadiusCells,
+		Settings.Fine.WindowSettings(Source.View), Source.Center, Settings.DefaultSourceView.CollisionGuardRadiusCells,
 		Manifest.Settings.MinZ, Manifest.Settings.MaxZ, PlanningError)))
 	{
 		AddError(PlanningError);
 		return false;
 	}
-	Manager.BuildSourceProxy(Source, Manifest, Settings, ProxyA);
 	Manager.BuildSourceExact(Source, Manifest, Settings, FineA, nullptr, &FineResidency);
 	if (!TestTrue(TEXT("Fine baseline demand is valid and nonempty"), FineA.PlanningError.IsEmpty() && !FineA.Exact.IsEmpty())) return false;
-
-	Source.View.FineVerticalHalfExtentCells += 64;
-	Manager.BuildSourceProxy(Source, Manifest, Settings, ProxyB);
-	TestTrue(TEXT("Fine vertical extent does not change Proxy source demand"),
-		ProxyA.VoxelProxy.Num() == ProxyB.VoxelProxy.Num() && ProxyA.VoxelProxy.Includes(ProxyB.VoxelProxy));
-
-	Source.View.FineVerticalHalfExtentCells -= 64;
-	Source.View.VoxelProxyVerticalHalfExtentCells += 128;
-	Manager.BuildSourceExact(Source, Manifest, Settings, FineB, nullptr, &FineResidency);
-	if (!TestTrue(TEXT("Independent Proxy extent keeps valid Fine demand"), FineB.PlanningError.IsEmpty() && !FineB.Exact.IsEmpty())) return false;
-	TestTrue(TEXT("Proxy vertical extent does not change Fine source demand"), FineA.Exact.Num() == FineB.Exact.Num());
-	Source.View.VoxelProxyVerticalHalfExtentCells -= 128;
 
 	Source.VelocityCellsPerSecond = FVector(512, 0, 0);
 	const auto Moving = Manager.Compute(Sources, Manifest, Settings);
@@ -236,11 +212,11 @@ bool FVoxelLodPolicyTest::RunTest(const FString& InParameters)
 	FVoxelTerrainStagePlan Plan;
 	FString Error;
 	if (!TestTrue(TEXT("Actual coarse planner provides the retained baseline"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&StageSource, 1),
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&StageSource, 1),
 			3, 64, -64, 64, 8.0, 17, 23, Plan, Error))) return false;
 	const auto PreviousPages = Plan.Pages;
 	TestFalse(TEXT("Invalid topology explicitly fails"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&StageSource, 1),
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&StageSource, 1),
 			21, 64, -64, 64, 8.0, 17, 23, Plan, Error));
 	TestTrue(TEXT("Failure preserves the previous valid geometry plan"), !Error.IsEmpty() && Plan.Pages.Num() == PreviousPages.Num());
 	for (const auto& Pair : PreviousPages)
@@ -266,9 +242,8 @@ bool FVoxelFinePageCoverageTest::RunTest(const FString& InParameters)
 	FVoxelViewManager Manager(*Module, Scheduler, 1);
 	Manager.bFinePresentationDirty = false;
 	Manager.bHeightfieldTopologyDirty = false;
-	Manager.ResolveTransitionVisibility();
+	Manager.ResolveCoverageVisibility();
 	TestEqual(TEXT("One coverage pass constructs one immutable snapshot"), Manager.CoverageSnapshotBuildCount, uint64(1));
-	TestEqual(TEXT("Fine-only work does not rebuild heightfield topology"), Manager.HeightfieldTopologyRebuildCount, uint64(0));
 	{
 		FVoxelViewManager MovingManager(*Module, Scheduler, 1);
 		MovingManager.bHeightfieldTopologyDirty = false;
@@ -325,52 +300,8 @@ bool FVoxelFinePageCoverageTest::RunTest(const FString& InParameters)
 			else (bAdd ? Delta.AddedMacro : Delta.RemovedMacro).Add({FIntPoint(100, 0), 0});
 			Manager.ApplyInterestDelta(Delta);
 			TestTrue(TEXT("Surface/Macro membership changes dirty topology"), Manager.bHeightfieldTopologyDirty);
-			Manager.ResolveTransitionVisibility();
+			Manager.ResolveCoverageVisibility();
 		}
-	}
-	TestEqual(TEXT("Each topology change rebuilds once"), Manager.HeightfieldTopologyRebuildCount, uint64(4));
-	const auto RevisedProxyCoverage = MakeShared<FVoxelVoxelProxyData, ESPMode::ThreadSafe>();
-	RevisedProxyCoverage->Key = {FIntVector(100, 0, 0), 1};
-	RevisedProxyCoverage->Geometry.SampleStepCells = 2;
-	RevisedProxyCoverage->Cells.Init(FVoxelBlockState(), 16 * 16 * 16);
-	bool bSurfaceComplete = false;
-	if (!TestTrue(TEXT("Proxy覆盖经过真实逐行采样"), RevisedProxyCoverage->AdvanceSurfaceCoverage(
-		16, bSurfaceComplete, PlanningError) && bSurfaceComplete)) return false;
-	Manager.UpdateProxySurfaceCoverage(RevisedProxyCoverage);
-	TestTrue(TEXT("A Proxy surface coverage revision dirties heightfield topology"), Manager.bHeightfieldTopologyDirty);
-	Manager.ResolveTransitionVisibility();
-	TestEqual(TEXT("Proxy surface coverage rebuilds heightfield topology once"), Manager.HeightfieldTopologyRebuildCount, uint64(5));
-	{
-		FVoxelViewManager EditedManager(*Module, Scheduler, 1);
-		EditedManager.bCoverageDirtyFull = false;
-		EditedManager.bHeightfieldTopologyDirty = false;
-		const FVoxelViewKey LocalProxy{FIntVector::ZeroValue, 4};
-		const FVoxelSurfaceTileKey DistantSurface{FIntPoint(1000, 1000), 0};
-		const FVoxelMacroTileKey DistantMacro{FIntPoint(1000, 1000), 0};
-		EditedManager.GetInputRoot().ProxyWanted.Add(LocalProxy);
-		EditedManager.VoxelProxyReady.Add(LocalProxy);
-		EditedManager.SurfaceReady.Add(DistantSurface);
-		EditedManager.MacroReady.Add(DistantMacro);
-		FVoxelChangeHierarchy Hierarchy;
-		const FVoxelLodTopologySettings Lod;
-		Hierarchy.SetTopology(Lod);
-		FVoxelTerrainGeometry RegisteredProxy;
-		RegisteredProxy.Key = {EVoxelTerrainRepresentation::VoxelProxy, LocalProxy.Coordinate, LocalProxy.Level};
-		RegisteredProxy.SampleStepCells = 16;
-		if (!TestTrue(TEXT("局部编辑夹具登记实际参与的Proxy空间身份"), Hierarchy.RegisterGeometry(RegisteredProxy, PlanningError))) return false;
-		const FVoxelAffectedRepresentationKeys Affected = Hierarchy.GatherAffectedKeys(FIntVector(3, 0, 15));
-		for (const auto& Key : Affected.Proxy) TestTrue(TEXT("Edit enumerates only configured Proxy levels"), Key.Level <= Lod.MaximumVoxelProxyLevel);
-		for (const auto& Key : Affected.Surface) TestTrue(TEXT("Edit enumerates only configured Surface levels"), Key.Level <= Lod.MaximumSurfaceSpatialLevel);
-		for (const auto& Key : Affected.Macro) TestTrue(TEXT("Edit enumerates only configured Macro levels"), Key.Level <= Lod.MaximumMacroSpatialLevel);
-		EditedManager.InvalidateRepresentationKeys(Affected);
-		TestFalse(TEXT("Affected ready Proxy is invalidated"), EditedManager.VoxelProxyReady.Contains(LocalProxy));
-		TestTrue(TEXT("Unrelated ready heightfields survive a local edit"), EditedManager.SurfaceReady.Contains(DistantSurface) && EditedManager.MacroReady.Contains(DistantMacro));
-		TestEqual(TEXT("Unused ancestors cannot expand an edit to the entire display domain"), EditedManager.DirtyCoverageRects.Num(), 1);
-		if (!EditedManager.DirtyCoverageRects.IsEmpty())
-		{
-			TestTrue(TEXT("Only the participating 256-cell Proxy and existing one-cell coverage halo are dirty"), EditedManager.DirtyCoverageRects[0].Min == FIntPoint(-1) && EditedManager.DirtyCoverageRects[0].Max == FIntPoint(257));
-		}
-		TestFalse(TEXT("An edit with no affected ready heightfield does not dirty its topology"), EditedManager.bHeightfieldTopologyDirty);
 	}
 	const FVoxelFinePageKey Old{{10, 0, 0}, 1};
 	TArray<FIntVector> Sections;
@@ -404,44 +335,6 @@ bool FVoxelFinePageCoverageTest::RunTest(const FString& InParameters)
 	Manager.InvalidateFinePresentation(Sections[0]);
 	TestEqual(TEXT("A single Section edit dirties only its old and new Page owners"), Manager.DirtyFinePages.Num(), 2);
 	TestFalse(TEXT("Fine mesh invalidation does not rebuild heightfield topology"), Manager.bHeightfieldTopologyDirty);
-	FVoxelViewManager::FCoveragePassSnapshot Snapshot;
-	const FVoxelViewKey Root{FIntVector::ZeroValue, 7};
-	// A sparse line must never be mistaken for a complete volume.
-	for (int32 X = 0; X < 128; ++X)
-	{
-		const FVoxelViewKey Slab{FIntVector(X, 0, 0), 0};
-		Snapshot.FineNodes.Add(Slab);
-		for (auto Node = Slab; Node.Level <= 8; Node = Node.GetParent()) Snapshot.FineBranches.Add(Node);
-	}
-	TestFalse(TEXT("A sparse line cannot falsely replace a 3D volume"), Manager.IsTerrainVolumeCovered(Root, Snapshot, true));
-	Snapshot = {};
-	const FVoxelViewKey Cube{FIntVector::ZeroValue, 3};
-	for (int32 Z = 0; Z < 8; ++Z) for (int32 Y = 0; Y < 8; ++Y) for (int32 X = 0; X < 8; ++X)
-	{
-		const FVoxelViewKey Node{FIntVector(X, Y, Z), 0};
-		Snapshot.FineNodes.Add(Node);
-		for (auto Branch = Node; Branch.Level <= 8; Branch = Branch.GetParent()) Snapshot.FineBranches.Add(Branch);
-	}
-	TestTrue(TEXT("512 complete Fine Sections replace the Proxy volume"), Manager.IsTerrainVolumeCovered(Cube, Snapshot, true));
-	Snapshot.FineNodes.Remove({FIntVector(7, 7, 7), 0});
-	TestFalse(TEXT("One missing child keeps the previous Proxy"), Manager.IsTerrainVolumeCovered(Cube, Snapshot, true));
-	Snapshot = {};
-	const FVoxelViewKey LargeCube{FIntVector::ZeroValue, 6};
-	for (uint8 Level = 0; Level <= LargeCube.Level; ++Level)
-	{
-		const int32 Side = 64 >> Level;
-		for (int32 Z = 0; Z < Side; ++Z) for (int32 Y = 0; Y < Side; ++Y) for (int32 X = 0; X < Side; ++X)
-		{
-			const FVoxelViewKey Node{FIntVector(X, Y, Z), Level};
-			Snapshot.FineBranches.Add(Node);
-			if (Level == 0) Snapshot.FineNodes.Add(Node);
-		}
-	}
-	TestTrue(TEXT("262144 Fine Sections with 65 edges on every axis completely replace a Proxy"),
-		Manager.IsTerrainVolumeCovered(LargeCube, Snapshot, true));
-	Snapshot.FineNodes.Remove({FIntVector(63, 63, 63), 0});
-	TestFalse(TEXT("Large replacement still detects a single missing Fine Section"),
-		Manager.IsTerrainVolumeCovered(LargeCube, Snapshot, true));
 	TArray<FVoxelCoverageBox> Slabs;
 	for (int32 X = 0; X < 128; ++X) Slabs.Add({FIntVector(X, 0, 0), FIntVector(X + 1, 128, 128)});
 	TestTrue(TEXT("Generic coverage also accepts more than 64 edges"), VoxelCoverage::IsFullyCovered3D({FIntVector::ZeroValue, FIntVector(128)}, Slabs));
@@ -459,7 +352,7 @@ bool FVoxelFinePageCoverageTest::RunTest(const FString& InParameters)
 		const FVoxelViewKey Node{Section, 0};
 		Manager.CommitTerrainOwnership({0, Section, 0}, MakeArrayView(&Node, 1));
 	}
-	Manager.ResolveTransitionVisibility();
+	Manager.ResolveCoverageVisibility();
 	for (int32 Frame = 0; Frame < 8; ++Frame) Manager.Publisher->Tick();
 	for (const auto& Section : Sections)
 	{
@@ -497,18 +390,20 @@ bool FVoxelCustomModelStreamingMarginTest::RunTest(const FString& InParameters)
 	if (!TestTrue(TEXT("Baseline Fine residency initializes"),
 		Manager.InitializeFineResidency(Baseline, Source, Manifest, Settings, Error))) return false;
 	Manager.SetCustomModelPaddingCells(1);
-	FVoxelFineResidency Expanded;
-	if (!TestTrue(TEXT("Custom model margin initializes"),
-		Manager.InitializeFineResidency(Expanded, Source, Manifest, Settings, Error))) return false;
-	const int32 Side = Settings.Fine.ShardSideCells;
-	TestEqual(TEXT("Owner margin expands the Fine window by whole shards"),
-		Expanded.GetCurrent().Bounds.Max.X - Baseline.GetCurrent().Bounds.Max.X, Side);
-	TestTrue(TEXT("The expanded window retains every baseline shard"),
-		Expanded.GetResidentShards().Includes(Baseline.GetResidentShards()));
+	FVoxelFineResidency WithCustomModels;
+	if (!TestTrue(TEXT("Near residency with cross-cell models initializes"),
+		Manager.InitializeFineResidency(WithCustomModels, Source, Manifest, Settings, Error))) return false;
+	TestEqual(TEXT("Model reach does not change the Fine window maximum"),
+		WithCustomModels.GetCurrent().Bounds.Max, Baseline.GetCurrent().Bounds.Max);
+	TestEqual(TEXT("Model reach does not change the Fine window minimum"),
+		WithCustomModels.GetCurrent().Bounds.Min, Baseline.GetCurrent().Bounds.Min);
+	TestTrue(TEXT("The same normal terrain shards are requested"),
+		WithCustomModels.GetResidentShards().Includes(Baseline.GetResidentShards()) &&
+		WithCustomModels.GetResidentShards().Num() == Baseline.GetResidentShards().Num());
 	Settings.Fine.MaximumWindowShards = Baseline.GetCurrent().Shards.Num();
-	FVoxelFineResidency Oversized;
-	TestFalse(TEXT("Insufficient window budget rejects instead of shrinking the owner margin"),
-		Manager.InitializeFineResidency(Oversized, Source, Manifest, Settings, Error));
+	FVoxelFineResidency ExactBudget;
+	TestTrue(TEXT("The baseline shard budget still holds with cross-cell models"),
+		Manager.InitializeFineResidency(ExactBudget, Source, Manifest, Settings, Error));
 	return true;
 }
 

@@ -48,6 +48,9 @@ public:
 	UPROPERTY(EditDefaultsOnly)
 	TObjectPtr<UAnimMontage> DeathMontage = nullptr;
 
+	UPROPERTY(EditDefaultsOnly)
+	FName DeathMontageSection;
+
 	UFUNCTION(BlueprintCallable)
 	virtual void DeathEnd();
 

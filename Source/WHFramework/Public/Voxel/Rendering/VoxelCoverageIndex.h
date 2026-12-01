@@ -26,7 +26,7 @@ struct WHFRAMEWORK_API FVoxelCoverageIndexKey
 {
 	FIntVector Coordinate = FIntVector::ZeroValue;
 	uint8 Level = 0;
-	// Heightfield 表示世界高度列；Fine／Proxy 必须按独立 Z 层索引。
+	// 地表和宏观地形按高度列索引，近景按独立 Z 层索引。
 	bool bColumn = false;
 	bool operator==(const FVoxelCoverageIndexKey& InOther) const = default;
 };
@@ -155,6 +155,7 @@ public:
 	void PruneEmptyNodes(int32 InOutstandingSnapshots);
 	int32 NumRecords() const;
 	int32 NumIndexNodes() const;
+	bool SharesRootWith(const FVoxelCoverageIndex& InOther) const { return Root == InOther.Root; }
 	bool HasResourceBinding() const { return Resources.IsValid(); }
 	EVoxelTerrainResourceAdmission GetLastResourceAdmission() const { return LastResourceAdmission; }
 	// 仅声明调用方额外固持且不在本索引中的输入；不授额，不包含本索引旧根／新路径。

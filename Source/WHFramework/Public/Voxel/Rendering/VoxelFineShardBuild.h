@@ -17,6 +17,16 @@ namespace VoxelFineShardCapacity
 		int32 InAdditionalLeaseCount = 0, EVoxelTerrainResourcePool* OutUnachievablePool = nullptr);
 }
 
+struct WHFRAMEWORK_API FVoxelFineExternalModel
+{
+	FIntVector Owner;
+	FIntVector PresentationCell;
+	uint16 TypeId = 0;
+
+	static bool Select(const FIntVector& InOwner, const FVoxelRuntimeDefinition& InDefinition,
+		double InBlockSizeCm, TConstArrayView<FVoxelGenerationBounds> InWindows, FVoxelFineExternalModel& OutModel);
+};
+
 struct WHFRAMEWORK_API FVoxelFineShardSamples
 {
 	FVoxelFineBuildAttempt Attempt;
@@ -24,6 +34,8 @@ struct WHFRAMEWORK_API FVoxelFineShardSamples
 	TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> OverlayVersion;
 	FVoxelSectionSnapshot Snapshot;
+	// 发布归入窗口内的原子，模型坐标与碰撞归属仍取窗口外的 Owner。
+	TArray<FVoxelFineExternalModel> ExternalModels;
 	uint64 AllocatedBytes() const;
 };
 
@@ -49,6 +61,9 @@ public:
 		const FVoxelGenerationConsumerKey& InConsumer,
 		TSharedPtr<const void, ESPMode::ThreadSafe> InRegistrationLease = nullptr,
 		TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> InOverlayVersion = nullptr);
+	void SetCenterBases(TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> InBases);
+	void SetExternalModelQuery(const FVoxelRegistrySnapshot& InRegistry, double InBlockSizeCm,
+		TConstArrayView<FVoxelGenerationBounds> InWindows, const FVoxelGenerationBounds& InOwnerBounds);
 	bool Initialize(const FVoxelFineBuildAttempt& InAttempt, uint64 InRecipeHash, int32 InWorldMinZ, int32 InWorldMaxZ, FString& OutError);
 	EVoxelFineBuildProgress Advance(int32 InMaximumSections, const TAtomic<bool>& InCancel, FString& OutError);
 	TSharedPtr<const FVoxelFineShardSamples, ESPMode::ThreadSafe> TakeResult();
@@ -59,6 +74,8 @@ public:
 private:
 	void VisitResourceSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
 	FVoxelSectionWindow RequiredWindow(const FIntVector& InSection) const;
+	EVoxelFineBuildProgress CollectExternalModels(const FIntVector& InSection, const FVoxelSectionWindow& InWindow,
+		TConstArrayView<FVoxelBlockState> InBlocks, const TAtomic<bool>& InCancel, FString& OutError);
 	void CopySection(const FIntVector& InSection, const FVoxelSectionWindow& InWindow, TConstArrayView<FVoxelBlockState> InBlocks);
 	TSharedRef<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
 	TSharedRef<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe> Overlay;
@@ -71,9 +88,17 @@ private:
 	TSharedPtr<FVoxelFineShardSamples, ESPMode::ThreadSafe> Samples;
 	TArray<FIntVector> RequiredSections;
 	FVoxelGenerationColumnScratch ColumnScratch;
+	TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> CenterBases;
+	const FVoxelRegistrySnapshot* ExternalRegistry = nullptr;
+	double ExternalBlockSizeCm = 0;
+	TConstArrayView<FVoxelGenerationBounds> ExternalWindows;
+	FVoxelGenerationBounds ExternalOwners;
 	int32 NextSection = 0;
 	int32 WorldMinZ = 0;
 	int32 WorldMaxZ = 0;
+#if !UE_BUILD_SHIPPING
+	uint64 ReusedNaturalCells = 0;
+#endif
 	bool bComplete = false;
 	bool bInitialized = false;
 };
@@ -98,61 +123,34 @@ struct WHFRAMEWORK_API FVoxelFineMeshPiece
 	FVoxelFineShardKey Key;
 	TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> Mesh;
 	bool bCollisionMeshCompatible = false;
-};
 
-// 网格释放完整体采样后，边界事务仍需读取同一内容版本的两侧精确样本。
-struct WHFRAMEWORK_API FVoxelFineAtomBoundary
-{
-	FIntVector Section = FIntVector::ZeroValue;
-	TArray<uint32> Owned[6];
-	TArray<uint32> Halo[6];
-};
-
-struct WHFRAMEWORK_API FVoxelFineBoundarySnapshot
-{
-	FVoxelFineMeshInput Input;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
-	TArray<uint32> Owned[6];
-	TArray<uint32> Halo[6];
-	TArray<FVoxelFineAtomBoundary> Atoms;
-	bool Validate() const;
-	uint64 GetAllocatedBytes() const;
-	bool SampleFace(uint8 InFace, bool bInHalo, const FIntVector& InWorldCell, FVoxelBlockState& OutState) const;
-	bool SampleAtomFace(const FIntVector& InSection, uint8 InFace, bool bInHalo,
-		const FIntVector& InWorldCell, FVoxelBlockState& OutState) const;
+	FIntVector GetBatchCellOrigin(const FVoxelRenderBatch& InBatch) const;
 };
 
 struct FVoxelFineShardGeometry;
+struct FVoxelSectionCollisionResult;
 
-// 接口只持有其实际采样的边界与版本证明，不钉住几何正文。
-struct WHFRAMEWORK_API FVoxelFineBoundarySource
-{
-	FVoxelFineBoundarySource() = default;
-	explicit FVoxelFineBoundarySource(const FVoxelFineShardGeometry& InGeometry);
-	bool Matches(const FVoxelFineShardGeometry& InGeometry) const;
-	bool operator==(const FVoxelFineBoundarySource& InOther) const;
-	bool operator!=(const FVoxelFineBoundarySource& InOther) const { return !(*this == InOther); }
-	TSharedPtr<const FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe> Boundary;
-	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> OverlayVersion;
-	FGuid GeometryIdentity;
-};
-
-struct WHFRAMEWORK_API FVoxelFineShardGeometry final : public FVoxelTaskCustomPayload
+struct WHFRAMEWORK_API FVoxelFineShardEvidence : public FVoxelTaskCustomPayload
 {
 	FVoxelFineBuildAttempt Attempt;
 	FGuid GeometryIdentity;
 	TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> OverlayVersion;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
-	TSharedPtr<const FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe> Boundary;
-	TArray<FVoxelFineMeshPiece> Pieces;
-	uint64 PeakTemporaryBytes = 0;
-	uint64 BuildMicrosteps = 0;
 	uint64 VertexCount = 0;
 	uint64 TriangleCount = 0;
 	uint64 MeshCapacityBytes = 0;
-	bool bKnownEmpty = false;
 	bool bCoverageValidated = false;
+};
+
+struct WHFRAMEWORK_API FVoxelFineShardGeometry final : public FVoxelFineShardEvidence
+{
+	TArray<FVoxelFineMeshPiece> Pieces;
+	TSharedPtr<const FVoxelSectionCollisionResult, ESPMode::ThreadSafe> BlockingGeometry[8];
+	const FVoxelSectionCollisionResult* FindBlockingGeometry(const FIntVector& InSection) const;
+	uint64 PeakTemporaryBytes = 0;
+	uint64 BuildMicrosteps = 0;
+	bool bKnownEmpty = false;
 	// 仅表示全部实体租约已进入普通 Resident；不参与内容或呈现证据。
 	mutable TAtomic<bool> bResidentResourcesReady{false};
 	virtual uint64 GetAllocatedBytes() const override;
@@ -191,6 +189,7 @@ public:
 
 private:
 	void VisitResourceSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
+	EVoxelFineBuildProgress AdvanceBlockingGeometry(const TAtomic<bool>& InCancel, FString& OutError);
 	void Abort();
 	bool SplitPending(FString& OutError);
 	bool ReserveMetadata(int32 InPendingCount, int32 InPieceCount, FString& OutError);
@@ -213,6 +212,7 @@ private:
 	int32 BlockedPendingCount = 0;
 	int32 BlockedPieceCount = 0;
 	int32 MaximumBatchCount = 0;
+	int32 BlockingSectionCursor = 0;
 	double TextureRepeatsPerCell = 1.0;
 	double BlockSizeCm = 0.0;
 	EVoxelFineBuildProgress State = EVoxelFineBuildProgress::None;

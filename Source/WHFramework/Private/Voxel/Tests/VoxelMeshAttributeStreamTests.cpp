@@ -56,10 +56,11 @@ namespace
 		{
 			const auto& First = InFirst.Batches[Batch].Mesh;
 			const auto& Second = InSecond.Batches[Batch].Mesh;
-			if (First.Vertices != Second.Vertices || First.Triangles != Second.Triangles || First.UV0 != Second.UV0) return false;
+			if (First.Vertices != Second.Vertices || First.Triangles != Second.Triangles) return false;
 			for (int32 Index = 0; Index < First.Vertices.Num(); ++Index)
 			{
 				if (!TVoxelMeshAttributeTraits<FVector>::Equal(First.Normals[Index], Second.Normals[Index]) ||
+					!TVoxelMeshAttributeTraits<FVector2D>::Equal(First.UV0[Index], Second.UV0[Index]) ||
 					!TVoxelMeshAttributeTraits<FVector2D>::Equal(First.UV1[Index], Second.UV1[Index]) ||
 					!TVoxelMeshAttributeTraits<FVector2D>::Equal(First.UV2[Index], Second.UV2[Index]) ||
 					!TVoxelMeshAttributeTraits<FLinearColor>::Equal(First.Colors[Index], Second.Colors[Index]) ||
@@ -178,8 +179,7 @@ bool FVoxelMeshAttributeCapacityTest::RunTest(const FString& Parameters)
 		const auto& Mesh = Batch.Mesh;
 		ExpectedRetained += VoxelBoundedAllocation::QuantizeBytes(Mesh.Vertices.GetAllocatedSize(), alignof(FVector)) +
 			VoxelBoundedAllocation::QuantizeBytes(Mesh.Triangles.GetAllocatedSize(), alignof(int32)) +
-			VoxelBoundedAllocation::QuantizeBytes(Mesh.UV0.GetAllocatedSize(), alignof(FVector2D)) +
-			Mesh.Normals.GetAllocatedSize() + Mesh.UV1.GetAllocatedSize() + Mesh.UV2.GetAllocatedSize() +
+			Mesh.Normals.GetAllocatedSize() + Mesh.UV0.GetAllocatedSize() + Mesh.UV1.GetAllocatedSize() + Mesh.UV2.GetAllocatedSize() +
 			Mesh.Colors.GetAllocatedSize() + Mesh.Tangents.GetAllocatedSize();
 	}
 	TestEqual(TEXT("原几何租约按编码实际容量结算"), Storage.GeometryLease->Bytes(),

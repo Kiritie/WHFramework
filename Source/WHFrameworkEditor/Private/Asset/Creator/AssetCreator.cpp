@@ -131,7 +131,7 @@ FString FAssetCreator::GetTargetPackage(const UVoxelAsset& InSource, const FVoxe
 	if (Root.IsEmpty() || RelativePath.StartsWith(TEXT("/")) || RelativePath.Contains(TEXT("\\")) || RelativePath.Contains(TEXT(".."))) return FString();
 	const FString Directory = RelativePath.IsEmpty() ? Root : Root / RelativePath;
 	const FString Name = InSource.GetPublicationName(InSettings.AssetName);
-	const FString Package = Directory / Name / (TEXT("DA_") + Name);
+	const FString Package = Directory / (TEXT("DA_") + Name);
 	return InSource.IsPublicationPath(Package) ? Package : FString();
 }
 
@@ -182,7 +182,7 @@ void FAssetCreator::RegisterVoxelTemplate()
 
 	FAssetCreationTemplate Voxel;
 	Voxel.Name = TEXT("Voxel");
-	Voxel.Root = TEXT("/Game/DataAssets/Voxel/Block");
+	Voxel.Root = GetDefault<UVoxelAssetPublicationDefaults>()->DataAssetRoot.Path;
 	Voxel.DefinitionClass = UVoxelData::StaticClass();
 	Voxel.SourceClass = UVoxelAsset::StaticClass();
 	Voxel.bUsesBuild = true;
@@ -201,21 +201,32 @@ void FAssetCreator::RegisterVoxelTemplate()
 		TEXT("Shape"),
 		TEXT("FaceMaterials"),
 		TEXT("BakedModel"),
+		TEXT("WorldRenderMesh"),
 		TEXT("BakedModelBuildId"),
-		TEXT("BakedModelFaceVersion"),
 		TEXT("SourceVoxelAsset")};
 	Voxel.ApplyGeneratedFields = [](UObject& Source, UObject& Target, FString& Error)
 	{
 		UVoxelAsset* VoxelSource = Cast<UVoxelAsset>(&Source);
 		UVoxelData* Definition = Cast<UVoxelData>(&Target);
 		if (!VoxelSource || !Definition) return false;
+		const FVoxelAssetBuild& Build = VoxelSource->LastBuild;
+		const FGuid SourceId = VoxelSource->Data.Id;
+		// The voxel world shows the full assembly, including parts authored as separate meshes.
+		const FVoxelAssetProduct* Product = Build.FindProduct(SourceId, TEXT("CombinedStaticMesh"));
+		if (!Product) Product = Build.FindProduct(SourceId, TEXT("StaticMesh"));
+		UStaticMesh* WorldMesh = Product ? Cast<UStaticMesh>(Product->Asset.TryLoad()) : nullptr;
+		if (!WorldMesh)
+		{
+			Error = TEXT("Voxel model LOD publication requires a saved static mesh Build product.");
+			return false;
+		}
 		TArray<FVoxelBakedModelSection> Model;
 		if (!FVoxelWorldModelBuilder::Build(*VoxelSource, Model, Error)) return false;
 		Definition->Shape = EVoxelShapeKind::Custom;
 		Definition->FaceMaterials = FVoxelFaceMaterialSet();
 		Definition->BakedModel = MoveTemp(Model);
-		Definition->BakedModelBuildId = VoxelSource->LastBuild.Id;
-		Definition->BakedModelFaceVersion = 0;
+		Definition->WorldRenderMesh = WorldMesh;
+		Definition->BakedModelBuildId = Build.Id;
 		Definition->SourceVoxelAsset = VoxelSource;
 		return true;
 	};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Voxel/Geometry/VoxelSectionMesher.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Rendering/VoxelFineHandoff.h"
 #include "Voxel/Rendering/VoxelTerrainCoarseMesh.h"
@@ -12,15 +13,7 @@ class UVoxelModule;
 class FVoxelTaskScheduler;
 class FVoxelTerrainRenderChunk;
 struct FVoxelTerrainRendererState;
-struct FVoxelFineBoundarySnapshot;
 struct FVoxelFineShardGeometry;
-
-struct WHFRAMEWORK_API FVoxelTerrainAtomDrawRange
-{
-	TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe> Chunk;
-	int32 FirstTriangle = 0;
-	int32 TriangleCount = 0;
-};
 
 struct WHFRAMEWORK_API FVoxelTerrainCoarseDrawPiece
 {
@@ -55,7 +48,6 @@ struct WHFRAMEWORK_API FVoxelTerrainCoarseRetirementAttempt
 struct WHFRAMEWORK_API FVoxelTerrainRenderCoarse final : FVoxelTaskCustomPayload
 {
 	FGuid SourceId;
-	bool bBoundaryOnly = false;
 	bool bFinalPartition = false;
 	TArray<FBox> CoverageExclusions;
 	uint64 DrawTriangles = 0;
@@ -100,14 +92,9 @@ struct WHFRAMEWORK_API FVoxelTerrainRenderAtom final : FVoxelTaskCustomPayload
 	FIntVector Section = FIntVector::ZeroValue;
 	FVoxelFineOwnerEvidence Evidence;
 	TArray<TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe>> Chunks;
-	TArray<FVoxelTerrainAtomDrawRange> DrawRanges;
-	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FineGeometry;
-	int32 SourceDrawRangeCount = 0;
+	TArray<FVoxelWorldModelInstance> WorldModelInstances;
+	TWeakPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FineGeometry;
 	uint64 DrawTriangles = 0;
-	bool bDrawMetricsAvailable = false;
-	uint8 SuppressedFaceMask = 0;
-	bool bUseDrawRanges = false;
-	TArray<TSharedPtr<const FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe>> Boundaries;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	mutable TAtomic<bool> bResidentResourcesReady{false};
 	bool HasMatchingFineInputs() const;
@@ -136,7 +123,7 @@ public:
 		const FVoxelGenerationConsumerKey& InConsumer,
 		TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> InMesh,
 		int32 InBatch, const FVector& InWorldOrigin, double InWorldScale,
-		int32 InFirstTriangle = 0, int32 InTriangleCount = INDEX_NONE,
+		bool bInInitialLayout, int32 InFirstTriangle = 0, int32 InTriangleCount = INDEX_NONE,
 		EVoxelTerrainResourceAdmission* OutAdmission = nullptr, bool bInRetainCpuSource = true);
 	void AppendSourceChunk(FVoxelTerrainRenderCoarse& InItem, int32 InBatch,
 		TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe>& InOutLast,

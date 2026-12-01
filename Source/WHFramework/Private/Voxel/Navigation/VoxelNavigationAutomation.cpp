@@ -59,8 +59,8 @@ bool FVoxelNavigationCapacityTest::RunTest(const FString&)
 	FVoxelShapeRegistry Shapes;
 	Shapes.BuildDefaults();
 	FVoxelSectionSnapshot Section;
-	Section.Blocks.Init(0, 4096);
-	Section.Blocks[4 + 16 * 4] = FVoxelBlockState(1, 0).Pack();
+	Section.Blocks.Init(0, VoxelBlock::Volume);
+	Section.Blocks[VoxelCoord::Linear(FIntVector(4, 4, 0))] = FVoxelBlockState(1, 0).Pack();
 	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
 	Resources->Configure({});
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(1, FGuid::NewGuid(), 7, {}, 1);

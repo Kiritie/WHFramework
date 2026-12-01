@@ -99,7 +99,7 @@ bool FVoxelTerrainProxyResolutionFloorTest::RunTest(const FString& InParameters)
 {
 	FString Error;
 	FVoxelTerrainGeometry Geometry;
-	Geometry.Key = {EVoxelTerrainRepresentation::VoxelProxy, FIntVector(-1), 1};
+	Geometry.Key = {EVoxelTerrainRepresentation::Surface, FIntVector(-1), 1};
 	Geometry.SampleStepCells = 1;
 	TestFalse(TEXT("Step1 cannot enter Proxy geometry"), Geometry.Validate(Error));
 	Geometry.SampleStepCells = 2;

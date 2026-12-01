@@ -51,6 +51,8 @@ bool FAbilityActionTargetData::NetSerialize(FArchive& Ar, UPackageMap* Map, bool
 	FVector_NetQuantizeNormal Movement(Request.MovementDirection.GetSafeNormal());
 	bool bVectorSuccess = true;
 	Ar << Location;
+	Ar.SerializeBits(&Request.bHasAimViewOrigin, 1);
+	if (Request.bHasAimViewOrigin) Ar << Request.AimViewOrigin;
 	Direction.NetSerialize(Ar, Map, bVectorSuccess);
 	bOutSuccess &= bVectorSuccess;
 	Movement.NetSerialize(Ar, Map, bVectorSuccess);
@@ -66,7 +68,8 @@ bool FAbilityActionTargetData::NetSerialize(FArchive& Ar, UPackageMap* Map, bool
 		Request.AbilityHandle = FGameplayAbilitySpecHandle();
 	}
 	bOutSuccess &= !Ar.IsError() && ActivationId.IsValid() && Request.DefinitionId.IsValid() && Request.ActionTag.IsValid();
-	bOutSuccess &= !Request.TargetLocation.ContainsNaN() && !Request.AimDirection.ContainsNaN() && !Request.MovementDirection.ContainsNaN();
+	bOutSuccess &= !Request.TargetLocation.ContainsNaN() && !Request.AimDirection.ContainsNaN() && !Request.MovementDirection.ContainsNaN() &&
+		(!Request.bHasAimViewOrigin || !Request.AimViewOrigin.ContainsNaN());
 	bOutSuccess &= Request.ComboIndex >= INDEX_NONE && Request.ComboIndex <= 255;
 	return bTargetMapped;
 }

@@ -34,7 +34,6 @@ struct WHFRAMEWORK_API FVoxelPublishFootprint
 {
 	FVoxelPublishGroupKey Key;
 	FBox Bounds = FBox(ForceInit);
-	bool bTransition = false;
 	bool bIndependentInitial = false;
 };
 
@@ -69,7 +68,6 @@ private:
 	TArray<int32> GroupIndices;
 	TArray<int32> QueryStack;
 	TMap<FVoxelPublishGroupKey, int32> Keys;
-	TMap<FVoxelPublishGroupKey, int32> Owners;
 	TMap<int32, int32> Ordinals;
 	int32 IntervalRoot = INDEX_NONE;
 	int32 Phase = 0;
@@ -90,7 +88,7 @@ public:
 		double InBlockSize,
 		const FBox& InPresentedBounds,
 		const FBox& InDesiredBounds,
-		bool bInTransition, const FVoxelLodTopologySettings& InLod = FVoxelLodTopologySettings());
+		const FVoxelLodTopologySettings& InLod = FVoxelLodTopologySettings());
 
 	static void Build(
 		TConstArrayView<FVoxelPublishFootprint> InFootprints,

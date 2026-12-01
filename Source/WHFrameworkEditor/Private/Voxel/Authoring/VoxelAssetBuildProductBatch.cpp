@@ -113,7 +113,7 @@ bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Pl
 		if (Kind == TEXT("Skeleton")) return 1;
 		if (Kind == TEXT("PhysicsAsset")) return 2;
 		if (Kind == TEXT("StaticMesh") || Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("PartMesh") || Kind == TEXT("SkeletalMesh")) return 3;
-		if (Kind == TEXT("IKRig")) return 4;
+		if (Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) return 4;
 		if (Kind == TEXT("Retargeter")) return 5;
 		if (Kind == TEXT("Animation")) return 6;
 		return 8;

@@ -8,6 +8,7 @@
 #include "Voxel/Generation/Climate/VoxelClimateGenerator.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Generation/Ecology/VoxelNaturalDecoration.h"
+#include "Voxel/Generation/Hydrology/VoxelHydrology.h"
 #include "Voxel/Generation/Hydrology/VoxelHydrologyPlanner.h"
 #include "Voxel/Generation/Surface/VoxelSurfaceGenerator.h"
 #include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
@@ -31,6 +32,11 @@ namespace
 		EVoxelGenerationStage::UndergroundOres, EVoxelGenerationStage::UndergroundDecoration,
 		EVoxelGenerationStage::FluidFeatures, EVoxelGenerationStage::Vegetation,
 		EVoxelGenerationStage::SurfaceDecoration, EVoxelGenerationStage::TopLayer
+	};
+	constexpr EVoxelGenerationStage BaseTerrainStages[] =
+	{
+		EVoxelGenerationStage::TerrainDensity, EVoxelGenerationStage::Aquifer,
+		EVoxelGenerationStage::Surface, EVoxelGenerationStage::HydrologyRaster
 	};
 
 	void EnumerateQueryRequiredSources(const void* InContext, FVoxelGenerationRequiredSourceScope::FVisit InVisit)
@@ -583,7 +589,7 @@ bool FVoxelGenerationQuery::EnsureHydrologyPlan(
 	const FVoxelHydrologyRegionKey& InKey,
 	FVoxelHydrologyPlanPtr& OutPlan,
 	FString& OutError,
-	const TAtomic<bool>* InCancel) const
+	const TAtomic<bool>* InCancel, bool bInScheduleTopology) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_QueryHydrologyPlan);
 	{
@@ -626,8 +632,136 @@ bool FVoxelGenerationQuery::EnsureHydrologyPlan(
 	}
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyAdvancePlan);
 	return Cache->AdvanceHydrologyPlan(InKey, Config.ToSharedRef(), Climate.ToSharedRef(), Terrain.ToSharedRef(),
-		OutPlan, OutError, InCancel);
+		OutPlan, OutError, InCancel, bInScheduleTopology);
 
+}
+
+bool FVoxelGenerationQuery::AdvanceHydrologyPath(const FVoxelHydrologyRegionKey& InKey,
+	FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	if (!ValidateConsumer(OutError)) return false;
+	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
+	FVoxelGenerationPlanningReadScope ConsumerScope(nullptr, nullptr, InCancel, Resources ? &Consumer : nullptr);
+	FVoxelGenerationWorkspace Scratch(Resources, Consumer);
+	TMap<FVoxelHydrologyRegionKey, FVoxelHydrologyPlanPtr> Tiles;
+	ON_SCOPE_EXIT { Scratch.FreeMap(Tiles); };
+	FString LookupError;
+	const auto Lookup = [&](const FVoxelHydrologyRegionKey& Key) -> const FVoxelHydrologyPlan*
+	{
+		if (const auto* Existing = Tiles.Find(Key)) return Existing->Get();
+		FVoxelHydrologyPlanPtr Tile;
+		if (!Cache->FindHydrologyTopology(Key, Tile)) return nullptr;
+		if (!Scratch.ReserveMap(Tiles, Tiles.Num() + 1, LookupError)) return nullptr;
+		return Tiles.Add(Key, MoveTemp(Tile)).Get();
+	};
+	bool bNeedsTopology = false;
+	const auto Request = [&](const FVoxelHydrologyRegionKey& Key, FString& Error)
+	{
+		if (!LookupError.IsEmpty()) { Error = LookupError; return false; }
+		bNeedsTopology = true;
+		FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyTopology,
+			FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
+		return true;
+	};
+	TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Path;
+	const bool bReady = Cache->AdvanceHydrologyComponent(InKey, Config.ToSharedRef(), Lookup, Request, Path,
+		OutError, InCancel, EVoxelHydrologyChannelDetail::Connectivity);
+	if (!bReady && bNeedsTopology && OutError.StartsWith(TEXT("Yielded"))) OutError = TEXT("DependencyNotReady: river path topology");
+	return bReady;
+}
+
+bool FVoxelGenerationQuery::CrossesRiverPath(const FIntPoint& From, const FIntPoint& To, bool& OutCrosses, FString& OutError) const
+{
+	OutCrosses = false;
+	OutError.Reset();
+	if (!ValidateConsumer(OutError)) return false;
+	if (Config->TerrainType == EVoxelTerrainType::Superflat) return true;
+	const auto& Settings = Config->Recipe->Settings;
+	const int32 Size = Settings.HydrologyCellSize;
+	// 河段从汇水格原点连向相邻格。包含窗口边缘外一格，可找到从邻区进入的线段。
+	const auto Bound = [Size](int32 V, int Delta)
+	{
+		return int32(FMath::Clamp<int64>(int64(V) + int64(Delta) * Size, VoxelGeneration::WorldCellMin, VoxelGeneration::WorldCellMaxExclusive - 1));
+	};
+	const FIntPoint Min(Bound(FMath::Min(From.X, To.X), -1), Bound(FMath::Min(From.Y, To.Y), -1));
+	const FIntPoint Max(Bound(FMath::Max(From.X, To.X), 1), Bound(FMath::Max(From.Y, To.Y), 1));
+	const auto First = HydrologyTopologyKeyForVoxel(Min.X, Min.Y, Settings).Coordinate;
+	const auto Last = HydrologyTopologyKeyForVoxel(Max.X, Max.Y, Settings).Coordinate;
+	bool bMissing = false;
+	const auto Side = [](const FIntPoint& A, const FIntPoint& B, const FIntPoint& P)
+	{
+		return (int64(B.X) - A.X) * (int64(P.Y) - A.Y) - (int64(B.Y) - A.Y) * (int64(P.X) - A.X);
+	};
+	const auto OppositeOrOn = [](int64 A, int64 B) { return A == 0 || B == 0 || (A < 0) != (B < 0); };
+	for (int64 X = First.X; X <= Last.X; ++X)
+		for (int64 Y = First.Y; Y <= Last.Y; ++Y)
+		{
+			const FVoxelHydrologyRegionKey Key{FIntPoint(int32(X), int32(Y))};
+			TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Path;
+			if (!Cache->FindHydrologyPath(Key, Path))
+			{
+				FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyPath, FIntVector(int32(X), int32(Y), 0));
+				bMissing = true;
+				continue;
+			}
+			const auto& Edges = Path->PathSegments;
+			int32 Begin = 0, End = Edges.Num();
+			while (Begin < End)
+			{
+				const int32 Mid = Begin + (End - Begin) / 2;
+				if (Edges[Mid].From.X < Min.X) Begin = Mid + 1;
+				else End = Mid;
+			}
+			for (int32 I = Begin; I < Edges.Num() && Edges[I].From.X <= Max.X; ++I)
+			{
+				const auto& E = Edges[I];
+				if (E.From.Y < Min.Y || E.From.Y > Max.Y ||
+					FMath::Max(E.From.X, E.To.X) < FMath::Min(From.X, To.X) || FMath::Min(E.From.X, E.To.X) > FMath::Max(From.X, To.X) ||
+					FMath::Max(E.From.Y, E.To.Y) < FMath::Min(From.Y, To.Y) || FMath::Min(E.From.Y, E.To.Y) > FMath::Max(From.Y, To.Y)) continue;
+				if (OppositeOrOn(Side(From, To, E.From), Side(From, To, E.To)) &&
+					OppositeOrOn(Side(E.From, E.To, From), Side(E.From, E.To, To))) OutCrosses = true;
+			}
+		}
+	if (bMissing) OutError = TEXT("DependencyNotReady: road crossing awaits river path");
+	return !bMissing;
+}
+
+bool FVoxelGenerationQuery::SampleRoutePlanningColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError) const
+{
+	FVoxelColumnSample Base;
+	if (!GetBaseColumn(InX, InY, Base, OutError, nullptr)) return false;
+	if (Config->TerrainType == EVoxelTerrainType::Superflat) { OutColumn = Base; return true; }
+	const auto& Settings = Config->Recipe->Settings;
+	const FVoxelHydrologyRegionKey Key = HydrologyTopologyKeyForVoxel(InX, InY, Settings);
+	FVoxelHydrologyPlanPtr Tile;
+	if (!Cache->FindHydrologyTopology(Key, Tile))
+		FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyTopology, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
+	if (!Tile) { OutError = TEXT("DependencyNotReady: route lake topology"); return false; }
+	FVoxelHydrologyInfluence BaseWater;
+	Tile->SampleBaseWater(InX, InY, Base.SurfaceZ, BaseWater);
+	Base.bLake = BaseWater.bLake;
+	Base.bOcean |= BaseWater.bOcean;
+	OutColumn = Base;
+	OutError.Reset();
+	return true;
+}
+
+bool FVoxelGenerationQuery::EnsureHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
+	FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	if (!ValidateConsumer(OutError) ||
+		!Cache->BindHydrologyRecipe(Config->Recipe->RecipeHash, Config->Recipe->AlgorithmVersion, OutError, CacheGeneration))
+	{
+		return false;
+	}
+	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
+	FVoxelGenerationPlanningReadScope ConsumerScope(nullptr, nullptr, InCancel, Resources ? &Consumer : nullptr);
+	const FVoxelHydrologyGenerator Generator(Config->Recipe.ToSharedRef(), Terrain.ToSharedRef());
+	return Cache->GetOrBuildHydrologyTopology(InKey,
+		[&](FVoxelHydrologyPlan& Plan, FString& Error)
+		{
+			return Generator.BuildTopology(InKey, Plan, Error, InCancel);
+		}, OutPlan, OutError, InCancel);
 }
 
 bool FVoxelGenerationQuery::EnsureCavePlan(
@@ -1466,12 +1600,32 @@ bool FVoxelGenerationQuery::ComputeNaturalColumn(
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_NaturalColumn);
 	if (Config->TerrainType == EVoxelTerrainType::Superflat)
 	{
+		if (InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
+		OutColumn = Config->MakeSuperflatColumn();
+		OutError.Reset();
+		return true;
+	}
+	return GetBaseColumn(InX, InY, OutColumn, OutError, InCancel) &&
+		FinishNaturalColumn(InX, InY, OutColumn, OutError, InCancel);
+}
+
+bool FVoxelGenerationQuery::SampleFilteredEnvironmentColumn(const int32 InX, const int32 InY,
+	TFunctionRef<bool(const FVoxelColumnSample&)> InAcceptBase, bool& OutAccepted,
+	FVoxelColumnSample& OutColumn, FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	OutAccepted = false;
+	if (!ValidateConsumer(OutError)) return false;
+	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
+	FVoxelGenerationPlanningReadScope ConsumerScope(nullptr, nullptr, InCancel, Resources ? &Consumer : nullptr);
+	if (Config->TerrainType == EVoxelTerrainType::Superflat)
+	{
 		if (InCancel && InCancel->Load())
 		{
 			OutError = TEXT("Canceled");
 			return false;
 		}
 		OutColumn = Config->MakeSuperflatColumn();
+		OutAccepted = InAcceptBase(OutColumn);
 		OutError.Reset();
 		return true;
 	}
@@ -1482,14 +1636,19 @@ bool FVoxelGenerationQuery::ComputeNaturalColumn(
 		return false;
 	}
 
-	if (!ApplyHydrology(InX, InY, Column, OutError, InCancel))
-	{
-		return false;
-	}
-
-	Column.DensityHeight = Column.SurfaceZ;
-	Surface->ResolveColumn(InX, InY, Column);
+	OutAccepted = InAcceptBase(Column);
+	if (!OutAccepted) return true;
+	if (!FinishNaturalColumn(InX, InY, Column, OutError, InCancel)) return false;
 	OutColumn = Column;
+	return true;
+}
+
+bool FVoxelGenerationQuery::FinishNaturalColumn(const int32 InX, const int32 InY, FVoxelColumnSample& InOutColumn,
+	FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	if (!ApplyHydrology(InX, InY, InOutColumn, OutError, InCancel)) return false;
+	InOutColumn.DensityHeight = InOutColumn.SurfaceZ;
+	Surface->ResolveColumn(InX, InY, InOutColumn);
 	OutError.Reset();
 	return true;
 }
@@ -1843,56 +2002,71 @@ bool FVoxelGenerationQuery::SampleColumnSymbols(
 	{
 		return false;
 	}
-	// 该段高于地形、地表水和含水层，且没有能写入该范围的生态、结构或特征。
-	// 洞穴只能挖空，地下装饰在 SurfaceZ - 8 以上无效；项目和存档覆盖仍在之后应用。
-	if (int64(InMinZ) > int64(Column.DensityHeight) && int64(InMinZ) > int64(Column.SurfaceZ) - 8 &&
-		InMinZ > Column.SurfaceWaterZ && InMinZ > Config->Recipe->Settings.LavaCeiling &&
-		Prepared.Ecology.IsEmpty() && Prepared.Structures.IsEmpty() && Prepared.Features.IsEmpty())
+	const bool bNoPlannedWrites = Prepared.Ecology.IsEmpty() && Prepared.Structures.IsEmpty() && Prepared.Features.IsEmpty();
+	const bool bOnlyBaseTerrain = bNoPlannedWrites && Prepared.Caves.IsEmpty() && Config->TerrainType != EVoxelTerrainType::Superflat;
+	int32 SampleCount = InCount;
+	if (bNoPlannedWrites)
+	{
+		// 高于地形和各水面后，洞穴与地下装饰也无法写入；项目和存档覆盖仍在之后应用。
+		const int64 LastNaturalZ = FMath::Max(
+			FMath::Max(int64(Column.DensityHeight), int64(Column.SurfaceZ) - 8),
+			int64(FMath::Max(Column.SurfaceWaterZ, Config->Recipe->Settings.LavaCeiling)));
+		SampleCount = int32(FMath::Clamp<int64>(LastNaturalZ - InMinZ + 1, 0, InCount));
+	}
+	for (int32 Index = 0; Index < SampleCount; ++Index)
 	{
 		if (Prepared.Cancel && Prepared.Cancel->Load())
 		{
 			OutError = TEXT("Canceled");
 			return false;
 		}
+		const FIntVector Position(InColumn.X, InColumn.Y, InMinZ + Index);
+		if (bOnlyBaseTerrain)
+		{
+			// 没有洞穴时，天然地下装饰也没有可替换的位置。沿用与完整路径相同的基础阶段。
+			FVoxelColumnSample CellColumn = Column;
+			uint32 Value = Config->Recipe->Palette.Air;
+			for (const EVoxelGenerationStage Stage : BaseTerrainStages)
+			{
+				if (!ApplyStage(Stage, Position, CellColumn, Value, OutError)) return false;
+			}
+			OutValues[Index] = Value;
+		}
+		else if (!ResolveSymbol(Position, Column, OutValues[Index], OutError)) return false;
+	}
+	if (Prepared.Cancel && Prepared.Cancel->Load())
+	{
+		OutError = TEXT("Canceled");
+		return false;
+	}
+	for (int32 Index = SampleCount; Index < InCount; ++Index)
+	{
+		OutValues[Index] = Config->Recipe->Palette.Air;
+	}
 #if !UE_BUILD_SHIPPING
-		static const bool bValidateAirColumns = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelAirColumns"));
-		if (bValidateAirColumns && (GetTypeHash(FIntVector(InColumn.X, InColumn.Y, InMinZ)) & 2047u) == 0)
-		{
-			for (int32 Index = 0; Index < InCount; ++Index)
-			{
-				uint32 Reference = 0;
-				if (!ResolveSymbol(FIntVector(InColumn.X, InColumn.Y, InMinZ + Index), Column, Reference, OutError)) return false;
-				if (Reference != uint32(Config->Recipe->Palette.Air))
-				{
-					OutError = FString::Printf(TEXT("Voxel air column fast path mismatch at (%d,%d,%d): reference=%u"),
-						InColumn.X, InColumn.Y, InMinZ + Index, Reference);
-					return false;
-				}
-			}
-			static TAtomic<uint64> CheckedColumns{0};
-			const uint64 Checked = CheckedColumns.IncrementExchange() + 1;
-			if ((Checked & (Checked - 1)) == 0)
-			{
-				UE_LOG(LogTemp, Display, TEXT("Voxel air column reference checks: %llu"), Checked);
-			}
-		}
-#endif
-		for (uint32& Value : OutValues) Value = Config->Recipe->Palette.Air;
-		OutError.Reset();
-		return true;
-	}
-	for (int32 Index = 0; Index < InCount; ++Index)
+	static const bool bValidateColumnFastPath = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelAirColumns"));
+	if (bValidateColumnFastPath && (bOnlyBaseTerrain || SampleCount < InCount) &&
+		(GetTypeHash(FIntVector(InColumn.X, InColumn.Y, InMinZ)) & 2047u) == 0)
 	{
-		if (Prepared.Cancel && Prepared.Cancel->Load())
+		for (int32 Index = bOnlyBaseTerrain ? 0 : SampleCount; Index < InCount; ++Index)
 		{
-			OutError = TEXT("Canceled");
-			return false;
+			uint32 Reference = 0;
+			if (!ResolveSymbol(FIntVector(InColumn.X, InColumn.Y, InMinZ + Index), Column, Reference, OutError)) return false;
+			if (Reference != OutValues[Index])
+			{
+				OutError = FString::Printf(TEXT("Voxel column fast path mismatch at (%d,%d,%d): sampled=%u reference=%u"),
+					InColumn.X, InColumn.Y, InMinZ + Index, OutValues[Index], Reference);
+				return false;
+			}
 		}
-		if (!ResolveSymbol(FIntVector(InColumn.X, InColumn.Y, InMinZ + Index), Column, OutValues[Index], OutError))
+		static TAtomic<uint64> CheckedColumns{0};
+		const uint64 Checked = CheckedColumns.IncrementExchange() + 1;
+		if ((Checked & (Checked - 1)) == 0)
 		{
-			return false;
+			UE_LOG(LogTemp, Display, TEXT("Voxel column fast path reference checks: %llu"), Checked);
 		}
 	}
+#endif
 	OutError.Reset();
 	return true;
 }

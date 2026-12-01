@@ -1,7 +1,6 @@
 #include "Voxel/Rendering/VoxelViewPublisher.h"
 
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelTerrainCoarseMesh.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
@@ -190,8 +189,7 @@ bool FVoxelViewPublisher::IsNativeGeometryCurrent(const FVoxelTaskStamp& InStamp
 	if (!Geometry || *Geometry != InStamp.GeometryIdentity) return false;
 	const auto& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
 	const auto& Key = Geometry->Key;
-	const uint64 Revision = Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-		Hierarchy.GetVoxelProxyRevision({Key.Coordinate, Key.Level}) : Key.Representation == EVoxelTerrainRepresentation::Surface ?
+	const uint64 Revision = Key.Representation == EVoxelTerrainRepresentation::Surface ?
 		Hierarchy.GetSurfaceRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) :
 		Hierarchy.GetMacroRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 	return Revision == InStamp.Revision;
@@ -224,12 +222,7 @@ bool FVoxelViewPublisher::IsNativeUpdateCurrent(const FUpdate& InUpdate) const
 	const auto& Hierarchy = Runtime->GetChangeHierarchy();
 	uint64 Revision = 0;
 	EVoxelFineOwnerKind Kind = EVoxelFineOwnerKind::None;
-	if (Key.Representation == EVoxelTerrainRepresentation::VoxelProxy)
-	{
-		Revision = Hierarchy.GetVoxelProxyRevision({Key.Coordinate, Key.Level});
-		Kind = EVoxelFineOwnerKind::Proxy;
-	}
-	else if (Key.Representation == EVoxelTerrainRepresentation::Surface)
+	if (Key.Representation == EVoxelTerrainRepresentation::Surface)
 	{
 		Revision = Hierarchy.GetSurfaceRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 		Kind = EVoxelFineOwnerKind::Surface;
@@ -254,7 +247,7 @@ bool FVoxelViewPublisher::IsCurrentAtomEvidence(const FIntVector& InSection, con
 	(void)InSection;
 	if (InEvidence.Content.WorldEpoch != WorldEpoch || InEvidence.Content.RecipeRevision != Module.GetManifest().RecipeHash ||
 		InEvidence.Content.RegistryRevision != Module.GetRegistry()->Hash || InEvidence.Content.ShapeRevision != Module.GetShapes()->GetContentHash() ||
-		(InEvidence.Owner.Kind != EVoxelFineOwnerKind::Proxy && InEvidence.Owner.Kind != EVoxelFineOwnerKind::Surface &&
+		(InEvidence.Owner.Kind != EVoxelFineOwnerKind::Surface &&
 		 InEvidence.Owner.Kind != EVoxelFineOwnerKind::Macro)) return false;
 	const auto Geometry = StaticCastSharedPtr<const FVoxelTerrainCoarseMesh>(InEvidence.GeometryLease);
 	return Geometry && IsNativeGeometryCurrent(Geometry->Stamp) && Geometry->Source &&
@@ -330,14 +323,12 @@ bool FVoxelViewPublisher::PrepareUpdate(const FPublicationRef& InPublication, co
 			const auto* Wanted = Stamp.bHasGeometryIdentity && CurrentInterest ? CurrentInterest->Geometry.Find(Key) : nullptr;
 			const bool bWantedMatches = Wanted && *Wanted == Stamp.GeometryIdentity;
 			const auto* Runtime = Module.GetRuntime();
-			const bool bRevisionKnown = Runtime && (Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ||
-				Key.Representation == EVoxelTerrainRepresentation::Surface || Key.Representation == EVoxelTerrainRepresentation::Macro);
+			const bool bRevisionKnown = Runtime && (Key.Representation == EVoxelTerrainRepresentation::Surface || Key.Representation == EVoxelTerrainRepresentation::Macro);
 			uint64 Revision = 0;
 			if (bRevisionKnown)
 			{
 				const auto& Hierarchy = Runtime->GetChangeHierarchy();
-				Revision = Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-					Hierarchy.GetVoxelProxyRevision({Key.Coordinate, Key.Level}) : Key.Representation == EVoxelTerrainRepresentation::Surface ?
+				Revision = Key.Representation == EVoxelTerrainRepresentation::Surface ?
 					Hierarchy.GetSurfaceRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) :
 					Hierarchy.GetMacroRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 			}
@@ -487,7 +478,7 @@ bool FVoxelViewPublisher::PrepareUpdate(const FPublicationRef& InPublication, co
 		verify(Source.NativeStamp.GeometryIdentity.Key.TryBounds(Source.NativeStamp.GeometryIdentity.WorldMinZ,
 			Source.NativeStamp.GeometryIdentity.WorldMaxZ, Min, Max));
 		Receipt->Inputs.Add({Index, Source.NativeStamp, Source.Location / Module.BlockSize(), Source.Scale / Module.BlockSize(),
-			TerrainRenderer->HasPresentedCoverage(FBox(FVector(Min), FVector(Max)))});
+			!InPublication->bInitialLayout && TerrainRenderer->HasPresentedCoverage(FBox(FVector(Min), FVector(Max)))});
 		Batch->Sources.Add(Source.Source);
 	}
 	auto Worker = VoxelBoundedAllocation::MakeWorkerShared<FNativeMeshWorker>(InputLease, Resources, Consumer, Batch);
@@ -886,7 +877,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		return false;
 	}
 	const FBox OwnershipBounds{FVector(OwnershipMin), FVector(OwnershipMax)};
-	const bool bAllowOverlap = TerrainRenderer->HasPresentedCoverage(OwnershipBounds);
+	const bool bAllowOverlap = !InPublication->bInitialLayout && TerrainRenderer->HasPresentedCoverage(OwnershipBounds);
 	const auto Retain = [&](const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& Lease)
 	{
 		if (!Lease) return true;
@@ -913,7 +904,6 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 	{
 		// 只对当前实际提交的正文迁池，不代表已经提交或呈现。
 		if (!Retain(RenderGeometry->MetadataLease) || !Retain(RenderSource->ResourceLease) ||
-			(RenderSource->FrozenVoxelProxy && !Retain(RenderSource->FrozenVoxelProxy->ResourceLease)) ||
 			(RenderSource->FrozenSurface && !Retain(RenderSource->FrozenSurface->ResourceLease)) ||
 			(RenderSource->FrozenMacro && !Retain(RenderSource->FrozenMacro->ResourceLease)) ||
 			(RenderSource->FrozenWater && !Retain(RenderSource->FrozenWater->ResourceLease))) return false;
@@ -947,8 +937,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		auto Item = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderCoarse>(Lease);
 		Item->MetadataLease = MoveTemp(Lease);
 		Item->SourceId = Update.SourceId.Value;
-		Item->bBoundaryOnly = bRemove ? Entry->bTransition : Update.bTransition;
-		Item->bFinalPartition = InPublication->bInitialLayout && !Item->bBoundaryOnly;
+		Item->bFinalPartition = InPublication->bInitialLayout;
 		Item->CoverageExclusions.Reserve(CoverageExclusions.Num());
 		for (const FBox& Box : CoverageExclusions)
 			Item->CoverageExclusions.Add(FBox(RenderGeometry->WorldCellOrigin + Box.Min * RenderGeometry->CellScale,
@@ -959,8 +948,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		const auto& Input = RenderStamp;
 		Item->OwnershipBounds = OwnershipBounds;
 		const auto Kind = Input.GeometryIdentity.Key.Representation;
-		Item->Evidence.Owner = {Kind == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelFineOwnerKind::Proxy :
-			Kind == EVoxelTerrainRepresentation::Surface ? EVoxelFineOwnerKind::Surface : EVoxelFineOwnerKind::Macro,
+		Item->Evidence.Owner = {Kind == EVoxelTerrainRepresentation::Surface ? EVoxelFineOwnerKind::Surface : EVoxelFineOwnerKind::Macro,
 			Input.OwnerId, Input.OwnerIncarnation};
 		Item->Evidence.Content = {WorldEpoch, Input.GeometryIdentity.GeneratorIdentity, Module.GetManifest().RecipeHash,
 			Module.GetRegistry()->Hash, Module.GetShapes()->GetContentHash(), Input.Revision, Input.Revision,
@@ -982,7 +970,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 			const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
 			EVoxelTerrainResourceAdmission Admission = EVoxelTerrainResourceAdmission::InvalidRequest;
 			auto Chunk = TerrainRenderer->PrepareChunk(Consumer, Update.Source, Batch, Update.Location, Update.Scale,
-				InGroup.NativeTriangleCursor, Count, &Admission);
+				InPublication->bInitialLayout, InGroup.NativeTriangleCursor, Count, &Admission);
 			if (!Chunk)
 			{
 				RejectNativeAdmission(Admission, Consumer, BeforeAdmission,

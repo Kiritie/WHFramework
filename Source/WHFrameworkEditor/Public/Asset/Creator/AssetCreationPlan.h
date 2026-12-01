@@ -51,6 +51,9 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	TArray<FName> GeneratedFields;
 	TFunction<bool(UObject&, UObject&, FString&)> ApplyGeneratedFields;
 	TFunction<void(const UObject&, TArray<FString>&)> CollectOutputs;
+	// Fields modified when disconnecting this publication from its source.
+	TArray<FName> SourceDeletionFields;
+	TFunction<bool(UObject&, const TArray<FString>&, FString&)> DisconnectSource;
 };
 
 struct WHFRAMEWORKEDITOR_API FAssetCreationSlot
@@ -112,6 +115,7 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	static FString RunBatch(const FString& InJson, bool bExecute, bool* OutSucceeded = nullptr, FString* OutJson = nullptr);
 	static bool ReadRequest(UObject& InTarget, FAssetCreationRequest& OutRequest, FString& OutError);
 	static bool SyncReferences(FString& OutError);
+	static bool SetPublicationOwnership(const FGuid& InPublicationId, const TArray<FString>& InOwnedOutputs, FString& OutError);
 	static bool RemoveReference(const FGuid& InPublicationId, FString& OutError);
 	static bool DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError);
 };

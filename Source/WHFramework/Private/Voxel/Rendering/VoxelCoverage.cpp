@@ -1,6 +1,5 @@
 #include "Voxel/Rendering/VoxelCoverage.h"
 
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 
 namespace
 {
@@ -118,46 +117,6 @@ bool VoxelCoverage::IntersectsAny3D(const FVoxelCoverageBox& InTarget, const TCo
 	{
 		return Coverage.IsValid() && Coverage.Intersects(InTarget);
 	});
-}
-
-bool VoxelCoverage::HasProxyTopSurfaceInColumn(
-	const FVoxelVoxelProxyData& InData,
-	const int32 InX,
-	const int32 InY)
-{
-	const int32 Side = InData.GridSide;
-	if (InData.GridSide != Side || InData.Cells.Num() != Side * Side * Side ||
-		InX < 0 || InX >= Side || InY < 0 || InY >= Side)
-	{
-		return false;
-	}
-
-	auto Sample = [&InData, Side](const int32 X, const int32 Y, const int32 Z, FVoxelBlockState& OutState)
-	{
-		if (Z >= 0 && Z < Side)
-		{
-			OutState = InData.Cells[X + Y * Side + Z * Side * Side];
-			return true;
-		}
-		if (Z == Side && InData.Known[4] && InData.Halo[4].Num() == Side * Side)
-		{
-			OutState = InData.Halo[4][X + Y * Side];
-			return true;
-		}
-		return false;
-	};
-
-	for (int32 Z = 0; Z < Side; ++Z)
-	{
-		FVoxelBlockState Current;
-		FVoxelBlockState Above;
-		if (Sample(InX, InY, Z, Current) && Sample(InX, InY, Z + 1, Above) &&
-			!Current.IsAir() && Above.IsAir())
-		{
-			return true;
-		}
-	}
-	return false;
 }
 
 FVoxelGameThreadContinuation VoxelCoverage::IsFullyCovered2DSteps(

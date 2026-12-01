@@ -775,7 +775,14 @@ bool FVoxelPlanCaptureCapacityTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("替换源不再拥有正文或租约"), !Replacement.Lease && Replacement.Values.IsEmpty());
 	TestTrue(TEXT("旧正文实际释放后才退还容量"), Resources->Snapshot().Used[int32(EVoxelTerrainResourcePool::Input)] < BeforeMove.Used[int32(EVoxelTerrainResourcePool::Input)]);
 	FVoxelGenerationPlanDependency Hydrology;
-	TestTrue(TEXT("叶事实捕获为空且不分配正文"), Coordinator.GatherPrerequisites(Hydrology, Capture, Error));
+	TestTrue(TEXT("水文覆盖在调度前捕获拓扑依赖"), Coordinator.GatherPrerequisites(Hydrology, Capture, Error));
+	TestTrue(TEXT("水文覆盖的直接依赖均为拓扑"), Capture.Lease && !Capture.Values.IsEmpty() &&
+		!Capture.Values.ContainsByPredicate([](const FVoxelGenerationPlanDependency& Dependency)
+		{
+			return Dependency.Kind != EVoxelGenerationPlanKind::HydrologyTopology;
+		}));
+	Hydrology.Kind = EVoxelGenerationPlanKind::HydrologyTopology;
+	TestTrue(TEXT("叶拓扑事实捕获为空且不分配正文"), Coordinator.GatherPrerequisites(Hydrology, Capture, Error));
 	TestTrue(TEXT("空捕获撤销旧正文与原租约"), !Capture.Lease && Capture.Values.IsEmpty());
 	Scheduler.StopAndJoin();
 	return true;

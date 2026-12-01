@@ -8,7 +8,6 @@
 #include "Misc/Crc.h"
 #include "Misc/SecureHash.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
-#include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Save/InventoryVoxelEntityCodec.h"
 #include "Voxel/Save/VoxelBlockEntityCodec.h"
 #include "Voxel/Save/VoxelDeltaCodec.h"
@@ -21,18 +20,18 @@ namespace InventoryVoxelRecord
 
     FIntVector SectionOf(const FIntVector& InPosition)
     {
-        return {VoxelGeneration::FloorDivide(InPosition.X, 16), VoxelGeneration::FloorDivide(InPosition.Y, 16), VoxelGeneration::FloorDivide(InPosition.Z, 16)};
+        const FVoxelSectionKey Section = VoxelCoord::Section(InPosition);
+        return FIntVector(Section.X, Section.Y, Section.Z);
     }
 
     int32 IndexOf(const FIntVector& InPosition)
     {
-        const auto Mod = [](int32 Value) { const int32 Result = Value % 16; return Result < 0 ? Result + 16 : Result; };
-        return Mod(InPosition.X) + Mod(InPosition.Y) * 16 + Mod(InPosition.Z) * 256;
+        return VoxelCoord::Linear(VoxelCoord::Local(InPosition));
     }
 
     FIntVector PositionOf(const FIntVector& InSection, int32 InIndex)
     {
-        return InSection * 16 + FIntVector(InIndex % 16, (InIndex / 16) % 16, InIndex / 256);
+        return VoxelCoord::Origin({InSection.X, InSection.Y, InSection.Z}) + VoxelCoord::Unlinear(uint16(InIndex));
     }
 
     bool Encode(const FVoxelInventorySectionTarget& InTarget, TArray<uint8>& OutBytes, FString& OutError)
@@ -107,10 +106,10 @@ namespace InventoryVoxelRecord
         Candidate.ExpectedRevision = Reader.U64();
         Candidate.After.Revision = Reader.U64();
         const uint32 CellCount = Reader.U32();
-        if(CellCount > 4096 || Candidate.ExpectedRevision >= Candidate.After.Revision || Candidate.After.Revision == MAX_uint64 ||
-            Candidate.After.Section.X < MIN_int32 / 16 || Candidate.After.Section.X > MAX_int32 / 16 - 1 ||
-            Candidate.After.Section.Y < MIN_int32 / 16 || Candidate.After.Section.Y > MAX_int32 / 16 - 1 ||
-            Candidate.After.Section.Z < MIN_int32 / 16 || Candidate.After.Section.Z > MAX_int32 / 16 - 1)
+        if(CellCount > VoxelBlock::Volume || Candidate.ExpectedRevision >= Candidate.After.Revision || Candidate.After.Revision == MAX_uint64 ||
+            Candidate.After.Section.X < MIN_int32 / VoxelBlock::Size || Candidate.After.Section.X > MAX_int32 / VoxelBlock::Size - 1 ||
+            Candidate.After.Section.Y < MIN_int32 / VoxelBlock::Size || Candidate.After.Section.Y > MAX_int32 / VoxelBlock::Size - 1 ||
+            Candidate.After.Section.Z < MIN_int32 / VoxelBlock::Size || Candidate.After.Section.Z > MAX_int32 / VoxelBlock::Size - 1)
         {
             Reader.Reject();
         }
@@ -121,7 +120,7 @@ namespace InventoryVoxelRecord
             FVoxelBlockState State;
             State.TypeId = Reader.U16();
             State.State = Reader.U16();
-            if(Key <= Previous || Key < 0 || Key >= 4096)
+            if(Key <= Previous || Key < 0 || Key >= VoxelBlock::Volume)
             {
                 Reader.Reject();
                 break;
@@ -142,7 +141,7 @@ namespace InventoryVoxelRecord
             State.Kind = Reader.U16();
             State.Schema = Reader.U16();
             State.Payload = Reader.Blob(FVoxelDeltaCodec::MaximumEntityPayloadBytes);
-            if(Key <= Previous || Key < 0 || Key >= 4096 || !FVoxelBlockEntityCodec::Validate(State) || FInventoryVoxelEntityCodec::IsPublic(State))
+            if(Key <= Previous || Key < 0 || Key >= VoxelBlock::Volume || !FVoxelBlockEntityCodec::Validate(State) || FInventoryVoxelEntityCodec::IsPublic(State))
             {
                 Reader.Reject();
                 break;

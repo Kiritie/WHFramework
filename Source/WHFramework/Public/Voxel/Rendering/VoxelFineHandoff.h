@@ -8,7 +8,6 @@ enum class EVoxelFineOwnerKind : uint8
 	None = 0,
 	F0,
 	F1Plus,
-	Proxy,
 	Surface,
 	Macro
 };

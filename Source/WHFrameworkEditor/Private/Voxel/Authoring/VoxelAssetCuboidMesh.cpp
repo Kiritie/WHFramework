@@ -47,6 +47,7 @@ namespace
 			InOutFaces.Add(Other);
 		}
 	}
+
 }
 
 bool FVoxelAssetMesh::BuildCuboids(const TArray<FVoxelAssetCuboid>& InVoxels, const TArray<FVoxelAssetPalette>& InPalette,

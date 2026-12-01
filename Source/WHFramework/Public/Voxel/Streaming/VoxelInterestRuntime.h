@@ -17,8 +17,6 @@ struct WHFRAMEWORK_API FVoxelInterestDelta
 	TSet<FIntVector> AddedFine;
 	TSet<FIntVector> RemovedFine;
 	TVoxelFineSetDelta<FVoxelFineShardKey> FineResidency;
-	TSet<FVoxelViewKey> AddedProxy;
-	TSet<FVoxelViewKey> RemovedProxy;
 	TSet<FVoxelSurfaceTileKey> AddedSurface;
 	TSet<FVoxelSurfaceTileKey> RemovedSurface;
 	TSet<FVoxelMacroTileKey> AddedMacro;
@@ -63,6 +61,7 @@ struct WHFRAMEWORK_API FVoxelFineResidencyFeedback
 };
 
 using FVoxelFineSectionLookup = TFunctionRef<FVoxelFineSectionCoverage(const FIntVector&)>;
+using FVoxelFineShardLookup = TFunctionRef<FVoxelFineShardReadiness(const FVoxelFineShardKey&)>;
 
 class WHFRAMEWORK_API FVoxelInterestRuntime
 {
@@ -78,20 +77,20 @@ public:
 		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
 		FVoxelInterestSet& OutInterest, FVoxelInterestDelta& OutDelta,
 		bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback = nullptr,
-		const FVoxelFineSectionLookup* InSectionLookup = nullptr);
+		const FVoxelFineSectionLookup* InSectionLookup = nullptr, const FVoxelFineShardLookup* InShardLookup = nullptr);
 	bool UpdateSnapshot(TConstArrayView<FVoxelStreamingSource> InSources,
 		const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
 		TSharedPtr<FVoxelInterestSet, ESPMode::ThreadSafe>& OutInterest, FVoxelInterestDelta& OutDelta,
 		bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback = nullptr,
-		const FVoxelFineSectionLookup* InSectionLookup = nullptr);
+		const FVoxelFineSectionLookup* InSectionLookup = nullptr, const FVoxelFineShardLookup* InShardLookup = nullptr);
 
 	void Reset();
-	bool HasPlanningRetry() const { return CoarsePlanner.HasRetryReady(); }
-	bool HasPendingFineWindow() const;
+	bool HasPlanningRetry() const { return bCoarseRefreshDeferred || CoarsePlanner.HasRetryReady(); }
 	bool NeedsCoverageFeedback() const;
 	bool GetCoarsePlanningPending() const { return CoarsePlanner.HasPendingWork(); }
 	const FString& GetPlanningError() const { return LastPlanningError; }
 	void SetCustomModelPaddingCells(int32 InPadding) { CustomModelPaddingCells = InPadding; }
+	void UseFineGeometryForCollision() { bUseFineGeometryForCollision = true; }
 	void BindPlanningResources(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
 		const FVoxelGenerationConsumerKey& InConsumer, const double InFirstQueuedSeconds = 0.0)
 	{
@@ -107,10 +106,8 @@ private:
 		FVoxelStreamingSource Source;
 		FIntVector ExactAnchor = FIntVector(MAX_int32);
 		FIntVector FineAnchor = FIntVector(MAX_int32);
-		FIntVector ProxyAnchor = FIntVector(MAX_int32);
 		FIntPoint SurfaceAnchor = FIntPoint(MAX_int32);
 		FIntPoint MacroAnchor = FIntPoint(MAX_int32);
-		FIntVector ProxyPlanCenter = FIntVector::ZeroValue;
 		FIntVector SurfacePlanCenter = FIntVector::ZeroValue;
 		FIntVector MacroPlanCenter = FIntVector::ZeroValue;
 		FIntVector PredictionAnchor = FIntVector(MAX_int32);
@@ -138,7 +135,9 @@ private:
 	FVoxelViewSettings LatestSettings;
 	int32 CustomModelPaddingCells = 0;
 	int32 LatestCustomModelPaddingCells = 0;
+	bool bUseFineGeometryForCollision = false;
 	bool bHasSettings = false;
+	bool bCoarseRefreshDeferred = false;
 	uint64 PublicationSerial = 0;
 	uint64 DemandSerial = 0;
 	uint64 PrioritySerial = 0;

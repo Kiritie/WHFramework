@@ -3,9 +3,7 @@
 #include "CoreMinimal.h"
 #include "Voxel/Network/VoxelNetworkTypes.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
-#include "Voxel/Rendering/VoxelProxyPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
@@ -47,9 +45,7 @@ private:
 	FVoxelRepresentationBuildInput Input;
 	FVoxelFineOverlayRead OverlayReader;
 	FVoxelFineOverlayReadResult OverlayReadResult;
-	FVoxelProxyPageBuild Proxy;
 	FVoxelHeightfieldPageBuild Heightfield;
-	FVoxelVoxelProxyData ProxyData;
 	FVoxelSurfaceTileData SurfaceData;
 	FVoxelMacroTileData MacroData;
 	bool bGenerated = false;
@@ -64,19 +60,6 @@ public:
 		const FVoxelRepresentationRequest& InRequest,
 		FVoxelRepresentationBuildInput& OutInput,
 		FString& OutError, const FVoxelGenerationConsumerKey* InConsumer = nullptr);
-	static bool EncodeVoxelProxy(
-		const FVoxelVoxelProxyData& InData,
-		FVoxelBinaryBuffer& OutBytes,
-		FString& OutError,
-		TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-		const FVoxelGenerationConsumerKey& InConsumer);
-	static bool DecodeVoxelProxy(
-		TConstArrayView<uint8> InBytes,
-		FVoxelVoxelProxyData& OutData,
-		FString& OutError,
-		TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-		const FVoxelGenerationConsumerKey& InConsumer,
-		const FVoxelGeometryWireHeader* InExpected = nullptr);
 	static bool EncodeSurface(
 		const FVoxelSurfaceTileData& InData,
 		FVoxelBinaryBuffer& OutBytes,

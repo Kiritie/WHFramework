@@ -12,6 +12,8 @@
 #include "Voxel/Rendering/VoxelMaterialSet.h"
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 
 AVoxelPrefab::AVoxelPrefab()
 {
@@ -107,25 +109,25 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
         for (uint8 Face = 0; Face < 6; ++Face)
         {
             Snapshot.Known[Face] = true;
-            Snapshot.Halo[Face].SetNumUninitialized(256);
+            Snapshot.Halo[Face].SetNumUninitialized(VoxelBlock::Size * VoxelBlock::Size);
             const int32 Axis = Face / 2;
             const int32 U = (Axis + 1) % 3;
             const int32 V = (Axis + 2) % 3;
-            for (int32 Y = 0; Y < 16; ++Y)
+            for (int32 Y = 0; Y < VoxelBlock::Size; ++Y)
             {
-                for (int32 X = 0; X < 16; ++X)
+                for (int32 X = 0; X < VoxelBlock::Size; ++X)
                 {
                     FIntVector P = FIntVector::ZeroValue;
-                    P[Axis] = (Face & 1) ? -1 : 16;
+                    P[Axis] = (Face & 1) ? -1 : VoxelBlock::Size;
                     P[U] = X;
                     P[V] = Y;
-                    Snapshot.Halo[Face][X + Y * 16] = Sample(Origin + P);
+                    Snapshot.Halo[Face][X + Y * VoxelBlock::Size] = Sample(Origin + P);
                 }
             }
         }
         FVoxelSectionMeshResult Result;
         if (!FVoxelSectionMesher::Build(Snapshot, *Registry, *Shapes, Result, nullptr, 1.0,
-            nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, Size))
+            FIntVector::ZeroValue, 0, false, nullptr, Size))
         {
             Error = TEXT("Prefab meshing failed");
             return false;
@@ -138,10 +140,11 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
         }
         Results.Add(MoveTemp(Result));
     }
-    TArray<TObjectPtr<UVoxelMeshComponent>> Created;
+    TArray<TObjectPtr<UMeshComponent>> Created;
+    TMap<uint16, UInstancedStaticMeshComponent*> ModelComponents;
     auto Rollback = [this, &Created]()
     {
-        for (UVoxelMeshComponent* Mesh : Created)
+        for (UMeshComponent* Mesh : Created)
         {
             if (Mesh)
             {
@@ -153,6 +156,28 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
     };
     for (const FVoxelSectionMeshResult& Result : Results)
     {
+        for (const auto& Placement : Result.WorldModelInstances)
+        {
+            const auto* Definition = Registry->Find(Placement.TypeId);
+            auto*& Component = ModelComponents.FindOrAdd(Placement.TypeId);
+            if (!Component)
+            {
+                UStaticMesh* Model = Definition ? Cast<UStaticMesh>(Definition->WorldRenderMesh.TryLoad()) : nullptr;
+                if (!Model) { Error = TEXT("Missing prefab static model"); Rollback(); return false; }
+                Component = NewObject<UInstancedStaticMeshComponent>(this);
+                Created.Add(Component);
+                AddInstanceComponent(Component);
+                Component->SetupAttachment(GetRootComponent());
+                Component->SetStaticMesh(Model);
+                Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+                Component->SetCanEverAffectNavigation(false);
+                Component->SetVisibility(false, true);
+                Component->RegisterComponent();
+                if (!Component->IsRegistered()) { Error = TEXT("Prefab instance registration failed"); Rollback(); return false; }
+            }
+            const FVector Position = (FVector(Placement.OwnerCell) + FVector(0.5, 0.5, 0)) * Size + Definition->ModelOffsetCm;
+            Component->AddInstance(FTransform(Position));
+        }
         for (const FVoxelRenderBatch& Batch : Result.Batches)
         {
             if (Batch.Mesh.Triangles.IsEmpty()) continue;
@@ -174,7 +199,7 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
             AddInstanceComponent(Mesh);
             Mesh->SetupAttachment(GetRootComponent());
             Mesh->SetVisibility(false, true);
-            Mesh->SetRelativeLocation(FVector(Result.Stamp.Section * 16) * Size);
+            Mesh->SetRelativeLocation(FVector(Result.Stamp.Section * VoxelBlock::Size) * Size);
             if (!Mesh->Apply(Batch.Mesh, Size, Material))
             {
                 Error = TEXT("Prefab mesh submission failed");
@@ -195,13 +220,13 @@ bool AVoxelPrefab::SetPreviewData(const FVoxelPrefabSaveData& Value, double Size
     PreviewMeshes = MoveTemp(Created);
     PreviewData = Value;
     PreviewBlockSize = Size;
-    for (UVoxelMeshComponent* Mesh : PreviewMeshes) Mesh->SetVisibility(true, true);
+    for (UMeshComponent* Mesh : PreviewMeshes) Mesh->SetVisibility(true, true);
     return true;
 }
 
 void AVoxelPrefab::ClearPreview()
 {
-    for (UVoxelMeshComponent* Mesh : PreviewMeshes)
+    for (UMeshComponent* Mesh : PreviewMeshes)
     {
         if (Mesh)
         {

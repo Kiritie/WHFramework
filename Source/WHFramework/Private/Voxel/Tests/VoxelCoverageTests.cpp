@@ -3,7 +3,6 @@
 #include "Misc/AutomationTest.h"
 
 #include "Voxel/Rendering/VoxelCoverage.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FVoxelCoverageTest,
@@ -61,17 +60,6 @@ bool FVoxelCoverageTest::RunTest(const FString& InParameters)
 		{ FIntVector(-16, -16, -48), FIntVector(16, 16, -16) }
 	};
 	TestFalse(TEXT("Matching XY at wrong Z cannot replace volume"), VoxelCoverage::IsFullyCovered3D(Parent3D, WrongHeight));
-
-	FVoxelVoxelProxyData Proxy;
-	Proxy.GridSide = 16;
-	Proxy.Cells.Init(FVoxelBlockState(), 4096);
-	TestFalse(TEXT("All-air proxy has no top surface evidence"), VoxelCoverage::HasProxyTopSurfaceInColumn(Proxy, 3, 5));
-	Proxy.Cells[3 + 5 * 16 + 15 * 256] = FVoxelBlockState { 1, 0 };
-	Proxy.Known[4] = true;
-	Proxy.Halo[4].Init(FVoxelBlockState(), 256);
-	TestTrue(TEXT("Solid top cell with +Z air halo is surface evidence"), VoxelCoverage::HasProxyTopSurfaceInColumn(Proxy, 3, 5));
-	Proxy.Known[4] = false;
-	TestFalse(TEXT("Unknown +Z halo is conservatively not surface evidence"), VoxelCoverage::HasProxyTopSurfaceInColumn(Proxy, 3, 5));
 
 	return true;
 }

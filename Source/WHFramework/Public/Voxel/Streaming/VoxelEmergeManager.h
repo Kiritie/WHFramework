@@ -74,7 +74,8 @@ public:
 		bool& bOutNeedsAdvance);
 	uint64 GetWaitingPlanConsumers(EVoxelGenerationPlanKind InKind) const;
 	FVoxelGenerationDependencyStatus EnsureGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer,
-		const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, bool bInAllowContinuation = false);
+		const FVoxelGenerationBounds& InBounds, const FVoxelTerrainServicePriority& InPriority, bool bInAllowContinuation = false,
+		double InDeadlineSeconds = 0.0);
 	void ReleaseGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer);
 	bool HasGenerationFactConsumer(const FVoxelGenerationConsumerKey& InConsumer) const;
 	void SetExternalConsumerWakeCallback(TFunction<void(const FVoxelGenerationConsumerKey&)> InCallback);
@@ -94,13 +95,17 @@ private:
 #endif
 	static bool IsCriticalDemand(const FVoxelExactDemand& InDemand);
 	void WakeCriticalSection(const FIntVector& InKey);
-	void OnGenerationFactsReady(const FVoxelGenerationConsumerKey& InConsumer);
+	void WakeDemandedSection(const FIntVector& InKey);
+	void OnGenerationFactsReady(const FVoxelGenerationConsumerKey& InConsumer, bool bNaturalChanged);
 	static EVoxelWorkClass ResolveWorkClass(const FVoxelExactDemand& InDemand);
 	bool RebuildDemand(const FVoxelInterestSet& InInterest, uint64 InInterestRevision, double InDeadline);
 	FVoxelGenerationConsumerKey GetAdmissionConsumer() const;
 	bool DeferTickAdmission(uint64 InBeforeAdmission, const FString& InError);
 	bool ReserveAdmissionAges(int32 InCount, FString& OutError, uint64& OutBeforeAdmission);
 	void ClearDemandRebuild();
+	void RefreshDemandPriorities(const FVoxelInterestSet& InInterest, double InDeadline);
+	void RefreshSectionPriority(const FIntVector& InKey, const FVoxelExactDemand& InPrevious, const FVoxelExactDemand& InNext);
+	void UpdateExactTaskPriorities();
 
 	bool RequestSection(const FIntVector& InKey, const FVoxelExactDemand& InDemand);
 	const FVoxelExactDemand* FindDemand(const FIntVector& InSection) const;
@@ -179,6 +184,7 @@ private:
 		TArray<int32> Lanes[2];
 		TArray<FIntVector> Critical;
 		FCriticalReadyQueue Ready;
+		FCriticalReadyQueue BackgroundReady;
 		TSet<FIntVector> Queued;
 		uint64 InterestRevision = 0;
 		uint64 PriorityRevision = 0;
@@ -189,6 +195,8 @@ private:
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> DemandStorageLease;
 	TMap<FIntVector, FVoxelExactDemand> CurrentDemand;
 	FDemandRebuild DemandRebuild;
+	uint64 RefreshingPriorityRevision = 0;
+	int32 PriorityRefreshCursor = 0;
 	EVoxelTerrainResourceAdmission LastResourceAdmission = EVoxelTerrainResourceAdmission::None;
 	uint64 TickCapacityVersion = 0;
 	bool bTickWaitingCapacity = false;
@@ -225,6 +233,7 @@ private:
 	double AdmissionCostEstimateMicroseconds = 25.0;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FactStorageLease;
 	FStorageAdmission FactStorageAdmission;
+	double OverlayPreparationSeconds = 0.001;
 	int32 WaitingFactCapacity = 0;
 	int32 ExternalFactCapacity = 0;
 	TMap<FIntVector, FWaitingPlanSection> WaitingPlanSections;
@@ -253,6 +262,7 @@ private:
 		TOptional<FVoxelTerrainServicePriority> ContinuationPriority;
 		TOptional<FVoxelTerrainServicePriority> NaturalWaitPriority;
 		uint64 NaturalWaitWakeSerial = 0;
+		uint64 NaturalChangeSerial = 0;
 		uint64 WakeSerial = 0;
 		uint64 NaturalWakeSerial = 0;
 		bool bNaturalReady = false;
@@ -278,7 +288,8 @@ private:
 	TArray<int32> AdmissionLanes[2];
 	TArray<FIntVector> CriticalAdmissionKeys;
 	FCriticalReadyQueue ReadyCriticalSections;
-	TSet<FIntVector> QueuedCriticalSections;
+	FCriticalReadyQueue ReadyBackgroundSections;
+	TSet<FIntVector> QueuedReadySections;
 	int32 CriticalFallbackCursor = 0;
 	enum class EEnvironmentFailure : uint8
 	{

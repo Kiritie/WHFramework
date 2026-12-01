@@ -27,7 +27,7 @@ ASceneObjectActor::ASceneObjectActor()
 	Light->SetCastShadows(false);
 	Interaction = CreateDefaultSubobject<UInteractionComponent>(TEXT("Interaction"));
 	Interaction->SetupAttachment(RootComponent);
-	Interaction->SetBoxExtent(FVector(160.f));
+	Interaction->SetBoxExtent(FVector(50.f));
 }
 
 void ASceneObjectActor::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -114,6 +114,7 @@ void ASceneObjectActor::ConfigureSceneObject(USceneObjectData* InData, bool bInC
 	// Running actions may hold references to the current data's instanced options.
 	// End them before replacing those options so callers never retain stale actions.
 	Interaction->CancelInteractions();
+	Interaction->bAllowConcurrentInteractions = InData && InData->bAllowConcurrentInteractions;
 	for (UStaticMeshComponent* Component : VisualMeshes)
 	{
 		if (Component) Component->DestroyComponent();
@@ -135,6 +136,17 @@ void ASceneObjectActor::ConfigureSceneObject(USceneObjectData* InData, bool bInC
 	{
 		Interaction->NotifyOptionsChanged();
 		return;
+	}
+	const FBox& InteractionBounds = InData->InteractionBounds.IsValid ? InData->InteractionBounds : InData->LocalBounds;
+	if (InteractionBounds.IsValid && InteractionBounds.GetExtent().GetMin() > 0.0)
+	{
+		Interaction->SetRelativeLocation(InteractionBounds.GetCenter());
+		Interaction->SetBoxExtent(InteractionBounds.GetExtent());
+	}
+	else
+	{
+		Interaction->SetRelativeLocation(FVector::ZeroVector);
+		Interaction->SetBoxExtent(FVector(50.f));
 	}
 	for (UInteractionOptionBase* Template : InData->InteractionOptions)
 	{
@@ -248,6 +260,11 @@ bool ASceneObjectActor::GetSceneObjectPartId(const UPrimitiveComponent* InCompon
 	return false;
 }
 
+bool ASceneObjectActor::GetInteractionSocketTransform(FName InName, FTransform& OutTransform) const
+{
+	return SceneObjectData && SceneObjectData->GetInteractionSocketTransform(InName, GetActorTransform(), VisualAlpha, OutTransform);
+}
+
 void ASceneObjectActor::RefreshSceneObjectState(bool bInActive, bool bInLightVisible)
 {
 	const bool bActiveChanged = bObjectActive != bInActive;
@@ -267,10 +284,8 @@ void ASceneObjectActor::RefreshSceneObjectState(bool bInActive, bool bInLightVis
 		bVisualInitialized = true;
 		Tick(0.f);
 	}
-	// Moving parts also carry collision on the server. Keep their transforms in
-	// step with the state even when there is no rendering on a dedicated server.
-	const bool bNeedsPartMovement = GetNetMode() != NM_DedicatedServer || bSceneObjectCollision;
-	SetActorTickEnabled(bNeedsPartMovement && !VisualMeshes.IsEmpty() && !FMath::IsNearlyEqual(VisualAlpha, TargetVisualAlpha));
+	// The authoritative part state is also used by interactions on dedicated servers.
+	SetActorTickEnabled(!SceneObjectData->VisualParts.IsEmpty() && !FMath::IsNearlyEqual(VisualAlpha, TargetVisualAlpha));
 }
 
 void ASceneObjectActor::RestoreSceneObjectMotion(float InAlpha)
@@ -279,8 +294,7 @@ void ASceneObjectActor::RestoreSceneObjectMotion(float InAlpha)
 	bVisualInitialized = true;
 	Tick(0.f);
 	UpdateReplicatedSceneObjectState();
-	const bool bNeedsPartMovement = GetNetMode() != NM_DedicatedServer || bSceneObjectCollision;
-	SetActorTickEnabled(bNeedsPartMovement && !VisualMeshes.IsEmpty() && !FMath::IsNearlyEqual(VisualAlpha, TargetVisualAlpha));
+	SetActorTickEnabled(SceneObjectData && !SceneObjectData->VisualParts.IsEmpty() && !FMath::IsNearlyEqual(VisualAlpha, TargetVisualAlpha));
 }
 
 void ASceneObjectActor::Tick(float DeltaSeconds)

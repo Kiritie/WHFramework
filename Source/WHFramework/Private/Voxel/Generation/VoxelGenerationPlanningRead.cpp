@@ -71,6 +71,24 @@ void FVoxelGenerationPlanningReadScope::Missing(const EVoxelGenerationPlanKind I
 	}
 }
 
+void FVoxelGenerationPlanningReadScope::SetPrefetchObserver(const FObserver& InObserver)
+{
+	PrefetchObserver = &InObserver;
+}
+
+void FVoxelGenerationPlanningReadScope::Prefetch(const EVoxelGenerationPlanKind InKind, const FIntVector& InCoordinate)
+{
+	for (auto* Scope = ActiveScopeSlot(); Scope; Scope = Scope->Previous)
+	{
+		if (Scope->Cancel && Scope->Cancel->Load()) return;
+		if (Scope->PrefetchObserver)
+		{
+			(*Scope->PrefetchObserver)(InKind, InCoordinate);
+			return;
+		}
+	}
+}
+
 bool FVoxelGenerationPlanningReadScope::CanPublish()
 {
 	for (auto* Scope = ActiveScopeSlot(); Scope; Scope = Scope->Previous)

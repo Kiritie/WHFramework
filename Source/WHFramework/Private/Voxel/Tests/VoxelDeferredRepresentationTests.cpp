@@ -44,7 +44,7 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 	uint64 ConsumedSerial = 0;
 	ON_SCOPE_EXIT { Scheduler.StopAndJoin(); };
 
-	for (const auto Representation : {EVoxelTerrainRepresentation::VoxelProxy, EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
+	for (const auto Representation : {EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
 	{
 		FVoxelTerrainGeometry Geometry;
 		Geometry.Key = {Representation, FIntVector::ZeroValue, 3};
@@ -53,10 +53,8 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 		Geometry.WorldMaxZ = 64;
 		if (!TestTrue(TEXT("完整空间几何有效"), Geometry.Validate(Error))) return false;
 		const auto Stamp = Manager.MakeRepresentationStamp(Geometry, 7);
-		const auto Kind = Representation == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelTaskKind::BuildVoxelProxy :
-			Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTaskKind::BuildSurface : EVoxelTaskKind::BuildMacro;
-		const auto DataKind = Representation == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelTaskKind::GenerateVoxelProxy :
-			Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
+		const auto Kind = Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTaskKind::BuildSurface : EVoxelTaskKind::BuildMacro;
+		const auto DataKind = Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
 		const auto MakeRequest = [&](const FVoxelTaskStamp& InStamp, const EVoxelTaskKind InKind, const bool bSuccess, const bool bDefaultApply = false)
 		{
 			FVoxelTaskRequest Request;
@@ -79,8 +77,7 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 					Mesh->ResourceLease = Output;
 					Mesh->Batches.Reserve(1);
 					Mesh->ValidateAndCache();
-					if (Kind == EVoxelTaskKind::BuildVoxelProxy) Result.VoxelProxyMesh = Mesh;
-					else if (Kind == EVoxelTaskKind::BuildSurface) Result.SurfaceMesh = Mesh;
+					if (Kind == EVoxelTaskKind::BuildSurface) Result.SurfaceMesh = Mesh;
 					else Result.MacroMesh = Mesh;
 					return Result;
 				}, Error)) return Request;
@@ -95,8 +92,7 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 						return;
 					}
 					if (!Manager.IsRepresentationStampCurrent(Result.Stamp)) ++StaleApplied;
-					const auto Mesh = Kind == EVoxelTaskKind::BuildVoxelProxy ? Result.VoxelProxyMesh :
-						Kind == EVoxelTaskKind::BuildSurface ? Result.SurfaceMesh : Result.MacroMesh;
+					const auto Mesh = Kind == EVoxelTaskKind::BuildSurface ? Result.SurfaceMesh : Result.MacroMesh;
 					TestTrue(TEXT("延期保留真实完成正文及原Staged租约"), Mesh && Mesh->bValidated &&
 						Mesh->ResourceLease->GetPool() == EVoxelTerrainResourcePool::Staged);
 					if (Mesh) ConsumedSerial = Mesh->ResourceLease->Serial();
@@ -139,8 +135,7 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 		TestEqual(TEXT("覆盖尚未解除时不调用发布消费"), Applied, BeforeApplied);
 		if (!TestTrue(TEXT("Scheduler空闲后原请求仍有待消费结果"), Manager.HasDeferredRepresentation(Stamp))) return false;
 		TestFalse(TEXT("等待覆盖不能伪造已发布网格"), Manager.IsAdmissionMeshReady(
-			{Representation == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelViewAdmissionKind::VoxelProxy :
-				Representation == EVoxelTerrainRepresentation::Surface ? EVoxelViewAdmissionKind::Surface : EVoxelViewAdmissionKind::Macro}));
+			{Representation == EVoxelTerrainRepresentation::Surface ? EVoxelViewAdmissionKind::Surface : EVoxelViewAdmissionKind::Macro}));
 		TestFalse(TEXT("同一请求不能重复接纳网格"), Manager.EnqueueViewTask(MakeRequest(Stamp, Kind, true)));
 		TestFalse(TEXT("同一待网格请求不能再次生成数据"), Manager.EnqueuePreparedData(MakeRequest(Stamp, DataKind, true)));
 		Scheduler.Tick([](FVoxelTaskResult&&) {}, 10.0);
@@ -202,7 +197,7 @@ bool FVoxelDeferredRepresentationAdmissionTest::RunTest(const FString& Parameter
 		TestFalse(TEXT("Reset解除待消费结果对应身份"), Manager.HasDeferredRepresentation(Replacement));
 		TestTrue(TEXT("Reset撤销原覆盖回调"), Manager.DeferredCoverageCallbacks.IsEmpty());
 	}
-	TestEqual(TEXT("三种粗层均隔离旧几何回调"), StaleApplied, 3);
+	TestEqual(TEXT("两种粗层均隔离旧几何回调"), StaleApplied, 2);
 	Scheduler.StopAndJoin();
 	Manager.Reset();
 	TestTrue(TEXT("Reset清除原请求生命周期"), Manager.RepresentationAttempts.IsEmpty());

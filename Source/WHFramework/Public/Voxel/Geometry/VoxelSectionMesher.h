@@ -6,9 +6,6 @@
 #include "Voxel/Geometry/VoxelShapeRegistry.h"
 #include "Voxel/Task/VoxelTaskScheduler.h"
 #include "Voxel/Geometry/VoxelMeshAttributeStream.h"
-struct FVoxelBoundaryTransitionContext;
-struct FVoxelFrozenHeightfieldInputs;
-struct FVoxelVoxelProxyData;
 struct FVoxelSurfaceTileData;
 struct FVoxelMacroTileData;
 struct FVoxelWaterSurfaceTileData;
@@ -24,8 +21,7 @@ struct WHFRAMEWORK_API FVoxelMeshBuffers
     TArray<FVector> Vertices;
     TVoxelMeshAttributeStream<FVector> Normals;
     TArray<int32> Triangles;
-    TArray<FVector2D> UV0;
-    TVoxelMeshAttributeStream<FVector2D> UV1,UV2;
+    TVoxelMeshAttributeStream<FVector2D> UV0,UV1,UV2;
     TVoxelMeshAttributeStream<FLinearColor> Colors;
     TVoxelMeshAttributeStream<FProcMeshTangent> Tangents;
     int32 PlannedVertices = 0;
@@ -46,21 +42,26 @@ struct WHFRAMEWORK_API FVoxelRenderBatch
 	uint8 MaterialVariant = 0;
 	FVoxelMeshBuffers Mesh;
 	EVoxelMeshCollisionMode CollisionMode = EVoxelMeshCollisionMode::None;
+	uint8 FineAtomIndex = 0;
 };
+struct FVoxelWorldModelInstance
+{
+	FIntVector OwnerCell;
+	uint16 TypeId = 0;
+	uint8 FineAtomIndex = 0;
+};
+
 struct WHFRAMEWORK_API FVoxelSectionMeshResult
 {
 	TSharedPtr<FVoxelTerrainWorkReceipt, ESPMode::ThreadSafe> WorkReceipt;
 	TSharedPtr<FVoxelTerrainWorkReceipt, ESPMode::ThreadSafe> InputWorkReceipt;
-	TSharedPtr<const FVoxelBoundaryTransitionContext, ESPMode::ThreadSafe> FrozenBoundaryInputs;
-	TSharedPtr<const FVoxelFrozenHeightfieldInputs, ESPMode::ThreadSafe> FrozenHeightfieldInputs;
-	TSharedPtr<const FVoxelTaskCustomPayload, ESPMode::ThreadSafe> FrozenNativeInterfaceInputs;
-	TSharedPtr<const FVoxelVoxelProxyData, ESPMode::ThreadSafe> FrozenVoxelProxy;
 	TSharedPtr<const FVoxelSurfaceTileData, ESPMode::ThreadSafe> FrozenSurface;
 	TSharedPtr<const FVoxelMacroTileData, ESPMode::ThreadSafe> FrozenMacro;
 	TSharedPtr<const FVoxelWaterSurfaceTileData, ESPMode::ThreadSafe> FrozenWater;
     FVoxelTaskStamp Stamp;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
     TArray<FVoxelRenderBatch> Batches;
+	TArray<FVoxelWorldModelInstance> WorldModelInstances;
     uint64 Bytes()const;
     uint64 AllocatedBytes() const;
     uint64 PlannedBytes() const;
@@ -78,15 +79,10 @@ class WHFRAMEWORK_API FVoxelSectionMesher
 {
 public:
 	static uint64 FaceMaskBytes(int32 InSide);
-	static uint64 TransitionClipScratchBytes(const FVoxelBoundaryTransitionContext* InTransition,
-		const FIntVector& InLocalCellOffset, int32 InSide);
-	static bool IsKnownEmpty(const FVoxelSectionSnapshot& InSnapshot, const FVoxelRegistrySnapshot& InRegistry,
-		const FVoxelBoundaryTransitionContext* InTransition = nullptr);
+	static bool IsKnownEmpty(const FVoxelSectionSnapshot& InSnapshot, const FVoxelRegistrySnapshot& InRegistry);
     static bool Build(const FVoxelSectionSnapshot& Snapshot,const FVoxelRegistrySnapshot& Registry,
         const FVoxelShapeRegistry& Shapes,FVoxelSectionMeshResult& Out,const TAtomic<bool>* Cancel=nullptr,
         double InTextureRepeatsPerCell=1.0,
-        const FVoxelBoundaryTransitionContext* InTransition=nullptr,
-		bool bBoundaryOnly = false, bool bIncludeBoundary = true,
 		const FIntVector& InLocalCellOffset = FIntVector::ZeroValue,
 		int32 InTextureGridSide = 0, bool bCountOnly = false,
 		const FVoxelSectionMeshResult* InCapacityPlan = nullptr,

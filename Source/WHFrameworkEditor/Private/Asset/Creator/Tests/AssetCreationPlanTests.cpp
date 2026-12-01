@@ -6,6 +6,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
 #include "ObjectTools.h"
 #include "UObject/MetaData.h"
 #include "Voxel/Authoring/VoxelAsset.h"
@@ -14,6 +15,56 @@
 namespace AssetCreation
 {
 	extern FString FailNextSaveForPackage;
+	void CleanupRetiredOutputs(const FGuid& PublicationId, const TArray<FString>& ActivePackages,
+		TArray<FString>& OwnedPackages, FString& OutWarning);
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetCreationRetiredOutputsTest, "WHFramework.Asset.Creator.RetiredOutputs",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAssetCreationRetiredOutputsTest::RunTest(const FString& Parameters)
+{
+	const FString Root = TEXT("/Game/Automation/AssetCreator/") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	TArray<TWeakObjectPtr<UObject>> Fixtures;
+	auto NewAsset = [&](const TCHAR* Name)
+	{
+		UAssetCreationPlanTestDefinition* Asset = NewObject<UAssetCreationPlanTestDefinition>(
+			CreatePackage(*(Root / Name)), FName(Name), RF_Public | RF_Standalone);
+		FAssetRegistryModule::AssetCreated(Asset);
+		Fixtures.Add(Asset);
+		return Asset;
+	};
+	UAssetCreationPlanTestDefinition* Active = NewAsset(TEXT("Active"));
+	UAssetCreationPlanTestDefinition* Retired = NewAsset(TEXT("Retired"));
+	UAssetCreationPlanTestDefinition* Referenced = NewAsset(TEXT("Referenced"));
+	UAssetCreationPlanTestDefinition* Owner = NewAsset(TEXT("Owner"));
+	Owner->First = Referenced;
+	ON_SCOPE_EXIT
+	{
+		TArray<UObject*> Remaining;
+		for (const TWeakObjectPtr<UObject>& Fixture : Fixtures) if (Fixture.IsValid()) Remaining.Add(Fixture.Get());
+		ObjectTools::DeleteObjectsUnchecked(Remaining);
+	};
+	FString Error;
+	for (const TWeakObjectPtr<UObject>& Fixture : Fixtures)
+		if (!TestTrue(TEXT("Fixture saved"), FVoxelEditorAssetIO::Save(Fixture.Get(), Error))) return false;
+	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	TArray<FString> Files;
+	for (const TWeakObjectPtr<UObject>& Fixture : Fixtures)
+		Files.Add(FPackageName::LongPackageNameToFilename(Fixture->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension()));
+	Registry.ScanModifiedAssetFiles(Files);
+	const FString ActivePackage = Active->GetOutermost()->GetName();
+	const FString RetiredPackage = Retired->GetOutermost()->GetName();
+	const FString ReferencedPackage = Referenced->GetOutermost()->GetName();
+	TArray<FString> Owned = {ActivePackage, RetiredPackage, ReferencedPackage};
+	AssetCreation::CleanupRetiredOutputs(FGuid::NewGuid(), {ActivePackage}, Owned, Error);
+	TestTrue(TEXT("Active output remains"), FPackageName::DoesPackageExist(ActivePackage));
+	TestTrue(TEXT("Referenced output remains"), FPackageName::DoesPackageExist(ReferencedPackage));
+	TestFalse(TEXT("Unreferenced retired output is deleted"), FPackageName::DoesPackageExist(RetiredPackage));
+	TestTrue(TEXT("Active output retains ownership"), Owned.Contains(ActivePackage));
+	TestTrue(TEXT("Referenced output retains ownership for retry"), Owned.Contains(ReferencedPackage));
+	TestFalse(TEXT("Deleted output is removed from ownership"), Owned.Contains(RetiredPackage));
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetCreationPartProductsTest, "WHFramework.Asset.Creator.PartProducts",
@@ -65,6 +116,10 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	UAssetCreationPlanTestDefinition* Target = NewAsset(TEXT("Target"));
 	Target->First = NewAsset(TEXT("First"));
 	Target->Last = NewAsset(TEXT("Last"));
+	UAssetCreationPlanTestDefinition* Collision = NewObject<UAssetCreationPlanTestDefinition>(
+		CreatePackage(*(Root / TEXT("Collision/DA_Collision"))), TEXT("DA_Collision"), RF_Public | RF_Standalone);
+	FAssetRegistryModule::AssetCreated(Collision);
+	Assets.Add(Collision);
 	const FName TemplateName(TEXT("PackageRecoveryFixture"));
 	ON_SCOPE_EXIT
 	{
@@ -73,7 +128,7 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 		ObjectTools::DeleteObjectsUnchecked(Assets);
 	};
 	FString Result;
-	for (UObject* Asset : {Target->First.Get(), Target->Last.Get(), Target})
+	for (UObject* Asset : {Target->First.Get(), Target->Last.Get(), Target, Collision})
 		if (!TestTrue(TEXT("Fixture package saved"), FVoxelEditorAssetIO::Save(Asset, Result))) return false;
 	FAssetCreationTemplate Template;
 	Template.Name = TemplateName;
@@ -86,12 +141,19 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 		return Field == TEXT("FirstValue") ? Definition.First.Get() : Definition.Last.Get();
 	};
 	if (!TestTrue(TEXT("Fixture template registered"), FAssetCreationPlan::Register(MoveTemp(Template)))) return false;
+	FAssetCreationRequest CollisionRequest;
+	CollisionRequest.Template = TemplateName;
+	CollisionRequest.Name = TEXT("Collision");
+	FAssetCreationPlan CollisionPlan;
+	TestFalse(TEXT("A new publication cannot reuse an occupied target path"), FAssetCreationPlan::Preview(CollisionRequest, CollisionPlan, Result));
+	TestTrue(TEXT("Collision reports the occupied path"), Result.Contains(TEXT("Create target name conflicts")));
 	FAssetCreationRequest Request;
 	Request.Template = TemplateName;
 	Request.RequestId = FGuid::NewGuid();
 	Request.Target = FSoftObjectPath(Target);
 	Request.Fields.Add(TEXT("FirstValue"), TEXT("11"));
 	Request.Fields.Add(TEXT("LastValue"), TEXT("22"));
+	Request.Overwrite = {TEXT("FirstValue"), TEXT("LastValue")};
 	const FString FirstPackage = Target->First->GetOutermost()->GetName();
 	const FString LastPackage = Target->Last->GetOutermost()->GetName();
 	FAssetCreationPlan Plan;
@@ -99,7 +161,8 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Missing source rejected before any target write"), FAssetCreationPlan::Preview(Request, Plan, Result));
 	TestTrue(TEXT("Error locates the missing source"), Result.Contains(Request.Source.ToString()));
 	Request.Source.Reset();
-	if (!TestTrue(TEXT("Ready to publish three packages"), FAssetCreationPlan::Preview(Request, Plan, Result))) return false;
+	const bool bReady = FAssetCreationPlan::Preview(Request, Plan, Result);
+	if (!TestTrue(TEXT("Ready to publish three packages: ") + Result, bReady)) return false;
 	AssetCreation::FailNextSaveForPackage = LastPackage;
 	TMap<FString, FString> Packages;
 	TestFalse(TEXT("Failure of last related package rejects publication"), Plan.Execute(Result, &Packages));

@@ -12,7 +12,7 @@
 
 namespace
 {
-	constexpr uint32 RegionMagic = 0x33525856;
+	constexpr uint32 RegionMagic = 0x34525856;
 	constexpr int32 HeaderBytes = 84;
 	constexpr int32 IndexEntryBytes = 18;
 	constexpr uint32 MaxRecordBytes = 1024 * 1024 + 65536 + 16;

@@ -63,6 +63,7 @@ public:
 	bool IsVoxelGridAnchored() const { return bMotionVoxelGrid; }
 	float GetSceneObjectMotionAlpha() const { return VisualAlpha; }
 	bool GetSceneObjectPartId(const UPrimitiveComponent* InComponent, FGuid& OutId) const;
+	bool GetInteractionSocketTransform(FName InName, FTransform& OutTransform) const;
 
 	UFUNCTION(BlueprintPure, Category = "Scene Object")
 	USceneObjectData* GetSceneObjectData() const { return SceneObjectData; }

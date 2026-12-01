@@ -71,6 +71,10 @@ public:
         const FGuid& InOperationId, FString& OutError);
     static bool DiscardUnbound(const FString& InDirectory, const FGuid& InWorldId, const FGuid& InStoreId, FString& OutError);
 
+public:
+    // A large prefab may update hundreds of voxel sections in one atomic transaction.
+    static constexpr int32 MaximumDomainChanges = 512;
+
 private:
     static constexpr int32 MaximumRecordBytes = 64 * 1024 * 1024;
     static constexpr int32 MaximumCheckpointBytes = FInventoryArchiveSnapshot::MaximumCheckpointBytes;

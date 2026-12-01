@@ -1,4 +1,6 @@
 #include "Voxel/Runtime/VoxelRegistry.h"
+#include "Engine/StaticMesh.h"
+#include "Voxel/Runtime/VoxelBlockState.h"
 #include "Voxel/Voxels/Data/VoxelData.h"
 #include "Voxel/Geometry/VoxelShapeRegistry.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
@@ -42,6 +44,34 @@ bool FVoxelRegistrySnapshot::GetCustomModelPaddingCells(const int32 BlockSizeCm,
 	OutError.Reset();
 	return true;
 }
+
+bool FVoxelRegistrySnapshot::GetCustomModelOwnerRange(const FBox& InWorldBounds, const double InBlockSizeCm,
+	FIntVector& OutMin, FIntVector& OutMax) const
+{
+	if (!CustomModelBoundsCm.IsValid || !InWorldBounds.IsValid || !FMath::IsFinite(InBlockSizeCm) || InBlockSizeCm <= 0.0)
+	{
+		return false;
+	}
+	const FVector Origin(0.5, 0.5, 0.0);
+	const FVector RelativeMin = Origin + CustomModelBoundsCm.Min / InBlockSizeCm;
+	const FVector RelativeMax = Origin + CustomModelBoundsCm.Max / InBlockSizeCm;
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		const double First = InWorldBounds.Min[Axis] / InBlockSizeCm - RelativeMax[Axis] - 1.e-9;
+		const double Last = InWorldBounds.Max[Axis] / InBlockSizeCm - RelativeMin[Axis] + 1.e-9;
+		constexpr double WorldMin = -VoxelBlock::MaxAbsCoordinate;
+		constexpr double WorldMax = VoxelBlock::MaxAbsCoordinate - 1;
+		if (!FMath::IsFinite(First) || !FMath::IsFinite(Last) || Last < WorldMin || First > WorldMax)
+		{
+			return false;
+		}
+		OutMin[Axis] = FMath::CeilToInt(FMath::Max(First, WorldMin));
+		OutMax[Axis] = FMath::FloorToInt(FMath::Min(Last, WorldMax));
+		if (OutMin[Axis] > OutMax[Axis]) return false;
+	}
+	return true;
+}
+
 bool FVoxelRegistry::Build(const TArray<UVoxelData*>&In,bool Render,FString&E)
 {
     check(IsInGameThread());if(In.Num()>65535){E=TEXT("Too many voxel types");return false;}
@@ -62,16 +92,21 @@ bool FVoxelRegistry::Build(const TArray<UVoxelData*>&In,bool Render,FString&E)
 		D.bRequiresFloorSupport = A->bRequiresFloorSupport;
         D.bBreakable=A->bBreakable;D.BreakMilliseconds=A->BreakMilliseconds;
 		D.BakedModel = A->BakedModel;
+		if (Render && A->Shape == EVoxelShapeKind::Custom)
+		{
+			if (!A->WorldRenderMesh.LoadSynchronous())
+			{
+				E = TEXT("Missing published static mesh for instanced voxel: ") + A->GetPathName();
+				return false;
+			}
+			D.WorldRenderMesh = A->WorldRenderMesh.ToSoftObjectPath();
+		}
 		D.ModelOffsetCm = A->ModelOffsetCm;
 		for (const FVoxelBakedModelSection& Section : D.BakedModel)
 		{
 			for (const FVector& Position : Section.PositionsCm) D.ModelBoundsCm += Position + D.ModelOffsetCm;
 		}
 		if (D.ModelBoundsCm.IsValid) R->CustomModelBoundsCm += D.ModelBoundsCm;
-		if (Render)
-		{
-			if (!D.BakedModel.IsEmpty() && !A->BakedModelFace.ToRuntime(D.ModelFace)) return false;
-		}
 		if (Render)
 		{
 			for (uint8 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)

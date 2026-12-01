@@ -41,7 +41,6 @@ namespace
 			{
 				Settings.AddProperty(Builder.GetProperty(TEXT("AssetName")));
 			}
-			Settings.AddExternalObjectProperty({Source}, GET_MEMBER_NAME_CHECKED(UVoxelAsset, RenderMode));
 			Settings.AddExternalObjectProperty({Source}, GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming));
 			IDetailGroup& Category = Settings.AddGroup(TEXT("References"), LOCTEXT("References", "References"));
 			Category.SetDisplayMode(EDetailGroupDisplayMode::Category);
@@ -60,6 +59,10 @@ namespace
 			TMap<FName, TArray<const FVoxelAssetProduct*>> Groups;
 			for (const FVoxelAssetProduct& Product : Build.Products)
 			{
+				if (!Source->Data.Bones.IsEmpty() && Product.Kind == TEXT("PartMesh"))
+				{
+					continue;
+				}
 				Groups.FindOrAdd(Product.Kind).Add(&Product);
 			}
 			TArray<FName> Kinds;
@@ -75,7 +78,7 @@ namespace
 			{
 				const TArray<const FVoxelAssetProduct*>& Products = Groups.FindChecked(Kind);
 				const bool bArray = Products.Num() > 1 || Kind == TEXT("PartMesh") || Kind == TEXT("Material") || Kind == TEXT("Animation");
-				const FText Type = Kind == TEXT("CombinedStaticMesh") ? LOCTEXT("CombinedMesh", "Combined Mesh") :
+				const FText Type = (Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("StaticMesh")) ? LOCTEXT("CombinedMesh", "Combined Mesh") :
 					FText::FromString(FName::NameToDisplayString(Kind.ToString(), false));
 				IDetailGroup* Array = bArray ? &Category.AddGroup(Kind, FText::Format(LOCTEXT("Array", "{0} [{1}]"), Type, FText::AsNumber(Products.Num()))) : nullptr;
 				int32 Index = 0;

@@ -7,9 +7,7 @@ enum class EVoxelGenerationConsumerKind : uint8
 	None,
 	F0Section,
 	FineShard,
-	VoxelProxy,
 	Heightfield,
-	Spawn,
 	Environment,
 	Interaction,
 	WorldFact

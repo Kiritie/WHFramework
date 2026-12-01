@@ -1,4 +1,5 @@
 #include "VoxelAssetBuildProductPlan.h"
+#include "VoxelAssetIconSource.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
@@ -196,7 +197,7 @@ bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild&
 		const FString* StagedHash = Staged.SourceHashes.Find(Staged.SourceFiles[0]);
 		FString PreviousFilename;
 		if (!StagedHash || StagedHash->IsEmpty() || !PreviousFile.StartsWith(TEXT("/")) ||
-			!FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(PreviousFile, TEXT("")), PreviousFilename, TEXT(".png")) ||
+			!VoxelAssetIconSource::ResolveExisting(PreviousFile, PreviousFilename) ||
 			FVoxelAssetBaker::FileHash(PreviousFilename) != *StagedHash)
 		{
 			OutError = TEXT("The existing icon source file has not been updated to the staged image.");

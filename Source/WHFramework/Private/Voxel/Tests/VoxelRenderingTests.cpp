@@ -6,12 +6,8 @@
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Rendering/VoxelHeightfieldMesher.h"
-#include "Voxel/Rendering/VoxelHeightfieldTransitionBuilder.h"
-#include "Voxel/Rendering/VoxelVolumeTransitionPlanner.h"
-#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/Rendering/VoxelMeshClipper.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
@@ -107,10 +103,6 @@ namespace
 
 namespace
 {
-	FVoxelTerrainGeometry FixtureGeometry(const FVoxelViewKey& Key, int32 Step)
-	{
-		return {{EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}, Step, -128, 4096, 17, 23};
-	}
 	FVoxelTerrainGeometry FixtureGeometry(const FVoxelSurfaceTileKey& Key, int32 Step)
 	{
 		return {{EVoxelTerrainRepresentation::Surface, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level}, Step, -128, 4096, 17, 23};
@@ -133,35 +125,9 @@ bool FVoxelKnownEmptyMeshTest::RunTest(const FString& Parameters)
 	for (int32 Face = 0; Face < 6; ++Face)
 	{
 		Snapshot.Known[Face] = true;
-		Snapshot.Halo[Face].Init(Solid, 256);
+		Snapshot.Halo[Face].Init(Solid, VoxelBlock::FaceArea);
 	}
 	TestTrue(TEXT("Fully enclosed solid is ready without meshing"), FVoxelSectionMesher::IsKnownEmpty(Snapshot, Registry));
-	FVoxelBoundaryTransitionContext Transition;
-	Transition.Owner = {FIntVector::ZeroValue, 1};
-	Transition.SampleStepCells = 2;
-	FVoxelBoundaryTransitionPatch& Patch = Transition.Patches.AddDefaulted_GetRef();
-	Patch.Face.Owner = Transition.Owner;
-	Patch.Face.Neighbor = {FIntVector(2, 0, 0), 0};
-	Patch.Face.Direction = EVoxelVolumeFaceDirection::PositiveX;
-	Patch.Face.Min = Patch.Face.Neighbor.GetBounds().Min;
-	Patch.Face.Max = Patch.Face.Neighbor.GetBounds().Max;
-	Patch.Neighbor.Key = Patch.Face.Neighbor;
-	Patch.Neighbor.Face = 1;
-	Patch.Neighbor.SampleStepCells = 1;
-	Patch.Neighbor.GridSide = 16;
-	Patch.Neighbor.States.Init(Solid, 256);
-	TestTrue(TEXT("Empty check uses a valid fine boundary"), Transition.Validate());
-	TestTrue(TEXT("Enclosed fine boundary skips transition meshing"),
-		FVoxelSectionMesher::IsKnownEmpty(Snapshot, Registry, &Transition));
-	Patch.Neighbor.States[17] = 0;
-	TestFalse(TEXT("Fine boundary exposure must not be hidden by solid coarse halo"),
-		FVoxelSectionMesher::IsKnownEmpty(Snapshot, Registry, &Transition));
-	FVoxelShapeRegistry Shapes;
-	Shapes.BuildDefaults();
-	FVoxelSectionMeshResult Mesh;
-	TestTrue(TEXT("Fine exposure builds actual transition geometry"),
-		FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh, nullptr, 1.0, &Transition));
-	TestTrue(TEXT("Fine exposure is not an empty transition"), !Mesh.Batches.IsEmpty());
 	for (int32 Face = 0; Face < 6; ++Face)
 	{
 		Snapshot.Halo[Face][17] = 0;
@@ -350,16 +316,7 @@ bool FVoxelPrefabCustomModelTest::RunTest(const FString& InParameters)
 	FVoxelRuntimeDefinition& Definition = Registry.Definitions[1];
 	Definition.Shape = EVoxelShapeKind::Custom;
 	Definition.ModelOffsetCm = FVector(0, 0, 5);
-	for (int32 Material = 0; Material < 2; ++Material)
-	{
-		FVoxelBakedModelSection& Section = Definition.BakedModel.AddDefaulted_GetRef();
-		Section.BakedMaterialBank = 20 + Material;
-		Section.PositionsCm = {FVector(0, 0, 0), FVector(10, 0, 0), FVector(0, 10, 0)};
-		Section.Normals.Init(FVector::UpVector, 3);
-		Section.UVs.Init(FVector2D::ZeroVector, 3);
-		Section.VertexColors.Init(FLinearColor(0.2f, 0.4f, 0.6f, 0.5f), 3);
-		Section.Indices = {0, 1, 2};
-	}
+	Definition.WorldRenderMesh = FSoftObjectPath(TEXT("/Engine/BasicShapes/Cube.Cube"));
 	FVoxelShapeRegistry Shapes;
 	Shapes.BuildDefaults();
 	FVoxelSectionSnapshot Snapshot;
@@ -372,17 +329,9 @@ bool FVoxelPrefabCustomModelTest::RunTest(const FString& InParameters)
 	}
 	FVoxelSectionMeshResult Mesh;
 	if (!TestTrue(TEXT("Custom prefab model builds"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh,
-		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 20.0))) return false;
-	TestEqual(TEXT("Different material banks remain separate"), Mesh.Batches.Num(), 2);
-	for (const FVoxelRenderBatch& Batch : Mesh.Batches)
-	{
-		TestEqual(TEXT("One authored triangle"), Batch.Mesh.Triangles.Num(), 3);
-		if (Batch.Mesh.Vertices.Num() == 3)
-		{
-			TestTrue(TEXT("Model offset is expressed in world centimeters"), Batch.Mesh.Vertices[0].Equals(FVector(0.5, 0.5, 0.25)));
-			TestEqual(TEXT("Authored alpha survives meshing"), Batch.Mesh.Colors[0].A, 0.5f);
-		}
-	}
+		nullptr, 1.0, FIntVector::ZeroValue, 0, false, nullptr, 20.0))) return false;
+	TestEqual(TEXT("Shared static mesh instance"), Mesh.WorldModelInstances.Num(), 1);
+	TestEqual(TEXT("No custom terrain triangles"), Mesh.Batches.Num(), 0);
 	return true;
 }
 
@@ -407,14 +356,14 @@ bool FVoxelCoarseCustomSampleTest::RunTest(const FString& InParameters)
 	}
 	FVoxelSectionMeshResult Mesh;
 	if (!TestTrue(TEXT("Coarse samples build"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh,
-		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
+		nullptr, 1.0, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
 	int32 Triangles = 0;
 	for (const FVoxelRenderBatch& Batch : Mesh.Batches) Triangles += Batch.Mesh.Triangles.Num() / 3;
 	TestEqual(TEXT("Solid coarse samples merge into one outer box"), Triangles, 12);
 	Registry.Definitions[1].bSolid = false;
 	FVoxelSectionMeshResult Decoration;
 	if (!TestTrue(TEXT("Non-solid coarse samples build"), FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Decoration,
-		nullptr, 1.0, nullptr, false, true, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
+		nullptr, 1.0, FIntVector::ZeroValue, 0, false, nullptr, 0.0, true))) return false;
 	TestEqual(TEXT("Non-solid decoration does not become an opaque coarse cube"), Decoration.TriangleCount, uint64(0));
 	return true;
 }
@@ -463,643 +412,11 @@ bool FVoxelCoarseTextureScaleTest::RunTest(const FString& InParameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelProxyOverlaySnapshotTest,
-	"WHFramework.Voxel.Rendering.ProxyOverlaySnapshot",
+	FVoxelSurfaceTreeOwnershipTest,
+	"WHFramework.Voxel.Rendering.SurfaceTreeOwnership",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelProxyOverlaySnapshotTest::RunTest(const FString& InParameters)
-{
-	const auto Config = VoxelTest::MakeGenerationConfig();
-	const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
-	const FVoxelViewKey EditedKey{FIntVector(-1, 0, 0), 1};
-	const FVoxelGenerationBounds EditedBounds = EditedKey.GetBounds();
-	const FIntVector HaloOrigin(EditedBounds.Max.X, EditedBounds.Min.Y, EditedBounds.Min.Z);
-	const FVoxelTerrainGeometry EditedGeometry = FixtureGeometry(EditedKey, 2);
-	const int32 EditedStep = EditedGeometry.SampleStepCells;
-	FVoxelOverlaySnapshotSet Overlays;
-	auto SetEditedCells = [&](const FVoxelBlockState State)
-	{
-		for (const FIntVector Origin : {EditedBounds.Min, HaloOrigin})
-		{
-			for (int32 Z = 0; Z < EditedStep; ++Z)
-			{
-				for (int32 Y = 0; Y < EditedStep; ++Y)
-				{
-					for (int32 X = 0; X < EditedStep; ++X)
-					{
-						const FIntVector Position = Origin + FIntVector(X, Y, Z);
-						const FIntVector Section(
-							VoxelGeneration::FloorDivide(Position.X, VoxelBlock::Size),
-							VoxelGeneration::FloorDivide(Position.Y, VoxelBlock::Size),
-							VoxelGeneration::FloorDivide(Position.Z, VoxelBlock::Size));
-						const FIntVector Local = Position - Section * VoxelBlock::Size;
-						FVoxelOverlaySnapshot& Overlay = Overlays.Sections.FindOrAdd(Section);
-						Overlay.Section = Section;
-						Overlay.Blocks.Add(Local.X + VoxelBlock::Size * (Local.Y + VoxelBlock::Size * Local.Z), State);
-					}
-				}
-			}
-		}
-	};
-	SetEditedCells(FVoxelBlockState());
-	const FVoxelOverlaySnapshotSet Captured = Overlays;
-	SetEditedCells(FVoxelBlockState(1, 0));
-	FVoxelVoxelProxyData Data;
-	FString Error;
-	const FVoxelVoxelProxyBuilder Builder(Config, Cache);
-	if (!TestTrue(TEXT("Proxy builds from immutable edits"),
-		Builder.Build(EditedKey, Captured, Data, Error, nullptr, EditedGeometry))) return false;
-	TestEqual(TEXT("Proxy grid follows its coverage and physical sample step"), Data.GridSide, int32(EditedGeometry.Key.SideCells() / EditedGeometry.SampleStepCells));
-	TestTrue(TEXT("Negative-coordinate edit comes from captured version"), Data.Cells[0].IsAir());
-	TestTrue(TEXT("Neighbour halo uses the same edit snapshot"), Data.Halo[0][0].IsAir());
-	FVoxelVoxelProxyData Updated;
-	if (!TestTrue(TEXT("Later edits build independently of the captured snapshot"),
-		Builder.Build(EditedKey, Overlays, Updated, Error, nullptr, EditedGeometry))) return false;
-	TestEqual(TEXT("Later negative-coordinate placement reaches the same physical cell"),
-		Updated.Cells[0].Pack(), FVoxelBlockState(1, 0).Pack());
-	TestEqual(TEXT("Later halo placement reaches the same physical neighbor"),
-		Updated.Halo[0][0].Pack(), FVoxelBlockState(1, 0).Pack());
-
-	FVoxelOverlaySnapshotSet Placed;
-	FVoxelOverlaySnapshot& AboveGround = Placed.Sections.FindOrAdd(FIntVector(0, 0, 128));
-	AboveGround.Section = FIntVector(0, 0, 128);
-	AboveGround.Blocks.Add(0, FVoxelBlockState(1, 0));
-	FVoxelVoxelProxyData Natural;
-	FVoxelVoxelProxyData Built;
-	const FVoxelViewKey ElevatedKey{ FIntVector(0, 0, 64), 1 };
-	if (!TestTrue(TEXT("Elevated natural proxy builds"),
-		Builder.BuildNatural(ElevatedKey, Natural, Error, nullptr, FixtureGeometry(ElevatedKey, 2)))) return false;
-	if (!TestTrue(TEXT("Elevated edited proxy builds"),
-		Builder.Build(ElevatedKey, Placed, Built, Error, nullptr, FixtureGeometry(ElevatedKey, 2)))) return false;
-	TestTrue(TEXT("Elevated natural cell is air"), Natural.Cells[0].IsAir());
-	TestEqual(TEXT("Off-center player block contributes to distant silhouette"),
-		Built.Cells[0].Pack(), FVoxelBlockState(1, 0).Pack());
-	FVoxelOverlaySnapshotSet CoarseBuilding;
-	FVoxelOverlaySnapshot& BuildingSection =
-		CoarseBuilding.Sections.FindOrAdd(FIntVector(0, 0, 8));
-	BuildingSection.Section = FIntVector(0, 0, 8);
-	BuildingSection.Blocks.Add(0, FVoxelBlockState(1, 0));
-	BuildingSection.Blocks.Add(1, FVoxelBlockState(1, 0));
-	FVoxelVoxelProxyData CoarseBuilt;
-	if (!TestTrue(TEXT("Coarse player-built silhouette builds"),
-		Builder.Build({ FIntVector(0, 0, 1), 3 }, CoarseBuilding, CoarseBuilt, Error, nullptr, FixtureGeometry(FVoxelViewKey{ FIntVector(0, 0, 1), 3 }, 4)))) return false;
-	TestEqual(TEXT("Small wall fragment survives distant voxel coarsening"),
-		CoarseBuilt.Cells[0].Pack(), FVoxelBlockState(1, 0).Pack());
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelHeightfieldTransitionEdgeTest,
-	"WHFramework.Voxel.Rendering.HeightfieldTransitionEdges",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelHeightfieldTransitionEdgeTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	TArray<int32> CoarseGround = {10, 10, 10, 10, 10, 10, 10, 10, 10};
-	TArray<int32> FineGroundA = {5, 5, 5, 5, 5, 5, 5, 5, 5};
-	TArray<int32> FineGroundB = {7, 7, 7, 7, 7, 7, 7, 7, 7};
-	TArray<int32> Dry;
-	Dry.Init(MIN_int32, 9);
-	TArray<uint8> DryKind;
-	DryKind.Init(static_cast<uint8>(EVoxelWaterKind::None), 9);
-	TArray<FVoxelBlockState> Materials;
-	Materials.Init(FVoxelBlockState(1, 0), 9);
-	FVoxelHeightfieldTileView Coarse;
-	Coarse.Key = {EVoxelHeightfieldRepresentation::Surface, FIntPoint(0, 0), 2};
-	Coarse.Side = 3;
-	Coarse.Step = 4;
-	Coarse.Ground = CoarseGround;
-	Coarse.Water = Dry;
-	Coarse.WaterKind = DryKind;
-	Coarse.SurfaceStates = Materials;
-	FVoxelHeightfieldTileView FineA;
-	FineA.Key = {EVoxelHeightfieldRepresentation::Surface, FIntPoint(2, 0), 1};
-	FineA.Origin = FIntPoint(8, 0);
-	FineA.Side = 3;
-	FineA.Step = 2;
-	FineA.Ground = FineGroundA;
-	FineA.Water = Dry;
-	FineA.WaterKind = DryKind;
-	FineA.SurfaceStates = Materials;
-	FVoxelHeightfieldTileView FineB = FineA;
-	FineB.Key.Coordinate = FIntPoint(2, 1);
-	FineB.Origin = FIntPoint(8, 4);
-	FineB.Ground = FineGroundB;
-	TArray<FVoxelHeightfieldTileView> Views = {Coarse, FineA, FineB};
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	FString Error;
-	if (!TestTrue(TEXT("Two-to-one heightfield edges build"),
-		FVoxelHeightfieldTransitionBuilder::BuildEdges(Views, Edges, Error))) return false;
-	TestEqual(TEXT("Coarse boundaries and the equal-step height discontinuity have one owner each"), Edges.Num(), 3);
-	TestEqual(TEXT("The coarse tile owns both fine boundary intervals"),
-		Edges.FilterByPredicate([&](const auto& Edge) { return Edge.Owner == Coarse.Key; }).Num(), 2);
-	Edges.RemoveAll([&](const auto& Edge) { return Edge.Owner != Coarse.Key; });
-	for (const FVoxelHeightfieldTransitionEdge& Edge : Edges)
-	{
-		TestTrue(TEXT("The coarser tile owns each interval"), Edge.Owner == Coarse.Key);
-		TestEqual(TEXT("Boundary direction is +X"),
-			static_cast<uint8>(Edge.Direction),
-			static_cast<uint8>(EVoxelLodEdgeDirection::PositiveX));
-	}
-	TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView> ViewMap;
-	for (const FVoxelHeightfieldTileView& View : Views) ViewMap.Add(View.Key, View);
-	FVoxelSectionMeshResult Mesh;
-	const auto Config = VoxelTest::MakeGenerationConfig();
-	const auto Registry = VoxelTest::MakeRegistry();
-	if (!TestTrue(TEXT("Coarse owner transition mesh builds"),
-		FVoxelHeightfieldTransitionBuilder::BuildMesh(Coarse, Edges, ViewMap,
-			*Config, *Registry, -64, 4.0, Mesh, Error))) return false;
-	int32 GroundVertices = 0;
-	for (const FVoxelRenderBatch& Batch : Mesh.Batches)
-	{
-		TestTrue(TEXT("Transition mesh attributes are complete"), Batch.Mesh.Validate());
-		GroundVertices += Batch.Mesh.Vertices.Num();
-	}
-	TestEqual(TEXT("Both fine edges are closed at fine-cell resolution"),
-		GroundVertices, 16);
-	const uint64 Signature = FVoxelHeightfieldTransitionBuilder::BuildSignature(
-		Coarse.Key, Coarse.Revision, Edges);
-	Edges.Swap(0, 1);
-	TestEqual(TEXT("Transition signature is independent of neighbor enumeration order"),
-		FVoxelHeightfieldTransitionBuilder::BuildSignature(
-			Coarse.Key, Coarse.Revision, Edges), Signature);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelHeightfieldTransitionInvariantTest,
-	"WHFramework.Voxel.Rendering.HeightfieldTransitionInvariants",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelHeightfieldTransitionInvariantTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	TArray<int32> HighGround;
-	HighGround.Init(10, 9);
-	TArray<int32> LowGround;
-	LowGround.Init(5, 9);
-	TArray<int32> OwnerWater;
-	OwnerWater.Init(12, 9);
-	TArray<int32> Dry;
-	Dry.Init(MIN_int32, 9);
-	TArray<uint8> RiverKind;
-	RiverKind.Init(static_cast<uint8>(EVoxelWaterKind::River), 9);
-	TArray<uint8> DryKind;
-	DryKind.Init(static_cast<uint8>(EVoxelWaterKind::None), 9);
-	TArray<FVoxelBlockState> Material;
-	Material.Init(FVoxelBlockState(1, 0), 9);
-	FVoxelHeightfieldTileView Owner;
-	Owner.Key = {EVoxelHeightfieldRepresentation::Macro, FIntPoint(0, 0), 0};
-	Owner.Side = 3;
-	Owner.Step = 8;
-	Owner.Ground = HighGround;
-	Owner.Water = OwnerWater;
-	Owner.WaterKind = RiverKind;
-	Owner.SurfaceStates = Material;
-	FVoxelHeightfieldTileView Neighbor;
-	Neighbor.Key = {EVoxelHeightfieldRepresentation::Surface, FIntPoint(4, 0), 0};
-	Neighbor.Origin = FIntPoint(16, 0);
-	Neighbor.Side = 3;
-	Neighbor.Step = 2;
-	Neighbor.Ground = LowGround;
-	Neighbor.Water = Dry;
-	Neighbor.WaterKind = DryKind;
-	Neighbor.SurfaceStates = Material;
-	TArray<FVoxelHeightfieldTileView> Views = {Owner, Neighbor};
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	FString Error;
-	if (!TestTrue(TEXT("Temporary four-to-one edge is planned"),
-		FVoxelHeightfieldTransitionBuilder::BuildEdges(Views, Edges, Error))) return false;
-	TestEqual(TEXT("Only the touching interval needs a transition"), Edges.Num(), 1);
-	if (Edges.Num() != 1) return false;
-	TestTrue(TEXT("The coarser side owns the temporary transition"), Edges[0].Owner == Owner.Key);
-	TestTrue(TEXT("Temporary ratio above two is recorded"), Edges[0].bUnbalanced);
-	const uint64 Signature = FVoxelHeightfieldTransitionBuilder::BuildSignature(
-		Owner.Key, Owner.Revision, Edges);
-	Edges[0].NeighborRevision++;
-	TestTrue(TEXT("Neighbor edit changes the transition signature"),
-		FVoxelHeightfieldTransitionBuilder::BuildSignature(
-			Owner.Key, Owner.Revision, Edges) != Signature);
-	Edges[0].NeighborRevision--;
-	TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView> ViewMap;
-	ViewMap.Add(Owner.Key, Owner);
-	ViewMap.Add(Neighbor.Key, Neighbor);
-	FVoxelSectionMeshResult Mesh;
-	const auto Config = VoxelTest::MakeGenerationConfig();
-	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
-	Registry.Definitions[Config->Water.TypeId].RenderGroup = EVoxelRenderGroup::Water;
-	if (!TestTrue(TEXT("Ground and water transition build from existing heightfields"),
-		FVoxelHeightfieldTransitionBuilder::BuildMesh(Owner, Edges, ViewMap,
-			*Config, Registry, -64, 4.0, Mesh, Error))) return false;
-	int32 GroundVertices = 0;
-	int32 WaterVertices = 0;
-	for (const FVoxelRenderBatch& Batch : Mesh.Batches)
-	{
-		TestTrue(TEXT("Transition mesh is valid"), Batch.Mesh.Validate());
-		for (const FVector& Vertex : Batch.Mesh.Vertices)
-		{
-			TestEqual(TEXT("Boundary vertex lies on the shared plane"), Vertex.X, 16.0);
-		}
-		if (Batch.Group == EVoxelRenderGroup::Water) WaterVertices += Batch.Mesh.Vertices.Num();
-		else GroundVertices += Batch.Mesh.Vertices.Num();
-	}
-	TestEqual(TEXT("Ground closes both fine cells"), GroundVertices, 8);
-	TestEqual(TEXT("Wet-to-dry shoreline has no vertical water wall"), WaterVertices, 0);
-	TArray<FVoxelHeightfieldTileView> OnlyOwner = {Owner};
-	TArray<FVoxelHeightfieldTileFootprint> PendingNeighbor = {{
-		Neighbor.Key, Neighbor.Origin, Neighbor.CellSide() * Neighbor.Step,
-		Neighbor.Step}};
-	TArray<FVoxelHeightfieldTransitionEdge> PendingEdges;
-	FVoxelHeightfieldTransitionBuilder::AppendPendingEdges(
-		OnlyOwner, PendingNeighbor, PendingEdges);
-	TestEqual(TEXT("Only a wanted but unready neighbor receives a safety edge"),
-		PendingEdges.Num(), 1);
-	if (PendingEdges.Num() == 1)
-	{
-		TestTrue(TEXT("Loading edge is explicitly pending"), PendingEdges[0].bPending);
-		TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView> OwnerOnlyMap;
-		OwnerOnlyMap.Add(Owner.Key, Owner);
-		FVoxelSectionMeshResult SafetyMesh = Mesh;
-		TestFalse(TEXT("Pending edge waits for its actual frozen neighbor"),
-			FVoxelHeightfieldTransitionBuilder::BuildMesh(Owner, PendingEdges, OwnerOnlyMap,
-				*Config, Registry, -64, 4.0, SafetyMesh, Error));
-		TestTrue(TEXT("Missing frozen boundary reports a typed dependency wait"),
-			Error.StartsWith(TEXT("DependencyNotReady:")));
-		TestEqual(TEXT("Waiting retains the previous committed boundary batches"),
-			SafetyMesh.Batches.Num(), Mesh.Batches.Num());
-		for (int32 Index = 0; Index < Mesh.Batches.Num() && Index < SafetyMesh.Batches.Num(); ++Index)
-		{
-			TestTrue(TEXT("Waiting cannot replace the previous boundary with a skirt or empty result"),
-				SafetyMesh.Batches[Index].Mesh.Vertices == Mesh.Batches[Index].Mesh.Vertices &&
-				SafetyMesh.Batches[Index].Mesh.Triangles == Mesh.Batches[Index].Mesh.Triangles);
-		}
-		TestTrue(TEXT("Ready neighbor replaces the pending-edge signature"),
-			FVoxelHeightfieldTransitionBuilder::BuildSignature(
-				Owner.Key, Owner.Revision, PendingEdges) != Signature);
-	}
-	TArray<int32> LowerWater;
-	LowerWater.Init(8, 9);
-	Neighbor.Water = LowerWater;
-	Neighbor.WaterKind = RiverKind;
-	ViewMap.Add(Neighbor.Key, Neighbor);
-	FVoxelSectionMeshResult RiverMesh;
-	if (!TestTrue(TEXT("Ready river edge joins its actual frozen water heights"),
-		FVoxelHeightfieldTransitionBuilder::BuildMesh(Owner, Edges, ViewMap,
-			*Config, Registry, -64, 4.0, RiverMesh, Error))) return false;
-	WaterVertices = 0;
-	double WaterInterfaceArea = 0.0;
-	for (const FVoxelRenderBatch& Batch : RiverMesh.Batches)
-	{
-		if (Batch.Group != EVoxelRenderGroup::Water) continue;
-		WaterVertices += Batch.Mesh.Vertices.Num();
-		for (const FVector& Vertex : Batch.Mesh.Vertices)
-		{
-			TestEqual(TEXT("Water interface stays on the shared owner plane"), Vertex.X, 16.0);
-			TestTrue(TEXT("Water interface joins both frozen water levels"), Vertex.Z == 13.0 || Vertex.Z == 9.0);
-		}
-		for (const FVector& Normal : Batch.Mesh.Normals)
-		{
-			TestTrue(TEXT("Water interface faces the lower neighboring volume"), Normal.X > 0.99);
-		}
-		for (int32 Index = 0; Index + 2 < Batch.Mesh.Triangles.Num(); Index += 3)
-		{
-			const FVector& A = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index]];
-			const FVector& B = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 1]];
-			const FVector& C = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 2]];
-			WaterInterfaceArea += FVector::CrossProduct(B - A, C - A).Size() * 0.5;
-		}
-	}
-	TestEqual(TEXT("River interface retains each actual half-cell water breakpoint"), WaterVertices, 16);
-	TestEqual(TEXT("River interface closes the full shared interval without holes or duplicate area"), WaterInterfaceArea, 16.0);
-	TArray<uint8> OceanKind;
-	OceanKind.Init(static_cast<uint8>(EVoxelWaterKind::Ocean), 9);
-	Owner.WaterKind = OceanKind;
-	Neighbor.WaterKind = OceanKind;
-	Neighbor.Water = OwnerWater;
-	ViewMap.Add(Owner.Key, Owner);
-	ViewMap.Add(Neighbor.Key, Neighbor);
-	FVoxelSectionMeshResult OceanMesh;
-	if (!TestTrue(TEXT("Same ocean uses its canonical plane"),
-		FVoxelHeightfieldTransitionBuilder::BuildMesh(Owner, Edges, ViewMap,
-			*Config, Registry, -64, 4.0, OceanMesh, Error))) return false;
-	for (const FVoxelRenderBatch& Batch : OceanMesh.Batches)
-	{
-		TestTrue(TEXT("Ocean edge has no vertical water side"),
-			Batch.Group != EVoxelRenderGroup::Water);
-	}
-	Owner.WaterKind = RiverKind;
-	Neighbor.Water = Dry;
-	Neighbor.WaterKind = DryKind;
-	ViewMap.Add(Owner.Key, Owner);
-	ViewMap.Add(Neighbor.Key, Neighbor);
-	TArray<FBox> FineCoverage = {
-		FBox(FVector(15, 1, -100), FVector(17, 3, 100))};
-	FVoxelHeightfieldTransitionBuilder::ExcludeCoveredIntervals(
-		Views, FineCoverage, TConstArrayView<FBox>(), Edges);
-	TestEqual(TEXT("Coverage removes only its boundary interval"), Edges.Num(), 2);
-	if (Edges.Num() == 2)
-	{
-		TestEqual(TEXT("First visible interval starts at zero"), Edges[0].RangeMin, 0);
-		TestEqual(TEXT("First visible interval ends at coverage"), Edges[0].RangeMax, 1);
-		TestEqual(TEXT("Second visible interval starts after coverage"), Edges[1].RangeMin, 3);
-		TestEqual(TEXT("Second visible interval ends at neighbor edge"), Edges[1].RangeMax, 4);
-		FVoxelSectionMeshResult ClippedMesh;
-		if (!TestTrue(TEXT("Only uncovered edge segments are meshed"),
-			FVoxelHeightfieldTransitionBuilder::BuildMesh(Owner, Edges, ViewMap,
-				*Config, Registry, -64, 4.0, ClippedMesh, Error))) return false;
-		for (const FVoxelRenderBatch& Batch : ClippedMesh.Batches)
-		{
-			for (const FVector& Vertex : Batch.Mesh.Vertices)
-			{
-				TestTrue(TEXT("Transition does not enter the Fine coverage interval"),
-				Vertex.Y <= 1.0 || Vertex.Y >= 3.0);
-			}
-		}
-	}
-	Neighbor.Step = Owner.Step;
-	Neighbor.Key.Coordinate = FIntPoint(2, 0);
-	Views.Reset();
-	Views.Add(Owner);
-	Views.Add(Neighbor);
-	if (!TestTrue(TEXT("Equal-resolution edge scan succeeds"),
-		FVoxelHeightfieldTransitionBuilder::BuildEdges(Views, Edges, Error))) return false;
-	TestEqual(TEXT("Equal sampling still closes a real height discontinuity"), Edges.Num(), 1);
-	ViewMap.Reset();
-	for (const auto& View : Views) ViewMap.Add(View.Key, View);
-	FVoxelSectionMeshResult EqualStepMesh;
-	TestTrue(TEXT("Equal-step discontinuity builds its owning boundary"),
-		FVoxelHeightfieldTransitionBuilder::BuildMesh(ViewMap.FindChecked(Edges[0].Owner), Edges, ViewMap, *Config, Registry, -64, 4.0, EqualStepMesh, Error));
-	TestFalse(TEXT("Equal-step height difference produces actual boundary geometry"), EqualStepMesh.Batches.IsEmpty());
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelVolumeTransitionAdjacencyTest,
-	"WHFramework.Voxel.Rendering.VolumeTransitionAdjacency",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelVolumeTransitionAdjacencyTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	const FVoxelViewKey Coarse{FIntVector(0, 0, 0), 1};
-	TSet<FVoxelViewKey> Visible;
-	Visible.Add(Coarse);
-	for (int32 Y = 0; Y < 2; ++Y)
-	{
-		for (int32 Z = 0; Z < 2; ++Z)
-		{
-			Visible.Add({FIntVector(2, Y, Z), 0});
-		}
-	}
-	TArray<FVoxelVolumeTransitionFace> Faces;
-	FVoxelVolumeTransitionPlanner::Build(Visible, 3, Faces);
-	TestEqual(TEXT("One coarse face meets four fine nodes"), Faces.Num(), 4);
-	for (const FVoxelVolumeTransitionFace& Face : Faces)
-	{
-		TestTrue(TEXT("The coarse node owns every face"), Face.Owner == Coarse);
-		TestEqual(TEXT("The owner face points toward +X"),
-			static_cast<uint8>(Face.Direction),
-			static_cast<uint8>(EVoxelVolumeFaceDirection::PositiveX));
-		TestEqual(TEXT("Normal visible transition is two-to-one"), Face.Ratio, 2);
-	}
-	Visible.Reset();
-	Visible.Add({FIntVector(0, 0, 0), 2});
-	Visible.Add({FIntVector(4, 0, 0), 0});
-	FVoxelVolumeTransitionPlanner::Build(Visible, 3, Faces);
-	TestEqual(TEXT("Temporary four-to-one gap is still planned"), Faces.Num(), 1);
-	if (Faces.Num() == 1) TestEqual(TEXT("Temporary ratio is four"), Faces[0].Ratio, 4);
-	Visible.Reset();
-	Visible.Add({FIntVector(-1, 0, 0), 1});
-	Visible.Add({FIntVector(0, 0, 0), 0});
-	FVoxelVolumeTransitionPlanner::Build(Visible, 3, Faces);
-	TestEqual(TEXT("Negative-coordinate neighbors use floor division"), Faces.Num(), 1);
-	Visible.Reset();
-	Visible.Add({FIntVector(0, 0, 0), 1});
-	Visible.Add({FIntVector(1, 0, 0), 1});
-	FVoxelVolumeTransitionPlanner::Build(Visible, 3, Faces);
-	TestTrue(TEXT("Equal-resolution volume neighbors need no transition"), Faces.IsEmpty());
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelVolumeTransitionMeshInvariantTest,
-	"WHFramework.Voxel.Rendering.VolumeTransitionMeshInvariants",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelVolumeTransitionMeshInvariantTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
-	Registry.Definitions[1].bSolid = true;
-	Registry.Definitions[1].bOccludes = true;
-	FVoxelShapeRegistry Shapes;
-	Shapes.BuildDefaults();
-	struct FBoundaryCase
-	{
-		uint8 OwnerLevel;
-		uint8 NeighborLevel;
-		int32 OwnerStep;
-		int32 NeighborStep;
-	};
-	const FBoundaryCase Cases[] = {{1, 0, 2, 1}, {2, 1, 2, 2}, {2, 2, 4, 2}, {2, 1, 8, 2}};
-	for (const FBoundaryCase& Input : Cases)
-	{
-		const FString Case = FString::Printf(TEXT("OwnerLevel=%u NeighborLevel=%u OwnerStep=%d NeighborStep=%d"),
-			Input.OwnerLevel, Input.NeighborLevel, Input.OwnerStep, Input.NeighborStep);
-		const FVoxelViewKey Owner{FIntVector::ZeroValue, Input.OwnerLevel};
-		const FVoxelViewKey Neighbor{FIntVector(1 << (Input.OwnerLevel - Input.NeighborLevel), 0, 0), Input.NeighborLevel};
-		const FVoxelTerrainGeometry OwnerGeometry = FixtureGeometry(Owner, Input.OwnerStep);
-		const int32 OwnerSide = int32(OwnerGeometry.Key.SideCells() / OwnerGeometry.SampleStepCells);
-		const int32 NeighborSide = Neighbor.GetSide() / Input.NeighborStep;
-		const int32 Ratio = OwnerGeometry.SampleStepCells / Input.NeighborStep;
-		const TSet<FVoxelViewKey> Visible{Owner, Neighbor};
-		const TMap<FVoxelViewKey, int32> SampleSteps{{Owner, Input.OwnerStep}, {Neighbor, Input.NeighborStep}};
-		TArray<FVoxelVolumeTransitionFace> Faces;
-		FVoxelVolumeTransitionPlanner::Build(Visible, Input.OwnerLevel, Faces, &SampleSteps);
-		if (!TestEqual(Case + TEXT(" has one owner patch"), Faces.Num(), 1)) return false;
-
-		FVoxelSection Fine;
-		FVoxelVoxelProxyData NeighborProxy;
-		if (Neighbor.Level == 0)
-		{
-			Fine.Status = EVoxelSectionStatus::DataReady;
-			Fine.Blocks.Init(FVoxelBlockState(), VoxelBlock::Volume);
-			Fine.Blocks[0] = FVoxelBlockState(1, 0);
-			Fine.CommittedRevision = 7;
-		}
-		else
-		{
-			NeighborProxy.Key = Neighbor;
-			NeighborProxy.Geometry = FixtureGeometry(Neighbor, Input.NeighborStep);
-			NeighborProxy.GridSide = NeighborSide;
-			NeighborProxy.Cells.Init(FVoxelBlockState(), NeighborSide * NeighborSide * NeighborSide);
-			NeighborProxy.Cells[0] = FVoxelBlockState(1, 0);
-			NeighborProxy.Revision = 7;
-		}
-		FVoxelBoundaryTransitionContext Context;
-		Context.Owner = Owner;
-		Context.SampleStepCells = OwnerGeometry.SampleStepCells;
-		FVoxelBoundaryTransitionPatch& Patch = Context.Patches.AddDefaulted_GetRef();
-		Patch.Face = Faces[0];
-		auto CaptureNeighbor = [&]()
-		{
-			return Neighbor.Level == 0
-				? FVoxelBoundaryFaceSnapshot::CaptureFine(Neighbor, 1, Fine, Patch.Neighbor)
-				: FVoxelBoundaryFaceSnapshot::CaptureProxy(NeighborProxy, 1, Patch.Neighbor);
-		};
-		if (!TestTrue(Case + TEXT(" captures its physical neighbor"), CaptureNeighbor()) ||
-			!TestTrue(Case + TEXT(" has a valid transition footprint"), Context.Validate())) return false;
-		FVoxelSectionSnapshot Coarse;
-		Coarse.GridSide = OwnerSide;
-		Coarse.Blocks.Init(FVoxelBlockState().Pack(), OwnerSide * OwnerSide * OwnerSide);
-		Coarse.Blocks[OwnerSide - 1] = FVoxelBlockState(1, 0).Pack();
-		Coarse.Known[0] = true;
-		Coarse.Halo[0].Init(FVoxelBlockState().Pack(), OwnerSide * OwnerSide);
-		auto CheckBoundary = [&](const FVoxelSectionMeshResult& Mesh, const bool bNeighborSolid)
-		{
-			int32 Count = 0;
-			double Area = 0.;
-			bool bOverlapsSolid = false;
-			for (const FVoxelRenderBatch& Batch : Mesh.Batches)
-			{
-				TestTrue(Case + TEXT(" has valid mesh attributes"), Batch.Mesh.Validate());
-				for (int32 Index = 0; Index < Batch.Mesh.Triangles.Num(); Index += 3)
-				{
-					const FVector& A = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index]];
-					const FVector& B = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 1]];
-					const FVector& C = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 2]];
-					if (A.X != OwnerSide || B.X != OwnerSide || C.X != OwnerSide) continue;
-					++Count;
-					Area += FVector::CrossProduct(B - A, C - A).Size() * 0.5;
-					const FVector Center = (A + B + C) / 3.;
-					bOverlapsSolid |= bNeighborSolid && Center.Y < 1. / Ratio && Center.Z < 1. / Ratio;
-				}
-			}
-			const int32 ExposedSubfaces = Ratio * Ratio - (bNeighborSolid ? 1 : 0);
-			TestEqual(Case + (bNeighborSolid ? TEXT(" hides only the occupied subface without duplicates")
-				: TEXT(" exposes every subface after removal")), Count, ExposedSubfaces * 2);
-			TestTrue(Case + TEXT(" covers exactly the physically exposed boundary area"),
-				FMath::IsNearlyEqual(Area, double(ExposedSubfaces) / (Ratio * Ratio)));
-			TestFalse(Case + TEXT(" emits no face over the solid neighbor"), bOverlapsSolid);
-		};
-		FVoxelSectionMeshResult Mesh;
-		if (!TestTrue(Case + TEXT(" builds the occupied boundary"),
-			FVoxelSectionMesher::Build(Coarse, Registry, Shapes, Mesh, nullptr, 1.0, &Context))) return false;
-		CheckBoundary(Mesh, true);
-		const uint64 PreviousSignature = Context.Signature(3);
-		if (Neighbor.Level == 0)
-		{
-			Fine.Blocks[0] = FVoxelBlockState();
-			++Fine.CommittedRevision;
-		}
-		else
-		{
-			NeighborProxy.Cells[0] = FVoxelBlockState();
-			++NeighborProxy.Revision;
-		}
-		if (!TestTrue(Case + TEXT(" captures the player edit"), CaptureNeighbor())) return false;
-		TestTrue(Case + TEXT(" invalidates the transition mesh after the edit"), Context.Signature(3) != PreviousSignature);
-		if (!TestTrue(Case + TEXT(" remeshes after removal"),
-			FVoxelSectionMesher::Build(Coarse, Registry, Shapes, Mesh, nullptr, 1.0, &Context))) return false;
-		CheckBoundary(Mesh, false);
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelProxyTransitionDirectionsTest,
-	"WHFramework.Voxel.Rendering.ProxyTransitionDirections",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelProxyTransitionDirectionsTest::RunTest(const FString& InParameters)
-{
-	FVoxelRegistrySnapshot Registry = *VoxelTest::MakeRegistry();
-	Registry.Definitions[1].bSolid = true;
-	Registry.Definitions[1].bOccludes = true;
-	FVoxelShapeRegistry Shapes;
-	Shapes.BuildDefaults();
-	for (const FIntVector Origin : {FIntVector::ZeroValue, FIntVector(-2, -1, -3)})
-	{
-		for (uint8 Level = 2; Level <= 4; ++Level)
-		{
-			for (const int32 OwnerStep : {2, 4, 8})
-			for (uint8 Face = 0; Face < 6; ++Face)
-			{
-				const FString Case = FString::Printf(TEXT("Origin=%s Level=%d Step=%d Face=%d"),
-					*Origin.ToString(), Level, OwnerStep, Face);
-				const int32 Axis = Face / 2;
-				const FVoxelViewKey Owner{Origin, Level};
-				FVoxelViewKey Neighbor{Origin * 2, static_cast<uint8>(Level - 1)};
-				Neighbor.Coordinate[Axis] += (Face & 1) ? -1 : 2;
-				TSet<FVoxelViewKey> Visible{Owner, Neighbor};
-				TArray<FVoxelVolumeTransitionFace> Faces;
-				FVoxelVolumeTransitionPlanner::Build(Visible, Level, Faces);
-				if (!TestEqual(Case + TEXT(" has one shared face"), Faces.Num(), 1)) continue;
-				FVoxelVoxelProxyData NeighborData;
-				NeighborData.Key = Neighbor;
-				NeighborData.Geometry = FixtureGeometry(Neighbor, 2);
-				const int32 NeighborSide = int32(NeighborData.Geometry.Key.SideCells() / NeighborData.Geometry.SampleStepCells);
-				NeighborData.GridSide = NeighborSide;
-				NeighborData.Cells.Init(FVoxelBlockState(0, 0),
-					NeighborSide * NeighborSide * NeighborSide);
-				FIntVector NeighborCell = FIntVector::ZeroValue;
-				NeighborCell[Axis] = (Face & 1) ? NeighborSide - 1 : 0;
-				auto Linear = [](const FIntVector& Cell, const int32 Side)
-				{
-					return Cell.X + Side * (Cell.Y + Side * Cell.Z);
-				};
-				NeighborData.Cells[Linear(NeighborCell, NeighborSide)] = FVoxelBlockState(1, 0);
-				FVoxelBoundaryTransitionContext Context;
-				Context.Owner = Owner;
-				const FVoxelTerrainGeometry OwnerGeometry = FixtureGeometry(Owner, OwnerStep);
-				Context.SampleStepCells = OwnerGeometry.SampleStepCells;
-				FVoxelBoundaryTransitionPatch& Patch = Context.Patches.AddDefaulted_GetRef();
-				Patch.Face = Faces[0];
-				if (!TestTrue(Case + TEXT(" captures proxy boundary"),
-					FVoxelBoundaryFaceSnapshot::CaptureProxy(NeighborData, Face ^ 1, Patch.Neighbor))) continue;
-				FVoxelSectionSnapshot Snapshot;
-				const int32 OwnerSide = int32(OwnerGeometry.Key.SideCells() / OwnerGeometry.SampleStepCells);
-				Snapshot.GridSide = OwnerSide;
-				Snapshot.Blocks.Init(FVoxelBlockState(0, 0).Pack(),
-					OwnerSide * OwnerSide * OwnerSide);
-				FIntVector OwnerCell = FIntVector::ZeroValue;
-				OwnerCell[Axis] = (Face & 1) ? 0 : OwnerSide - 1;
-				Snapshot.Blocks[Linear(OwnerCell, OwnerSide)] = FVoxelBlockState(1, 0).Pack();
-				Snapshot.Known[Face] = true;
-				Snapshot.Halo[Face].Init(FVoxelBlockState(0, 0).Pack(), OwnerSide * OwnerSide);
-				FVoxelSectionMeshResult Mesh;
-				if (!TestTrue(Case + TEXT(" meshes the shared boundary"),
-					FVoxelSectionMesher::Build(Snapshot, Registry, Shapes, Mesh, nullptr, 1.0, &Context))) continue;
-				int32 BoundaryTriangles = 0;
-				const double Plane = (Face & 1) ? 0.0 : double(OwnerSide);
-				for (const FVoxelRenderBatch& Batch : Mesh.Batches)
-				{
-					TestTrue(Case + TEXT(" has valid mesh attributes"), Batch.Mesh.Validate());
-					for (int32 Index = 0; Index < Batch.Mesh.Triangles.Num(); Index += 3)
-					{
-						const FVector& A = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index]];
-						const FVector& B = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 1]];
-						const FVector& C = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 2]];
-						if (A[Axis] == Plane && B[Axis] == Plane && C[Axis] == Plane) ++BoundaryTriangles;
-					}
-				}
-				const int32 SampleRatio = OwnerGeometry.SampleStepCells / NeighborData.Geometry.SampleStepCells;
-				const int32 ExpectedTriangles = 2 * (SampleRatio * SampleRatio - 1);
-				TestEqual(Case + TEXT(" matches the actual sample-step boundary without a duplicate face"),
-					BoundaryTriangles, ExpectedTriangles);
-			}
-		}
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FVoxelProxyTreeSilhouetteTest,
-	"WHFramework.Voxel.Rendering.ProxyTreeSilhouette",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelProxyTreeSilhouetteTest::RunTest(const FString& InParameters)
+bool FVoxelSurfaceTreeOwnershipTest::RunTest(const FString& InParameters)
 {
 	FVoxelGenerationRuntimeConfig MutableConfig = *VoxelTest::MakeGenerationConfig();
 	FVoxelGenerationRecipe Recipe = *MutableConfig.Recipe;
@@ -1239,53 +556,6 @@ bool FVoxelProxyTreeSilhouetteTest::RunTest(const FString& InParameters)
 	}
 	TestTrue(TEXT("Distant trunk preserves ecology tree identity"), bTrunkOwned);
 	TestTrue(TEXT("Distant crown preserves the same ecology tree identity"), bCrownOwned);
-	const FVoxelViewKey Key{
-		FIntVector(VoxelGeneration::FloorDivide(FirstAnchor.X, 32),
-			VoxelGeneration::FloorDivide(FirstAnchor.Y, 32),
-			VoxelGeneration::FloorDivide(FirstAnchor.Z + 7, 32)), 1 };
-	const FVoxelGenerationBounds Bounds = Key.GetBounds();
-	const int32 Crown = Config->Recipe->Settings.Ecology.Tree.CrownRadius;
-	const FVoxelGenerationBounds TreeBounds{
-		FIntVector(Bounds.Min.X - Crown, Bounds.Min.Y - Crown, Config->Recipe->Settings.MinZ),
-		FIntVector(Bounds.Max.X + Crown, Bounds.Max.Y + Crown, Config->Recipe->Settings.MaxZ)
-	};
-	FVoxelOverlaySnapshotSet Removed;
-	Candidates = 0;
-	Accepted = 0;
-	Ecology.EnumerateTrees(TreeBounds, SampleColumn,
-		[&SampleBase](const FIntVector& Position, const FVoxelColumnSample&, uint32& Symbol)
-		{
-			return SampleBase(Position, Symbol);
-		},
-		[&Removed](const FIntVector& Anchor, const int32 Height, const FVoxelStableId, const FVoxelColumnSample&)
-		{
-			const FIntVector Section(
-				VoxelGeneration::FloorDivide(Anchor.X, 16),
-				VoxelGeneration::FloorDivide(Anchor.Y, 16),
-				VoxelGeneration::FloorDivide(Anchor.Z, 16));
-			const FIntVector Local = Anchor - Section * 16;
-			FVoxelOverlaySnapshot& Snapshot = Removed.Sections.FindOrAdd(Section);
-			Snapshot.Section = Section;
-			Snapshot.Blocks.Add(Local.X + Local.Y * 16 + Local.Z * 256,
-				FVoxelBlockState());
-		}, Candidates, Accepted);
-	const FVoxelVoxelProxyBuilder Builder(Config, Cache);
-	FVoxelVoxelProxyData Natural;
-	FVoxelVoxelProxyData Destroyed;
-	if (!TestTrue(TEXT("Tree proxy builds"),
-		Builder.Build(Key, {}, Natural, Error, nullptr, FixtureGeometry(Key, 2))) ||
-		!TestTrue(TEXT("Destroyed tree proxy builds"),
-			Builder.Build(Key, Removed, Destroyed, Error, nullptr, FixtureGeometry(Key, 2)))) return false;
-	int32 NaturalTreeCells = 0;
-	int32 DestroyedTreeCells = 0;
-	for (int32 Index = 0; Index < Natural.Cells.Num(); ++Index)
-	{
-		NaturalTreeCells += Natural.Cells.Get(Index).TypeId == 8 || Natural.Cells.Get(Index).TypeId == 9;
-		DestroyedTreeCells += Destroyed.Cells.Get(Index).TypeId == 8 || Destroyed.Cells.Get(Index).TypeId == 9;
-	}
-	TestTrue(TEXT("Distant proxy shows planned trees"), NaturalTreeCells > 0);
-	TestEqual(TEXT("Removed tree anchors hide distant tree silhouettes"),
-		DestroyedTreeCells, 0);
 	return true;
 }
 
@@ -1812,9 +1082,9 @@ bool FVoxelSurfaceStateTest::RunTest(const FString& InParameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHeightfieldHaloSeamTest, "WHFramework.Voxel.Rendering.Blocky.PositiveHaloSeam", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelHeightfieldPositiveBoundaryTest, "WHFramework.Voxel.Rendering.Blocky.PositiveBoundary", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelHeightfieldHaloSeamTest::RunTest(const FString& InParameters)
+bool FVoxelHeightfieldPositiveBoundaryTest::RunTest(const FString& InParameters)
 {
 	const auto Config = VoxelTest::MakeGenerationConfig();
 	const auto Registry = VoxelTest::MakeRegistry();
@@ -1839,35 +1109,7 @@ bool FVoxelHeightfieldHaloSeamTest::RunTest(const FString& InParameters)
 			}
 		}
 	}
-	TestEqual(TEXT("The replaced outer boundary is suppressed on the parent mesh"), Walls, 0);
-	FVoxelSurfaceTileData Owner, Neighbor;
-	Owner.Key = {FIntPoint::ZeroValue, 0};
-	Neighbor.Key = {FIntPoint(1, 0), 0};
-	Owner.Side = Neighbor.Side = 2;
-	Owner.Step = Neighbor.Step = 16;
-	Owner.Revision = Neighbor.Revision = 1;
-	Owner.GroundZ.Init(10, 4);
-	Neighbor.GroundZ.Init(4, 4);
-	Owner.WaterZ.Init(MIN_int32, 4);
-	Neighbor.WaterZ.Init(MIN_int32, 4);
-	Owner.Flags.Init(0, 4);
-	Neighbor.Flags.Init(0, 4);
-	Owner.SurfaceStates.Init(FVoxelBlockState(1, 0), 4);
-	Neighbor.SurfaceStates.Init(FVoxelBlockState(1, 0), 4);
-	const auto OwnerView = FVoxelHeightfieldTransitionBuilder::MakeView(Owner);
-	const auto NeighborView = FVoxelHeightfieldTransitionBuilder::MakeView(Neighbor);
-	const TArray<FVoxelHeightfieldTileView> Views{OwnerView, NeighborView};
-	TArray<FVoxelHeightfieldTransitionEdge> Edges;
-	TestTrue(TEXT("Real same-step boundary finds its unique owner"), FVoxelHeightfieldTransitionBuilder::BuildEdges(Views, Edges, Error));
-	TMap<FVoxelHeightfieldNodeKey, FVoxelHeightfieldTileView> ViewMap;
-	ViewMap.Add(OwnerView.Key, OwnerView);
-	ViewMap.Add(NeighborView.Key, NeighborView);
-	FVoxelSectionMeshResult Boundary;
-	TestTrue(TEXT("Actual replacement boundary builds"), FVoxelHeightfieldTransitionBuilder::BuildMesh(
-		OwnerView, Edges, ViewMap, *Config, *Registry, -64, 32.0, Boundary, Error));
-	int32 BoundaryWalls = 0;
-	for (const auto& Batch : Boundary.Batches) BoundaryWalls += Batch.Mesh.Vertices.Num() / 4;
-	TestEqual(TEXT("The real boundary has one owning wall"), BoundaryWalls, 1);
+	TestEqual(TEXT("The tile owns one wall against the adjacent sample"), Walls, 1);
 	return true;
 }
 

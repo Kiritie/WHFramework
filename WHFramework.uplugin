@@ -58,8 +58,7 @@
 		},
 		{
 			"Name": "ToolsetRegistry",
-			"Enabled": true,
-			"TargetAllowList": ["Editor"]
+			"Enabled": true
 		},
         {
             "Name": "StructUtils",

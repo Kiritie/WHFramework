@@ -62,6 +62,7 @@ struct WHFRAMEWORK_API FVoxelFineStreamingPolicy
 	double MaximumBackgroundWaitSeconds = 0.5;
 
 	FVoxelFineWindowSettings WindowSettings(const FVoxelStreamingSourceView& InView) const;
+	static constexpr int32 MaximumLocalRadiusCells = 320;
 	int32 MinimumRadiusCells(const FVoxelStreamingSourceView& InView) const;
 	FVoxelTerrainResourceLimits GeometryLimits() const;
 	bool Validate(const FVoxelStreamingSourceView& InView, FString& OutError) const;

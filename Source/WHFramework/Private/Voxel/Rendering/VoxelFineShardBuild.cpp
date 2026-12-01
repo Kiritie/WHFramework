@@ -1,7 +1,10 @@
 #include "Voxel/Rendering/VoxelFineShardBuild.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
+#include "Voxel/Geometry/VoxelSectionMesher.h"
+#include "Voxel/Geometry/VoxelCollisionBuilder.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 EVoxelTerrainResourceAdmission VoxelFineShardCapacity::TryReserve(
 	const TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe>& InResources,
@@ -76,27 +79,17 @@ EVoxelTerrainResourceAdmission VoxelFineShardCapacity::TryReserve(
 	return Admission;
 }
 
-FVoxelFineBoundarySource::FVoxelFineBoundarySource(const FVoxelFineShardGeometry& InGeometry)
-	: Boundary(InGeometry.Boundary), OverlayVersion(InGeometry.OverlayVersion), GeometryIdentity(InGeometry.GeometryIdentity)
+const FVoxelSectionCollisionResult* FVoxelFineShardGeometry::FindBlockingGeometry(const FIntVector& InSection) const
 {
-}
-
-bool FVoxelFineBoundarySource::Matches(const FVoxelFineShardGeometry& InGeometry) const
-{
-	return Boundary && GeometryIdentity.IsValid() && Boundary == InGeometry.Boundary &&
-		GeometryIdentity == InGeometry.GeometryIdentity && OverlayVersion == InGeometry.OverlayVersion &&
-		Boundary->Input == InGeometry.Attempt.Input;
-}
-
-bool FVoxelFineBoundarySource::operator==(const FVoxelFineBoundarySource& InOther) const
-{
-	return Boundary == InOther.Boundary && OverlayVersion == InOther.OverlayVersion && GeometryIdentity == InOther.GeometryIdentity;
+	const int32 Span = Attempt.Input.Shard.SideCells / VoxelBlock::Size;
+	const FIntVector Offset = InSection - Attempt.Input.Shard.Min / VoxelBlock::Size;
+	if (Offset.GetMin() < 0 || Offset.GetMax() >= Span) return nullptr;
+	return BlockingGeometry[Offset.X + Span * (Offset.Y + Span * Offset.Z)].Get();
 }
 
 uint64 FVoxelFineShardGeometry::GetResourceAccountedBytes() const
 {
 	uint64 Bytes = MetadataLease ? MetadataLease->Bytes() : 0;
-	Bytes += Boundary && Boundary->ResourceLease ? Boundary->ResourceLease->Bytes() : 0;
 	for (const FVoxelFineMeshPiece& Piece : Pieces)
 	{
 		// 每个 Piece 在提交时取得独立租约；这里不再临时创建 GT 去重表。
@@ -105,6 +98,10 @@ uint64 FVoxelFineShardGeometry::GetResourceAccountedBytes() const
 			Bytes += Piece.Mesh->ResourceLease->Bytes();
 		}
 	}
+	for (const auto& Blocking : BlockingGeometry)
+	{
+		if (Blocking && Blocking->ResourceLease) Bytes += Blocking->ResourceLease->Bytes();
+	}
 	return Bytes;
 }
 
@@ -112,106 +109,119 @@ bool FVoxelFineShardGeometry::TransferResources(const EVoxelTerrainResourcePool 
 {
 	bResidentResourcesReady.Store(false);
 	bool bTransferred = MetadataLease && MetadataLease->Transfer(InPool);
-	bTransferred &= Boundary && Boundary->ResourceLease && Boundary->ResourceLease->Transfer(InPool);
 	for (const FVoxelFineMeshPiece& Piece : Pieces)
 	{
 		bTransferred &= Piece.Mesh && Piece.Mesh->ResourceLease && Piece.Mesh->ResourceLease->Transfer(InPool);
+	}
+	for (const auto& Blocking : BlockingGeometry)
+	{
+		if (Blocking) bTransferred &= Blocking->ResourceLease && Blocking->ResourceLease->Transfer(InPool);
 	}
 	bResidentResourcesReady.Store(bTransferred && InPool == EVoxelTerrainResourcePool::Resident);
 	return bTransferred;
 }
 
-uint64 FVoxelFineBoundarySnapshot::GetAllocatedBytes() const
+FIntVector FVoxelFineMeshPiece::GetBatchCellOrigin(const FVoxelRenderBatch& InBatch) const
 {
-	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineBoundarySnapshot>();
-	for (int32 Face = 0; Face < 6; ++Face)
-	{
-		Bytes += Owned[Face].GetAllocatedSize() + Halo[Face].GetAllocatedSize();
-	}
-	Bytes += Atoms.GetAllocatedSize();
-	for (const auto& Atom : Atoms)
-	{
-		for (int32 Face = 0; Face < 6; ++Face) Bytes += Atom.Owned[Face].GetAllocatedSize() + Atom.Halo[Face].GetAllocatedSize();
-	}
-	return Bytes;
+	const int32 Side = FMath::Max(1, Key.SideCells / VoxelBlock::Size);
+	const int32 Index = InBatch.FineAtomIndex;
+	check(Index < Side * Side * Side);
+	return Key.Min + FIntVector(Index % Side, (Index / Side) % Side, Index / (Side * Side)) * VoxelBlock::Size;
 }
 
-bool FVoxelFineBoundarySnapshot::Validate() const
+namespace
 {
-	FString Error;
-	if (!Input.Shard.Validate(Error) || !ResourceLease || ResourceLease->Bytes() < GetAllocatedBytes())
+	bool FindFineModelPointInWindow(const FVoxelRuntimeDefinition& InDefinition, const FBox& InLocalWindow,
+		FVector& OutPoint)
+	{
+		for (const auto& Section : InDefinition.BakedModel)
+		{
+			for (int32 Index = 0; Index < Section.Indices.Num(); Index += 3)
+			{
+				TArray<FVector, TInlineAllocator<9>> Polygon{
+					Section.PositionsCm[Section.Indices[Index]],
+					Section.PositionsCm[Section.Indices[Index + 1]],
+					Section.PositionsCm[Section.Indices[Index + 2]]};
+				for (int32 Face = 0; Face < 6 && !Polygon.IsEmpty(); ++Face)
+				{
+					const int32 Axis = Face / 2;
+					const bool bUpper = (Face & 1) != 0;
+					const double Plane = bUpper ? InLocalWindow.Max[Axis] : InLocalWindow.Min[Axis];
+					TArray<FVector, TInlineAllocator<9>> Clipped;
+					FVector Previous = Polygon.Last();
+					for (const FVector& Point : Polygon)
+					{
+						const bool bPreviousInside = bUpper ? Previous[Axis] <= Plane : Previous[Axis] >= Plane;
+						const bool bInside = bUpper ? Point[Axis] <= Plane : Point[Axis] >= Plane;
+						if (bPreviousInside != bInside)
+						{
+							FVector Crossing = FMath::Lerp(Previous, Point, (Plane - Previous[Axis]) / (Point[Axis] - Previous[Axis]));
+							Crossing[Axis] = Plane;
+							Clipped.Add(Crossing);
+						}
+						if (bInside) Clipped.Add(Point);
+						Previous = Point;
+					}
+					Polygon = MoveTemp(Clipped);
+				}
+				if (Polygon.IsEmpty()) continue;
+				FVector Center = FVector::ZeroVector;
+				for (const FVector& Point : Polygon) Center += Point;
+				Center /= Polygon.Num();
+				if (!InLocalWindow.IsInside(Center)) continue;
+				OutPoint = Center;
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+bool FVoxelFineExternalModel::Select(const FIntVector& InOwner, const FVoxelRuntimeDefinition& InDefinition,
+	const double InBlockSizeCm, const TConstArrayView<FVoxelGenerationBounds> InWindows, FVoxelFineExternalModel& OutModel)
+{
+	if (InDefinition.Shape != EVoxelShapeKind::Custom || !InDefinition.ModelBoundsCm.IsValid ||
+		!FMath::IsFinite(InBlockSizeCm) || InBlockSizeCm <= 0.0)
 	{
 		return false;
 	}
-	for (int32 Face = 0; Face < 6; ++Face)
+	for (const auto& Window : InWindows)
 	{
-		if ((Owned[Face].Num() != 1 && Owned[Face].Num() != Input.Shard.SideCells * Input.Shard.SideCells) ||
-			(Halo[Face].Num() != 1 && Halo[Face].Num() != Input.Shard.SideCells * Input.Shard.SideCells))
+		if (Window.Contains(InOwner)) return false;
+	}
+	const FVector OwnerOrigin = (FVector(InOwner) + FVector(0.5, 0.5, 0.0)) * InBlockSizeCm;
+	const FBox ModelBounds(OwnerOrigin + InDefinition.ModelBoundsCm.Min, OwnerOrigin + InDefinition.ModelBoundsCm.Max);
+	TOptional<FIntVector> PresentationCell;
+	for (const auto& Window : InWindows)
+	{
+		if (!Window.IsValid()) continue;
+		const FBox WindowBounds(FVector(Window.Min) * InBlockSizeCm, FVector(Window.Max) * InBlockSizeCm);
+		// 几何贴到外边界时，不为它建立近景加载需求。
+		if (ModelBounds.Max.X <= WindowBounds.Min.X || ModelBounds.Min.X >= WindowBounds.Max.X ||
+			ModelBounds.Max.Y <= WindowBounds.Min.Y || ModelBounds.Min.Y >= WindowBounds.Max.Y ||
+			ModelBounds.Max.Z <= WindowBounds.Min.Z || ModelBounds.Min.Z >= WindowBounds.Max.Z) continue;
+		const FVector ModelOrigin = OwnerOrigin + InDefinition.ModelOffsetCm;
+		FVector LocalPoint;
+		FIntVector Candidate;
+		if (!FindFineModelPointInWindow(InDefinition, FBox(WindowBounds.Min - ModelOrigin, WindowBounds.Max - ModelOrigin), LocalPoint) ||
+			!VoxelCoord::FromWorld(ModelOrigin + LocalPoint, InBlockSizeCm, Candidate)) continue;
+
+		if (!PresentationCell || Candidate.X < PresentationCell->X ||
+			(Candidate.X == PresentationCell->X && (Candidate.Y < PresentationCell->Y ||
+			(Candidate.Y == PresentationCell->Y && Candidate.Z < PresentationCell->Z))))
 		{
-			return false;
+			PresentationCell = Candidate;
 		}
 	}
-	const int32 Side = Input.Shard.SideCells / 16;
-	if (Side <= 0 || Atoms.Num() != Side * Side * Side) return false;
-	for (int32 Index = 0; Index < Atoms.Num(); ++Index)
-	{
-		const auto& Atom = Atoms[Index];
-		if (Atom.Section != Input.Shard.Min / 16 + FIntVector(Index % Side, (Index / Side) % Side, Index / (Side * Side))) return false;
-		for (int32 Face = 0; Face < 6; ++Face)
-		{
-			if ((Atom.Owned[Face].Num() != 1 && Atom.Owned[Face].Num() != 256) ||
-				(Atom.Halo[Face].Num() != 1 && Atom.Halo[Face].Num() != 256)) return false;
-		}
-	}
-	return true;
-}
-
-bool FVoxelFineBoundarySnapshot::SampleFace(const uint8 InFace, const bool bInHalo,
-	const FIntVector& InWorldCell, FVoxelBlockState& OutState) const
-{
-	if (InFace >= 6) return false;
-	const FIntVector Local = InWorldCell - Input.Shard.Min;
-	const int32 Side = Input.Shard.SideCells;
-	const int32 Axis = InFace / 2;
-	const int32 U = (Axis + 1) % 3;
-	const int32 V = (Axis + 2) % 3;
-	const int32 Plane = bInHalo ? ((InFace & 1) ? -1 : Side) : ((InFace & 1) ? 0 : Side - 1);
-	if (Local[Axis] != Plane || Local[U] < 0 || Local[U] >= Side || Local[V] < 0 || Local[V] >= Side)
-	{
-		return false;
-	}
-	const TArray<uint32>& Face = bInHalo ? Halo[InFace] : Owned[InFace];
-	const int32 Index = Face.Num() == 1 ? 0 : Local[U] + Side * Local[V];
-	if (!Face.IsValidIndex(Index)) return false;
-	OutState = FVoxelBlockState::Unpack(Face[Index]);
-	return true;
-}
-
-bool FVoxelFineBoundarySnapshot::SampleAtomFace(const FIntVector& InSection, const uint8 InFace,
-	const bool bInHalo, const FIntVector& InWorldCell, FVoxelBlockState& OutState) const
-{
-	if (InFace >= 6) return false;
-	const int32 AtomSide = Input.Shard.SideCells / 16;
-	const FIntVector Offset = InSection - Input.Shard.Min / 16;
-	if (Offset.GetMin() < 0 || Offset.GetMax() >= AtomSide) return false;
-	const int32 AtomIndex = Offset.X + AtomSide * (Offset.Y + AtomSide * Offset.Z);
-	if (!Atoms.IsValidIndex(AtomIndex) || Atoms[AtomIndex].Section != InSection) return false;
-	const FIntVector Local = InWorldCell - InSection * 16;
-	const int32 Axis = InFace / 2;
-	const int32 U = (Axis + 1) % 3;
-	const int32 V = (Axis + 2) % 3;
-	const int32 Plane = bInHalo ? ((InFace & 1) ? -1 : 16) : ((InFace & 1) ? 0 : 15);
-	if (Local[Axis] != Plane || Local[U] < 0 || Local[U] >= 16 || Local[V] < 0 || Local[V] >= 16) return false;
-	const TArray<uint32>& Face = bInHalo ? Atoms[AtomIndex].Halo[InFace] : Atoms[AtomIndex].Owned[InFace];
-	const int32 Index = Face.Num() == 1 ? 0 : Local[U] + 16 * Local[V];
-	if (!Face.IsValidIndex(Index)) return false;
-	OutState = FVoxelBlockState::Unpack(Face[Index]);
+	if (!PresentationCell) return false;
+	OutModel = {InOwner, PresentationCell.GetValue(), InDefinition.TypeId};
 	return true;
 }
 
 uint64 FVoxelFineShardSamples::AllocatedBytes() const
 {
-	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardSamples>() + Snapshot.Blocks.GetAllocatedSize();
+	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardSamples>() +
+		Snapshot.Blocks.GetAllocatedSize() + ExternalModels.GetAllocatedSize();
 	for (const TArray<uint32>& Face : Snapshot.Halo)
 	{
 		Bytes += Face.GetAllocatedSize();
@@ -227,6 +237,23 @@ FVoxelFineShardSampler::FVoxelFineShardSampler(TSharedRef<const FVoxelGeneration
 	: Generator(InGenerator), Overlay(InOverlay), Resources(InResources), Consumer(InConsumer),
 	RegistrationLease(MoveTemp(InRegistrationLease)), OverlayVersion(MoveTemp(InOverlayVersion))
 {
+}
+
+void FVoxelFineShardSampler::SetCenterBases(
+	TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> InBases)
+{
+	check(!bInitialized);
+	CenterBases = InBases;
+}
+
+void FVoxelFineShardSampler::SetExternalModelQuery(const FVoxelRegistrySnapshot& InRegistry, const double InBlockSizeCm,
+	const TConstArrayView<FVoxelGenerationBounds> InWindows, const FVoxelGenerationBounds& InOwnerBounds)
+{
+	check(!bInitialized);
+	ExternalRegistry = &InRegistry;
+	ExternalBlockSizeCm = InBlockSizeCm;
+	ExternalWindows = InWindows;
+	ExternalOwners = InOwnerBounds;
 }
 
 bool FVoxelFineShardSampler::GatherRequiredSections(const FVoxelFineShardKey& InKey,
@@ -258,15 +285,15 @@ bool FVoxelFineShardSampler::GatherRequiredSections(const FVoxelFineShardKey& In
 		Pieces.Add(Halo);
 	}
 	OutSections.Reset();
-	const int32 AxisCount = InKey.SideCells / 16 + 3;
+	const int32 AxisCount = InKey.SideCells / VoxelBlock::Size + 3;
 	OutSections.Reserve(AxisCount * AxisCount * AxisCount);
 	for (const FVoxelGenerationBounds& Piece : Pieces)
 	{
-		const FIntVector First(int32(FVoxelFineSpatial::FloorDivide(Piece.Min.X, 16)),
-			int32(FVoxelFineSpatial::FloorDivide(Piece.Min.Y, 16)), int32(FVoxelFineSpatial::FloorDivide(Piece.Min.Z, 16)));
-		const FIntVector Last(int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.X) - 1, 16)),
-			int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.Y) - 1, 16)),
-			int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.Z) - 1, 16)));
+		const FIntVector First(int32(FVoxelFineSpatial::FloorDivide(Piece.Min.X, VoxelBlock::Size)),
+			int32(FVoxelFineSpatial::FloorDivide(Piece.Min.Y, VoxelBlock::Size)), int32(FVoxelFineSpatial::FloorDivide(Piece.Min.Z, VoxelBlock::Size)));
+		const FIntVector Last(int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.X) - 1, VoxelBlock::Size)),
+			int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.Y) - 1, VoxelBlock::Size)),
+			int32(FVoxelFineSpatial::FloorDivide(int64(Piece.Max.Z) - 1, VoxelBlock::Size)));
 		for (int32 SectionZ = First.Z; SectionZ <= Last.Z; ++SectionZ)
 		{
 			for (int32 SectionY = First.Y; SectionY <= Last.Y; ++SectionY)
@@ -319,7 +346,7 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 	const int32 InWorldMinZ, const int32 InWorldMaxZ, FString& OutError)
 {
 	if (bInitialized || Samples || InputLease || SamplingLease || InAttempt.Serial == 0 || InAttempt.Input.WorldEpoch == 0 || InAttempt.Input.Incarnation == 0 ||
-		InWorldMinZ >= InWorldMaxZ || InWorldMinZ % 16 != 0 || InWorldMaxZ % 16 != 0 ||
+		InWorldMinZ >= InWorldMaxZ || InWorldMinZ % VoxelBlock::Size != 0 || InWorldMaxZ % VoxelBlock::Size != 0 ||
 		!Consumer.IsValid() || Consumer.Kind != EVoxelGenerationConsumerKind::FineShard ||
 		Consumer.WorldEpoch != InAttempt.Input.WorldEpoch || Consumer.OwnerIncarnation != InAttempt.Input.Incarnation ||
 		Consumer.RequestSerial != InAttempt.Serial || Consumer.Min != InAttempt.Input.Shard.Min ||
@@ -340,13 +367,40 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 	WorldMaxZ = InWorldMaxZ;
 	using namespace VoxelBoundedAllocation;
 	const int32 Side = InAttempt.Input.Shard.SideCells;
-	const int32 AxisCount = Side / 16 + 3;
+	const int32 AxisCount = Side / VoxelBlock::Size + 3;
+	FIntVector ExternalMin = FIntVector::ZeroValue;
+	FIntVector ExternalMax = FIntVector::ZeroValue;
+	int32 ExternalSectionCount = 0;
+	if (ExternalRegistry)
+	{
+		ExternalOwners.Min.Z = FMath::Max(ExternalOwners.Min.Z, WorldMinZ);
+		ExternalOwners.Max.Z = FMath::Min(ExternalOwners.Max.Z, WorldMaxZ);
+		if (ExternalOwners.IsValid())
+		{
+			const auto First = VoxelCoord::Section(ExternalOwners.Min);
+			const auto Last = VoxelCoord::Section(ExternalOwners.Max - FIntVector(1));
+			ExternalMin = FIntVector(First.X, First.Y, First.Z);
+			ExternalMax = FIntVector(Last.X, Last.Y, Last.Z);
+			const int64 CountX = int64(ExternalMax.X) - ExternalMin.X + 1;
+			const int64 CountY = int64(ExternalMax.Y) - ExternalMin.Y + 1;
+			const int64 CountZ = int64(ExternalMax.Z) - ExternalMin.Z + 1;
+			constexpr int32 MaximumExternalSections = 65536;
+			if (CountX > MaximumExternalSections || CountY > MaximumExternalSections / CountX ||
+				CountZ > MaximumExternalSections / (CountX * CountY))
+			{
+				OutError = TEXT("CapacityUnachievable: Fine external model sampling sections");
+				return false;
+			}
+			ExternalSectionCount = int32(CountX * CountY * CountZ);
+		}
+	}
+	const int32 RequiredCapacity = AxisCount * AxisCount * AxisCount + ExternalSectionCount;
 	const uint64 SampleBytes = WorkerSharedBytes<FVoxelFineShardSamples>() + ArrayBytes<uint32>(Side * Side * Side) +
 		6 * ArrayBytes<uint32>(Side * Side);
-	// 管线临时使用一个 16³ 区块、一列 16 个符号及本任务核心 XY 范围的自然列缓存。
+	// 管线临时使用一个体素区段、一列符号及本任务 XY 范围的自然列缓存。
 	// 生成与覆盖工作项各自持有独立的事实预留。
-	const uint64 SamplingBytes = ArrayBytes<FIntVector>(AxisCount * AxisCount * AxisCount) +
-		InitialGrowBytes<FVoxelBlockState>(4096) + 2 * InitialGrowBytes<uint32>(16) +
+	const uint64 SamplingBytes = ArrayBytes<FIntVector>(RequiredCapacity) +
+		InitialGrowBytes<FVoxelBlockState>(VoxelBlock::Volume) + 2 * InitialGrowBytes<uint32>(VoxelBlock::Size) +
 		ArrayBytes<FVoxelColumnSample>(Side * Side) + ArrayBytes<uint8>(Side * Side);
 	uint64 BeforeAdmission = 0;
 	if (VoxelFineShardCapacity::TryReserve(Resources, Consumer, EVoxelTerrainResourcePool::Input,
@@ -358,12 +412,32 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 		SamplingLease.Reset();
 		return false;
 	}
+	RequiredSections.Reserve(RequiredCapacity);
 	if (!GatherRequiredSections(InAttempt.Input.Shard, RequiredSections, OutError))
 	{
 		RequiredSections.Empty();
 		InputLease.Reset();
 		SamplingLease.Reset();
 		return false;
+	}
+	if (ExternalSectionCount > 0)
+	{
+		const int32 OrdinarySectionCount = RequiredSections.Num();
+		for (int32 Z = ExternalMin.Z; Z <= ExternalMax.Z; ++Z)
+		for (int32 Y = ExternalMin.Y; Y <= ExternalMax.Y; ++Y)
+		for (int32 X = ExternalMin.X; X <= ExternalMax.X; ++X)
+		{
+			const FIntVector Section(X, Y, Z);
+			const FIntVector SectionMin = Section * VoxelBlock::Size;
+			const FVoxelGenerationBounds Candidate{SectionMin.ComponentMax(ExternalOwners.Min),
+				(SectionMin + FIntVector(VoxelBlock::Size)).ComponentMin(ExternalOwners.Max)};
+			if (MakeArrayView(RequiredSections.GetData(), OrdinarySectionCount).Contains(Section) ||
+				ExternalWindows.ContainsByPredicate([&](const FVoxelGenerationBounds& Window)
+				{
+					return Window.Contains(Candidate.Min) && Window.Contains(Candidate.Max - FIntVector(1));
+				})) continue;
+			RequiredSections.Add(Section);
+		}
 	}
 	ColumnScratch.Owner = &Generator.Get();
 	ColumnScratch.Consumer = Consumer;
@@ -380,9 +454,9 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 	Samples->ResourceLease = InputLease;
 	auto& Snapshot = Samples->Snapshot;
 	Snapshot.GridSide = Side;
-	Snapshot.Section = FIntVector(int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.X, 16)),
-		int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.Y, 16)),
-		int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.Z, 16)));
+	Snapshot.Section = FIntVector(int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.X, VoxelBlock::Size)),
+		int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.Y, VoxelBlock::Size)),
+		int32(FVoxelFineSpatial::FloorDivide(InAttempt.Input.Shard.Min.Z, VoxelBlock::Size)));
 	Snapshot.Stamp.Epoch = InAttempt.Input.WorldEpoch;
 	Snapshot.Stamp.Token = InAttempt.Input.Incarnation;
 	Snapshot.Stamp.RecipeHash = InRecipeHash;
@@ -397,7 +471,7 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 	}
 	NextSection = 0;
 	bComplete = false;
-	if (Samples->AllocatedBytes() > SampleBytes || RequiredSections.GetAllocatedSize() > ArrayBytes<FIntVector>(AxisCount * AxisCount * AxisCount) ||
+	if (Samples->AllocatedBytes() > SampleBytes || RequiredSections.GetAllocatedSize() > ArrayBytes<FIntVector>(RequiredCapacity) ||
 		ColumnScratch.Columns.GetAllocatedSize() > ArrayBytes<FVoxelColumnSample>(Side * Side) ||
 		ColumnScratch.Valid.GetAllocatedSize() > ArrayBytes<uint8>(Side * Side))
 	{
@@ -418,16 +492,87 @@ bool FVoxelFineShardSampler::Initialize(const FVoxelFineBuildAttempt& InAttempt,
 FVoxelSectionWindow FVoxelFineShardSampler::RequiredWindow(const FIntVector& InSection) const
 {
 	check(Samples);
-	const FIntVector SectionMin = InSection * 16;
+	const FIntVector SectionMin = InSection * VoxelBlock::Size;
 	const FIntVector ShardMin = Samples->Attempt.Input.Shard.Min;
 	const int32 Side = Samples->Snapshot.GridSide;
 	FVoxelSectionWindow Window;
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
-		Window.Min[Axis] = FMath::Clamp(ShardMin[Axis] - 1 - SectionMin[Axis], 0, 16);
-		Window.Max[Axis] = FMath::Clamp(ShardMin[Axis] + Side + 1 - SectionMin[Axis], 0, 16);
+		Window.Min[Axis] = FMath::Clamp(ShardMin[Axis] - 1 - SectionMin[Axis], 0, VoxelBlock::Size);
+		Window.Max[Axis] = FMath::Clamp(ShardMin[Axis] + Side + 1 - SectionMin[Axis], 0, VoxelBlock::Size);
+	}
+	if (ExternalRegistry && ExternalOwners.IsValid())
+	{
+		const FVoxelGenerationBounds Section{SectionMin, SectionMin + FIntVector(VoxelBlock::Size)};
+		if (Section.Intersects(ExternalOwners))
+		{
+			const FIntVector Min = Section.Min.ComponentMax(ExternalOwners.Min) - SectionMin;
+			const FIntVector Max = Section.Max.ComponentMin(ExternalOwners.Max) - SectionMin;
+			if (Window.IsValid())
+			{
+				Window.Min = Window.Min.ComponentMin(Min);
+				Window.Max = Window.Max.ComponentMax(Max);
+			}
+			else
+			{
+				Window.Min = Min;
+				Window.Max = Max;
+			}
+		}
 	}
 	return Window;
+}
+
+EVoxelFineBuildProgress FVoxelFineShardSampler::CollectExternalModels(const FIntVector& InSection,
+	const FVoxelSectionWindow& InWindow, const TConstArrayView<FVoxelBlockState> InBlocks,
+	const TAtomic<bool>& InCancel, FString& OutError)
+{
+	if (!ExternalRegistry || !ExternalOwners.IsValid()) return EVoxelFineBuildProgress::Working;
+	const FIntVector SectionMin = InSection * VoxelBlock::Size;
+	const FVoxelGenerationBounds Section{SectionMin, SectionMin + FIntVector(VoxelBlock::Size)};
+	if (!Section.Intersects(ExternalOwners)) return EVoxelFineBuildProgress::Working;
+	const FIntVector Min = InWindow.Min.ComponentMax(Section.Min.ComponentMax(ExternalOwners.Min) - SectionMin);
+	const FIntVector Max = InWindow.Max.ComponentMin(Section.Max.ComponentMin(ExternalOwners.Max) - SectionMin);
+	const FVoxelGenerationBounds Shard = Samples->Attempt.Input.Shard.Bounds();
+	const auto* Edits = Overlay->Find(InSection);
+	TArray<FVoxelFineExternalModel, TFixedAllocator<4096>> Found;
+	for (int32 Z = Min.Z; Z < Max.Z; ++Z)
+	{
+		if (InCancel.Load()) return EVoxelFineBuildProgress::Canceled;
+		for (int32 Y = Min.Y; Y < Max.Y; ++Y)
+		for (int32 X = Min.X; X < Max.X; ++X)
+		{
+			const FIntVector Local(X, Y, Z);
+			const FIntVector Owner = SectionMin + Local;
+			if (Shard.Contains(Owner)) continue;
+			const auto* Edit = Edits ? Edits->Blocks.Find(VoxelCoord::Linear(Local)) : nullptr;
+			const FVoxelBlockState Block = Edit ? *Edit : InBlocks[InWindow.Index(Local)];
+			const auto* Definition = Block.IsAir() ? nullptr : ExternalRegistry->Find(Block.TypeId);
+			FVoxelFineExternalModel Model;
+			if (Definition && FVoxelFineExternalModel::Select(Owner, *Definition, ExternalBlockSizeCm, ExternalWindows, Model) &&
+				Shard.Contains(Model.PresentationCell)) Found.Add(Model);
+		}
+	}
+	if (Found.IsEmpty()) return EVoxelFineBuildProgress::Working;
+	auto& Models = Samples->ExternalModels;
+	const int32 Required = Models.Num() + Found.Num();
+	if (Required > Models.Max())
+	{
+		using namespace VoxelBoundedAllocation;
+		const int32 Capacity = FMath::Max(Required, Models.Max() * 2);
+		const auto Admission = InputLease->TryResize(Samples->AllocatedBytes() + ArrayBytes<FVoxelFineExternalModel>(Capacity));
+		if (Admission != EVoxelTerrainResourceAdmission::Granted)
+		{
+			OutError = Admission == EVoxelTerrainResourceAdmission::CapacityBlocked ?
+				TEXT("CapacityBlocked: Fine external model samples") : TEXT("CapacityUnachievable: Fine external model samples");
+			return Admission == EVoxelTerrainResourceAdmission::CapacityBlocked ?
+				EVoxelFineBuildProgress::CapacityBlocked : EVoxelFineBuildProgress::Failed;
+		}
+		Models.Reserve(Capacity);
+		verify(InputLease->TryResize(Samples->AllocatedBytes()) == EVoxelTerrainResourceAdmission::Granted);
+	}
+	Models.Append(Found);
+	return EVoxelFineBuildProgress::Working;
 }
 
 void FVoxelFineShardSampler::CopySection(const FIntVector& InSection, const FVoxelSectionWindow& InWindow, TConstArrayView<FVoxelBlockState> InBlocks)
@@ -435,57 +580,69 @@ void FVoxelFineShardSampler::CopySection(const FIntVector& InSection, const FVox
 	check(InWindow.IsValid() && InBlocks.Num() == InWindow.Num() && Samples);
 	auto& Snapshot = Samples->Snapshot;
 	const int32 Side = Snapshot.GridSide;
-	const FIntVector SectionMin = InSection * 16;
-	const FIntVector ShardMin = Samples->Attempt.Input.Shard.Min;
+	const FIntVector SectionMin = InSection * VoxelBlock::Size;
+	const FIntVector LocalOrigin = SectionMin - Samples->Attempt.Input.Shard.Min;
 	const FVoxelOverlaySnapshot* SectionOverlay = Overlay->Find(InSection);
-	for (int32 CellZ = InWindow.Min.Z; CellZ < InWindow.Max.Z; ++CellZ)
+	const auto CopyRange = [&](const FIntVector& InLocalMin, const FIntVector& InLocalMax,
+		TArray<uint32>& Destination, const FIntVector& Stride)
 	{
-		for (int32 CellY = InWindow.Min.Y; CellY < InWindow.Max.Y; ++CellY)
+		FVoxelSectionWindow Range;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
 		{
-			for (int32 CellX = InWindow.Min.X; CellX < InWindow.Max.X; ++CellX)
+			Range.Min[Axis] = FMath::Max(InWindow.Min[Axis], InLocalMin[Axis] - LocalOrigin[Axis]);
+			Range.Max[Axis] = FMath::Min(InWindow.Max[Axis], InLocalMax[Axis] - LocalOrigin[Axis]);
+		}
+		if (!Range.IsValid()) return;
+		const auto DestinationIndex = [&LocalOrigin, &Stride](const FIntVector& InCell)
+		{
+			const FIntVector Local = LocalOrigin + InCell;
+			return Local.X * Stride.X + Local.Y * Stride.Y + Local.Z * Stride.Z;
+		};
+		for (int32 CellZ = Range.Min.Z; CellZ < Range.Max.Z; ++CellZ)
+		{
+			for (int32 CellY = Range.Min.Y; CellY < Range.Max.Y; ++CellY)
 			{
-				const FIntVector World = SectionMin + FIntVector(CellX, CellY, CellZ);
-				const FIntVector Local = World - ShardMin;
-				FVoxelBlockState State = InBlocks[InWindow.Index(FIntVector(CellX, CellY, CellZ))];
-				if (World.Z >= WorldMinZ && World.Z < WorldMaxZ)
+				const FIntVector Row(Range.Min.X, CellY, CellZ);
+				int32 SourceIndex = InWindow.Index(Row);
+				int32 OutputIndex = DestinationIndex(Row);
+				for (int32 CellX = Range.Min.X; CellX < Range.Max.X; ++CellX)
 				{
-					if (SectionOverlay)
-					{
-						if (const FVoxelBlockState* Edited = SectionOverlay->Blocks.Find(VoxelCoord::Linear(FIntVector(CellX, CellY, CellZ))))
-						{
-							State = *Edited;
-						}
-					}
-				}
-				else
-				{
-					State = FVoxelBlockState();
-				}
-				if (Local.X >= 0 && Local.X < Side && Local.Y >= 0 && Local.Y < Side && Local.Z >= 0 && Local.Z < Side)
-				{
-					Snapshot.Blocks[Local.X + Side * (Local.Y + Side * Local.Z)] = State.Pack();
-					continue;
-				}
-				for (int32 Face = 0; Face < 6; ++Face)
-				{
-					const int32 Axis = Face / 2;
-					const int32 HorizontalAxis = (Axis + 1) % 3;
-					const int32 VerticalAxis = (Axis + 2) % 3;
-					const int32 Plane = (Face & 1) ? -1 : Side;
-					if (Local[Axis] == Plane && Local[HorizontalAxis] >= 0 && Local[HorizontalAxis] < Side &&
-						Local[VerticalAxis] >= 0 && Local[VerticalAxis] < Side)
-					{
-						Snapshot.Halo[Face][Local[HorizontalAxis] + Side * Local[VerticalAxis]] = State.Pack();
-					}
+					Destination[OutputIndex] = InBlocks[SourceIndex++].Pack();
+					OutputIndex += Stride.X;
 				}
 			}
 		}
+		if (SectionOverlay)
+		{
+			for (const auto& Edit : SectionOverlay->Blocks)
+			{
+				if (Edit.Key < 0 || Edit.Key >= VoxelBlock::Volume) continue;
+				const FIntVector Cell = VoxelCoord::Unlinear(uint16(Edit.Key));
+				const int32 WorldZ = SectionMin.Z + Cell.Z;
+				if (WorldZ < WorldMinZ || WorldZ >= WorldMaxZ || !Range.Contains(Cell)) continue;
+				Destination[DestinationIndex(Cell)] = Edit.Value.Pack();
+			}
+		}
+	};
+	CopyRange(FIntVector::ZeroValue, FIntVector(Side), Snapshot.Blocks, FIntVector(1, Side, Side * Side));
+	for (uint8 Face = 0; Face < 6; ++Face)
+	{
+		const int32 Axis = Face / 2;
+		FIntVector Min = FIntVector::ZeroValue;
+		FIntVector Max(Side);
+		Min[Axis] = (Face & 1) ? -1 : Side;
+		Max[Axis] = Min[Axis] + 1;
+		FIntVector Stride = FIntVector::ZeroValue;
+		Stride[(Axis + 1) % 3] = 1;
+		Stride[(Axis + 2) % 3] = Side;
+		CopyRange(Min, Max, Snapshot.Halo[Face], Stride);
 	}
 }
 
 EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSections,
 	const TAtomic<bool>& InCancel, FString& OutError)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineVoxelSample);
 	FVoxelGenerationConsumerScope ConsumerScope(Consumer);
 	if (!Samples || InMaximumSections <= 0)
 	{
@@ -510,12 +667,23 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 			OutError = TEXT("Fine 采样 Section 没有实际消费窗口");
 			return EVoxelFineBuildProgress::Failed;
 		}
-		TArray<FVoxelBlockState, TFixedAllocator<4096>> Blocks;
-		Blocks.SetNumUninitialized(Window.Num());
-		const int64 SectionMinZ = int64(Key.Z) * 16;
-		if (SectionMinZ >= WorldMinZ && SectionMinZ + 16 <= WorldMaxZ)
+		const auto& Shard = Samples->Attempt.Input.Shard;
+		const int32 Span = Shard.SideCells / VoxelBlock::Size;
+		const FIntVector Offset = Key - Shard.Min / VoxelBlock::Size;
+		const int64 SectionMinZ = int64(Key.Z) * VoxelBlock::Size;
+		const bool bWithinWorld = SectionMinZ >= WorldMinZ && SectionMinZ + VoxelBlock::Size <= WorldMaxZ;
+		TConstArrayView<FVoxelBlockState> FrozenBase;
+		if (bWithinWorld && Window.Num() == VoxelBlock::Volume && Offset.GetMin() >= 0 && Offset.GetMax() < Span &&
+			CenterBases.Num() == Span * Span * Span)
+		{
+			const auto& Base = CenterBases[Offset.X + Span * (Offset.Y + Span * Offset.Z)];
+			if (Base) FrozenBase = MakeArrayView(*Base);
+		}
+		TArray<FVoxelBlockState, TFixedAllocator<VoxelBlock::Volume>> Blocks;
+		if (FrozenBase.IsEmpty() && bWithinWorld)
 		{
 			// 本地栈候选仅成功后复制进快照，失败时允许直接丢弃。
+			Blocks.SetNumUninitialized(Window.Num());
 			if (!Generator->GenerateSectionWindow(Key, Window, MakeArrayView(Blocks), OutError, &InCancel, nullptr, true, &ColumnScratch))
 			{
 				if (InCancel.Load())
@@ -527,16 +695,22 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 					EVoxelFineBuildProgress::DependencyNotReady : EVoxelFineBuildProgress::Failed;
 			}
 		}
-		else
+		else if (FrozenBase.IsEmpty())
 		{
 			Blocks.Init(FVoxelBlockState(), Window.Num());
 		}
-		if (Blocks.Num() != Window.Num())
+		const auto Natural = FrozenBase.IsEmpty() ? TConstArrayView<FVoxelBlockState>(Blocks.GetData(), Blocks.Num()) : FrozenBase;
+		if (Natural.Num() != Window.Num())
 		{
 			OutError = TEXT("精确生成器返回的 Section 大小错误");
 			return EVoxelFineBuildProgress::Failed;
 		}
-		CopySection(Key, Window, Blocks);
+		const auto ExternalStatus = CollectExternalModels(Key, Window, Natural, InCancel, OutError);
+		if (ExternalStatus != EVoxelFineBuildProgress::Working) return ExternalStatus;
+		CopySection(Key, Window, Natural);
+#if !UE_BUILD_SHIPPING
+		ReusedNaturalCells += FrozenBase.Num();
+#endif
 		++NextSection;
 		if (InCancel.Load())
 		{
@@ -558,14 +732,14 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 		{
 			const uint64 Cells = uint64(RequiredWindow(Section).Num());
 			OutputCells += Cells;
-			if (int64(Section.Z) * 16 >= WorldMinZ && int64(Section.Z) * 16 + 16 <= WorldMaxZ) NaturalCells += Cells;
+			if (int64(Section.Z) * VoxelBlock::Size >= WorldMinZ && int64(Section.Z) * VoxelBlock::Size + VoxelBlock::Size <= WorldMaxZ) NaturalCells += Cells;
 		}
 		const FIntVector Min = Samples->Attempt.Input.Shard.Min;
 		const uint64 ReferenceChecks = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelColumnScratch")) && ColumnScratch.Hits > 0
 			? (ColumnScratch.Hits - 1) / 1024 + 1 : 0;
-		UE_LOG(LogTemp, Display, TEXT("Fine section window sample: min=(%d,%d,%d) side=%d sections=%d outputCells=%llu naturalCells=%llu fullSectionCells=%llu directSpanBytes=%llu coreColumnsComputed=%llu coreColumnsReused=%llu columnReferenceChecks=%llu"),
-			Min.X, Min.Y, Min.Z, Samples->Snapshot.GridSide, RequiredSections.Num(), OutputCells, NaturalCells, uint64(RequiredSections.Num()) * 4096,
-			NaturalCells * sizeof(FVoxelBlockState), ColumnScratch.Misses, ColumnScratch.Hits, ReferenceChecks);
+		UE_LOG(LogTemp, Display, TEXT("Fine section window sample: min=(%d,%d,%d) side=%d sections=%d outputCells=%llu naturalCells=%llu reusedNaturalCells=%llu fullSectionCells=%llu directSpanBytes=%llu coreColumnsComputed=%llu coreColumnsReused=%llu columnReferenceChecks=%llu"),
+			Min.X, Min.Y, Min.Z, Samples->Snapshot.GridSide, RequiredSections.Num(), OutputCells, NaturalCells, ReusedNaturalCells, uint64(RequiredSections.Num()) * VoxelBlock::Volume,
+			(NaturalCells - ReusedNaturalCells) * sizeof(FVoxelBlockState), ColumnScratch.Misses, ColumnScratch.Hits, ReferenceChecks);
 #endif
 	}
 	OutError.Reset();
@@ -605,7 +779,10 @@ const TArray<FIntVector>& FVoxelFineShardSampler::GetRequiredSections() const
 uint64 FVoxelFineShardGeometry::GetAllocatedBytes() const
 {
 	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardGeometry>() + Pieces.GetAllocatedSize();
-	Bytes += Boundary ? Boundary->GetAllocatedBytes() : 0;
+	for (const auto& Blocking : BlockingGeometry)
+	{
+		if (Blocking) Bytes += Blocking->Bytes();
+	}
 	for (const FVoxelFineMeshPiece& Piece : Pieces)
 	{
 		if (!Piece.Mesh)

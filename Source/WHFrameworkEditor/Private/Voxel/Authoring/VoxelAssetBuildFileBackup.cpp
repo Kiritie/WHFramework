@@ -1,4 +1,5 @@
 #include "VoxelAssetBuildFileBackup.h"
+#include "VoxelAssetIconSource.h"
 
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
@@ -61,15 +62,21 @@ bool CollectBackupFiles(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previo
 		for (const FString& SourceFile : Build->SourceFiles)
 		{
 			FString Filename;
+			FString LegacyFilename;
+			FString FormerAssetsFilename;
 			FGuid FileId;
 			if (FPaths::GetPath(SourceFile) != ManagedPackageDirectory || !FGuid::ParseExact(FPaths::GetBaseFilename(SourceFile), EGuidFormats::Digits, FileId) || !FileId.IsValid() ||
 				!FPaths::GetExtension(SourceFile).Equals(TEXT("png"), ESearchCase::IgnoreCase) ||
-				!FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(SourceFile, TEXT("")), Filename, TEXT(".png")))
+				!VoxelAssetIconSource::Resolve(SourceFile, Filename) ||
+				!VoxelAssetIconSource::ResolveFormerAssets(SourceFile, FormerAssetsFilename) ||
+				!FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(SourceFile, TEXT("")), LegacyFilename, TEXT(".png")))
 			{
 				OutError = TEXT("A build source file is outside the owning managed directory.");
 				return false;
 			}
 			Filenames.Add(FPaths::ConvertRelativePathToFull(Filename));
+			Filenames.Add(FPaths::ConvertRelativePathToFull(FormerAssetsFilename));
+			Filenames.Add(FPaths::ConvertRelativePathToFull(LegacyFilename));
 		}
 	}
 	OutFiles = Filenames.Array();

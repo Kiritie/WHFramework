@@ -53,20 +53,29 @@ public:
 	UPROPERTY(EditAnywhere)
 	bool bAutoSelectTarget = false;
 
+	// 默认保持独占；仅具备按参与者清理能力的目标可启用共享。
+	UPROPERTY(EditAnywhere)
+	bool bAllowConcurrentInteractions = false;
+
 	bool BeginInteraction(AActor* InInteractor, UObject* InOwner);
 	bool CanBeginInteraction(AActor* InInteractor) const;
+	bool HasInteractionFor(const AActor* InInteractor) const;
 	void EndInteraction(UObject* InOwner);
 	void RefreshTargets();
 	void OnActionEnded(UInteractionActionExecution* InExecution);
 	void CancelInteractions();
-	void FinishActions(FGameplayTag InOptionTag);
-	UInteractionActionExecution* GetRunningAction(FGameplayTag InOptionTag) const;
+	void CancelInteractionsFor(AActor* InInteractor);
+	void FinishActions(FGameplayTag InOptionTag, const AActor* InInteractor = nullptr);
+	UInteractionActionExecution* GetRunningAction(FGameplayTag InOptionTag, const AActor* InInteractor = nullptr) const;
 
 	UPROPERTY(BlueprintAssignable)
 	FOnInteractionTargetsChanged OnTargetsChanged;
 
 	UPROPERTY(BlueprintAssignable)
 	FOnInteractionCancelled OnInteractionCancelled;
+
+	UPROPERTY(BlueprintAssignable)
+	FOnInteractionParticipantCancelled OnInteractionParticipantCancelled;
 
 	UFUNCTION(BlueprintPure)
 	TArray<FInteractionOptionView> GetOptions(AActor* InInteractor) const;
@@ -86,8 +95,9 @@ public:
 	FOnInteractionOptionsChanged OnOptionsChanged;
 
 protected:
-	TSet<FGameplayTag> ExecutingOptions;
-	TSet<TWeakObjectPtr<UObject>> InteractionOwners;
+	TMap<TWeakObjectPtr<AActor>, TSet<FGameplayTag>> ExecutingOptions;
+	// 交互所有者可能属于同一个参与者的多个动作；记录参与者以便按会话结束。
+	TMap<TWeakObjectPtr<UObject>, TWeakObjectPtr<AActor>> InteractionOwners;
 	UPROPERTY(Transient)
 	TArray<UInteractionActionExecution*> ActiveActions;
 	bool bEndingPlay = false;

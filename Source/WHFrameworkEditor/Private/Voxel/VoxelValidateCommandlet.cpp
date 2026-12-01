@@ -122,25 +122,6 @@ int32 UVoxelValidateCommandlet::Main(const FString& Params)
                 Issue(Path, TEXT("LayerRange"), FString::Printf(TEXT("Bank/layer/animation mismatch at face %d"), Face));
             }
         }
-		if (!A->BakedModel.IsEmpty())
-		{
-			FVoxelRuntimeFaceRef Ref;
-			const bool bValidRef = A->BakedModelFaceVersion == 1 && A->BakedModelFace.ToRuntime(Ref);
-			const FVoxelMaterialBank* Bank = bValidRef && Set.IsValid() ? Set->FindBank(A->RenderGroup, Ref.Bank) : nullptr;
-			if (!Bank || Ref.Frames != 1 || Ref.FPS != 0 || uint32(Ref.Layer) >= uint32(Bank->SliceCount))
-			{
-				Issue(Path, TEXT("ModelColorLayer"), TEXT("Voxel model color slice is missing or outside its material bank"));
-			}
-			for (const FVoxelBakedModelSection& Section : A->BakedModel)
-			{
-				const FVoxelMaterialBank* ModelBank = Set.IsValid() && Section.BakedMaterialBank >= 0 && Section.BakedMaterialBank <= 65535 ?
-					Set->FindBank(Section.BakedRenderGroup, uint16(Section.BakedMaterialBank)) : nullptr;
-				if (!ModelBank || !ModelBank->Material || !ModelBank->bModelMaterial)
-				{
-					Issue(Path, TEXT("ModelMaterial"), TEXT("Voxel model material bank is missing"));
-				}
-			}
-		}
         Assets.Add(A);
         Pinned.Add(MoveTemp(Asset));
     }

@@ -16,25 +16,25 @@ bool FVoxelViewManager::IsRetirementWanted(const FVoxelPublishGroupKey& InCandid
 		{
 		case 0: return Root->FinePagePlan.Pages.Contains({InCandidate.Coordinate, InCandidate.Level});
 		case 4: return Root->FineWanted.Contains(InCandidate.Coordinate);
-		case 1: return Root->ProxyWanted.Contains({InCandidate.Coordinate, InCandidate.Level});
 		case 2: return Root->SurfaceWanted.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
 		case 3: return Root->MacroWanted.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
 		default: return false;
 		}
 	};
-	if (WantedByRoot(AppliedInputRoot ? AppliedInputRoot.Get() : &EmptyInputRoot) ||
-		(InterestWorkspace && WantedByRoot(InterestWorkspace->Root.Get()))) return true;
-	const auto Desired = Module.GetDesiredInterestSnapshot();
-	if (!Desired) return false;
-	switch (InCandidate.Representation)
+	if (WantedByRoot(AppliedInputRoot ? AppliedInputRoot.Get() : &EmptyInputRoot)) return true;
+	const auto WantedBySnapshot = [&InCandidate](const FVoxelInterestSet* Snapshot)
 	{
-	case 0: return Desired->FinePagePlan && Desired->FinePagePlan->Pages.Contains({InCandidate.Coordinate, InCandidate.Level});
-	case 4: return Desired->FineSections && Desired->FineSections->Contains(InCandidate.Coordinate);
-	case 1: return Desired->VoxelProxy.Contains({InCandidate.Coordinate, InCandidate.Level});
-	case 2: return Desired->Surface.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
-	case 3: return Desired->Macro.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
-	default: return false;
-	}
+		if (!Snapshot) return false;
+		switch (InCandidate.Representation)
+		{
+		case 0: return Snapshot->FinePagePlan && Snapshot->FinePagePlan->Pages.Contains({InCandidate.Coordinate, InCandidate.Level});
+		case 4: return Snapshot->FineSections && Snapshot->FineSections->Contains(InCandidate.Coordinate);
+		case 2: return Snapshot->Surface.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
+		case 3: return Snapshot->Macro.Contains({FIntPoint(InCandidate.Coordinate.X, InCandidate.Coordinate.Y), InCandidate.Level});
+		default: return false;
+		}
+	};
+	return WantedBySnapshot(PendingInterestSnapshot.Get()) || WantedBySnapshot(Module.GetDesiredInterestSnapshot().Get());
 }
 
 void FVoxelViewManager::ResetRetirementContinuation()
@@ -81,7 +81,6 @@ void FVoxelViewManager::CleanupRetiredRepresentations(const double InNow)
 			break;
 		}
 		case 4: RetirementBounds = FineCoverageRect(RetirementCandidate.Coordinate); break;
-		case 1: RetirementBounds = VoxelProxyCoverageRect({RetirementCandidate.Coordinate, RetirementCandidate.Level}); break;
 		case 2: RetirementBounds = SurfaceCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
 		case 3: RetirementBounds = MacroCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
 		default: RemoveRetirement(RetirementCandidate); return;
@@ -135,8 +134,7 @@ void FVoxelViewManager::CleanupRetiredRepresentations(const double InNow)
 				!RetirementHierarchyResources->TryGetReleaseVersionExcludingOwner(RetirementHierarchyConsumer, Version) ||
 				Version <= RetirementHierarchyCapacityVersion)
 			{
-				const EVoxelTerrainRepresentation Representation = RetirementCandidate.Representation == 1 ? EVoxelTerrainRepresentation::VoxelProxy :
-					RetirementCandidate.Representation == 2 ? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
+				const EVoxelTerrainRepresentation Representation = RetirementCandidate.Representation == 2 ? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
 				const FVoxelTerrainSpatialKey Spatial{Representation, RetirementCandidate.Coordinate, RetirementCandidate.Level};
 				if (!Module.GetRuntime()->GetChangeHierarchy().CanReleaseGeometryWithoutAllocation(Spatial)) break;
 			}
@@ -213,65 +211,11 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (InNow - FineLastWanted.FindRef(Section) < RetireDelaySeconds)
 			co_return;
-		FineSectionMeshes.Remove(Section);
+		FineSectionsWithRenderableMesh.Remove(Section);
 		FineReady.Remove(Section);
 		FineRevisions.Remove(Section);
 		FineLastWanted.Remove(Section);
 		IndexCoverage(FVoxelViewKey{Section, 0});
-		RemoveRetirement(Candidate);
-		if (Candidate.Representation <= 3)
-		{
-			const FVoxelTerrainSpatialKey Spatial{
-				static_cast<EVoxelTerrainRepresentation>(Candidate.Representation + 1), Candidate.Coordinate, Candidate.Level};
-			GeometryMetrics.Remove(Spatial);
-			PresentedGeometryMetrics.Remove(Spatial);
-		}
-		bReadyTerrainBranchesDirty = true;
-	}
-	if (Candidate.Representation == 1)
-	{
-		const FVoxelViewKey Key{Candidate.Coordinate, Candidate.Level};
-		if (GetInputRoot().ProxyWanted.Contains(Key) || VisibleTerrainNodes.Contains(Key))
-			co_return;
-		if (Publisher->IsGroupBusy({1, Key.Coordinate, Key.Level}))
-			co_return;
-		const double LastWanted = VoxelProxyLastWanted.FindRef(Key);
-		bool bReplacement = false;
-		co_await IsTerrainVolumeCoveredSteps(Key, Snapshot, true, bReplacement);
-		if (!bReplacement)
-			co_await VoxelCoverage::IsFullyCovered2DSteps(VoxelProxyCoverageRect(Key), Snapshot.Heightfield, bReplacement);
-		if (!CanRetire(LastWanted, bReplacement, InsideCurrentDomain([this, Key] { return IsProxyInsideRenderDomain(Key); })))
-		{
-			co_return;
-		}
-		if (!Publisher->Retire(VoxelProxySources.FindRef(Key))) co_return;
-		if (!Publisher->Retire(VolumeBoundarySources.FindRef(Key))) co_return;
-		while (!ReleaseRetirementGeometry({EVoxelTerrainRepresentation::VoxelProxy, Key.Coordinate, Key.Level}))
-		{
-			if (RetirementHierarchyAdmission != EVoxelTerrainResourceAdmission::CapacityBlocked) co_return;
-			co_await FVoxelGameThreadContinuation::Yield();
-		}
-		if (FVoxelViewSourceId SourceId = VoxelProxySources.FindRef(Key))
-		{
-			Publisher->Forget(SourceId);
-		}
-		VoxelProxySources.Remove(Key);
-		bReadyTerrainBranchesDirty |= VoxelProxyReady.Remove(Key) > 0;
-		VoxelProxyData.Remove(Key);
-		AirVoxelProxyNodes.Remove(Key);
-		ProxySurfaceCoverage.Remove(Key);
-		VoxelProxyRevisions.Remove(Key);
-		VolumeTransitionSignatures.Remove(Key);
-		PreparedVolumeSignatures.Remove(Key);
-		PreparedVolumeMeshes.Remove(Key);
-		VoxelProxyLastWanted.Remove(Key);
-		PreparedVolumeBoundaryMeshes.Remove(Key);
-		if (FVoxelViewSourceId Boundary = VolumeBoundarySources.FindRef(Key))
-		{
-			Publisher->Forget(Boundary);
-		}
-		VolumeBoundarySources.Remove(Key);
-		IndexCoverage(Key);
 		RemoveRetirement(Candidate);
 		if (Candidate.Representation <= 3)
 		{
@@ -288,12 +232,8 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (Publisher->IsGroupBusy({2, Key.Coordinate, Key.Level}))
 			co_return;
-		if (VoxelCoverage::IntersectsAny2D(SurfaceCoverageRect(Key), PendingHeightfieldHandoffRects))
-			co_return;
 		bool bReplacement = false;
 		co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Key), Snapshot.Macro, bReplacement);
-		if (!bReplacement)
-			co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Key), Snapshot.ProxySurface, bReplacement);
 		if (GetInputRoot().SurfaceWanted.Contains(Key) || !CanRetire(SurfaceLastWanted.FindRef(Key), bReplacement,
 			InsideCurrentDomain([this, Key] { return IsSurfaceInsideRenderDomain(Key); })))
 			co_return;
@@ -336,8 +276,6 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 		if (GetInputRoot().MacroWanted.Contains(Key) || InNow - MacroLastWanted.FindRef(Key) < RetireDelaySeconds)
 			co_return;
 		if (Publisher->IsGroupBusy({3, Key.Coordinate, Key.Level}))
-			co_return;
-		if (VoxelCoverage::IntersectsAny2D(MacroCoverageRect(Key), PendingHeightfieldHandoffRects))
 			co_return;
 		bool bReplacement = false;
 		co_await VoxelCoverage::IsFullyCovered2DSteps(MacroCoverageRect(Key), Snapshot.Surface, bReplacement);

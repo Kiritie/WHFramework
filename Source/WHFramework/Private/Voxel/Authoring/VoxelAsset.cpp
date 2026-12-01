@@ -48,8 +48,13 @@ void UVoxelAsset::PostDuplicate(EDuplicateMode::Type InMode)
 }
 
 #if WITH_EDITOR
-void UVoxelAsset::InitializeNewAsset()
+void UVoxelAsset::InitializeNewAsset(EVoxelAssetRenderMode InRenderMode)
 {
+	if (Data.Id.IsValid())
+	{
+		return;
+	}
+	CreationMode = InRenderMode == EVoxelAssetRenderMode::LowPoly ? InRenderMode : EVoxelAssetRenderMode::Pixel;
 	Data.Id = FGuid::NewGuid();
 	Data.Name = GetFName();
 	SetManagedPaths(Data);
@@ -123,13 +128,13 @@ void UVoxelAsset::SetManagedPaths(FVoxelAssetData& InOutData, const FString& InD
 
 TArray<FName> UVoxelAsset::GetRecoveryProperties() const
 {
-	return {GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild), GET_MEMBER_NAME_CHECKED(UVoxelAsset, GenericPublication)};
+	return {GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild), GET_MEMBER_NAME_CHECKED(UVoxelAsset, GenericPublication),
+		GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming)};
 }
 
 void UVoxelAsset::PostEditChangeProperty(FPropertyChangedEvent& InEvent)
 {
-	if (InEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UVoxelAsset, RenderMode) ||
-		InEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UVoxelAsset, PixelRenderParts))
+	if (InEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming))
 	{
 		Revision = FGuid::NewGuid();
 	}

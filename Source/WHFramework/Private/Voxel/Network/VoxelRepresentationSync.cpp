@@ -26,9 +26,6 @@ namespace
 		EVoxelTerrainRepresentation Representation = EVoxelTerrainRepresentation::None;
 		switch (InRequest.Type)
 		{
-		case EVoxelRepresentationWireType::VoxelProxy:
-			Representation = EVoxelTerrainRepresentation::VoxelProxy;
-			break;
 		case EVoxelRepresentationWireType::SurfaceProxy:
 			Representation = EVoxelTerrainRepresentation::Surface;
 			break;
@@ -39,8 +36,7 @@ namespace
 			break;
 		}
 		if (Representation == EVoxelTerrainRepresentation::None || InRequest.Serial == 0 ||
-			InRequest.Geometry.Key != FVoxelTerrainSpatialKey{Representation, InRequest.Key.Coordinate, InRequest.Key.Level} ||
-			(Representation == EVoxelTerrainRepresentation::VoxelProxy && InRequest.Key.Level == 0))
+			InRequest.Geometry.Key != FVoxelTerrainSpatialKey{Representation, InRequest.Key.Coordinate, InRequest.Key.Level})
 		{
 			OutError = TEXT("Representation request disagrees with its actual geometry identity");
 			return false;
@@ -80,24 +76,6 @@ namespace
 		{ Reader.Reject(); return; }
 		Geometry = Header.Geometry;
 		RequestId = Header.RequestId;
-	}
-
-	void WriteViewKey(FVoxelByteWriter& InWriter, const FVoxelViewKey& InKey)
-	{
-		InWriter.I32(InKey.Coordinate.X);
-		InWriter.I32(InKey.Coordinate.Y);
-		InWriter.I32(InKey.Coordinate.Z);
-		InWriter.U8(InKey.Level);
-	}
-
-	FVoxelViewKey ReadViewKey(FVoxelByteReader& InReader)
-	{
-		FVoxelViewKey Key;
-		Key.Coordinate.X = InReader.I32();
-		Key.Coordinate.Y = InReader.I32();
-		Key.Coordinate.Z = InReader.I32();
-		Key.Level = InReader.U8();
-		return Key;
 	}
 
 	void WriteTileKey(FVoxelByteWriter& InWriter, const FIntPoint& InCoordinate, const uint8 InLevel)
@@ -268,294 +246,6 @@ bool FVoxelRepresentationSync::PrepareServerBuild(
 	}
 	Input.Revision = Runtime->GetChangeHierarchy().CaptureVersionSnapshot().GetGeometryRevision(InRequest.Geometry);
 	OutInput = MoveTemp(Input);
-	OutError.Reset();
-	return true;
-}
-
-bool FVoxelRepresentationSync::EncodeVoxelProxy(
-	const FVoxelVoxelProxyData& InData,
-	FVoxelBinaryBuffer& OutBytes,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer)
-{
-	if (!InData.Geometry.Validate(OutError) ||
-		InData.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, InData.Key.Coordinate, InData.Key.Level} ||
-		InData.Key.Level == 0 || InData.GridSide <= 0 || InData.GridSide > 128 || InData.LocalMinCells != FIntVector::ZeroValue || InData.GridSide !=
-			InData.Key.GetSide() / InData.Geometry.SampleStepCells ||
-		!InData.Cells.Validate(InData.GridSide))
-	{
-		OutError =
-			TEXT(
-				"Voxel proxy representation is invalid");
-
-		return false;
-	}
-
-	for (int32 Face = 0;
-		Face < 6;
-		++Face)
-	{
-		if (InData.Known[
-				Face] &&
-			InData.Halo[
-				Face].Num() !=
-				(InData.GridSide * InData.GridSide))
-		{
-			OutError =
-				TEXT(
-					"Voxel proxy representation halo is invalid");
-
-			return false;
-		}
-	}
-
-	uint64 RawBytes = 117 + uint64(InData.Cells.GetColumns().Num()) * 16 + uint64(InData.Cells.GetOverrides().Num()) * 8;
-	for (int32 Face = 0; Face < 6; ++Face)
-	{
-		if (InData.Known[Face]) RawBytes += uint64(InData.Halo[Face].Num()) * 4;
-	}
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> RawLease;
-	FVoxelByteWriter Writer{int32(RawBytes)};
-	if (!ReserveRawWriter(RawBytes, Writer, InResources, InConsumer, RawLease, OutError)) return false;
-
-	Writer.U32(
-		RepresentationMagic);
-
-	Writer.U16(
-		RepresentationVersion);
-
-	Writer.U8(
-		1);
-
-	WriteViewKey(
-		Writer,
-		InData.Key);
-
-	Writer.U64(InData.Revision);
-	if (!WriteGeometry(Writer, InData.Geometry, InData.RequestId, InData.Revision, OutError)) return false;
-
-	Writer.U16(
-		InData.GridSide);
-
-	Writer.U8(
-		InData.
-			bHasVisibleSurfaceEvidence
-				? 1
-				: 0);
-
-	Writer.U32(
-		InData.Cells.Num());
-
-	Writer.U32(InData.Cells.GetInterior().Pack());
-	Writer.U32(InData.Cells.GetColumns().Num());
-	for (const auto& Column : InData.Cells.GetColumns())
-	{
-		Writer.I32(Column.Ground);
-		Writer.I32(Column.Water);
-		Writer.U32(Column.Surface.Pack());
-		Writer.U32(Column.WaterState.Pack());
-	}
-	Writer.U32(InData.Cells.GetOverrides().Num());
-	for (const auto& Cell : InData.Cells.GetOverrides())
-	{
-		Writer.U32(Cell.Index);
-		Writer.U32(Cell.State.Pack());
-	}
-
-	for (int32 Face = 0;
-		Face < 6;
-		++Face)
-	{
-		Writer.U8(
-			InData.Known[
-				Face]
-				? 1
-				: 0);
-
-		if (!InData.Known[
-				Face])
-		{
-			continue;
-		}
-
-		for (const FVoxelBlockState State :
-			InData.Halo[
-				Face])
-		{
-			Writer.U32(
-				State.Pack());
-		}
-	}
-
-	return FinishCompressed(Writer, OutBytes, OutError, InResources, InConsumer, RawLease);
-}
-
-bool FVoxelRepresentationSync::DecodeVoxelProxy(
-	TConstArrayView<uint8> InBytes,
-	FVoxelVoxelProxyData& OutData,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer,
-	const FVoxelGeometryWireHeader* InExpected)
-{
-	FVoxelBinaryBuffer Raw;
-
-	if (!OpenCompressed(InBytes, Raw, OutError, InResources, InConsumer))
-	{
-		return false;
-	}
-
-	FVoxelByteReader Reader(Raw.Bytes);
-
-	if (Reader.U32() !=
-			RepresentationMagic ||
-		Reader.U16() !=
-			RepresentationVersion ||
-		Reader.U8() !=
-			1)
-	{
-		OutError =
-			TEXT(
-				"Voxel proxy representation header is invalid");
-
-		return false;
-	}
-
-	FVoxelVoxelProxyData Data;
-
-	Data.Key =
-		ReadViewKey(
-			Reader);
-
-	Data.Revision = Reader.U64();
-	ReadGeometry(Reader, Data.Geometry, Data.RequestId, Data.Revision);
-	if (!Reader.IsValid() || (InExpected && !VoxelGeometryWire::ValidateExpected(
-		{Data.Geometry, Data.RequestId, Data.Revision}, *InExpected, OutError))) return false;
-	if (Data.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::VoxelProxy, Data.Key.Coordinate, Data.Key.Level})
-	{ OutError = TEXT("Representation payload key disagrees with geometry header"); return false; }
-
-	Data.GridSide =
-		Reader.U16();
-
-	const uint8 VisibleSurface =
-		Reader.U8();
-
-	if (VisibleSurface > 1)
-	{
-		Reader.Reject();
-	}
-
-	Data.bHasVisibleSurfaceEvidence =
-		VisibleSurface !=
-			0;
-
-	const uint32 Count =
-		Reader.U32();
-
-	if (!Reader.IsValid() || Data.Key.Level == 0 || Data.Key.Level > 20 ||
-		Data.GridSide <= 0 || Data.GridSide > 128 || Data.Geometry.SampleStepCells <= 0 ||
-		Data.GridSide != Data.Key.GetSide() / Data.Geometry.SampleStepCells ||
-		Count != uint32(Data.GridSide * Data.GridSide * Data.GridSide) || Reader.Remaining() < 18)
-	{
-		Reader.Reject();
-		OutError = TEXT("Invalid proxy sampling resolution");
-		return false;
-	}
-
-	const FVoxelBlockState Interior = FVoxelBlockState::Unpack(Reader.U32());
-	const uint32 ColumnCount = Reader.U32();
-	if (!Reader.IsValid() || (ColumnCount != 0 && ColumnCount != uint32(Data.GridSide * Data.GridSide)) ||
-		uint64(ColumnCount) * 16 + 10 > uint64(Reader.Remaining()))
-	{ OutError = TEXT("Invalid proxy surface columns"); return false; }
-	TArray<FVoxelProxyColumn> Columns;
-	Columns.Reserve(ColumnCount);
-	for (uint32 Index = 0; Index < ColumnCount; ++Index)
-	{
-		FVoxelProxyColumn Column;
-		Column.Ground = Reader.I32();
-		Column.Water = Reader.I32();
-		Column.Surface = FVoxelBlockState::Unpack(Reader.U32());
-		Column.WaterState = FVoxelBlockState::Unpack(Reader.U32());
-		Columns.Add(Column);
-	}
-	const uint32 OverrideCount = Reader.U32();
-	if (!Reader.IsValid() || OverrideCount > Count || uint64(OverrideCount) * 8 + 6 > uint64(Reader.Remaining()))
-	{ OutError = TEXT("Invalid proxy surface overrides"); return false; }
-	TArray<FVoxelProxyCell> Overrides;
-	Overrides.Reserve(OverrideCount);
-	for (uint32 Index = 0; Index < OverrideCount; ++Index)
-	{
-		FVoxelProxyCell Cell;
-		Cell.Index = int32(Reader.U32());
-		Cell.State = FVoxelBlockState::Unpack(Reader.U32());
-		Overrides.Add(Cell);
-	}
-	if (!Data.Cells.Import(Data.GridSide, Interior, MoveTemp(Columns), MoveTemp(Overrides)))
-	{ OutError = TEXT("Invalid proxy surface storage"); return false; }
-
-	for (int32 Face = 0;
-		Face < 6 &&
-			Reader.IsValid();
-		++Face)
-	{
-		const uint8 Known =
-			Reader.U8();
-
-		if (Known > 1)
-		{
-			Reader.Reject();
-			break;
-		}
-
-		Data.Known[
-			Face] =
-				Known !=
-				0;
-
-		if (!Data.Known[
-				Face])
-		{
-			continue;
-		}
-
-		if (uint64(Data.GridSide) * Data.GridSide * 4 > uint64(Reader.Remaining()))
-		{
-			Reader.Reject();
-			break;
-		}
-		Data.Halo[
-			Face].
-			Reserve(
-				(Data.GridSide * Data.GridSide));
-
-		for (int32 Index = 0;
-			Index < (Data.GridSide * Data.GridSide) &&
-				Reader.IsValid();
-			++Index)
-		{
-			Data.Halo[
-				Face].
-				Add(
-					FVoxelBlockState::
-						Unpack(
-							Reader.U32()));
-		}
-	}
-
-	if (!Reader.End())
-	{
-		OutError =
-			TEXT(
-				"Voxel proxy representation payload is invalid");
-
-		return false;
-	}
-
-	OutData =
-		MoveTemp(
-			Data);
-
 	OutError.Reset();
 	return true;
 }
@@ -753,8 +443,7 @@ bool FVoxelRepresentationPageBuild::Initialize(FVoxelRepresentationBuildInput&& 
 	{ OutError = TEXT("Oversized: server representation sampling exceeds wire limits"); return false; }
 	FVoxelRepresentationPageBuild Candidate(Resources, Consumer);
 	Candidate.Input = MoveTemp(InInput);
-	const bool bGeometryReady = Candidate.Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy
-		? Candidate.Proxy.Initialize(Candidate.Input.Request.Geometry, OutError) : Candidate.Heightfield.Initialize(Candidate.Input.Request.Geometry, OutError);
+	const bool bGeometryReady = Candidate.Heightfield.Initialize(Candidate.Input.Request.Geometry, OutError);
 	if (!bGeometryReady || !Candidate.OverlayReader.Initialize(MoveTemp(Candidate.Input.OverlayCapture), OutError)) return false;
 	*this = MoveTemp(Candidate);
 	return true;
@@ -765,13 +454,12 @@ uint64 FVoxelRepresentationPageBuild::InputBytes() const
 	return OverlayReader.AllocatedBytes() + OverlayReadResult.ContentRevisions.GetAllocatedSize() +
 		(OverlayReadResult.Snapshot ? OverlayReadResult.Snapshot->GetAllocatedBytes() : 0) +
 		(OverlayReadResult.ReadLeaseSet ? OverlayReadResult.ReadLeaseSet->GetMetadataBytes() : 0) +
-		(Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy
-		? Proxy.MaximumRetainedBytes() : Heightfield.MaximumRetainedBytes());
+		Heightfield.MaximumRetainedBytes();
 }
 
 uint64 FVoxelRepresentationPageBuild::RawCapacityBytes() const
 {
-	return Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy ? Proxy.MaximumRetainedBytes() : Heightfield.MaximumRetainedBytes();
+	return Heightfield.MaximumRetainedBytes();
 }
 
 uint64 FVoxelRepresentationPageBuild::MaximumWireBytes() const
@@ -779,16 +467,8 @@ uint64 FVoxelRepresentationPageBuild::MaximumWireBytes() const
 	FString Error;
 	if (!Input.Request.Geometry.Validate(Error)) return 0;
 	const int64 Samples = Input.Request.Geometry.Key.SideCells() / Input.Request.Geometry.SampleStepCells;
-	uint64 RawBytes = 0;
-	if (Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy)
-	{
-		RawBytes = 105 + uint64(Samples * Samples) * (4 * Samples + 24);
-	}
-	else
-	{
-		RawBytes = 102 + uint64((Samples + 1) * (Samples + 1)) * 15 + uint64(MaxDistantCells) * 44;
-		if (Input.Request.Type == EVoxelRepresentationWireType::MacroTerrain) RawBytes += 2 + 4096 * 16;
-	}
+	uint64 RawBytes = 102 + uint64((Samples + 1) * (Samples + 1)) * 15 + uint64(MaxDistantCells) * 44;
+	if (Input.Request.Type == EVoxelRepresentationWireType::MacroTerrain) RawBytes += 2 + 4096 * 16;
 	if (RawBytes == 0 || RawBytes > MaxRepresentationRawBytes) return 0;
 	const int32 Bound = VoxelBinary::CompressionBound(int32(RawBytes));
 	return Bound > 0 ? FMath::Min(uint64(Bound) + 16, uint64(FVoxelNetworkCodec::MaxRepresentationBytes)) : 0;
@@ -820,13 +500,7 @@ bool FVoxelRepresentationPageBuild::Advance(FVoxelBinaryBuffer& OutBytes, bool& 
 	if (!bGenerated)
 	{
 		const FVoxelOverlaySnapshotSet& Overlays = *OverlayReadResult.Snapshot;
-		if (Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy)
-		{
-			const FVoxelVoxelProxyBuilder Builder(Input.Config.ToSharedRef(), Input.Cache.ToSharedRef(), Input.Generator);
-			if (!Proxy.Advance(Builder, Overlays, ProxyData, bGenerated, OutError, InCancel)) return false;
-			if (bGenerated) { ProxyData.Revision = Input.Revision; ProxyData.RequestId = Input.Request.Serial; }
-		}
-		else if (Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy)
+		if (Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy)
 		{
 			const FVoxelSurfaceProxyBuilder Builder(Input.Generator.ToSharedRef(), Input.Config.ToSharedRef(),
 				Input.Settings, Overlays, Input.Registry.ToSharedRef(), Input.Lod);
@@ -845,13 +519,10 @@ bool FVoxelRepresentationPageBuild::Advance(FVoxelBinaryBuffer& OutBytes, bool& 
 		return true;
 	}
 	// Codec 拒收保留冻结正文；再次执行只重试编码，不再次 Take/生成或更换身份。
-	const bool bEncoded = Input.Request.Type == EVoxelRepresentationWireType::VoxelProxy
-		? FVoxelRepresentationSync::EncodeVoxelProxy(ProxyData, OutBytes, OutError, Resources, Consumer)
-		: Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy
+	const bool bEncoded = Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy
 		? FVoxelRepresentationSync::EncodeSurface(SurfaceData, OutBytes, OutError, Resources, Consumer)
 		: FVoxelRepresentationSync::EncodeMacro(MacroData, OutBytes, OutError, Resources, Consumer);
 	if (!bEncoded) return false;
-	ProxyData = FVoxelVoxelProxyData{};
 	SurfaceData = FVoxelSurfaceTileData{};
 	MacroData = FVoxelMacroTileData{};
 	bEncodedTaken = bOutComplete = true;

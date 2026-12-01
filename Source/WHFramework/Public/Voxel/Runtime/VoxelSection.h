@@ -11,6 +11,22 @@ class UVoxelSceneRegion;
 struct FVoxelTaskResult;
 struct FVoxelSection;
 
+namespace VoxelCustomRegions
+{
+    constexpr int32 Side = VoxelBlock::Size / 4;
+    constexpr int32 Count = 64;
+
+    inline uint64 Bit(const FIntVector& InLocal)
+    {
+        return uint64(1) << (InLocal.X / Side + 4 * (InLocal.Y / Side + 4 * (InLocal.Z / Side)));
+    }
+
+    inline FIntVector Origin(const int32 InRegion)
+    {
+        return FIntVector(InRegion % 4, (InRegion / 4) % 4, InRegion / 16) * Side;
+    }
+}
+
 enum class EVoxelSectionStatus : uint8
 {
     None,
@@ -118,14 +134,30 @@ struct WHFRAMEWORK_API FVoxelSection
         const TArray<FVoxelBlockState>,
         ESPMode::ThreadSafe> BaseBlocks;
 
-    /**
-     * DataReady 后的最终 Exact Data。
-     * 第一版保持完整 16^3 数组，便于兼容现有编辑/交互代码。
-     */
-    TArray<FVoxelBlockState> Blocks;
+    bool HasMaterializedBase() const
+    {
+        return BaseBlocks && BaseBlocks->Num() == VoxelBlock::Volume;
+    }
+
+    const FVoxelBlockState& GetMaterializedBlock(const int32 InIndex) const
+    {
+        check(HasMaterializedBase() && BaseBlocks->IsValidIndex(InIndex));
+        if (const FVoxelBlockState* Override = Overlay.Find(InIndex)) return *Override;
+        return (*BaseBlocks)[InIndex];
+    }
+
+    void CopyMaterializedBlocks(TArray<FVoxelBlockState>& OutBlocks) const
+    {
+        check(HasMaterializedBase() && OutBlocks.IsEmpty());
+        OutBlocks.Reserve(VoxelBlock::Volume);
+        OutBlocks.Append(*BaseBlocks);
+        for (const auto& Override : Overlay) OutBlocks[Override.Key] = Override.Value;
+    }
 
     // 16³ 区段按 4³ 子区标记 Custom 来源；随区段元数据授额。
     uint64 CustomRegionMask = 0;
+    // 仅在自然基底已校验且不含方块实体时由生成任务写入。
+    TOptional<uint64> PlainNaturalCustomRegionMask;
 
     /**
      * 只存相对 Natural Base 的差异。

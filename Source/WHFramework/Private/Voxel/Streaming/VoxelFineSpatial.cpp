@@ -29,15 +29,14 @@ uint32 GetTypeHash(const FVoxelFineShardKey& InKey)
 	return HashCombineFast(GetTypeHash(InKey.Min), GetTypeHash(InKey.SideCells));
 }
 
-bool FVoxelFineWindowSettings::Validate(const int32 InCoreRadiusCells, const int32 InGuardRadiusCells, FString& OutError) const
+bool FVoxelFineWindowSettings::Validate(const int32 InGuardRadiusCells, FString& OutError) const
 {
 	if (PreferredShardSideCells < 32 || PreferredShardSideCells > 64 || !FMath::IsPowerOfTwo(PreferredShardSideCells) ||
 		ShiftStepCells < PreferredShardSideCells || ShiftStepCells % PreferredShardSideCells != 0 ||
 		VerticalShiftStepCells < PreferredShardSideCells || VerticalShiftStepCells % PreferredShardSideCells != 0 ||
 		RadiusCells <= 0 || RadiusCells % PreferredShardSideCells != 0 ||
 		VerticalHalfExtentCells <= 0 || VerticalHalfExtentCells % PreferredShardSideCells != 0 ||
-		GuardMarginCells < 0 || MaximumShardCount <= 0 || InCoreRadiusCells < 0 ||
-		InGuardRadiusCells <= InCoreRadiusCells ||
+		GuardMarginCells < 0 || MaximumShardCount <= 0 || InGuardRadiusCells <= 0 ||
 		int64(RadiusCells) <= int64(InGuardRadiusCells) + 14 + GuardMarginCells + ShiftStepCells ||
 		int64(VerticalHalfExtentCells) <= int64(InGuardRadiusCells) + 14 + GuardMarginCells + VerticalShiftStepCells ||
 		!FMath::IsFinite(MinimumPreparationSeconds) || !FMath::IsFinite(MaximumPreparationSeconds) ||
@@ -103,7 +102,7 @@ bool FVoxelFineSpatial::BuildWindow(const FIntVector& InAnchor, const FVoxelFine
 	if (InSerial == 0 || Side < 16 || Side > 64 || !FMath::IsPowerOfTwo(Side) ||
 		InSettings.RadiusCells <= 0 || InSettings.RadiusCells % Side != 0 ||
 		InSettings.VerticalHalfExtentCells <= 0 || InSettings.VerticalHalfExtentCells % Side != 0 ||
-		InWorldMinZ >= InWorldMaxZ || InWorldMinZ % 16 != 0 || InWorldMaxZ % 16 != 0)
+		InWorldMinZ >= InWorldMaxZ || InWorldMinZ % VoxelBlock::Size != 0 || InWorldMaxZ % VoxelBlock::Size != 0)
 	{
 		OutError = TEXT("Fine Window 的世界边界或尺寸不合法");
 		return false;
@@ -162,12 +161,12 @@ bool FVoxelFineSpatial::BuildWindow(const FIntVector& InAnchor, const FVoxelFine
 	return true;
 }
 
-bool FVoxelFineSpatial::GatherCore(const FIntVector& InCenter, const int32 InRadiusCells, const int32 InVerticalHalfExtentCells,
+bool FVoxelFineSpatial::GatherDataCylinder(const FIntVector& InCenter, const int32 InRadiusCells, const int32 InVerticalHalfExtentCells,
 	const int32 InWorldMinZ, const int32 InWorldMaxZ, TSet<FIntVector>& OutSections, FString& OutError,
 	FVoxelFineSpatialCapacity* InCapacity)
 {
 	if (InRadiusCells < 0 || InVerticalHalfExtentCells <= 0 || InWorldMinZ >= InWorldMaxZ ||
-		InWorldMinZ % 16 != 0 || InWorldMaxZ % 16 != 0)
+		InWorldMinZ % VoxelBlock::Size != 0 || InWorldMaxZ % VoxelBlock::Size != 0)
 	{
 		OutError = TEXT("F0 核心区参数不合法");
 		return false;
@@ -184,13 +183,13 @@ bool FVoxelFineSpatial::GatherCore(const FIntVector& InCenter, const int32 InRad
 			Minimum = FMath::Max<int64>(Minimum, InWorldMinZ);
 			Maximum = FMath::Min<int64>(Maximum, InWorldMaxZ - 1);
 		}
-		if (Minimum < MIN_int32 + 16 || Maximum > MAX_int32 - 16 || Minimum > Maximum)
+		if (Minimum < MIN_int32 + VoxelBlock::Size || Maximum > MAX_int32 - VoxelBlock::Size || Minimum > Maximum)
 		{
 			OutError = TEXT("F0 核心区坐标越界");
 			return false;
 		}
-		First[Axis] = int32(FloorDivide(Minimum, 16));
-		Last[Axis] = int32(FloorDivide(Maximum, 16));
+		First[Axis] = int32(FloorDivide(Minimum, VoxelBlock::Size));
+		Last[Axis] = int32(FloorDivide(Maximum, VoxelBlock::Size));
 	}
 	const int64 CountX = int64(Last.X) - First.X + 1;
 	const int64 CountY = int64(Last.Y) - First.Y + 1;
@@ -213,8 +212,8 @@ bool FVoxelFineSpatial::GatherCore(const FIntVector& InCenter, const int32 InRad
 			for (int32 SectionX = First.X; SectionX <= Last.X; ++SectionX)
 			{
 				const FIntVector Key(SectionX, SectionY, SectionZ);
-				const FIntVector Minimum = Key * 16;
-				const FIntVector Maximum = Minimum + FIntVector(16);
+				const FIntVector Minimum = Key * VoxelBlock::Size;
+				const FIntVector Maximum = Minimum + FIntVector(VoxelBlock::Size);
 				const double DeltaX = double(InCenter.X) - FMath::Clamp(double(InCenter.X), double(Minimum.X), double(Maximum.X));
 				const double DeltaY = double(InCenter.Y) - FMath::Clamp(double(InCenter.Y), double(Minimum.Y), double(Maximum.Y));
 				if (DeltaX * DeltaX + DeltaY * DeltaY <= RadiusSquared &&
@@ -247,10 +246,10 @@ bool FVoxelFineSpatial::GatherSweptGuard(const FVector& InStart, const FVector& 
 		OutError = TEXT("Collision Guard 坐标越界");
 		return false;
 	}
-	const FIntVector First(FMath::FloorToInt(Minimum.X / 16.0), FMath::FloorToInt(Minimum.Y / 16.0),
-		FMath::Max(FMath::FloorToInt(Minimum.Z / 16.0), int32(FloorDivide(InWorldMinZ, 16))));
-	const FIntVector Last(FMath::FloorToInt(Maximum.X / 16.0), FMath::FloorToInt(Maximum.Y / 16.0),
-		FMath::Min(FMath::FloorToInt(Maximum.Z / 16.0), int32(FloorDivide(int64(InWorldMaxZ) - 1, 16))));
+	const FIntVector First(FMath::FloorToInt(Minimum.X / VoxelBlock::Size), FMath::FloorToInt(Minimum.Y / VoxelBlock::Size),
+		FMath::Max(FMath::FloorToInt(Minimum.Z / VoxelBlock::Size), int32(FloorDivide(InWorldMinZ, VoxelBlock::Size))));
+	const FIntVector Last(FMath::FloorToInt(Maximum.X / VoxelBlock::Size), FMath::FloorToInt(Maximum.Y / VoxelBlock::Size),
+		FMath::Min(FMath::FloorToInt(Maximum.Z / VoxelBlock::Size), int32(FloorDivide(int64(InWorldMaxZ) - 1, VoxelBlock::Size))));
 	const int64 CountX = int64(Last.X) - First.X + 1;
 	const int64 CountY = int64(Last.Y) - First.Y + 1;
 	const int64 CountZ = int64(Last.Z) - First.Z + 1;
@@ -272,7 +271,7 @@ bool FVoxelFineSpatial::GatherSweptGuard(const FVector& InStart, const FVector& 
 			for (int32 SectionX = First.X; SectionX <= Last.X; ++SectionX)
 			{
 				const FIntVector Key(SectionX, SectionY, SectionZ);
-				const FVector Center = FVector(Key * 16 + FIntVector(8));
+				const FVector Center = FVector(Key * VoxelBlock::Size + FIntVector(VoxelBlock::Size / 2));
 				if (FMath::PointDistToSegmentSquared(Center, InStart, InEnd) <= FMath::Square(ConservativeRadius))
 				{
 					Candidate.Add(Key);

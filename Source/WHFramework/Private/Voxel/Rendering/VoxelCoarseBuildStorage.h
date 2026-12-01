@@ -4,7 +4,6 @@
 #include "Voxel/Task/VoxelTaskScheduler.h"
 #include "Voxel/Geometry/VoxelSectionMesher.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 
 // 输入控制结构、微步 scratch 和最终 CPU 输出共用 Scheduler 四账本。
@@ -216,8 +215,8 @@ struct FVoxelCoarseBuildStorage
 		{
 			return false;
 		}
-		FVoxelSectionMeshResult* Meshes[] = {InOutResult.FineMesh.Get(), InOutResult.VoxelProxyMesh.Get(),
-			InOutResult.VolumeBoundaryMesh.Get(), InOutResult.SurfaceMesh.Get(), InOutResult.WaterMesh.Get(), InOutResult.MacroMesh.Get(), InAdditionalMesh};
+		FVoxelSectionMeshResult* Meshes[] = {InOutResult.FineMesh.Get(),
+			InOutResult.SurfaceMesh.Get(), InOutResult.WaterMesh.Get(), InOutResult.MacroMesh.Get(), InAdditionalMesh};
 		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Meshes); ++Index)
 		{
 			auto* Mesh = Meshes[Index];
@@ -233,13 +232,10 @@ struct FVoxelCoarseBuildStorage
 		}
 		FCompletedCapacity Capacity(GeometryLease.Get());
 		Capacity.Add(InAdditionalObjectBytes);
-		Capacity.AddObject(InOutResult.VoxelProxy.Get());
 		Capacity.AddObject(InOutResult.Surface.Get());
 		Capacity.AddObject(InOutResult.Water.Get());
 		Capacity.AddObject(InOutResult.Macro.Get());
 		Capacity.AddObject(InOutResult.FineMesh.Get());
-		Capacity.AddObject(InOutResult.VoxelProxyMesh.Get());
-		Capacity.AddObject(InOutResult.VolumeBoundaryMesh.Get());
 		Capacity.AddObject(InOutResult.SurfaceMesh.Get());
 		Capacity.AddObject(InOutResult.WaterMesh.Get());
 		Capacity.AddObject(InOutResult.MacroMesh.Get());
@@ -322,17 +318,6 @@ private:
 			Seen[SeenCount++] = InObject;
 			Add(VoxelBoundedAllocation::WorkerSharedBytes<ObjectType>());
 			AddAllocations(*InObject);
-		}
-
-		void AddAllocations(const FVoxelVoxelProxyData& InData)
-		{
-			AddArray(InData.Cells.GetColumns());
-			AddArray(InData.Cells.GetOverrides());
-			AddArray(InData.TopSurfaceCoverage);
-			for (const auto& Halo : InData.Halo)
-			{
-				AddArray(Halo);
-			}
 		}
 
 		void AddAllocations(const FVoxelSurfaceTileData& InData)

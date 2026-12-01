@@ -29,8 +29,7 @@ uint64 FVoxelInterestSet::GetAllocatedBytes() const
 	uint64 SourceBytes = AllocatedBytes(Sources);
 	for (const auto& Pair : Sources)
 	{
-		SourceBytes += AllocatedBytes(Pair.Value.DataSections) + AllocatedBytes(Pair.Value.FineDataSections) +
-			AllocatedBytes(Pair.Value.F0CoreSections) + AllocatedBytes(Pair.Value.CollisionSections) + AllocatedBytes(Pair.Value.SimulationSections);
+		SourceBytes += AllocatedBytes(Pair.Value.DataSections) + AllocatedBytes(Pair.Value.CollisionSections) + AllocatedBytes(Pair.Value.SimulationSections);
 	}
 	uint64 ShardPageBytes = AllocatedBytes(FineShardPages);
 	for (const auto& Pair : FineShardPages) ShardPageBytes += AllocatedBytes(Pair.Value.Shards);
@@ -41,10 +40,10 @@ uint64 FVoxelInterestSet::GetAllocatedBytes() const
 		AllocatedBytes(CriticalDependencies) +
 		(FinePagePlan ? AllocatedBytes(FinePagePlan->Pages) + AllocatedBytes(FinePagePlan->SectionOwners) : 0) + SourceBytes +
 		(FineSections ? AllocatedBytes(*FineSections) : 0) + AllocatedBytes(Warmup) + AllocatedBytes(ExactOrder) +
-		AllocatedBytes(ExactAdmissionLanes[0]) + AllocatedBytes(ExactAdmissionLanes[1]) + AllocatedBytes(PlayableFineKeys) +
+		AllocatedBytes(ExactAdmissionLanes[0]) + AllocatedBytes(ExactAdmissionLanes[1]) +
 		AllocatedBytes(Admissions) + AllocatedBytes(AdmissionLanes[0]) + AllocatedBytes(AdmissionLanes[1]) +
-		AllocatedBytes(AdmissionLanes[2]) + AllocatedBytes(AdmissionLanes[3]) + AllocatedBytes(Exact) + AllocatedBytes(VoxelProxy) +
-		AllocatedBytes(Surface) + AllocatedBytes(Macro) + AllocatedBytes(VoxelProxyPriorities) + AllocatedBytes(SurfacePriorities) +
+		AllocatedBytes(AdmissionLanes[2]) + AllocatedBytes(AdmissionLanes[3]) + AllocatedBytes(Exact) +
+		AllocatedBytes(Surface) + AllocatedBytes(Macro) + AllocatedBytes(SurfacePriorities) +
 		AllocatedBytes(MacroPriorities);
 }
 
@@ -80,9 +79,9 @@ uint64 FVoxelInterestSet::GetFinalizationAllocatedBytes() const
 		AllocatedBytes(AdmissionLanes[0]) + AllocatedBytes(AdmissionLanes[1]) +
 		AllocatedBytes(AdmissionLanes[2]) + AllocatedBytes(AdmissionLanes[3]) +
 		AllocatedBytes(ExactOrder) + AllocatedBytes(ExactAdmissionLanes[0]) + AllocatedBytes(ExactAdmissionLanes[1]) +
-		AllocatedBytes(PlayableFineKeys) + AllocatedBytes(FinePagePriorities) + AllocatedBytes(FinePageServicePriorities) +
+		AllocatedBytes(FinePagePriorities) + AllocatedBytes(FinePageServicePriorities) +
 		AllocatedBytes(GeometryServicePriorities) + AllocatedBytes(CriticalFinePages) + AllocatedBytes(CriticalDependencies) +
-		AllocatedBytes(VoxelProxyPriorities) + AllocatedBytes(SurfacePriorities) + AllocatedBytes(MacroPriorities);
+		AllocatedBytes(SurfacePriorities) + AllocatedBytes(MacroPriorities);
 }
 
 bool FVoxelInterestManager::CopyForPriority(const FVoxelInterestSet& InPrevious,
@@ -115,7 +114,7 @@ bool FVoxelInterestManager::CopyForPriority(const FVoxelInterestSet& InPrevious,
 
 bool FVoxelInterestManager::ReserveFinalization(FVoxelInterestSet& Interest, const int32 FineCount, FString& OutError) const
 {
-	const int64 Rows64 = int64(FineCount) + Interest.VoxelProxy.Num() + Interest.Surface.Num() + Interest.Macro.Num();
+	const int64 Rows64 = int64(FineCount) + Interest.Surface.Num() + Interest.Macro.Num();
 	if (Rows64 > MAX_int32)
 	{ OutError = TEXT("Oversized: terrain admission rows"); return false; }
 	const int32 Rows = FMath::Max(int32(Rows64), Interest.Admissions.Num());
@@ -125,13 +124,11 @@ bool FVoxelInterestManager::ReserveFinalization(FVoxelInterestSet& Interest, con
 	uint64 Bytes = Capacity(AllocatedBytes(Interest.Admissions), VoxelBoundedAllocation::ArrayBytes<FVoxelViewAdmission>(Rows)) +
 		Capacity(AllocatedBytes(Interest.AdmissionPriorities), VoxelBoundedAllocation::ArrayBytes<int32>(Rows)) +
 		Capacity(AllocatedBytes(Interest.ExactOrder), VoxelBoundedAllocation::ArrayBytes<FIntVector>(Interest.Exact.Num())) +
-		Capacity(AllocatedBytes(Interest.PlayableFineKeys), VoxelBoundedAllocation::ArrayBytes<FIntVector>(FineCount)) +
 		Capacity(AllocatedBytes(Interest.FinePagePriorities), VoxelBoundedAllocation::MapBytes<FVoxelFinePageKey, int32>(Pages)) +
 		Capacity(AllocatedBytes(Interest.FinePageServicePriorities), VoxelBoundedAllocation::MapBytes<FVoxelFinePageKey, FVoxelTerrainServicePriority>(Pages)) +
 		Capacity(AllocatedBytes(Interest.GeometryServicePriorities), VoxelBoundedAllocation::MapBytes<FVoxelTerrainSpatialKey, FVoxelTerrainServicePriority>(Interest.Geometry.Num())) +
 		Capacity(AllocatedBytes(Interest.CriticalFinePages), VoxelBoundedAllocation::SetBytes<FVoxelFinePageKey>(Pages)) +
 		Capacity(AllocatedBytes(Interest.CriticalDependencies), VoxelBoundedAllocation::SetBytes<FVoxelTerrainSpatialKey>(Interest.Geometry.Num())) +
-		Capacity(AllocatedBytes(Interest.VoxelProxyPriorities), VoxelBoundedAllocation::MapBytes<FVoxelViewKey, int32>(Interest.VoxelProxy.Num())) +
 		Capacity(AllocatedBytes(Interest.SurfacePriorities), VoxelBoundedAllocation::MapBytes<FVoxelSurfaceTileKey, int32>(Interest.Surface.Num())) +
 		Capacity(AllocatedBytes(Interest.MacroPriorities), VoxelBoundedAllocation::MapBytes<FVoxelMacroTileKey, int32>(Interest.Macro.Num()));
 	for (const auto& Lane : Interest.AdmissionLanes)
@@ -150,11 +147,9 @@ bool FVoxelInterestManager::ReserveFinalization(FVoxelInterestSet& Interest, con
 	for (auto& Lane : Interest.AdmissionLanes) Lane.Reserve(Rows);
 	Interest.ExactOrder.Reserve(Interest.Exact.Num());
 	for (auto& Lane : Interest.ExactAdmissionLanes) Lane.Reserve(Interest.Exact.Num());
-	Interest.PlayableFineKeys.Reserve(FineCount);
 	Interest.FinePagePriorities.Reserve(Pages); Interest.FinePageServicePriorities.Reserve(Pages);
 	Interest.GeometryServicePriorities.Reserve(Interest.Geometry.Num());
 	Interest.CriticalFinePages.Reserve(Pages); Interest.CriticalDependencies.Reserve(Interest.Geometry.Num());
-	Interest.VoxelProxyPriorities.Reserve(Interest.VoxelProxy.Num());
 	Interest.SurfacePriorities.Reserve(Interest.Surface.Num()); Interest.MacroPriorities.Reserve(Interest.Macro.Num());
 	OutError.Reset();
 	return true;
@@ -225,7 +220,6 @@ bool FVoxelInterestManager::BuildPublicationInputs(FVoxelInterestSet& Interest, 
 		VoxelBoundedAllocation::ArrayBytes<FVoxelTerrainGeometry>(Interest.Geometry.Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FIntVector>(Interest.FineSections->Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FIntVector>(Interest.Exact.Num()) +
-		VoxelBoundedAllocation::ArrayBytes<FVoxelViewKey>(Interest.VoxelProxy.Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FVoxelSurfaceTileKey>(Interest.Surface.Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FVoxelMacroTileKey>(Interest.Macro.Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FVoxelFinePageKey>(Interest.FinePagePlan->Pages.Num()) +
@@ -251,8 +245,6 @@ bool FVoxelInterestManager::BuildPublicationInputs(FVoxelInterestSet& Interest, 
 	for (const auto& Key : *Interest.FineSections) Inputs->Fine.Add(Key);
 	Inputs->RuntimeSections.Reserve(Interest.Exact.Num());
 	for (const auto& Pair : Interest.Exact) Inputs->RuntimeSections.Add(Pair.Key);
-	Inputs->Proxy.Reserve(Interest.VoxelProxy.Num());
-	for (const auto& Key : Interest.VoxelProxy) Inputs->Proxy.Add(Key);
 	Inputs->Surface.Reserve(Interest.Surface.Num());
 	for (const auto& Key : Interest.Surface) Inputs->Surface.Add(Key);
 	Inputs->Macro.Reserve(Interest.Macro.Num());
@@ -260,7 +252,15 @@ bool FVoxelInterestManager::BuildPublicationInputs(FVoxelInterestSet& Interest, 
 	Inputs->FinePages.Reserve(Interest.FinePagePlan->Pages.Num());
 	for (const auto& Key : Interest.FinePagePlan->Pages) Inputs->FinePages.Add(Key);
 	Inputs->FineShards.Reserve(Interest.FineShardDemands.Num());
-	for (const auto& Pair : Interest.FineShardDemands) Inputs->FineShards.Add(Pair.Key);
+	for (const auto& Pair : Interest.FineShardDemands)
+	{
+		if (Pair.Value.ServicePriority.Band <= EVoxelTerrainServiceBand::P1) Inputs->FineShards.Add(Pair.Key);
+	}
+	Inputs->CriticalFineShardCount = Inputs->FineShards.Num();
+	for (const auto& Pair : Interest.FineShardDemands)
+	{
+		if (Pair.Value.ServicePriority.Band > EVoxelTerrainServiceBand::P1) Inputs->FineShards.Add(Pair.Key);
+	}
 	Inputs->FineOwners.Reserve(Interest.FinePagePlan->SectionOwners.Num());
 	for (const auto& Pair : Interest.FinePagePlan->SectionOwners) Inputs->FineOwners.Add(Pair);
 	Inputs->Admissions.Reserve(Interest.Admissions.Num()); Inputs->Admissions.Append(Interest.Admissions);

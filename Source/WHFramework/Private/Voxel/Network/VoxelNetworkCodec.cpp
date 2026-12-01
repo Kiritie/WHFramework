@@ -513,8 +513,7 @@ bool FVoxelNetworkCodec::EncodeRepresentationRequest(
 	const FVoxelRepresentationRequest& InValue,
 	TArray<uint8>& OutBytes)
 {
-	if (InValue.Type == EVoxelRepresentationWireType::None ||
-		static_cast<uint8>(InValue.Type) > static_cast<uint8>(EVoxelRepresentationWireType::MacroTerrain) ||
+	if ((InValue.Type != EVoxelRepresentationWireType::SurfaceProxy && InValue.Type != EVoxelRepresentationWireType::MacroTerrain) ||
 		InValue.Serial == 0 ||
 		!ValidateWireKey(InValue.Key))
 	{
@@ -554,8 +553,7 @@ bool FVoxelNetworkCodec::DecodeRepresentationRequest(
 		static_cast<uint8>(Header.Geometry.Key.Representation) != static_cast<uint8>(Value.Type) + 1) return false;
 	Value.Geometry = Header.Geometry;
 	if (!Reader.End() ||
-		Value.Type == EVoxelRepresentationWireType::None ||
-		static_cast<uint8>(Value.Type) > static_cast<uint8>(EVoxelRepresentationWireType::MacroTerrain) ||
+		(Value.Type != EVoxelRepresentationWireType::SurfaceProxy && Value.Type != EVoxelRepresentationWireType::MacroTerrain) ||
 		Value.Serial == 0 ||
 		!ValidateWireKey(Value.Key))
 	{
@@ -570,8 +568,7 @@ bool FVoxelNetworkCodec::EncodeRepresentationReply(
 	TArray<uint8>& OutBytes,
 	FString& OutError)
 {
-	if (InValue.Type == EVoxelRepresentationWireType::None ||
-		static_cast<uint8>(InValue.Type) > static_cast<uint8>(EVoxelRepresentationWireType::MacroTerrain) ||
+	if ((InValue.Type != EVoxelRepresentationWireType::SurfaceProxy && InValue.Type != EVoxelRepresentationWireType::MacroTerrain) ||
 		InValue.Serial == 0 ||
 		!ValidateWireKey(InValue.Key) ||
 		static_cast<uint8>(InValue.Kind) > static_cast<uint8>(EVoxelRepresentationReplyKind::Rejected) ||
@@ -631,8 +628,7 @@ bool FVoxelNetworkCodec::DecodeRepresentationReplyView(TConstArrayView<uint8> In
 	Value.Kind = static_cast<EVoxelRepresentationReplyKind>(Reader.U8());
 	const auto Data = Reader.BlobView(MaxRepresentationBytes);
 	if (!Reader.End() ||
-		Value.Type == EVoxelRepresentationWireType::None ||
-		static_cast<uint8>(Value.Type) > static_cast<uint8>(EVoxelRepresentationWireType::MacroTerrain) ||
+		(Value.Type != EVoxelRepresentationWireType::SurfaceProxy && Value.Type != EVoxelRepresentationWireType::MacroTerrain) ||
 		Value.Serial == 0 ||
 		!ValidateWireKey(Value.Key) ||
 		static_cast<uint8>(Value.Kind) > static_cast<uint8>(EVoxelRepresentationReplyKind::Rejected) ||

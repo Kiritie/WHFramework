@@ -94,7 +94,13 @@ public:
 		const FVoxelHydrologyRegionKey& InKey,
 		FVoxelHydrologyPlanPtr& OutPlan,
 		FString& OutError,
-		const TAtomic<bool>* InCancel = nullptr) const;
+		const TAtomic<bool>* InCancel = nullptr, bool bInScheduleTopology = false) const;
+
+	bool AdvanceHydrologyPath(const FVoxelHydrologyRegionKey& InKey, FString& OutError, const TAtomic<bool>* InCancel) const;
+	bool CrossesRiverPath(const FIntPoint& From, const FIntPoint& To, bool& OutCrosses, FString& OutError) const;
+	bool SampleRoutePlanningColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError) const;
+	bool EnsureHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
+		FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel) const;
 
 	bool EnsureCavePlan(
 		const FVoxelGenerationTileKey& InKey,
@@ -164,6 +170,11 @@ public:
 		FVoxelSurfaceCandidate& OutCandidate,
 		FString& OutError,
 		const TAtomic<bool>* InCancel = nullptr) const;
+
+	/** A rejected base column never requests hydrology or enters the natural-column cache. */
+	bool SampleFilteredEnvironmentColumn(int32 InX, int32 InY,
+		TFunctionRef<bool(const FVoxelColumnSample&)> InAcceptBase, bool& OutAccepted,
+		FVoxelColumnSample& OutColumn, FString& OutError, const TAtomic<bool>* InCancel = nullptr) const;
 
 	bool SampleColumn(
 		int32 InX,
@@ -278,6 +289,9 @@ private:
 		FVoxelColumnSample& OutColumn,
 		FString& OutError,
 		const TAtomic<bool>* InCancel) const;
+
+	bool FinishNaturalColumn(int32 InX, int32 InY, FVoxelColumnSample& InOutColumn,
+		FString& OutError, const TAtomic<bool>* InCancel) const;
 
 	bool ApplyHydrology(
 		int32 InX,

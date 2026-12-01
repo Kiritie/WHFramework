@@ -15,7 +15,7 @@ FVoxelFineWindowSettings FVoxelFineStreamingPolicy::WindowSettings(const FVoxelS
 	Result.VerticalShiftStepCells = Side;
 	const int64 HorizontalMargin = int64(InView.FineRadiusCells) - InView.CollisionGuardRadiusCells - 14 - Result.ShiftStepCells - 1;
 	const int64 VerticalMargin = int64(InView.FineVerticalHalfExtentCells) -
-		FMath::Max<int64>(InView.CollisionGuardRadiusCells + 14ll, InView.FineLevel0VerticalHalfExtentCells + 8ll) - Side - 1;
+		InView.CollisionGuardRadiusCells - 14 - Side - 1;
 	Result.GuardMarginCells = int32(FMath::Clamp<int64>(FMath::Min(HorizontalMargin, VerticalMargin), 0, Side));
 	Result.MaximumShardCount = MaximumWindowShards;
 	Result.MinimumPreparationSeconds = MinimumPreparationSeconds;
@@ -44,12 +44,11 @@ FVoxelTerrainResourceLimits FVoxelFineStreamingPolicy::GeometryLimits() const
 bool FVoxelFineStreamingPolicy::Validate(const FVoxelStreamingSourceView& InView, FString& OutError) const
 {
 	const auto Window = WindowSettings(InView);
-	if (!Window.Validate(InView.FineLevel0RadiusCells, InView.CollisionGuardRadiusCells, OutError))
+	if (!Window.Validate(InView.CollisionGuardRadiusCells, OutError))
 	{
 		return false;
 	}
-	if (PolicyVersion != 1 || InView.FineLevel0VerticalHalfExtentCells <= 0 ||
-		int64(InView.FineVerticalHalfExtentCells) <= int64(InView.FineLevel0VerticalHalfExtentCells) + 8 + Window.GuardMarginCells + Window.VerticalShiftStepCells ||
+	if (PolicyVersion != 1 ||
 		MaximumPageLevel < 1 || MaximumPageLevel > 4 || ShardSideCells > (16 << MaximumPageLevel) ||
 		FirstMergeDistanceCells < ShardSideCells || FirstMergeDistanceCells > (16 << MaximumPageLevel) ||
 		!FMath::IsFinite(InView.FinePredictionSeconds) || InView.FinePredictionSeconds < 0.0 ||
@@ -59,7 +58,7 @@ bool FVoxelFineStreamingPolicy::Validate(const FVoxelStreamingSourceView& InView
 		MaximumResidentGeometryMegabytes < MaximumShardGeometryMegabytes || ResidentGeometryOverlapMegabytes < 1 ||
 		!GeometryLimits().IsValid() || ReservedNearWorkers < 1 || !FMath::IsFinite(MaximumBackgroundWaitSeconds) || MaximumBackgroundWaitSeconds <= 0.0)
 	{
-		OutError = TEXT("Fine 交互、Page、内存或调度配置不合法");
+		OutError = TEXT("Fine Page、内存或调度配置不合法");
 		return false;
 	}
 	OutError.Reset();

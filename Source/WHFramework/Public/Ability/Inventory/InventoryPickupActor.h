@@ -46,6 +46,9 @@ public:
     FPrimaryAssetId GetPublicItemId() const;
 
 protected:
+    UPROPERTY(EditDefaultsOnly, Category="Presentation")
+    bool bCastPresentationShadow = true;
+
     virtual void OnEnterInteract(IInteractionAgentInterface* InAgent) override;
     virtual void OnLeaveInteract(IInteractionAgentInterface* InAgent) override;
 

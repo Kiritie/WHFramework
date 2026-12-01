@@ -23,17 +23,15 @@ TSharedPtr<const FVoxelFineResidency, ESPMode::ThreadSafe> FVoxelFineResidency::
 }
 
 bool FVoxelFineResidency::Initialize(const FGuid& InSource, const FVoxelFineWindowSettings& InSettings,
-	const FIntVector& InPosition, const int32 InCoreRadiusCells, const int32 InCoreVerticalCells,
-	const int32 InGuardRadiusCells, const int32 InWorldMinZ, const int32 InWorldMaxZ, FString& OutError)
+	const FIntVector& InPosition, const int32 InGuardRadiusCells, const int32 InWorldMinZ, const int32 InWorldMaxZ, FString& OutError)
 {
-	if (!InSource.IsValid() || InCoreVerticalCells <= 0 ||
-		int64(InCoreVerticalCells) + 8 + InSettings.GuardMarginCells + InSettings.VerticalShiftStepCells >= InSettings.VerticalHalfExtentCells ||
-		!InSettings.Validate(InCoreRadiusCells, InGuardRadiusCells, OutError))
+	if (!InSource.IsValid())
 	{
-		if (OutError.IsEmpty())
-		{
-			OutError = TEXT("Fine Source 身份或 F0 竖向范围不合法");
-		}
+		OutError = TEXT("Fine Source 身份不合法");
+		return false;
+	}
+	if (!InSettings.Validate(InGuardRadiusCells, OutError))
+	{
 		return false;
 	}
 	FVoxelFineResidency Candidate;
@@ -41,8 +39,6 @@ bool FVoxelFineResidency::Initialize(const FGuid& InSource, const FVoxelFineWind
 	Candidate.Consumer = Consumer;
 	Candidate.Source = InSource;
 	Candidate.Settings = InSettings;
-	Candidate.CoreRadiusCells = InCoreRadiusCells;
-	Candidate.CoreVerticalCells = InCoreVerticalCells;
 	Candidate.GuardRadiusCells = InGuardRadiusCells;
 	Candidate.WorldMinZ = InWorldMinZ;
 	Candidate.WorldMaxZ = InWorldMaxZ;
@@ -78,13 +74,13 @@ bool FVoxelFineResidency::UpdateMovement(const FIntVector& InPosition, const FVe
 		OutError = TEXT("Fine 移动输入不合法或尚未初始化");
 		return false;
 	}
-	FIntVector NewCoreAnchor;
-	if (!FVoxelFineSpatial::TrySnap(InPosition, 16, NewCoreAnchor))
+	FIntVector NewGuardStart;
+	if (!FVoxelFineSpatial::TrySnap(InPosition, VoxelBlock::Size, NewGuardStart))
 	{
-		OutError = TEXT("Fine Core Anchor 越界");
+		OutError = TEXT("Fine Guard 起点越界");
 		return false;
 	}
-	NewCoreAnchor += FIntVector(8);
+	NewGuardStart += FIntVector(VoxelBlock::Size / 2);
 	const FVector Predicted = FVector(InPosition) + InVelocityCellsPerSecond * InPredictionSeconds;
 	if (Predicted.GetMin() < MIN_int32 + 32.0 || Predicted.GetMax() > MAX_int32 - 32.0)
 	{
@@ -93,37 +89,22 @@ bool FVoxelFineResidency::UpdateMovement(const FIntVector& InPosition, const FVe
 	}
 	FIntVector NewGuardEnd;
 	if (!FVoxelFineSpatial::TrySnap(FIntVector(FMath::FloorToInt(Predicted.X), FMath::FloorToInt(Predicted.Y),
-		FMath::FloorToInt(Predicted.Z)), 16, NewGuardEnd))
+		FMath::FloorToInt(Predicted.Z)), VoxelBlock::Size, NewGuardEnd))
 	{
 		OutError = TEXT("预测 Guard Anchor 越界");
 		return false;
 	}
-	NewGuardEnd += FIntVector(8);
+	NewGuardEnd += FIntVector(VoxelBlock::Size / 2);
 	FVoxelFineMovementDelta Candidate;
-	Candidate.bCoreChanged = !CoreAnchor.IsSet() || CoreAnchor.GetValue() != NewCoreAnchor;
-	Candidate.bGuardChanged = Candidate.bCoreChanged || !GuardEndAnchor.IsSet() || GuardEndAnchor.GetValue() != NewGuardEnd;
+	Candidate.bGuardChanged = !GuardStartAnchor.IsSet() || GuardStartAnchor.GetValue() != NewGuardStart ||
+		!GuardEndAnchor.IsSet() || GuardEndAnchor.GetValue() != NewGuardEnd;
 	Candidate.bPriorityChanged = LastPosition != InPosition || LastVelocity != InVelocityCellsPerSecond;
-	TSet<FIntVector> NewCore;
-	TSet<FIntVector> NewGuard;
-	FVoxelFineSpatialCapacity CoreCapacity{Resources, Consumer, EVoxelTerrainResourcePool::Input,
-		VoxelBoundedAllocation::WorkerSharedBytes<TSet<FIntVector>>()};
-	FVoxelFineSpatialCapacity GuardCapacity = CoreCapacity;
-	if (Candidate.bCoreChanged)
-	{
-		if (!FVoxelFineSpatial::GatherCore(NewCoreAnchor, CoreRadiusCells + 12, CoreVerticalCells + 8,
-			WorldMinZ, WorldMaxZ, NewCore, OutError, &CoreCapacity))
-		{
-			return false;
-		}
-		if (bInProduceDelta && !TVoxelFineSetDelta<FIntVector>::TryCalculate(GetCore(), NewCore,
-			Candidate.F0, OutError, Resources, Consumer))
-		{
-			return false;
-		}
-	}
 	if (Candidate.bGuardChanged)
 	{
-		if (!FVoxelFineSpatial::GatherSweptGuard(FVector(NewCoreAnchor), FVector(NewGuardEnd), GuardRadiusCells + 14,
+		TSet<FIntVector> NewGuard;
+		FVoxelFineSpatialCapacity GuardCapacity{Resources, Consumer, EVoxelTerrainResourcePool::Input,
+			VoxelBoundedAllocation::WorkerSharedBytes<TSet<FIntVector>>()};
+		if (!FVoxelFineSpatial::GatherSweptGuard(FVector(NewGuardStart), FVector(NewGuardEnd), GuardRadiusCells + 14,
 			WorldMinZ, WorldMaxZ, 262144, NewGuard, OutError, &GuardCapacity))
 		{
 			return false;
@@ -133,21 +114,10 @@ bool FVoxelFineResidency::UpdateMovement(const FIntVector& InPosition, const FVe
 		{
 			return false;
 		}
-	}
-	if (Candidate.bCoreChanged)
-	{
-		Core = CoreCapacity.Lease ? VoxelBoundedAllocation::MakeWorkerShared<TSet<FIntVector>>(CoreCapacity.Lease, MoveTemp(NewCore)) :
-			MakeShared<TSet<FIntVector>, ESPMode::ThreadSafe>(MoveTemp(NewCore));
-		CoreAnchor = NewCoreAnchor;
-	}
-	if (Candidate.bGuardChanged)
-	{
 		Guard = GuardCapacity.Lease ? VoxelBoundedAllocation::MakeWorkerShared<TSet<FIntVector>>(GuardCapacity.Lease, MoveTemp(NewGuard)) :
 			MakeShared<TSet<FIntVector>, ESPMode::ThreadSafe>(MoveTemp(NewGuard));
+		GuardStartAnchor = NewGuardStart;
 		GuardEndAnchor = NewGuardEnd;
-	}
-	if (Candidate.bCoreChanged || Candidate.bGuardChanged)
-	{
 		++RuntimeDemandRevision;
 	}
 	if (Candidate.bPriorityChanged || PriorityRevision == 0)
@@ -175,14 +145,12 @@ bool FVoxelFineResidency::GatherSafetySweep(const FVoxelFineSafetyContext& InSaf
 	const FVector Proposed(LastPosition);
 	const FVector Previous(InSafetyContext.LastAcceptedPosition);
 	const FVector Future = Proposed + LastVelocity * InSafetyContext.PredictionSeconds;
-	const double HorizontalExtent = FMath::Max(CoreRadiusCells + 12, GuardRadiusCells + 14);
-	const double VerticalExtent = FMath::Max(CoreVerticalCells + 8, GuardRadiusCells + 14);
+	const double Extent = GuardRadiusCells + 14;
 	FIntVector First;
 	FIntVector Last;
 	int64 SectionCount = 1;
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
-		const double Extent = Axis == 2 ? VerticalExtent : HorizontalExtent;
 		double Minimum = FMath::Min(FMath::Min(Previous[Axis], Proposed[Axis]), Future[Axis]) - Extent;
 		double Maximum = FMath::Max(FMath::Max(Previous[Axis], Proposed[Axis]), Future[Axis]) + Extent + 1.0;
 		if (Axis == 2)
@@ -198,8 +166,8 @@ bool FVoxelFineResidency::GatherSafetySweep(const FVoxelFineSafetyContext& InSaf
 		}
 		const int64 MinimumCell = FMath::FloorToInt64(Minimum);
 		const int64 MaximumCell = FMath::CeilToInt64(Maximum);
-		First[Axis] = int32(FVoxelFineSpatial::FloorDivide(MinimumCell, 16));
-		Last[Axis] = int32(FVoxelFineSpatial::FloorDivide(MaximumCell - 1, 16));
+		First[Axis] = int32(FVoxelFineSpatial::FloorDivide(MinimumCell, VoxelBlock::Size));
+		Last[Axis] = int32(FVoxelFineSpatial::FloorDivide(MaximumCell - 1, VoxelBlock::Size));
 		const int64 Count = int64(Last[Axis]) - First[Axis] + 1;
 		if (Count > 262144 / SectionCount)
 		{
@@ -242,7 +210,7 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 	if (bInCollectMissing)
 	{
 		FVoxelFineSpatialCapacity MissingCapacity{Resources, Consumer, EVoxelTerrainResourcePool::Input};
-		const int64 MaximumMissing64 = int64(GetCore().Num()) + GetGuard().Num() + Sweep.Num();
+		const int64 MaximumMissing64 = int64(GetGuard().Num()) + Sweep.Num();
 		if (MaximumMissing64 > MAX_int32)
 		{
 			OutError = TEXT("Oversized: Fine safety rows");
@@ -270,7 +238,6 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 		}
 		return bAllCovered;
 	};
-	Candidate.bWholeCoreCovered = CoversAll(GetCore());
 	Candidate.bWholeGuardCovered = CoversAll(GetGuard());
 	Candidate.bWholeSweepCovered = CoversAll(Sweep);
 	OutSafety = MoveTemp(Candidate);
@@ -301,7 +268,7 @@ bool FVoxelFineResidency::PrepareWindow(const FIntVector& InPosition, const FVec
 	OutDecision.bRequiresTravelBarrier = true;
 	if (LastPosition != InPosition || LastVelocity != InVelocityCellsPerSecond)
 	{
-		OutError = TEXT("必须先为同一移动提案更新Core和Guard");
+		OutError = TEXT("必须先为同一移动提案更新碰撞保护范围");
 		return false;
 	}
 	if (GetCurrent().Serial == 0 || InVelocityCellsPerSecond.ContainsNaN() || !FMath::IsFinite(InMeasuredPreparationSeconds))
@@ -313,50 +280,44 @@ bool FVoxelFineResidency::PrepareWindow(const FIntVector& InPosition, const FVec
 	Decision.bRequiresTravelBarrier = true;
 	const double Preparation = FMath::Clamp(InMeasuredPreparationSeconds,
 		Settings.MinimumPreparationSeconds, Settings.MaximumPreparationSeconds);
-	const double Speed = InVelocityCellsPerSecond.Size();
-	Decision.RequiredMarginCells = FMath::Max(CoreRadiusCells + 12, GuardRadiusCells + 14) +
-		Speed * Preparation + Settings.GuardMarginCells;
-	const double RequiredVertical = FMath::Max(CoreVerticalCells + 8, GuardRadiusCells + 14) +
-		FMath::Abs(InVelocityCellsPerSecond.Z) * Preparation + Settings.GuardMarginCells;
-	if (GetPending().IsSet())
+	const double Margin = GuardRadiusCells + 14 + Settings.GuardMarginCells;
+	Decision.RequiredMarginCells = Margin +
+		FMath::Max(FMath::Abs(InVelocityCellsPerSecond.X), FMath::Abs(InVelocityCellsPerSecond.Y)) * Preparation;
+	const FVoxelFineWindow* Existing = GetPending().IsSet() ? &GetPending().GetValue() : nullptr;
+	FIntVector GuardMin(MAX_int32), GuardMax(MIN_int32);
+	for (const FIntVector& Key : GetGuard())
 	{
-		const auto ContainsSections = [this](const TSet<FIntVector>& InSections)
-		{
-			for (const auto& Key : InSections)
-			{
-				const FVoxelGenerationBounds Bounds{Key * 16, (Key + FIntVector(1)) * 16};
-				if (!FVoxelFineSpatial::ContainsBounds(GetPending()->Bounds, Bounds))
-				{
-					return false;
-				}
-			}
-			return true;
-		};
-		if (ContainsSections(GetCore()) && ContainsSections(GetGuard()))
-		{
-			OutDecision = MoveTemp(Decision);
-			OutError.Reset();
-			return true;
-		}
+		GuardMin = GuardMin.ComponentMin(Key * VoxelBlock::Size);
+		GuardMax = GuardMax.ComponentMax((Key + FIntVector(1)) * VoxelBlock::Size);
 	}
-	FIntVector NewAnchor = GetCurrent().Anchor;
-	bool bShouldMove = false;
+	// The preparation front can advance while the committed window still protects the player.
+	// Keep the guard inside the trailing edge of the next window before changing that front.
+	const FVoxelFineWindow& Target = Existing ? *Existing : GetCurrent();
+	FIntVector NewAnchor = Target.Anchor;
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
-		const double Margin = Axis == 2 ? RequiredVertical : Decision.RequiredMarginCells;
+		const double Travel = InVelocityCellsPerSecond[Axis] * Preparation;
 		const double Position = InPosition[Axis];
-		const bool bCanExtendNegative = Axis != 2 || GetCurrent().Bounds.Min.Z > WorldMinZ;
-		const bool bCanExtendPositive = Axis != 2 || GetCurrent().Bounds.Max.Z < WorldMaxZ;
-		const double NegativeRemaining = Position - GetCurrent().Bounds.Min[Axis];
-		const double PositiveRemaining = GetCurrent().Bounds.Max[Axis] - Position;
-		const bool bNearNegative = bCanExtendNegative && NegativeRemaining <= Margin;
-		const bool bNearPositive = bCanExtendPositive && PositiveRemaining <= Margin;
+		const bool bCanExtendNegative = Axis != 2 || Target.Bounds.Min.Z > WorldMinZ;
+		const bool bCanExtendPositive = Axis != 2 || Target.Bounds.Max.Z < WorldMaxZ;
+		const double NegativeRemaining = Position - Target.Bounds.Min[Axis];
+		const double PositiveRemaining = Target.Bounds.Max[Axis] - Position;
+		const bool bGuardExitsNegative = Existing && bCanExtendNegative && GuardMin[Axis] < Target.Bounds.Min[Axis];
+		const bool bGuardExitsPositive = Existing && bCanExtendPositive && GuardMax[Axis] > Target.Bounds.Max[Axis];
+		const bool bNearNegative = bCanExtendNegative &&
+			(bGuardExitsNegative || NegativeRemaining <= Margin + FMath::Max(0.0, -Travel));
+		const bool bNearPositive = bCanExtendPositive &&
+			(bGuardExitsPositive || PositiveRemaining <= Margin + FMath::Max(0.0, Travel));
 		if (!bNearNegative && !bNearPositive)
 		{
 			continue;
 		}
 		int32 Direction = 0;
-		if (bNearNegative && bNearPositive)
+		if (bGuardExitsNegative != bGuardExitsPositive)
+		{
+			Direction = bGuardExitsNegative ? -1 : 1;
+		}
+		else if (bNearNegative && bNearPositive)
 		{
 			Direction = InVelocityCellsPerSecond[Axis] < 0.0 ? -1 : InVelocityCellsPerSecond[Axis] > 0.0 ? 1 :
 				(NegativeRemaining < PositiveRemaining ? -1 : 1);
@@ -365,33 +326,48 @@ bool FVoxelFineResidency::PrepareWindow(const FIntVector& InPosition, const FVec
 		{
 			Direction = bNearNegative ? -1 : 1;
 		}
-		const int64 Coordinate = int64(NewAnchor[Axis]) + int64(Direction) * (Axis == 2 ? Settings.VerticalShiftStepCells : Settings.ShiftStepCells);
+		const bool bGuardExits = Direction < 0 ? bGuardExitsNegative : bGuardExitsPositive;
+		if (Existing && !bGuardExits && Travel * Direction <= 0.0)
+		{
+			continue;
+		}
+		const int64 Step = Axis == 2 ? Settings.VerticalShiftStepCells : Settings.ShiftStepCells;
+		const int64 CurrentAnchor = GetCurrent().Anchor[Axis];
+		const int64 Radius = Axis == 2 ? Settings.VerticalHalfExtentCells : Settings.RadiusCells;
+		// A turn that has outgrown the pending window starts from the committed window on that axis.
+		const int64 Start = bGuardExits && (int64(Target.Anchor[Axis]) - CurrentAnchor) * Direction < 0 ?
+			CurrentAnchor : Target.Anchor[Axis];
+		const int64 GuardEdge = Direction > 0 ? GuardMax[Axis] : GuardMin[Axis];
+		const int64 Deficit = bGuardExits ? (GuardEdge - Start) * Direction - Radius : 0;
+		// 直接定位下一次可服务的窗口，错过多个步长时不逐个提交中间窗口。
+		const int64 Projected = int64(InPosition[Axis]) + FMath::RoundToInt64(Travel);
+		const int64 RequestedDistance = FMath::Max(Deficit, (Projected - Start) * Direction);
+		const int64 TrailingLimit = Direction > 0 ? int64(GuardMin[Axis]) + Radius - Start :
+			Start - (int64(GuardMax[Axis]) - Radius);
+		const int64 Steps = FMath::Min(FMath::Max<int64>(1, FMath::DivideAndRoundUp(FMath::Max<int64>(0, RequestedDistance), Step)),
+			FMath::Max<int64>(0, TrailingLimit / Step));
+		if (Steps == 0) continue;
+		const int64 Coordinate = Start + Direction * Steps * Step;
 		if (Coordinate < MIN_int32 || Coordinate > MAX_int32)
 		{
 			OutError = TEXT("Pending Anchor 越界");
 			return false;
 		}
-		NewAnchor[Axis] = int32(Coordinate);
-		bShouldMove = true;
-	}
-	if (!bShouldMove)
-	{
-		if (GetPending().IsSet())
+		if (Existing)
 		{
-			if (bInProduceDelta && !TVoxelFineSetDelta<FVoxelFineShardKey>::TryCalculate(
-				GetResidentShards(), GetCurrent().Shards, Decision.Residency, OutError, Resources, Consumer))
-			{
-				return false;
-			}
-			Pending.Reset();
-			Residents.Reset();
-			++ResidencyRevision;
+			const int64 Minimum = Axis == 2 ? FMath::Max<int64>(WorldMinZ, Coordinate - Radius) : Coordinate - Radius;
+			const int64 Maximum = Axis == 2 ? FMath::Min<int64>(WorldMaxZ, Coordinate + Radius) : Coordinate + Radius;
+			if (Direction > 0 ? Minimum > GuardMin[Axis] : Maximum < GuardMax[Axis]) continue;
 		}
+		NewAnchor[Axis] = int32(Coordinate);
+	}
+	if (!Existing && NewAnchor == GetCurrent().Anchor)
+	{
 		OutDecision = MoveTemp(Decision);
 		OutError.Reset();
 		return true;
 	}
-	if (GetPending().IsSet() && GetPending()->Anchor == NewAnchor)
+	if (Existing && Existing->Anchor == NewAnchor)
 	{
 		OutDecision = MoveTemp(Decision);
 		OutError.Reset();
@@ -458,27 +434,9 @@ bool FVoxelFineResidency::CommitPending(const uint64 InExpectedSerial,
 		OutError = TEXT("玩家已离开 Pending 可服务范围，不能交接到过时窗口");
 		return false;
 	}
-	for (const FIntVector& Key : GetCore())
-	{
-		const FVoxelGenerationBounds Bounds{Key * 16, (Key + FIntVector(1)) * 16};
-		if (!FVoxelFineSpatial::ContainsBounds(GetPending()->Bounds, Bounds))
-		{
-			OutError = TEXT("Pending 未完整容纳当前 F0 核心区");
-			return false;
-		}
-	}
-	for (const FVoxelFineShardKey& Key : GetPending()->Shards)
-	{
-		const FVoxelFineShardReadiness Evidence = InReadiness(Key);
-		if (!Evidence.bDataCurrent || !Evidence.bGeometryCurrent || !Evidence.bHighResolutionPresented)
-		{
-			OutError = TEXT("Pending Window 尚未形成当前版本的连续高分辨率覆盖");
-			return false;
-		}
-	}
 	for (const FIntVector& Key : GetGuard())
 	{
-		const FVoxelGenerationBounds Bounds{Key * 16, (Key + FIntVector(1)) * 16};
+		const FVoxelGenerationBounds Bounds{Key * VoxelBlock::Size, (Key + FIntVector(1)) * VoxelBlock::Size};
 		if (!FVoxelFineSpatial::ContainsBounds(GetPending()->Bounds, Bounds))
 		{
 			OutError = TEXT("Pending 未完整容纳当前前向碰撞范围");
@@ -488,6 +446,23 @@ bool FVoxelFineResidency::CommitPending(const uint64 InExpectedSerial,
 		{
 			OutError = TEXT("Pending Window 的前向碰撞尚未提交");
 			return false;
+		}
+	}
+	// 新增分片通常最后就绪。先检查它们，再验证重叠区域的当前版本。
+	const auto IsShardReady = [&InReadiness](const FVoxelFineShardKey& Key)
+	{
+		const FVoxelFineShardReadiness Evidence = InReadiness(Key);
+		return Evidence.bDataCurrent && Evidence.bGeometryCurrent && Evidence.bHighResolutionPresented;
+	};
+	for (const bool bCheckRetained : {false, true})
+	{
+		for (const FVoxelFineShardKey& Key : GetPending()->Shards)
+		{
+			if (GetCurrent().Shards.Contains(Key) == bCheckRetained && !IsShardReady(Key))
+			{
+				OutError = TEXT("Pending Window 尚未形成当前版本的连续高分辨率覆盖");
+				return false;
+			}
 		}
 	}
 	FVoxelFineSafetyResult Safety;
@@ -504,7 +479,7 @@ bool FVoxelFineResidency::CommitPending(const uint64 InExpectedSerial,
 	}
 	for (const FIntVector& Key : Sweep)
 	{
-		const FVoxelGenerationBounds Bounds{Key * 16, (Key + FIntVector(1)) * 16};
+		const FVoxelGenerationBounds Bounds{Key * VoxelBlock::Size, (Key + FIntVector(1)) * VoxelBlock::Size};
 		if (!FVoxelFineSpatial::ContainsBounds(GetPending()->Bounds, Bounds))
 		{
 			OutError = TEXT("Pending未完整容纳此次移动与预测的连续扫掠");
@@ -577,12 +552,6 @@ const TOptional<FVoxelFineWindow>& FVoxelFineResidency::GetPending() const
 {
 	static const TOptional<FVoxelFineWindow> Empty;
 	return Pending ? *Pending : Empty;
-}
-
-const TSet<FIntVector>& FVoxelFineResidency::GetCore() const
-{
-	static const TSet<FIntVector> Empty;
-	return Core ? *Core : Empty;
 }
 
 const TSet<FIntVector>& FVoxelFineResidency::GetGuard() const

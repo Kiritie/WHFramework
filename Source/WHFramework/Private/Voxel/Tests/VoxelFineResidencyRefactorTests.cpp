@@ -2,6 +2,8 @@
 
 #include "Misc/AutomationTest.h"
 #include "VoxelTestUtilities.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
+#include "Voxel/Generation/VoxelGenerationBinding.h"
 #include "Voxel/Streaming/VoxelFineResidency.h"
 #include "Voxel/Rendering/VoxelFinePageLayout.h"
 #include "Voxel/Rendering/VoxelFineBuildState.h"
@@ -20,7 +22,7 @@ bool FVoxelFineResidencyWindowTest::RunTest(const FString& InParameters)
     FString Error;
     FVoxelFineResidency Residency;
     if (!TestTrue(TEXT("初始化固定窗口"), Residency.Initialize(FGuid::NewGuid(), {}, FIntVector::ZeroValue,
-        32, 64, 80, -512, 512, Error)))
+        80, -512, 512, Error)))
     {
         AddError(Error);
         return false;
@@ -28,10 +30,10 @@ bool FVoxelFineResidencyWindowTest::RunTest(const FString& InParameters)
     const auto Original = Residency.GetCurrent();
     FVoxelFineMovementDelta Movement;
     TestTrue(TEXT("同一 Section 内移动"), Residency.UpdateMovement(FIntVector(7, 0, 0), FVector::ZeroVector, 0.0, Movement, Error));
-    TestFalse(TEXT("同一 Section 不改变 F0 集合"), Movement.bCoreChanged);
-    TestTrue(TEXT("越过 F0 Section 边界"), Residency.UpdateMovement(FIntVector(16, 0, 0), FVector::ZeroVector, 0.0, Movement, Error));
-    TestTrue(TEXT("只提交 Added 和 Removed，保留交集"), !Movement.F0.Added.IsEmpty() && !Movement.F0.Retained.IsEmpty());
-    TestEqual(TEXT("窗口 Anchor 不跟随 F0"), Residency.GetCurrent().Anchor, Original.Anchor);
+    TestFalse(TEXT("同一区段内移动不改变碰撞保护范围"), Movement.bGuardChanged);
+    TestTrue(TEXT("越过碰撞保护区段边界"), Residency.UpdateMovement(FIntVector(16, 0, 0), FVector::ZeroVector, 0.0, Movement, Error));
+    TestTrue(TEXT("只提交 Added 和 Removed，保留交集"), !Movement.Collision.Added.IsEmpty() && !Movement.Collision.Retained.IsEmpty());
+    TestEqual(TEXT("碰撞保护范围移动时窗口锚点保持不变"), Residency.GetCurrent().Anchor, Original.Anchor);
     TestTrue(TEXT("接近窗口边界"), Residency.UpdateMovement(FIntVector(144, 0, 0), FVector::ZeroVector, 0.0, Movement, Error));
     FVoxelFineMigrationDecision Decision;
     const FVoxelFineSafetyContext SafetyContext{1, 1, FIntVector::ZeroValue, 0.0};
@@ -70,7 +72,7 @@ bool FVoxelFineTravelCoverageTest::RunTest(const FString& InParameters)
     FString Error;
     FVoxelFineResidency Residency;
     if (!TestTrue(TEXT("初始化安全覆盖用例"), Residency.Initialize(FGuid::NewGuid(), {}, FIntVector::ZeroValue,
-        32, 64, 80, -512, 512, Error)))
+        80, -512, 512, Error)))
     {
         return false;
     }
@@ -141,28 +143,6 @@ bool FVoxelFineRevisionIsolationTest::RunTest(const FString& InParameters)
     Geometry->Pieces.Add({Input.Shard, Mesh});
     Geometry->bKnownEmpty = true;
     Geometry->bCoverageValidated = true;
-    const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
-    TestTrue(TEXT("边界使用生产容量池"), Resources->Configure({}));
-    TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> BoundaryLease;
-    const auto Consumer = FVoxelGenerationConsumerKey::Section(1, FGuid::NewGuid(), 7, Input.Shard.Min, 1);
-	const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineBoundarySnapshot>() +
-        VoxelBoundedAllocation::ArrayBytes<FVoxelFineAtomBoundary>(8) +
-        108 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(1);
-    if (!TestTrue(TEXT("完整边界分配前准入"), Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Resident, Bytes, BoundaryLease))) return false;
-    auto Boundary = MakeShared<FVoxelFineBoundarySnapshot, ESPMode::ThreadSafe>();
-    Boundary->Input = Input;
-    Boundary->ResourceLease = MoveTemp(BoundaryLease);
-    for (int32 Face = 0; Face < 6; ++Face) { Boundary->Owned[Face].Init(0, 1); Boundary->Halo[Face].Init(0, 1); }
-    Boundary->Atoms.Reserve(8);
-    for (int32 Z = 0; Z < 2; ++Z)
-    for (int32 Y = 0; Y < 2; ++Y)
-    for (int32 X = 0; X < 2; ++X)
-    {
-        auto& Atom = Boundary->Atoms.AddDefaulted_GetRef();
-        Atom.Section = Input.Shard.Min / 16 + FIntVector(X, Y, Z);
-        for (int32 Face = 0; Face < 6; ++Face) { Atom.Owned[Face].Init(0, 1); Atom.Halo[Face].Init(0, 1); }
-    }
-    Geometry->Boundary = MoveTemp(Boundary);
     TestEqual(TEXT("空网格仍是有效结果"), State.Complete(Attempt, false, Geometry, {}), EVoxelFineAttemptDisposition::Accepted);
     TestTrue(TEXT("空网格就绪有明确证明"), State.IsKnownEmpty());
     const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FrozenGeometry = State.GetPreparedGeometry();
@@ -373,6 +353,22 @@ namespace VoxelFineRefactorTest
     class FAuthoredOverlay final : public IVoxelGenerationOverlay
     {
     public:
+        explicit FAuthoredOverlay(TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InLease = {},
+            const FVoxelTerrainResources* InOwner = nullptr)
+            : Lease(MoveTemp(InLease)), Owner(InOwner)
+        {
+        }
+
+        virtual const FVoxelTerrainResources* GetResourceOwner() const override
+        {
+            return Owner;
+        }
+
+        virtual void VisitRequiredSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const override
+        {
+            FVoxelGenerationRequiredSourceScope::VisitLease(Lease.Get(), InVisit);
+        }
+
         virtual bool ApplySectionWindow(const FIntVector& InSectionCoordinate, const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> InOutBlocks,
             FString& OutError, const TAtomic<bool>* InCancel, TArrayView<uint8> InOutWritten = {}) const override
         {
@@ -396,6 +392,10 @@ namespace VoxelFineRefactorTest
             OutError.Reset();
             return true;
         }
+
+    private:
+        TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+        const FVoxelTerrainResources* Owner;
     };
 }
 
@@ -406,16 +406,19 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelFineExactSamplingTest,
 bool FVoxelFineExactSamplingTest::RunTest(const FString& InParameters)
 {
     FString Error;
-    const auto Config = VoxelTest::MakeGenerationConfig();
-    const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
+    // 此处验证同一生成事实的窗口、覆盖及存档合并顺序，使用无需水文调度的固定地形。
+    FVoxelGenerationRuntimeConfig FlatConfig = *VoxelTest::MakeGenerationConfig();
+    FlatConfig.TerrainType = EVoxelTerrainType::Superflat;
+    const auto ReferenceConfig = MakeShared<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe>(FlatConfig);
+    const auto ReferenceCache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
     const auto Authored = MakeShared<VoxelFineRefactorTest::FAuthoredOverlay, ESPMode::ThreadSafe>();
-    const auto Generator = MakeShared<FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache, Authored, false);
+    const FVoxelGenerationPipeline ReferenceGenerator(ReferenceConfig, ReferenceCache, Authored);
 	FVoxelSectionWindow MaskWindow;
 	TArray<FVoxelBlockState> MaskBlocks;
 	MaskBlocks.Init(FVoxelBlockState(9, 0), MaskWindow.Num());
 	TArray<uint8> Written;
 	Written.Init(0, MaskWindow.Num());
-	if (!TestTrue(TEXT("Authored write mask builds"), Generator->ApplyOverlayWithWriteMask(
+	if (!TestTrue(TEXT("Authored write mask builds"), ReferenceGenerator.ApplyOverlayWithWriteMask(
 		FIntVector(0, 0, 2), MaskWindow, MaskBlocks, Written, Error))) return false;
 	TestEqual(TEXT("A same-value authored write remains visible"), Written[MaskWindow.Index(FIntVector(0, 0, 1))], uint8(1));
 	TestEqual(TEXT("An untouched cell remains unmarked"), Written[MaskWindow.Index(FIntVector(2, 0, 1))], uint8(0));
@@ -424,19 +427,68 @@ bool FVoxelFineExactSamplingTest::RunTest(const FString& InParameters)
     Erased.Section = FIntVector(0, 0, 2);
     Erased.Revision = 1;
     Erased.Blocks.Add(256, FVoxelBlockState());
+    Erased.Blocks.Add(VoxelCoord::Linear(FIntVector(2, 0, 1)), FVoxelBlockState(9, 0));
+    Erased.Blocks.Add(VoxelCoord::Linear(FIntVector(2, 2, 1)), FVoxelBlockState(9, 0));
     Overlay->Sections.Add(Erased.Section, Erased);
+    FVoxelOverlaySnapshot PositiveX;
+    PositiveX.Section = FIntVector(2, 0, 2);
+    PositiveX.Revision = 1;
+    PositiveX.Blocks.Add(VoxelCoord::Linear(FIntVector(0, 3, 4)), FVoxelBlockState(9, 0));
+    PositiveX.Blocks.Add(VoxelCoord::Linear(FIntVector(7, 3, 4)), FVoxelBlockState());
+    PositiveX.Blocks.Add(VoxelCoord::Linear(FIntVector(1, 4, 5)), FVoxelBlockState(19, 0));
+    Overlay->Sections.Add(PositiveX.Section, MoveTemp(PositiveX));
+    FVoxelOverlaySnapshot NegativeY;
+    NegativeY.Section = FIntVector(0, -1, 2);
+    NegativeY.Revision = 1;
+    NegativeY.Blocks.Add(VoxelCoord::Linear(FIntVector(3, 15, 4)), FVoxelBlockState(9, 0));
+    Overlay->Sections.Add(NegativeY.Section, MoveTemp(NegativeY));
     FVoxelFineBuildAttempt Attempt;
     Attempt.Serial = 1;
     Attempt.Input.WorldEpoch = 1;
     Attempt.Input.Incarnation = 1;
-    Attempt.Input.GeneratorIdentity = Config->Recipe->RecipeHash;
     Attempt.Input.OverlayRevision = 1;
     Attempt.Input.Shard = {FIntVector(0, 0, 32), 32};
-    const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
-    TestTrue(TEXT("采样使用生产容量池"), Resources->Configure({}));
     const FVoxelGenerationConsumerKey Consumer{EVoxelGenerationConsumerKind::FineShard, 1, FGuid::NewGuid(), 1,
         EVoxelGenerationSpatialKind::Bounds, Attempt.Input.Shard.Min, Attempt.Input.Shard.Bounds().Max, Attempt.Serial};
-    FVoxelFineShardSampler Sampler(Generator, Overlay, Resources, Consumer);
+    TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources;
+    TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config;
+    TSharedPtr<FVoxelGenerationPlanCache, ESPMode::ThreadSafe> Cache;
+    TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
+    if (!TestTrue(TEXT("采样使用生产资源和生成缓存"),
+        FVoxelTerrainResources::Create({}, Consumer, Resources, Error) &&
+        FVoxelGenerationBinding::Freeze(FlatConfig, Resources.ToSharedRef(), Consumer, Config, Error) &&
+        FVoxelGenerationPlanCache::Create(Resources.ToSharedRef(), Consumer, Cache, Error, true, false)))
+    {
+        AddError(Error);
+        return false;
+    }
+    TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> OverlayLease;
+    if (!TestEqual(TEXT("项目覆盖使用同一资源池"),
+        Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input,
+            VoxelBoundedAllocation::WorkerSharedBytes<VoxelFineRefactorTest::FAuthoredOverlay>(), OverlayLease),
+        EVoxelTerrainResourceAdmission::Granted)) return false;
+    const auto BoundAuthored = VoxelBoundedAllocation::MakeWorkerShared<VoxelFineRefactorTest::FAuthoredOverlay>(
+        OverlayLease, OverlayLease, Resources.Get());
+    if (!TestTrue(TEXT("初始化生产生成管线"),
+        FVoxelGenerationPipeline::Create(Config.ToSharedRef(), Cache.ToSharedRef(), Generator, Error, BoundAuthored)))
+    {
+        AddError(Error);
+        return false;
+    }
+    Attempt.Input.GeneratorIdentity = Config->Recipe->RecipeHash;
+    FVoxelFineShardSampler Sampler(Generator.ToSharedRef(), Overlay, Resources.ToSharedRef(), Consumer);
+    FVoxelRegistrySnapshot ExternalRegistry;
+    ExternalRegistry.Definitions.SetNum(20);
+    auto& ExternalDefinition = ExternalRegistry.Definitions[19];
+    ExternalDefinition.TypeId = 19;
+    ExternalDefinition.Shape = EVoxelShapeKind::Custom;
+    auto& ExternalMesh = ExternalDefinition.BakedModel.AddDefaulted_GetRef();
+    ExternalMesh.PositionsCm = {{-50, -8, 2}, {-50, 8, 2}, {-50, 0, 20}};
+    ExternalMesh.Indices = {0, 1, 2};
+    for (const FVector& Vertex : ExternalMesh.PositionsCm) ExternalDefinition.ModelBoundsCm += Vertex;
+    const auto FineWindow = Attempt.Input.Shard.Bounds();
+    Sampler.SetExternalModelQuery(ExternalRegistry, 25, MakeArrayView(&FineWindow, 1),
+        {{33, 4, 37}, {34, 5, 38}});
     if (!TestTrue(TEXT("独立 Shard 采样初始化"), Sampler.Initialize(Attempt, Config->Recipe->RecipeHash,
         Config->Recipe->Settings.MinZ, Config->Recipe->Settings.MaxZ, Error)))
     {
@@ -461,16 +513,23 @@ bool FVoxelFineExactSamplingTest::RunTest(const FString& InParameters)
     {
         return false;
     }
+    TestTrue(TEXT("窗口外只采纳有实际伸入的存档模型，原所属格不变"),
+        Samples->ExternalModels.Num() == 1 && Samples->ExternalModels[0].Owner == FIntVector(33, 4, 37) &&
+        Samples->ExternalModels[0].PresentationCell == FIntVector(31, 4, 37));
     FVoxelBlockState State;
     TestTrue(TEXT("读取被删除的项目体素"), Samples->Snapshot.TrySample(FIntVector(0, 0, 1), State));
     TestTrue(TEXT("Persistent Air 覆盖项目生成结果"), State.IsAir());
     TestTrue(TEXT("读取未删除的项目体素"), Samples->Snapshot.TrySample(FIntVector(1, 0, 1), State));
     TestEqual(TEXT("保留项目生成 Overlay"), State.Pack(), FVoxelBlockState(9, 0).Pack());
+    TestTrue(TEXT("正 X 面读取存档编辑"), Samples->Snapshot.TrySample(FIntVector(32, 3, 4), State));
+    TestEqual(TEXT("面外未采样的存档编辑不覆盖 Halo"), State.Pack(), FVoxelBlockState(9, 0).Pack());
+    TestTrue(TEXT("负 Y 面读取存档编辑"), Samples->Snapshot.TrySample(FIntVector(3, -1, 4), State));
+    TestEqual(TEXT("负坐标 Halo 使用正确的面内顺序"), State.Pack(), FVoxelBlockState(9, 0).Pack());
     TMap<FIntVector, TArray<FVoxelBlockState>> Expected;
     for (const FIntVector& Key : RequiredSections)
     {
         FVoxelBlockState Generated[4096];
-        if (!Generator->GenerateSection(Key, MakeArrayView(Generated), Error, &Cancel))
+        if (!ReferenceGenerator.GenerateSection(Key, MakeArrayView(Generated), Error, &Cancel))
         {
             AddError(Error);
             return false;
@@ -508,6 +567,117 @@ bool FVoxelFineExactSamplingTest::RunTest(const FString& InParameters)
         }
     }
     TestTrue(TEXT("核心和六个面 Halo 与相同世界事实逐格一致"), bEqual);
+
+    Attempt.Input.Shard.SideCells = 2;
+    FVoxelGenerationConsumerKey SmallConsumer = Consumer;
+    SmallConsumer.Max = Attempt.Input.Shard.Bounds().Max;
+    FVoxelFineShardSampler SmallSampler(Generator.ToSharedRef(), Overlay, Resources.ToSharedRef(), SmallConsumer);
+    if (!TestTrue(TEXT("同一个 Section 内采样小 Shard 和邻面"), SmallSampler.Initialize(Attempt, Config->Recipe->RecipeHash,
+        Config->Recipe->Settings.MinZ, Config->Recipe->Settings.MaxZ, Error)))
+    {
+        AddError(Error);
+        return false;
+    }
+    if (!TestEqual(TEXT("小 Shard 采样完成"), SmallSampler.Advance(32, Cancel, Error), EVoxelFineBuildProgress::Complete))
+    {
+        AddError(Error);
+        return false;
+    }
+    const auto SmallSamples = SmallSampler.TakeResult();
+    if (!TestTrue(TEXT("取得小 Shard 采样"), SmallSamples.IsValid())) return false;
+    TestTrue(TEXT("同一 Section 内的核心仍由存档 Air 覆盖"),
+        SmallSamples->Snapshot.TrySample(FIntVector(0, 0, 1), State) && State.IsAir());
+    TestTrue(TEXT("同一 Section 内的正 X 邻面读取存档编辑"),
+        SmallSamples->Snapshot.TrySample(FIntVector(2, 0, 1), State) && State == FVoxelBlockState(9, 0));
+    TestFalse(TEXT("角点不属于任何邻面"), SmallSamples->Snapshot.TrySample(FIntVector(2, 2, 1), State));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelFineExternalModelTest,
+    "WHFramework.Voxel.FineRefactor.ExternalModel",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelFineExternalModelTest::RunTest(const FString& InParameters)
+{
+    const FVoxelGenerationBounds Window{{0, 0, 0}, {16, 16, 16}};
+    const FVoxelGenerationBounds Pending{{-16, 0, 0}, {0, 16, 16}};
+    const FIntVector Owner(-1, 3, 4);
+    const auto Registry = MakeShared<FVoxelRegistrySnapshot, ESPMode::ThreadSafe>();
+    Registry->Definitions.SetNum(2);
+    auto& Definition = Registry->Definitions[1];
+    Definition.TypeId = 1;
+    Definition.Shape = EVoxelShapeKind::Custom;
+    Definition.bSolid = true;
+    Definition.WorldRenderMesh = FSoftObjectPath(TEXT("/Engine/BasicShapes/Cube.Cube"));
+    auto& Mesh = Definition.BakedModel.AddDefaulted_GetRef();
+    Mesh.PositionsCm = {{70, -40, 20}, {70, 40, 20}, {70, 0, 80}};
+    Mesh.Indices = {0, 1, 2};
+    for (const FVector& Vertex : Mesh.PositionsCm) Definition.ModelBoundsCm += Vertex;
+
+    FVoxelFineExternalModel Model;
+    const FVoxelGenerationBounds BothWindows[]{Window, Pending};
+    TestFalse(TEXT("准备中的窗口包含所属格时，模型继续由原所属格发布"),
+        FVoxelFineExternalModel::Select(Owner, Definition, 100, MakeArrayView(BothWindows), Model));
+    TestFalse(TEXT("未实际伸入窗口的同类模型不发布"),
+        FVoxelFineExternalModel::Select(Owner - FIntVector(1, 0, 0), Definition, 100, MakeArrayView(&Window, 1), Model));
+    const FVoxelGenerationBounds ModelBoxOnly{{0, 4, 4}, {16, 16, 16}};
+    TestFalse(TEXT("外包围盒进入窗口但三角面未进入时不加载"),
+        FVoxelFineExternalModel::Select(Owner, [&Definition]
+        {
+            FVoxelRuntimeDefinition Corner = Definition;
+            Corner.BakedModel[0].PositionsCm = {{70, -40, 20}, {70, -10, 20}, {20, 100, 80}};
+            Corner.ModelBoundsCm = FBox(FVector(20, -40, 20), FVector(70, 100, 80));
+            return Corner;
+        }(), 100, MakeArrayView(&ModelBoxOnly, 1), Model));
+    if (!TestTrue(TEXT("已伸入窗口的外部模型保留原坐标"),
+        FVoxelFineExternalModel::Select(Owner, Definition, 100, MakeArrayView(&Window, 1), Model) &&
+        Model.Owner == Owner && Model.PresentationCell == FIntVector(0, 3, 4))) return false;
+
+    const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
+    const auto Shapes = MakeShared<FVoxelShapeRegistry, ESPMode::ThreadSafe>();
+    Shapes->BuildDefaults();
+    const auto Samples = MakeShared<FVoxelFineShardSamples, ESPMode::ThreadSafe>();
+    Samples->Attempt.Serial = 1;
+    Samples->Attempt.Input.WorldEpoch = 1;
+    Samples->Attempt.Input.Incarnation = 1;
+    Samples->Attempt.Input.Shard = {{}, 16};
+    Samples->Snapshot.GridSide = 16;
+    Samples->Snapshot.Blocks.Init(0, 4096);
+    for (int32 Face = 0; Face < 6; ++Face)
+    {
+        Samples->Snapshot.Known[Face] = true;
+        Samples->Snapshot.Halo[Face].Init(0, 256);
+    }
+    Samples->ExternalModels.Add(Model);
+    const FVoxelGenerationConsumerKey Consumer{EVoxelGenerationConsumerKind::FineShard, 1, FGuid::NewGuid(), 1,
+        EVoxelGenerationSpatialKind::Bounds, Window.Min, Window.Max, 1};
+    if (!TestTrue(TEXT("样本和稀疏模型持有输入容量"), Resources->Configure({}) &&
+        Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, Samples->AllocatedBytes(), Samples->ResourceLease))) return false;
+
+    FString Error;
+    FVoxelFineShardMeshing Mesher(Samples, Registry, Shapes, Resources, Consumer, 100);
+    if (!TestTrue(TEXT("生产网格构建接受外部模型"), Mesher.Initialize(1024 * 1024, 1024 * 1024, Error)))
+    {
+        AddError(Error);
+        return false;
+    }
+    const TAtomic<bool> Cancel(false);
+    auto Result = EVoxelFineBuildProgress::Working;
+    for (int32 Step = 0; Step < 32 && Result == EVoxelFineBuildProgress::Working; ++Step)
+    {
+        Result = Mesher.Advance(Cancel, Error);
+    }
+    if (!TestEqual(TEXT("外部模型网格构建成功"), Result, EVoxelFineBuildProgress::Complete))
+    {
+        AddError(Error);
+        return false;
+    }
+    const auto Geometry = Mesher.TakeResult();
+    if (!TestTrue(TEXT("空地形发布外部模型实例"), Geometry && Geometry->TriangleCount == 0 &&
+        Geometry->Pieces.Num() == 1 && Geometry->Pieces[0].Mesh &&
+        Geometry->Pieces[0].Mesh->WorldModelInstances.Num() == 1)) return false;
+    TestEqual(TEXT("实例保留原所属格"), Geometry->Pieces[0].Mesh->WorldModelInstances[0].OwnerCell, Owner);
+    TestFalse(TEXT("外部模型未改挂到发布格的碰撞"), Geometry->Pieces[0].bCollisionMeshCompatible);
     return true;
 }
 

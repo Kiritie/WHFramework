@@ -45,8 +45,6 @@ bool FVoxelSourceViewRangeAuthorityTest::RunTest(const FString& InParameters)
 		Second.GetCurrentWindow().Bounds.Min == SecondBounds.Min && Second.GetCurrentWindow().Bounds.Max == SecondBounds.Max);
 	const auto& Original = Before.Sources.FindChecked(Sources[0].Id);
 	TestEqual(TEXT("旧冻结快照仍保留原范围"), Original.GetCurrentWindow().Bounds.Max.X - Original.GetCurrentWindow().Bounds.Min.X, 256);
-	TestTrue(TEXT("扩大高精度范围不扩大F0交互核心"),
-		First.F0CoreSections.Num() == Original.F0CoreSections.Num() && First.F0CoreSections.Includes(Original.F0CoreSections));
 	return true;
 }
 

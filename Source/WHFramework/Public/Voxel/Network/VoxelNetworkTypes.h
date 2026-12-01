@@ -10,7 +10,7 @@
 class UPackageMap;
 class FVoxelTerrainResourceLease;
 
-static constexpr uint32 VoxelProtocolVersion = 12;
+static constexpr uint32 VoxelProtocolVersion = 13;
 
 USTRUCT()
 struct WHFRAMEWORK_API FVoxelRPCPacket
@@ -74,9 +74,8 @@ UENUM()
 enum class EVoxelRepresentationWireType : uint8
 {
 	None = 0,
-	VoxelProxy,
-	SurfaceProxy,
-	MacroTerrain
+	SurfaceProxy = 2,
+	MacroTerrain = 3
 };
 
 enum class EVoxelRepresentationReplyKind : uint8

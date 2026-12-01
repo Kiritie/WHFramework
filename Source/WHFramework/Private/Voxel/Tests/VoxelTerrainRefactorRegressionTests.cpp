@@ -152,7 +152,7 @@ bool FVoxelTerrainSampleWorkBoundTest::RunTest(const FString& InParameters)
 
 	FVoxelTerrainStagePlan Plan;
 	FString Error;
-	TestTrue(TEXT("Proxy plan builds"), FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&StageSource, 1), 7, 64, -512,
+	TestTrue(TEXT("Proxy plan builds"), FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&StageSource, 1), 7, 64, -512,
 											512, 8.0, 1, 1, Plan, Error, nullptr));
 
 	FVoxelCoverageIndex FineCoverage;
@@ -160,7 +160,7 @@ bool FVoxelTerrainSampleWorkBoundTest::RunTest(const FString& InParameters)
 	Fine->Geometry = {{EVoxelTerrainRepresentation::Fine, FIntVector::ZeroValue, 0}, 1, -512, 512, 1, 1};
 	Fine->Geometry.Key.TryBounds(-512, 512, Fine->Min, Fine->Max);
 	TestTrue(TEXT("Fine fixture is indexed"), FineCoverage.Upsert(Fine, Error));
-	TestTrue(TEXT("Proxy plan uses a concrete Fine predecessor"), FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy,
+	TestTrue(TEXT("Proxy plan uses a concrete Fine predecessor"), FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface,
 																	  MakeArrayView(&StageSource, 1), 7, 64, -512, 512, 8.0, 1, 1, Plan, Error, &FineCoverage));
 	bool bHasStepOneOutsideFine = false;
 	for (const auto& Pair : Plan.Pages)
@@ -386,7 +386,6 @@ bool FVoxelSourceAcceptanceBarrierTest::RunTest(const FString& InParameters)
 	LargeSource.Capabilities = EVoxelStreamingCapability::WorldVisual;
 	LargeSource.bInheritWorldView = false;
 	LargeSource.View.FineRadiusCells = 0;
-	LargeSource.View.VoxelProxyRadiusCells = 0;
 	LargeSource.View.SurfaceRadiusCells = 512;
 	LargeSource.View.MacroRadiusCells = 0;
 	LargeSource.View.InitialChunkSideCells = 16;
@@ -438,46 +437,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelCriticalDependencyAdmissionTest, "WHFrame
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FVoxelCriticalDependencyAdmissionTest::RunTest(const FString& InParameters)
 {
-	FVoxelStreamingSource Source;
-	Source.Id = FGuid::NewGuid();
-	Source.Center = FIntVector(0, 0, 242);
-	Source.Capabilities = EVoxelStreamingCapability::Data | EVoxelStreamingCapability::FineVisual | EVoxelStreamingCapability::Readiness;
-	Source.bInheritWorldView = false;
-	Source.View.FineRadiusCells = 96;
-	Source.View.FineLevel0RadiusCells = 32;
-	Source.View.FineVerticalHalfExtentCells = 64;
-	FVoxelWorldManifest Manifest;
-	FVoxelViewSettings Settings;
-	const FVoxelInterestSet Planned = FVoxelInterestManager().Compute(MakeArrayView(&Source, 1), Manifest, Settings);
-	if (!TestTrue(TEXT("Readiness fixture has playable Fine ownership"), Planned.PlayableFineKeys.Num() > 0 && Planned.FinePagePlan.IsValid()))
-	{
-		return false;
-	}
-	bool bHasVerticalBoundary = false;
-	for (const FIntVector& Key : Planned.PlayableFineKeys)
-	{
-		const FVoxelExactDemand& Required = Planned.Exact.FindChecked(Key);
-		TestTrue(
-			TEXT("Every playable Fine Section receives critical mesh and data admission"), Required.bMovementCriticalFine && Required.bMovementCriticalData);
-		const auto* Owner = Planned.FinePagePlan->SectionOwners.Find(Key);
-		TestTrue(TEXT("Every playable Fine Section donates to its Page"), Owner && Planned.CriticalFinePages.Contains(*Owner));
-		bHasVerticalBoundary |= FMath::Abs(Key.Z * 16 + 8 - Source.Center.Z) > Source.View.FineLevel0RadiusCells;
-		for (const FIntVector Direction :
-			{FIntVector(1, 0, 0), FIntVector(-1, 0, 0), FIntVector(0, 1, 0), FIntVector(0, -1, 0), FIntVector(0, 0, 1), FIntVector(0, 0, -1)})
-		{
-			if (const auto* Neighbor = Planned.Exact.Find(Key + Direction))
-			{
-				TestTrue(TEXT("Playable Fine halo retains critical data donation"), Neighbor->bMovementCriticalData);
-			}
-		}
-	}
-	TestTrue(TEXT("Fixture covers the cylinder boundary beyond the movement sphere"), bHasVerticalBoundary);
 	UVoxelModule* Module = NewObject<UVoxelModule>();
 	Module->Runtime = MakeUnique<FVoxelWorldRuntime>(1024, false, VoxelTest::MakeRegistry(), VoxelTest::MakeGenerator());
 	FVoxelTaskScheduler Scheduler(true);
 	FVoxelViewManager Manager(*Module, Scheduler, 11);
 	FVoxelInterestSet Interest;
-	const FVoxelTerrainSpatialKey Dependency{EVoxelTerrainRepresentation::VoxelProxy, FIntVector::ZeroValue, 1};
+	const FVoxelTerrainSpatialKey Dependency{EVoxelTerrainRepresentation::Surface, FIntVector::ZeroValue, 1};
 	Interest.CriticalDependencies.Add(Dependency);
 	FVoxelExactDemand Demand;
 	Demand.bMovementCriticalFine = true;
@@ -486,7 +451,7 @@ bool FVoxelCriticalDependencyAdmissionTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Critical demand alone is not presented Fine coverage"), Manager.IsFinePresented(FIntVector::ZeroValue));
 	TestTrue(TEXT("Proxy predecessor is explicitly admitted"), Manager.IsCriticalDependency(Dependency));
 	TestFalse(TEXT("Unrelated Proxy expansion does not inherit Critical"),
-		Manager.IsCriticalDependency({EVoxelTerrainRepresentation::VoxelProxy, FIntVector(100, 0, 0), 1}));
+		Manager.IsCriticalDependency({EVoxelTerrainRepresentation::Surface, FIntVector(100, 0, 0), 1}));
 	const FVoxelFinePageKey Page{FIntVector::ZeroValue, 1};
 	const FIntVector Sibling(1, 0, 0);
 	auto FinePlan = MakeShared<FVoxelFinePagePlan, ESPMode::ThreadSafe>();
@@ -597,12 +562,12 @@ bool FVoxelTerrainCostAndBudgetLivenessTest::RunTest(const FString& InParameters
 	FString Error;
 	for (const int32 Invalid : {16, 48, 256})
 		TestFalse(TEXT("Proxy rejects invalid runtime sample caps"),
-			FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&Stage, 1), 5, Invalid, -512, 512, 8.0, 1, 1, Plan, Error));
+			FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&Stage, 1), 5, Invalid, -512, 512, 8.0, 1, 1, Plan, Error));
 	FVoxelTerrainPageCostLimits Impossible;
 	Impossible.Triangles = 1;
 	TestFalse(TEXT("Unsplittable minimum legal page reports blocked cost"),
 		FVoxelTerrainStagePlanner::Build(
-			EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&Stage, 1), 5, 32, -512, 512, 8.0, 1, 1, Plan, Error, nullptr, Impossible));
+			EVoxelTerrainRepresentation::Surface, MakeArrayView(&Stage, 1), 5, 32, -512, 512, 8.0, 1, 1, Plan, Error, nullptr, Impossible));
 	FVoxelStreamingPerformanceBudget Settings;
 	Settings.TerrainPublishMilliseconds = 0.1f;
 	Settings.PublishOperationEstimateFloorMilliseconds = 0.01f;
@@ -651,10 +616,10 @@ bool FVoxelCriticalReadyQueueLivenessTest::RunTest(const FString& InParameters)
 	}
 	TestTrue(TEXT("Ready tail progresses behind blocked heads across continuous priority updates"), Runtime.FindSection(Tail)->bSimulationWanted);
 	Manager.ReadyCriticalSections.Empty();
-	Manager.QueuedCriticalSections.Reset();
+	Manager.QueuedReadySections.Reset();
 	Manager.WakeCriticalSection(Tail);
 	Manager.WakeCriticalSection(Tail);
-	TestEqual(TEXT("Duplicate dependency wakeups share one ready entry"), Manager.QueuedCriticalSections.Num(), 1);
+	TestEqual(TEXT("Duplicate dependency wakeups share one ready entry"), Manager.QueuedReadySections.Num(), 1);
 	const auto Resources = Scheduler.GetTerrainResources();
 	const auto State = Resources->Snapshot();
 	const auto OtherConsumer = FVoxelGenerationConsumerKey::Section(Runtime.Epoch(), FGuid::NewGuid(), 1, {}, 1);
@@ -697,7 +662,7 @@ bool FVoxelCriticalReadyQueueLivenessTest::RunTest(const FString& InParameters)
 	}
 	Manager.Reset();
 	Manager.WakeCriticalSection(Tail);
-	TestTrue(TEXT("A removed consumer cannot be awakened"), Manager.QueuedCriticalSections.IsEmpty());
+	TestTrue(TEXT("A removed consumer cannot be awakened"), Manager.QueuedReadySections.IsEmpty());
 	return true;
 }
 

@@ -6,10 +6,8 @@
 
 bool VoxelViewLod::ValidateTopology(const FVoxelLodTopologySettings& InSettings, FString& OutError)
 {
-	if (InSettings.MaximumFineLevel > 4 || InSettings.MaximumVoxelProxyLevel < 1 || InSettings.MaximumVoxelProxyLevel > 20 ||
-		InSettings.MaximumVoxelProxySamplesPerAxis < 32 || InSettings.MaximumVoxelProxySamplesPerAxis > 128 ||
-		InSettings.MaximumHeightfieldSamplesPerAxis < 16 || InSettings.MaximumHeightfieldSamplesPerAxis > 256 ||
-		!FMath::IsPowerOfTwo(InSettings.MaximumVoxelProxySamplesPerAxis) || !FMath::IsPowerOfTwo(InSettings.MaximumHeightfieldSamplesPerAxis) ||
+	if (InSettings.MaximumFineLevel > 4 || InSettings.MaximumHeightfieldSamplesPerAxis < 16 || InSettings.MaximumHeightfieldSamplesPerAxis > 256 ||
+		!FMath::IsPowerOfTwo(InSettings.MaximumHeightfieldSamplesPerAxis) ||
 		InSettings.MaximumPageEstimatedTriangles < 524288 || InSettings.MaximumPageEstimatedTriangles > 4194304 ||
 		InSettings.MaximumPageEstimatedMeshMegabytes < 128 || InSettings.MaximumPageEstimatedMeshMegabytes > 1024 ||
 		!FMath::IsFinite(InSettings.MaximumPageEstimatedBuildMilliseconds) || InSettings.MaximumPageEstimatedBuildMilliseconds < 8.0f ||
@@ -23,16 +21,10 @@ bool VoxelViewLod::ValidateTopology(const FVoxelLodTopologySettings& InSettings,
 	return true;
 }
 
-uint8 VoxelViewLod::MinimumVoxelProxyLevel(const FVoxelLodTopologySettings& InSettings)
-{
-	return 1;
-}
-
 FVoxelResolvedViewRanges VoxelViewLod::ResolveViewRanges(const FVoxelStreamingSource& InSource)
 {
 	FVoxelResolvedViewRanges Result;
 	Result.Fine = FMath::Max(0, InSource.View.FineRadiusCells);
-	Result.Proxy = Result.Fine;
 	Result.Surface = FMath::Max(Result.Fine, InSource.View.SurfaceRadiusCells);
 	Result.Macro = FMath::Max(Result.Surface, InSource.View.MacroRadiusCells);
 	return Result;
@@ -50,7 +42,7 @@ FVoxelResolvedViewRanges VoxelViewLod::ResolveReplanSteps(
 	(void)InAccepted;
 	const FVoxelResolvedViewRanges Ranges = ResolveViewRanges(InSource);
 	const float Fraction = InSettings.Planning.ReplanDistanceFraction;
-	return {ResolveReplanCells(Ranges.Fine, Fraction, InSource.View.InitialChunkSideCells), ResolveReplanCells(Ranges.Proxy, Fraction, 16),
+	return {ResolveReplanCells(Ranges.Fine, Fraction, InSource.View.InitialChunkSideCells),
 		ResolveReplanCells(Ranges.Surface, Fraction, 16), ResolveReplanCells(Ranges.Macro, Fraction, 16)};
 }
 

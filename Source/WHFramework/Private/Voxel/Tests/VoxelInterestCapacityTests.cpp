@@ -21,8 +21,6 @@ bool FVoxelInterestPriorityPublicationTest::RunTest(const FString& InParameters)
 	auto& Contribution = Prepared.Sources.Add(Source.Id);
 	Contribution.Source = Source;
 	Contribution.DataSections.Add(FIntVector::ZeroValue);
-	Contribution.FineDataSections.Add(FIntVector::ZeroValue);
-	Contribution.F0CoreSections.Add(FIntVector::ZeroValue);
 	auto& Demand = Prepared.Exact.Add(FIntVector::ZeroValue);
 	Demand.bData = Demand.bExact = Demand.bFineRender = Demand.bMovementCriticalFine = true;
 	FVoxelWorldManifest Manifest;
@@ -202,7 +200,7 @@ bool FVoxelFinePendingReverseCapacityTest::RunTest(const FString& InParameters)
 	FVoxelFineResidency Residency;
 	Residency.BindResources(Resources, Consumer);
 	FString Error;
-	if (!Residency.Initialize(FGuid::NewGuid(), {}, {}, 32, 64, 80, -512, 512, Error)) return false;
+	if (!Residency.Initialize(FGuid::NewGuid(), {}, {}, 80, -512, 512, Error)) return false;
 	const uint64 CurrentSerial = Residency.GetCurrent().Serial;
 	FVoxelFineMovementDelta Movement;
 	FVoxelFineMigrationDecision Decision;

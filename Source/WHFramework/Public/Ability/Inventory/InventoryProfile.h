@@ -105,6 +105,7 @@ struct WHFRAMEWORK_API FInventorySlotDefinition
 struct WHFRAMEWORK_API FInventoryProfileDefinition
 {
     FPrimaryAssetId ProfileId;
+    FGameplayTagContainer Tags;
     TArray<FInventorySlotDefinition> Slots;
 
     static bool Build(const FPrimaryAssetId& InProfileId, TConstArrayView<FInventorySlotGroupDefinition> InGroups, FInventoryProfileDefinition& OutDefinition, FString& OutError);
@@ -120,6 +121,9 @@ class WHFRAMEWORK_API UInventoryProfile : public UPrimaryDataAsset
     GENERATED_BODY()
 
 public:
+    UPROPERTY(EditAnywhere, BlueprintReadOnly)
+    FGameplayTagContainer Tags;
+
     UPROPERTY(EditAnywhere, BlueprintReadOnly)
     TArray<FInventorySlotGroupDefinition> Groups;
 

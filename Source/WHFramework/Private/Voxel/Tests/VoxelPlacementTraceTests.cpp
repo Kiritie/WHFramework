@@ -91,6 +91,16 @@ bool FVoxelCrossCellModelTraceTest::RunTest(const FString& InParameters)
 	FString PaddingError;
 	TestTrue(TEXT("Cross-cell bounds produce a streaming margin"),
 		Definitions.GetCustomModelPaddingCells(100, Padding, PaddingError) && Padding == 1);
+	FIntVector MinOwner;
+	FIntVector MaxOwner;
+	TestTrue(TEXT("Only the owner whose model reaches into the adjacent cell is selected"),
+		Definitions.GetCustomModelOwnerRange(FBox(FVector(500, 410, 425), FVector(550, 490, 475)), 100, MinOwner, MaxOwner) &&
+		MinOwner == FIntVector(4, 4, 4) && MaxOwner == MinOwner);
+	TestFalse(TEXT("A window beyond the model's actual overhang has no owner"),
+		Definitions.GetCustomModelOwnerRange(FBox(FVector(521, 410, 425), FVector(550, 490, 475)), 100, MinOwner, MaxOwner));
+	TestTrue(TEXT("The owner range works across negative cell coordinates"),
+		Definitions.GetCustomModelOwnerRange(FBox(FVector(-500, 410, 425), FVector(-450, 490, 475)), 100, MinOwner, MaxOwner) &&
+		MinOwner == FIntVector(-6, 4, 4) && MaxOwner == MinOwner);
 	FVoxelRegistrySnapshot DiagonalBounds;
 	DiagonalBounds.CustomModelBoundsCm = FBox(FVector(-150, -150, 0), FVector(0, 0, 100));
 	TestTrue(TEXT("Diagonal overhang uses a conservative radial margin"),

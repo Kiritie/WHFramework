@@ -275,8 +275,8 @@ bool FVoxelNavigationSurfaceBuilder::Build(const FVoxelSectionSnapshot& InSectio
 {
 	if (OutError) OutError->Reset();
 	if (!FMath::IsFinite(InCellSize) || !FMath::IsFinite(InClearance) || InCellSize <= 0.0 ||
-		InClearance <= 0.0 || InClearance / InCellSize > 32.0 || InSection.GridSide != 16 ||
-		(InAbove && InAbove->GridSide != 16) || (InSecondAbove && InSecondAbove->GridSide != 16))
+		InClearance <= 0.0 || InClearance / InCellSize > 32.0 || InSection.GridSide != VoxelBlock::Size ||
+		(InAbove && InAbove->GridSide != VoxelBlock::Size) || (InSecondAbove && InSecondAbove->GridSide != VoxelBlock::Size))
 	{
 		return false;
 	}
@@ -285,27 +285,27 @@ bool FVoxelNavigationSurfaceBuilder::Build(const FVoxelSectionSnapshot& InSectio
 	const int32 ClearanceCells = FMath::CeilToInt(InClearance / InCellSize);
 	auto Read = [&](const FIntVector& InLocal, FVoxelBlockState& OutState)
 	{
-		if (InLocal.Z >= 32)
+		if (InLocal.Z >= 2 * VoxelBlock::Size)
 		{
-			return InSecondAbove && InLocal.Z < 48 && InSecondAbove->TrySample(InLocal - FIntVector(0, 0, 32), OutState);
+			return InSecondAbove && InLocal.Z < 3 * VoxelBlock::Size && InSecondAbove->TrySample(InLocal - FIntVector(0, 0, 2 * VoxelBlock::Size), OutState);
 		}
-		if (InLocal.Z >= 16)
+		if (InLocal.Z >= VoxelBlock::Size)
 		{
-			return InAbove && InLocal.Z < 32 && InAbove->TrySample(InLocal - FIntVector(0, 0, 16), OutState);
+			return InAbove && InLocal.Z < 2 * VoxelBlock::Size && InAbove->TrySample(InLocal - FIntVector(0, 0, VoxelBlock::Size), OutState);
 		}
 		return InLocal.Z >= 0 && InSection.TrySample(InLocal, OutState);
 	};
 	const auto VisitFaces = [&](auto&& InEmit)
 	{
-		for (int32 Height = 0; Height < 16; ++Height)
+		for (int32 Height = 0; Height < VoxelBlock::Size; ++Height)
 		{
 			if (InCancel && InCancel->Load())
 			{
 				return false;
 			}
-			for (int32 Row = 0; Row < 16; ++Row)
+			for (int32 Row = 0; Row < VoxelBlock::Size; ++Row)
 			{
-				for (int32 Column = 0; Column < 16; ++Column)
+				for (int32 Column = 0; Column < VoxelBlock::Size; ++Column)
 				{
 					const FIntVector Cell(Column, Row, Height);
 					FVoxelBlockState State;

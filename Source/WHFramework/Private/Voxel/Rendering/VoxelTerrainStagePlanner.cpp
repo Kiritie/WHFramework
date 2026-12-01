@@ -262,12 +262,10 @@ bool ValidateStagePolicy(const EVoxelTerrainRepresentation Representation, const
 	const int32 MaximumSamples, const int32 MinZ, const int32 MaxZ, const double Pixels,
 	const FVoxelTerrainPageCostLimits& Limits, FString& Error)
 {
-	if ((Representation != EVoxelTerrainRepresentation::VoxelProxy && Representation != EVoxelTerrainRepresentation::Surface &&
+	if ((Representation != EVoxelTerrainRepresentation::Surface &&
 		Representation != EVoxelTerrainRepresentation::Macro) || MaximumLevel > VoxelStreamingGeometry::MaximumSpatialLevel ||
 		MinZ >= MaxZ || !FMath::IsFinite(Pixels) || Pixels <= 0.0 || !FMath::IsPowerOfTwo(MaximumSamples) ||
-		MaximumSamples < (Representation == EVoxelTerrainRepresentation::VoxelProxy ? 32 : 16) ||
-		MaximumSamples > (Representation == EVoxelTerrainRepresentation::VoxelProxy ? 128 : 256) ||
-		(Representation == EVoxelTerrainRepresentation::VoxelProxy && MaximumLevel < 1) || Limits.Triangles == 0 || Limits.MeshBytes == 0 ||
+		MaximumSamples < 16 || MaximumSamples > 256 || Limits.Triangles == 0 || Limits.MeshBytes == 0 ||
 		!FMath::IsFinite(Limits.BuildMilliseconds) || Limits.BuildMilliseconds <= 0.0)
 	{
 		Error = TEXT("Invalid coarse stage policy");
@@ -322,7 +320,7 @@ bool FVoxelTerrainStagePlanner::Build(const EVoxelTerrainRepresentation InRepres
 {
 	if (!ValidateStagePolicy(InRepresentation, InMaximumLevel, InMaximumSamplesPerAxis, InWorldMinZ, InWorldMaxZ,
 		InTargetPixels, InCostLimits, OutError) ||
-		!ValidateStageSources(InSources, InRepresentation != EVoxelTerrainRepresentation::VoxelProxy,
+		!ValidateStageSources(InSources, true,
 			InMaximumLevel, InWorldMinZ, InWorldMaxZ, OutError))
 	{
 		return false;
@@ -405,7 +403,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 		return false;
 	}
 	if (!ValidateStagePolicy(Representation, MaximumLevel, MaximumSamples, MinZ, MaxZ, Pixels, Limits, Error) ||
-		!ValidateStageSources(Cache.SourceInputs->Values, Representation != EVoxelTerrainRepresentation::VoxelProxy,
+		!ValidateStageSources(Cache.SourceInputs->Values, true,
 			MaximumLevel, MinZ, MaxZ, Error))
 	{
 		return false;
@@ -432,7 +430,6 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 			if (Cache.Work && !Cache.bCapacityBlocked && !Error.StartsWith(TEXT("PlanningPending"))) Cache.Work->bTerminal = true;
 		}
 	};
-	const bool Column = Representation != EVoxelTerrainRepresentation::VoxelProxy;
 	FVoxelCoverageIndex EmptyCoverage;
 	const FVoxelCoverageIndex& InputCoverage = Predecessor ? *Predecessor : EmptyCoverage;
 	const auto SameCoverage = [&](const FVoxelCoverageIndex& Old)
@@ -537,7 +534,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 				const bool SamePending = !Batches[1] || (Pending && Now && SameStageInfluence(*Pending, *Now));
 				if (!PolicyChanged && SameAccepted && SamePending) continue;
 				FVoxelTerrainStageRootRange Range;
-				if (StageSourceRootRange(Source, Column, MaximumLevel, MinZ, MaxZ, Range)) Work->Ranges.Add(Range);
+				if (StageSourceRootRange(Source, true, MaximumLevel, MinZ, MaxZ, Range)) Work->Ranges.Add(Range);
 			}
 		}
 		const auto AddPredecessorChanges = [&](const FVoxelCoverageIndex& Old)
@@ -551,7 +548,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 					for (int32 Axis = 0; Axis < 3; ++Axis)
 					{ Min[Axis] = int32(FMath::Max<int64>(MIN_int32, int64(Min[Axis]) - 1)); Max[Axis] = int32(FMath::Min<int64>(MAX_int32, int64(Max[Axis]) + 1)); }
 					FVoxelTerrainStageRootRange Range;
-					if (StageRangeForBounds(Min, Max, Column, MaximumLevel, Range)) Work->Ranges.Add(Range);
+					if (StageRangeForBounds(Min, Max, true, MaximumLevel, Range)) Work->Ranges.Add(Range);
 				}
 			});
 		};
@@ -637,13 +634,13 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 			{
 				FIntVector PageMin, PageMax;
 				if (!Pair.Key.TryBounds(MinZ, MaxZ, PageMin, PageMax)) { Error = TEXT("Invalid changed root output bounds"); return false; }
-				for (int32 Axis = 0; Axis < (Column ? 2 : 3); ++Axis) for (const int32 Sign : {-1, 1})
+				for (int32 Axis = 0; Axis < 2; ++Axis) for (const int32 Sign : {-1, 1})
 				{
 					if (Sign < 0 && PageMin[Axis] == MIN_int32) continue;
 					FIntVector Point = PageMin + (PageMax - PageMin) / 2; Point[Axis] = Sign < 0 ? PageMin[Axis] - 1 : PageMax[Axis];
 					const int64 Side = int64(16) << MaximumLevel;
 					const FVoxelTerrainSpatialKey NeighborRoot{Representation, FIntVector(int32(VoxelStreamingGeometry::FloorDivide(Point.X, Side)),
-						int32(VoxelStreamingGeometry::FloorDivide(Point.Y, Side)), Column ? 0 : int32(VoxelStreamingGeometry::FloorDivide(Point.Z, Side))), MaximumLevel};
+						int32(VoxelStreamingGeometry::FloorDivide(Point.Y, Side)), 0), MaximumLevel};
 					const auto Neighbor = FindStageSpatialRoot(*Work.Candidate, NeighborRoot);
 					bool BalanceReady = true;
 					const auto Touch = [&](auto&& Self, const FVoxelTerrainStageCacheNode* Node) -> void
@@ -653,7 +650,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 						if (!Node->Geometry.Key.TryBounds(MinZ, MaxZ, OtherMin, OtherMax)) return;
 						const int32 Face = Sign < 0 ? PageMin[Axis] : PageMax[Axis];
 						if (OtherMin[Axis] > Face || OtherMax[Axis] < Face) return;
-						for (int32 A = 0; A < (Column ? 2 : 3); ++A) if (A != Axis && (OtherMin[A] >= PageMax[A] || OtherMax[A] <= PageMin[A])) return;
+						for (int32 A = 0; A < 2; ++A) if (A != Axis && (OtherMin[A] >= PageMax[A] || OtherMax[A] <= PageMin[A])) return;
 						if (!Node->bPage) { for (const auto& Child : Node->Children) Self(Self, Child.Get()); return; }
 						if ((Sign < 0 ? OtherMax[Axis] : OtherMin[Axis]) != Face) return;
 						if (Node->Geometry.Key.Level > Pair.Key.Level + 1)
@@ -880,8 +877,7 @@ bool FVoxelTerrainStagePlanner::Visit(const FVoxelTerrainSpatialKey& InKey, TCon
 		int32 Step = 1;
 		bool bFloor = false;
 		if (!VoxelStreamingGeometry::ResolveSampleStep(FMath::Max(Distance, double(Entry.MinimumSamplingDistanceCells)), Source.VerticalFovDegrees, Source.ViewportHeightPixels, InTargetPixels,
-				static_cast<int32>(InKey.SideCells()), Step, bFloor, OutError,
-				InKey.Representation == EVoxelTerrainRepresentation::VoxelProxy ? 2 : 1))
+				static_cast<int32>(InKey.SideCells()), Step, bFloor, OutError, 1))
 		{
 			return false;
 		}

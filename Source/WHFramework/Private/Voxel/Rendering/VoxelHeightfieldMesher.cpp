@@ -441,7 +441,7 @@ bool FVoxelHeightfieldMesher::BuildBlockyTerrain(
 					}
 				}
 
-				if (X + 1 < CellSide && XSideCoveredUntilY[X - StripeMinX] <= Y &&
+				if (X + 1 <= CellSide && XSideCoveredUntilY[X - StripeMinX] <= Y &&
 					InHeights[CellIndex(X, Y)] != MIN_int32 && InHeights[CellIndex(X + 1, Y)] != MIN_int32 &&
 					InHeights[CellIndex(X, Y)] != InHeights[CellIndex(X + 1, Y)])
 				{
@@ -484,7 +484,7 @@ bool FVoxelHeightfieldMesher::BuildBlockyTerrain(
 					}
 				}
 
-				if (Y + 1 < CellSide && X >= YSideRunEndX && InHeights[CellIndex(X, Y)] != MIN_int32 &&
+				if (Y + 1 <= CellSide && X >= YSideRunEndX && InHeights[CellIndex(X, Y)] != MIN_int32 &&
 					InHeights[CellIndex(X, Y + 1)] != MIN_int32 &&
 					InHeights[CellIndex(X, Y)] != InHeights[CellIndex(X, Y + 1)])
 				{
@@ -543,9 +543,9 @@ bool FVoxelHeightfieldMesher::BuildBlockyTerrain(
 	const double TexturePeriod = VoxelViewLod::TexturePeriodCells(InStep, InMaximumTextureStretchCells);
 	for (FVoxelRenderBatch& OutputBatch : Mesh.Batches)
 	{
-		for (FVector2D& UV : OutputBatch.Mesh.UV0)
+		for (int32 Index = 0; Index < OutputBatch.Mesh.UV0.Num(); ++Index)
 		{
-			UV /= TexturePeriod;
+			OutputBatch.Mesh.UV0.EditUnpacked(Index) /= TexturePeriod;
 		}
 	}
 
@@ -592,7 +592,8 @@ bool FVoxelHeightfieldMesher::AppendDistantCells(
 		FVoxelRenderBatch& Batch = FindOrAddBatch(InOutMesh, Key.Group, Key.Material.Bank);
 		const int32 FirstUV = Batch.Mesh.UV0.Num();
 		AppendQuad(Batch.Mesh, Vertices[0], Vertices[1], Vertices[2], Vertices[3], Key.Material);
-		for (int32 Index = FirstUV; Index < Batch.Mesh.UV0.Num(); ++Index) Batch.Mesh.UV0[Index] /= TexturePeriod;
+		for (int32 Index = FirstUV; Index < Batch.Mesh.UV0.Num(); ++Index)
+			Batch.Mesh.UV0.EditUnpacked(Index) /= TexturePeriod;
 		return true;
 	};
 	for (const FVoxelDistantCell& Cell : InCells)
@@ -852,9 +853,9 @@ bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InS
 	const double TexturePeriod = VoxelViewLod::TexturePeriodCells(InStep, InMaximumTextureStretchCells);
 	for (FVoxelRenderBatch& OutputBatch : Mesh.Batches)
 	{
-		for (FVector2D& UV : OutputBatch.Mesh.UV0)
+		for (int32 Index = 0; Index < OutputBatch.Mesh.UV0.Num(); ++Index)
 		{
-			UV /= TexturePeriod;
+			OutputBatch.Mesh.UV0.EditUnpacked(Index) /= TexturePeriod;
 		}
 	}
 

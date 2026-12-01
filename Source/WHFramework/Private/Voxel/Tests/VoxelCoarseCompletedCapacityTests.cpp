@@ -83,21 +83,12 @@ bool FVoxelCoarseCompletedCapacityTest::RunTest(const FString& Parameters)
 	}
 	const uint64 OriginalSerial = Storage.GeometryLease->Serial();
 	const uint64 Reserved = Storage.GeometryLease->Bytes();
-	Result.VoxelProxy = Storage.MakeResult<FVoxelVoxelProxyData>();
 	Result.Surface = Storage.MakeResult<FVoxelSurfaceTileData>();
 	Result.Water = Storage.MakeResult<FVoxelWaterSurfaceTileData>();
 	Result.Macro = Storage.MakeResult<FVoxelMacroTileData>();
-	uint64 MinimumRetained = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelVoxelProxyData>() +
-		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() +
+	uint64 MinimumRetained = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
-	Result.VoxelProxy->Cells.InitializeColumns(16, FVoxelBlockState());
-	MinimumRetained += Result.VoxelProxy->Cells.GetAllocatedSize();
-	MinimumRetained += RetainCoarseTestArray(Result.VoxelProxy->TopSurfaceCoverage);
-	for (auto& Halo : Result.VoxelProxy->Halo)
-	{
-		MinimumRetained += RetainCoarseTestArray(Halo);
-	}
 	MinimumRetained += RetainCoarseTestArray(Result.Surface->GroundZ);
 	MinimumRetained += RetainCoarseTestArray(Result.Surface->WaterZ);
 	MinimumRetained += RetainCoarseTestArray(Result.Surface->SurfaceStates);
@@ -115,13 +106,11 @@ bool FVoxelCoarseCompletedCapacityTest::RunTest(const FString& Parameters)
 	MinimumRetained += RetainCoarseTestArray(Result.Macro->ForestCoverage);
 	MinimumRetained += RetainCoarseTestArray(Result.Macro->LargeStructures);
 	MinimumRetained += RetainCoarseTestArray(Result.Macro->DistantCells);
-	Result.VoxelProxyMesh = Storage.MakeResult<FVoxelSectionMeshResult>();
-	Result.VolumeBoundaryMesh = Storage.MakeResult<FVoxelSectionMeshResult>();
-	MinimumRetained += FillCoarseTestMesh(*Result.VoxelProxyMesh);
-	MinimumRetained += FillCoarseTestMesh(*Result.VolumeBoundaryMesh);
-	Result.SurfaceMesh = Result.VoxelProxyMesh;
-	Result.WaterMesh = Result.VolumeBoundaryMesh;
-	Result.MacroMesh = Result.VoxelProxyMesh;
+	Result.SurfaceMesh = Storage.MakeResult<FVoxelSectionMeshResult>();
+	Result.MacroMesh = Storage.MakeResult<FVoxelSectionMeshResult>();
+	MinimumRetained += FillCoarseTestMesh(*Result.SurfaceMesh);
+	MinimumRetained += FillCoarseTestMesh(*Result.MacroMesh);
+	Result.WaterMesh = Result.MacroMesh;
 	auto Payload = Storage.MakeResult<FCoarseCompletedTestPayload>();
 	Payload->Mesh = Storage.MakeResult<FVoxelSectionMeshResult>();
 	MinimumRetained += VoxelBoundedAllocation::WorkerSharedBytes<FCoarseCompletedTestPayload>() + FillCoarseTestMesh(*Payload->Mesh);
@@ -136,7 +125,7 @@ bool FVoxelCoarseCompletedCapacityTest::RunTest(const FString& Parameters)
 	ForeignData->GroundZ.Reserve(1024);
 	ForeignData->GroundZ.SetNum(1024);
 	ForeignData->GroundZ[1023] = 97;
-	Result.VoxelProxyMesh->FrozenSurface = ForeignData;
+	Result.SurfaceMesh->FrozenSurface = ForeignData;
 	Result.FineMesh = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionMeshResult>(ForeignLease);
 	Result.FineMesh->ResourceLease = ForeignLease;
 	FillCoarseTestMesh(*Result.FineMesh);
@@ -171,13 +160,13 @@ bool FVoxelCoarseCompletedCapacityTest::RunTest(const FString& Parameters)
 	const uint64 Settled = Storage.GeometryLease->Bytes();
 	TestTrue(TEXT("真实数组容量及销毁任务额度完整保留"), Settled >= MinimumRetained);
 	TestTrue(TEXT("完成后退回未使用的预留"), Settled < Reserved);
-	TestTrue(TEXT("网格计量包含容量Slack而非仅逻辑顶点"), Settled > Result.VoxelProxyMesh->Bytes() + Result.VolumeBoundaryMesh->Bytes());
+	TestTrue(TEXT("网格计量包含容量Slack而非仅逻辑顶点"), Settled > Result.SurfaceMesh->Bytes() + Result.MacroMesh->Bytes());
 	TestEqual(TEXT("结算保持原正文资源身份"), Storage.GeometryLease->Serial(), OriginalSerial);
 	TestEqual(TEXT("完成后仍在Staged等待真实发布"), Storage.GeometryLease->GetPool(), EVoxelTerrainResourcePool::Staged);
 	TestEqual(TEXT("冻结输入保持独立租约身份"), ForeignLease->Serial(), ForeignSerial);
 	TestEqual(TEXT("冻结输入与外部网格不退款或重复收费"), ForeignLease->Bytes(), ForeignBytes);
 	TestTrue(TEXT("冻结输入和输出内容保持"), ForeignData->GroundZ[1023] == 97 &&
-		Result.Surface->DistantCells[0].Min == FIntVector(7, -13, 91) && Result.VoxelProxyMesh->bValidated && Result.VolumeBoundaryMesh->bValidated);
+		Result.Surface->DistantCells[0].Min == FIntVector(7, -13, 91) && Result.SurfaceMesh->bValidated && Result.MacroMesh->bValidated);
 	TestTrue(TEXT("原容量内接纳下一发布而保留当前全部正文"),
 		Resources->Acquire(External, EVoxelTerrainResourcePool::Staged, 128 * 1024, Next));
 	Result.SurfaceMesh.Reset();

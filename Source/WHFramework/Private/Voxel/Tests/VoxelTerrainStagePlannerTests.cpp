@@ -21,11 +21,9 @@ bool FVoxelTerrainFineSurfaceTest::RunTest(const FString& InParameters)
 	Source.Id = FGuid::NewGuid();
 	Source.Capabilities = EVoxelStreamingCapability::FineVisual | EVoxelStreamingCapability::WorldVisual;
 	Source.View.FineRadiusCells = 32;
-	Source.View.VoxelProxyRadiusCells = 512;
 	Source.View.SurfaceRadiusCells = 96;
 	Source.View.MacroRadiusCells = 128;
 	const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
-	TestEqual(TEXT("Proxy range collapses to Fine despite the configured legacy radius"), Ranges.Proxy, 32);
 	TestEqual(TEXT("Surface range is independent of the configured Proxy radius"), Ranges.Surface, 96);
 
 	FVoxelInterestSet Interest;
@@ -43,11 +41,9 @@ bool FVoxelTerrainFineSurfaceTest::RunTest(const FString& InParameters)
 		AddError(FString::Printf(TEXT("Fine to Surface planning failed: %s"), *Error));
 		return false;
 	}
-	TestTrue(TEXT("No VoxelProxy pages are scheduled"), Interest.VoxelProxy.IsEmpty());
 	TestFalse(TEXT("Surface pages are scheduled"), Interest.Surface.IsEmpty());
 	for (const auto& Pair : Interest.Geometry)
 	{
-		TestNotEqual(TEXT("Geometry excludes VoxelProxy"), Pair.Key.Representation, EVoxelTerrainRepresentation::VoxelProxy);
 	}
 	return true;
 }
@@ -70,9 +66,9 @@ bool FVoxelTerrainScreenErrorSymmetryTest::RunTest(const FString& InParameters)
 	FVoxelTerrainStagePlan Second;
 	FString Error;
 	if (!TestTrue(TEXT("Actual stage planner resolves both sources"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, Sources, 3, 64, -32, 64, 8.0, 17, 23, First, Error)) ||
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, Sources, 3, 64, -32, 64, 8.0, 17, 23, First, Error)) ||
 		!TestTrue(TEXT("Source order can change without changing sampling policy"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, Reordered, 3, 64, -32, 64, 8.0, 17, 23, Second, Error))) return false;
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, Reordered, 3, 64, -32, 64, 8.0, 17, 23, Second, Error))) return false;
 	TestTrue(TEXT("Local SSE refines near geometry"), First.Pages.Num() > 2);
 	TestEqual(TEXT("Source order preserves the complete geometry count"), First.Pages.Num(), Second.Pages.Num());
 	for (const auto& Pair : First.Pages)
@@ -101,7 +97,7 @@ bool FVoxelTerrainNeighborBalanceTest::RunTest(const FString& InParameters)
 	FVoxelTerrainStagePlan Plan;
 	FString Error;
 	if (!TestTrue(TEXT("Production coarse planner balances actual spatial pages"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&Source, 1),
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&Source, 1),
 			4, 64, -64, 128, 8.0, 17, 23, Plan, Error))) return false;
 	TestFalse(TEXT("Balanced demand contains geometry"), Plan.Pages.IsEmpty());
 	for (const auto& Pair : Plan.Pages)
@@ -227,18 +223,16 @@ bool FVoxelTerrainDomainCompositionRetentionTest::RunTest(const FString& InParam
 	auto Fine = MakeShared<FVoxelFinePagePlan, ESPMode::ThreadSafe>();
 	Fine->Pages.Add({FIntVector::ZeroValue, 0});
 	Interest.FinePagePlan = Fine;
-	const FVoxelTerrainSpatialKey OldKey{EVoxelTerrainRepresentation::VoxelProxy, FIntVector(7), 1};
+	const FVoxelTerrainSpatialKey OldKey{EVoxelTerrainRepresentation::Surface, FIntVector(7, 7, 0), 1};
 	const uint64 Bytes = VoxelGenerationAllocation::Private::SetReserveBytes<TPair<FVoxelTerrainSpatialKey, FVoxelTerrainGeometry>>(Interest.Geometry, 1) +
 		VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelTerrainSpatialKey>(Interest.ResolutionFloorPages, 1) +
-		VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelViewKey>(Interest.VoxelProxy, 1) +
 		VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelSurfaceTileKey>(Interest.Surface, 1) +
 		VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelMacroTileKey>(Interest.Macro, 1);
 	if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, Bytes, Interest.CoarseCompositionLease)) return false;
-	Interest.Geometry.Reserve(1); Interest.ResolutionFloorPages.Reserve(1); Interest.VoxelProxy.Reserve(1);
+	Interest.Geometry.Reserve(1); Interest.ResolutionFloorPages.Reserve(1);
 	Interest.Surface.Reserve(1); Interest.Macro.Reserve(1);
 	Interest.Geometry.Add(OldKey, {OldKey, 2, -32, 64, 17, 23});
 	Interest.ResolutionFloorPages.Add(OldKey);
-	Interest.VoxelProxy.Add({FIntVector(7), 1});
 	Interest.Surface.Add({FIntPoint(7, 7), 1});
 	Interest.Macro.Add({FIntPoint(7, 7), 1});
 	Interest.CoarseFailedRootCount = 7;
@@ -251,16 +245,15 @@ bool FVoxelTerrainDomainCompositionRetentionTest::RunTest(const FString& InParam
 	FVoxelViewSettings Settings;
 	const TArray<FVoxelStreamingSource> Sources;
 	TestFalse(TEXT("组合 scratch 不足时保留所有已接受输出"), FVoxelTerrainDomainPlanner::Build(Sources, Manifest, Settings, Interest, Error, &Planner));
-	TestTrue(TEXT("失败保留原 Geometry、Floor、三表示与租约"), Interest.Geometry.Contains(OldKey) && Interest.ResolutionFloorPages.Contains(OldKey) &&
-		Interest.VoxelProxy.Num() == 1 && Interest.Surface.Num() == 1 && Interest.Macro.Num() == 1 && Interest.CoarseCompositionLease.Get() == OldLease);
+	TestTrue(TEXT("失败保留原 Geometry、Floor、地表与宏观需求及租约"), Interest.Geometry.Contains(OldKey) && Interest.ResolutionFloorPages.Contains(OldKey) &&
+		Interest.Surface.Num() == 1 && Interest.Macro.Num() == 1 && Interest.CoarseCompositionLease.Get() == OldLease);
 	TestEqual(TEXT("失败不覆盖原根诊断"), Interest.CoarseFailedRootCount, 7);
 	TestFalse(TEXT("没有外部 release 时不重新创建组合"), Planner.HasRetryReady());
 	Blocker.Reset();
 	TestTrue(TEXT("外部 release 恢复原组合 Consumer"), Planner.HasRetryReady());
 	if (!TestTrue(TEXT("容量恢复后原组合事务一次提交"), FVoxelTerrainDomainPlanner::Build(Sources, Manifest, Settings, Interest, Error, &Planner))) return false;
 	TestTrue(TEXT("最终组合独立持有 Input 授额"), Interest.CoarseCompositionLease && Interest.CoarseCompositionLease->GetPool() == EVoxelTerrainResourcePool::Input);
-	TestTrue(TEXT("成功提交 Fine Geometry 并退休原 coarse 集合"), Interest.Geometry.Num() == 1 && Interest.VoxelProxy.IsEmpty() &&
-		Interest.Surface.IsEmpty() && Interest.Macro.IsEmpty() && Interest.ResolutionFloorPages.IsEmpty());
+	TestTrue(TEXT("成功提交 Fine Geometry 并退休原 coarse 集合"), Interest.Geometry.Num() == 1 && Interest.Surface.IsEmpty() && Interest.Macro.IsEmpty() && Interest.ResolutionFloorPages.IsEmpty());
 	return true;
 }
 

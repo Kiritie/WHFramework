@@ -19,16 +19,6 @@ struct WHFRAMEWORK_API FVoxelLodTopologySettings
 	uint8 MaximumFineLevel = 3;
 
 
-	// 所有粗表示都使用固定 16-cell 基准的绝对空间级；这里只配置上限。
-	UPROPERTY(
-		EditAnywhere,
-		BlueprintReadOnly,
-		meta = (ClampMin = "1", ClampMax = "20"))
-	uint8 MaximumVoxelProxyLevel = 5;
-
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, meta = (ClampMin = "32", ClampMax = "128"))
-	int32 MaximumVoxelProxySamplesPerAxis = 32;
-
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, meta = (ClampMin = "16", ClampMax = "256"))
 	int32 MaximumHeightfieldSamplesPerAxis = 64;
 
@@ -160,12 +150,6 @@ struct WHFRAMEWORK_API FVoxelStreamingPerformanceBudget
 		EditAnywhere,
 		BlueprintReadOnly,
 		meta = (ClampMin = "1"))
-	int32 VoxelProxyAdmissionPerFrame = 12;
-
-	UPROPERTY(
-		EditAnywhere,
-		BlueprintReadOnly,
-		meta = (ClampMin = "1"))
 	int32 SurfaceAdmissionPerFrame = 8;
 
 	UPROPERTY(
@@ -185,12 +169,6 @@ struct WHFRAMEWORK_API FVoxelStreamingPerformanceBudget
 		BlueprintReadOnly,
 		meta = (ClampMin = "1"))
 	int32 FineApplyPerFrame = 12;
-
-	UPROPERTY(
-		EditAnywhere,
-		BlueprintReadOnly,
-		meta = (ClampMin = "1"))
-	int32 VoxelProxyApplyPerFrame = 8;
 
 	UPROPERTY(
 		EditAnywhere,

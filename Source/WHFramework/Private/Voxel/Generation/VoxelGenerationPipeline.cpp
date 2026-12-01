@@ -650,7 +650,7 @@ bool FVoxelGenerationPipeline::GenerateSectionWindow(
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerateSection);
 	TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_GenerateSectionDirectSpan, bInAllowPartialOutput);
 
-	constexpr int32 SectionSide = 16;
+	constexpr int32 SectionSide = VoxelBlock::Size;
 	const int32 SectionCellCount = InWindow.Num();
 	if (!InWindow.IsValid() || OutBaseBlocks.Num() != SectionCellCount)
 	{
@@ -1542,7 +1542,7 @@ bool FVoxelGenerationPipeline::GenerateSection(
 		return false;
 	}
 	TArray<FVoxelBlockState> Candidate;
-	Candidate.SetNumUninitialized(16 * 16 * 16);
+	Candidate.SetNumUninitialized(VoxelBlock::Volume);
 	if (!GenerateSection(InSectionCoordinate, MakeArrayView(Candidate), OutError, InCancel))
 	{
 		return false;

@@ -46,21 +46,21 @@ namespace VoxelModuleInternal
 	inline FIntVector VoxelModuleToSection(const FIntVector& InPosition)
 	{
 		return FIntVector(
-			VoxelGeneration::FloorDivide(InPosition.X, 16),
-			VoxelGeneration::FloorDivide(InPosition.Y, 16),
-			VoxelGeneration::FloorDivide(InPosition.Z, 16));
+			VoxelGeneration::FloorDivide(InPosition.X, VoxelBlock::Size),
+			VoxelGeneration::FloorDivide(InPosition.Y, VoxelBlock::Size),
+			VoxelGeneration::FloorDivide(InPosition.Z, VoxelBlock::Size));
 	}
 
 	inline int32 VoxelModuleToCellIndex(const FIntVector& InPosition)
 	{
 		auto PositiveMod = [](const int32 InValue)
 		{
-			const int32 Result = InValue % 16;
-			return Result < 0 ? Result + 16 : Result;
+			const int32 Result = InValue % VoxelBlock::Size;
+			return Result < 0 ? Result + VoxelBlock::Size : Result;
 		};
 		return PositiveMod(InPosition.X) +
-			PositiveMod(InPosition.Y) * 16 +
-			PositiveMod(InPosition.Z) * 256;
+			PositiveMod(InPosition.Y) * VoxelBlock::Size +
+			PositiveMod(InPosition.Z) * VoxelBlock::FaceArea;
 	}
 
 	inline uint64 BuildGenerationSignature(

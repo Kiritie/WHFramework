@@ -26,6 +26,7 @@ public class WHFrameworkEditor : ModuleRules
 				"Projects",
 				"ToolsetRegistry",
 				"DeveloperToolSettings",
+				"DesktopPlatform",
 				"GameplayTagsEditor",
 				"InputCore",
 				"Settings",

@@ -57,10 +57,9 @@ bool FVoxelPublishGroupContinuationTest::RunTest(const FString& InParameters)
 		const double X = Index * 64.0;
 		Footprints.Add({{0, FIntVector(Index * 4, 0, 0), 0}, FBox(FVector(X, 0, 0), FVector(X + 16, 16, 16)), false});
 	}
-	Footprints.Add({{1, FIntVector::ZeroValue, 1}, FBox(FVector(0, 0, 0), FVector(32, 32, 32)), false});
+	Footprints.Add({{0, FIntVector::ZeroValue, 1}, FBox(FVector(0, 0, 0), FVector(32, 32, 32)), false});
 	Footprints.Add({{0, FIntVector(0, 0, 8), 0}, FBox(FVector(0, 0, 128), FVector(16, 16, 144)), false});
 	Footprints.Add({{2, FIntVector(100, 100, 0), 1}, FBox(ForceInit), false});
-	Footprints.Add({{4, FIntVector(100, 100, 0), 1}, FBox(ForceInit), true});
 	const FVoxelPublishFootprint Duplicate = Footprints[0];
 	Footprints.Add(Duplicate);
 	TArray<int32> Expected;
@@ -420,9 +419,9 @@ bool FVoxelConcurrentPublishCommitTest::RunTest(const FString& InParameters)
 			if (LogicalPublication->Groups.Num() == 1)
 				InTest->TestEqual(TEXT("Both logical owner keys commit in one component"), LogicalPublication->Groups[0].Keys.Num(), 2);
 			FVoxelViewSourceId SourceId = FVoxelViewSourceId::NewId();
-			const FVoxelPublishGroupKey Surface{1, {0, 0}, 1};
+			const FVoxelPublishGroupKey Surface{2, {0, 0}, 1};
 			uint64 FixtureSourceToken = 0;
-			const FVoxelTerrainGeometry FixtureGeometry{{EVoxelTerrainRepresentation::VoxelProxy, FIntVector::ZeroValue, 1},
+			const FVoxelTerrainGeometry FixtureGeometry{{EVoxelTerrainRepresentation::Surface, FIntVector::ZeroValue, 1},
 				2, Module->Manifest.Settings.MinZ, Module->Manifest.Settings.MaxZ, Module->Manifest.BaseSampleHash, Module->GetRegistry()->Hash};
 			const_cast<FVoxelInterestSet&>(Module->GetCurrentInterest()).Geometry.Add(FixtureGeometry.Key, FixtureGeometry);
 			struct FFixtureOwnerState
@@ -452,8 +451,8 @@ bool FVoxelConcurrentPublishCommitTest::RunTest(const FString& InParameters)
 				Stamp.Token = ++FixtureSourceToken;
 				Stamp.bHasGeometryIdentity = true;
 				Stamp.GeometryIdentity = InGeometry ? *InGeometry : FixtureGeometry;
-				Stamp.Revision = Module->GetRuntime()->GetChangeHierarchy().GetVoxelProxyRevision(
-					{Stamp.GeometryIdentity.Key.Coordinate, Stamp.GeometryIdentity.Key.Level});
+				Stamp.Revision = Module->GetRuntime()->GetChangeHierarchy().GetSurfaceRevision(
+					{FIntPoint(Stamp.GeometryIdentity.Key.Coordinate.X, Stamp.GeometryIdentity.Key.Coordinate.Y), Stamp.GeometryIdentity.Key.Level});
 				const auto Consumer = FVoxelGenerationConsumerKey::Section(1, Stamp.OwnerId, 1, {}, Stamp.Token);
 				const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() +
 					VoxelBoundedAllocation::ArrayBytes<FVoxelRenderBatch>(1) + 2 * VoxelBoundedAllocation::ArrayBytes<FVector>(4) +
@@ -650,12 +649,12 @@ bool FVoxelConcurrentPublishCommitTest::RunTest(const FString& InParameters)
 			InTest->TestFalse(TEXT("A retired manager incarnation cannot retain old coverage"), Publisher.IsNativeUpdateCurrent(RetainedUpdate));
 			OwnerState->bActive = true;
 			auto& Hierarchy = Module->GetRuntime()->GetChangeHierarchy();
-			const FVoxelViewKey FixtureKey{FixtureGeometry.Key.Coordinate, FixtureGeometry.Key.Level};
+			const FVoxelSurfaceTileKey FixtureKey{FIntPoint(FixtureGeometry.Key.Coordinate.X, FixtureGeometry.Key.Coordinate.Y), FixtureGeometry.Key.Level};
 			if (!InTest->TestTrue(TEXT("The fixture can advance the world content revision"),
-				Hierarchy.SetVoxelProxyRevision(FixtureKey, RetainedUpdate.NativeStamp.Revision + 1, FixtureError))) co_return;
+				Hierarchy.SetSurfaceRevision(FixtureKey, RetainedUpdate.NativeStamp.Revision + 1, FixtureError))) co_return;
 			InTest->TestFalse(TEXT("Changed world content invalidates retained coverage"), Publisher.IsNativeUpdateCurrent(RetainedUpdate));
 			if (!InTest->TestTrue(TEXT("The fixture restores its original content revision"),
-				Hierarchy.SetVoxelProxyRevision(FixtureKey, RetainedUpdate.NativeStamp.Revision, FixtureError))) co_return;
+				Hierarchy.SetSurfaceRevision(FixtureKey, RetainedUpdate.NativeStamp.Revision, FixtureError))) co_return;
 			const FGuid RetainedGroup = Publisher.BeginGroup(Surface);
 			const FVoxelPublishGroupKey ReplacementOwner{0, FIntVector::ZeroValue, 0};
 			const FGuid ReplacementGroup = Publisher.BeginGroup(ReplacementOwner);
@@ -2054,7 +2053,6 @@ bool FVoxelLocalPublishGroupTest::RunTest(const FString& InParameters)
 		{{2, {0, 0}, 0}, Box(0, 0, 32, 32), false},
 		{{2, {1, 0}, 0}, Box(32, 0, 64, 32), false},
 		{{3, {1, 0}, 0}, Box(64, 0, 128, 64), false},
-		{{4, {0, 0}, 0}, Box(64, 0, 64, 16), true},
 		{{3, {4, 0}, 0}, Box(256, 0, 320, 64), false},
 		{{2, {8, 0}, 0}, FBox(ForceInit), false}
 	};
@@ -2064,54 +2062,28 @@ bool FVoxelLocalPublishGroupTest::RunTest(const FString& InParameters)
 	if (Groups.Num() != Footprints.Num()) return false;
 	TestEqual(TEXT("Parent and both children commit together"), Groups[0], Groups[1]);
 	TestEqual(TEXT("Sibling children share the parent handoff"), Groups[1], Groups[2]);
-	TestEqual(TEXT("Transition joins both sides of a boundary"), Groups[0], Groups[3]);
-	TestEqual(TEXT("Transition belongs to its seam group"), Groups[0], Groups[4]);
-	TestNotEqual(TEXT("Distant terrain publishes independently"), Groups[0], Groups[5]);
-	TestNotEqual(TEXT("Empty source has no spatial dependency"), Groups[0], Groups[6]);
-	Footprints.RemoveAt(4);
-	FVoxelPublishGroupPlanner::Build(Footprints, Groups);
-	TestNotEqual(TEXT("Touching tiles without a transition remain independent"), Groups[0], Groups[3]);
+	TestNotEqual(TEXT("Distant terrain publishes independently"), Groups[0], Groups[4]);
+	TestNotEqual(TEXT("Empty source has no spatial dependency"), Groups[0], Groups[5]);
+	TestNotEqual(TEXT("Touching tiles remain independent"), Groups[0], Groups[3]);
 	const FBox FineBounds = FVoxelPublishGroupPlanner::OwnershipBounds({0, {-1, 2}, 0}, 100.0);
 	TestTrue(TEXT("Fine ownership bounds are valid"), FineBounds.IsValid != 0);
-	TestEqual(TEXT("Negative fine coordinate starts at the correct world position"), FineBounds.Min.X, -1600.0);
-	TestEqual(TEXT("Fine ownership width is sixteen cells"), FineBounds.Max.X, 0.0);
+	TestEqual(TEXT("Negative fine coordinate starts at the correct world position"), FineBounds.Min.X, -3200.0);
+	TestEqual(TEXT("Fine ownership width is one section"), FineBounds.Max.X, 0.0);
 	const FBox SurfaceBounds = FVoxelPublishGroupPlanner::OwnershipBounds({2, {2, -1}, 1}, 50.0);
 	TestEqual(TEXT("Surface level scales ownership width"), SurfaceBounds.Max.X - SurfaceBounds.Min.X, 1600.0);
 	TestEqual(TEXT("Surface negative coordinate is aligned"), SurfaceBounds.Min.Y, -1600.0);
 	const FBox MacroBounds = FVoxelPublishGroupPlanner::OwnershipBounds({3, {0, 0}, 0}, 100.0);
 	TestEqual(TEXT("Macro L0 uses the stable sixteen-cell grid"), MacroBounds.Max.X, 1600.0);
-	const FBox ProxyBounds = FVoxelPublishGroupPlanner::OwnershipBounds({1, {0, 0}, 1}, 100.0);
-	TestEqual(TEXT("Volume proxy owner keeps its full footprint after a transition rebuild"),
-		ProxyBounds.Max.X, 3200.0);
 	TestFalse(TEXT("Unsupported representation has no ownership"),
 		FVoxelPublishGroupPlanner::OwnershipBounds({9, {0, 0}, 0}, 100.0).IsValid != 0);
 	TestFalse(TEXT("Invalid block size has no ownership"),
 		FVoxelPublishGroupPlanner::OwnershipBounds({2, {0, 0}, 0}, 0.0).IsValid != 0);
-	TArray<FVoxelPublishFootprint> AdjacentTransitions = {
-		{{2, {0, 0}, 0}, Box(0, 0, 32, 32), false},
-		{{2, {1, 0}, 0}, Box(32, 0, 64, 32), false},
-		{{2, {2, 0}, 0}, Box(64, 0, 96, 32), false},
-		{{4, {0, 0}, 0}, Box(0, 0, 0, 16), true},
-		{{4, {2, 0}, 0}, Box(96, 0, 96, 16), true},
-		{{4, {1, 0}, 0}, FBox(ForceInit), true}
-	};
-	FVoxelPublishGroupPlanner::Build(AdjacentTransitions, Groups);
-	TestEqual(TEXT("Empty seam still commits with its owner"), Groups[1], Groups[5]);
-	TestNotEqual(TEXT("Distant seams do not chain all neighboring tiles"), Groups[0], Groups[2]);
-	TArray<FVoxelPublishFootprint> VolumeReplacement = {
-		{{1, {0, 0}, 1}, FVoxelPublishGroupPlanner::OwnershipBounds({1, {0, 0}, 1}, 100.0), false},
-		{{0, {0, 0}, 0}, FVoxelPublishGroupPlanner::OwnershipBounds({0, {0, 0}, 0}, 100.0), false},
-		{{1, {1, 0}, 1}, FVoxelPublishGroupPlanner::OwnershipBounds({1, {1, 0}, 1}, 100.0), false}
-	};
-	FVoxelPublishGroupPlanner::Build(VolumeReplacement, Groups);
-	TestEqual(TEXT("Rebuilt proxy and fine child publish together"), Groups[0], Groups[1]);
-	TestNotEqual(TEXT("Adjacent proxy remains independent"), Groups[0], Groups[2]);
 	const FVoxelPublishGroupKey TreeProxyKey{2, {0, 0}, 0};
 	const FBox TreeProxyBounds = FVoxelPublishGroupPlanner::PublicationBounds(
-		TreeProxyKey, 1.0, Box(0, 0, 36, 32), Box(0, 0, 35, 32), false);
+		TreeProxyKey, 1.0, Box(0, 0, 36, 32), Box(0, 0, 35, 32));
 	TArray<FVoxelPublishFootprint> TreeHandoff = {
 		{TreeProxyKey, TreeProxyBounds, false},
-		{{0, {2, 0}, 0}, FVoxelPublishGroupPlanner::OwnershipBounds({0, {2, 0}, 0}, 1.0), false},
+		{{0, {1, 0}, 0}, FVoxelPublishGroupPlanner::OwnershipBounds({0, {1, 0}, 0}, 1.0), false},
 		{{0, {5, 0}, 0}, FVoxelPublishGroupPlanner::OwnershipBounds({0, {5, 0}, 0}, 1.0), false}
 	};
 	FVoxelPublishGroupPlanner::Build(TreeHandoff, Groups);

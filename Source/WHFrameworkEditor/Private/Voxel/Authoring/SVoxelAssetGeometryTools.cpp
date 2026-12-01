@@ -5,6 +5,7 @@
 #include "IDetailsView.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
+#include "PropertyEditorDelegates.h"
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
 #include "Voxel/Authoring/VoxelAsset.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
@@ -55,6 +56,38 @@ void SVoxelAssetGeometryTools::Construct(const FArguments& InArgs)
 	FDetailsViewArgs Args;
 	Args.bHideSelectionTip = true;
 	TSharedRef<IDetailsView> Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(Args);
+	if (Asset.IsValid() && Asset->GetRenderMode() == EVoxelAssetRenderMode::LowPoly)
+	{
+		Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& InProperty)
+		{
+			const FName Name = InProperty.Property.GetFName();
+			return Name != GET_MEMBER_NAME_CHECKED(UVoxelAssetGeometryOptions, Part) &&
+				Name != GET_MEMBER_NAME_CHECKED(UVoxelAssetGeometryOptions, MaximumIslandCells);
+		}));
+		Details->SetObject(Options.Get());
+		ChildSlot
+		[
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().FillHeight(1)
+			[
+				SNew(SSplitter)
+				+ SSplitter::Slot().Value(0.35f)[Details]
+				+ SSplitter::Slot().Value(0.65f)
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(LOCTEXT("SourceLOD0", "Source (LOD 0)"))]
+					+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(Before, SVoxelAssetViewport)]
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(4)
+			[SNew(SButton).Text(LOCTEXT("LOD", "Apply LOD Settings")).OnClicked(this, &SVoxelAssetGeometryTools::ApplyLOD)]
+			+ SVerticalBox::Slot().AutoHeight().Padding(4)
+			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this] { return Status; })]
+		];
+		Status = LOCTEXT("LowPolyLODInitial", "Optional static LODs are generated on the next build. LOD0 uses the imported surface.");
+		Refresh();
+		return;
+	}
 	Details->SetObject(Options.Get());
 	ChildSlot
 	[
@@ -129,10 +162,13 @@ SVoxelAssetGeometryTools::~SVoxelAssetGeometryTools()
 
 void SVoxelAssetGeometryTools::Refresh()
 {
-	if (const UVoxelAsset* Source = Asset.Get())
+	if (const UVoxelAsset* Source = Asset.Get(); Source && Before)
 	{
-		Before->SetData(Source->Data, Source->RenderMode, Source->PixelRenderParts);
-		After->SetData(Candidate.IsSet() ? Candidate.GetValue() : Source->Data, Source->RenderMode, Source->PixelRenderParts);
+		Before->SetData(Source->Data, Source->GetRenderMode());
+		if (After)
+		{
+			After->SetData(Candidate.IsSet() ? Candidate.GetValue() : Source->Data, Source->GetRenderMode());
+		}
 	}
 }
 
@@ -258,7 +294,10 @@ FReply SVoxelAssetGeometryTools::Discard()
 
 void SVoxelAssetGeometryTools::Open(UVoxelAsset& InAsset, FSimpleDelegate InOnSourceChanged)
 {
-	TSharedRef<SWindow> Window = SNew(SWindow).Title(LOCTEXT("Title", "Geometry Cleanup & LOD")).ClientSize(FVector2D(1300, 760));
+	const bool bLowPoly = InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly;
+	TSharedRef<SWindow> Window = SNew(SWindow)
+		.Title(LOCTEXT("Title", "Geometry & LOD"))
+		.ClientSize(bLowPoly ? FVector2D(1000, 700) : FVector2D(1300, 760));
 	Window->SetContent(SNew(SVoxelAssetGeometryTools).Asset(&InAsset).OnSourceChanged(InOnSourceChanged));
 	FSlateApplication::Get().AddWindow(Window);
 }

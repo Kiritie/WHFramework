@@ -77,12 +77,7 @@ struct FResidentPromotion
 	static bool PromoteChunk(const FVoxelTerrainRenderChunk* Chunk)
 	{
 		if (!Chunk || Chunk->bResidentResourcesReady.Load()) return true;
-		bool Ready = Promote(Chunk->ResidentLease) & (!Chunk->Source || Promote(Chunk->Source->ResourceLease));
-		if (Chunk->Source && Chunk->Source->FrozenNativeInterfaceInputs)
-		{
-			const auto Inputs = StaticCastSharedPtr<const FNativeHeightfieldInputs>(Chunk->Source->FrozenNativeInterfaceInputs);
-			if (Inputs->DistantSlice) Ready &= Promote(Inputs->DistantSlice->Lease);
-		}
+		const bool Ready = Promote(Chunk->ResidentLease) & (!Chunk->Source || Promote(Chunk->Source->ResourceLease));
 		Chunk->bResidentResourcesReady.Store(Ready);
 		return Ready;
 	}
@@ -107,8 +102,8 @@ struct FResidentPromotion
 			const auto& Publication = *Frame->Issued[PublicationIndex].Resources;
 			if (Publication.Atoms.IsValidIndex(SourceIndex))
 			{
-				const FVector Min = FVector(Publication.Atoms[SourceIndex++]->Section) * 16.0;
-				LocalBounds = FBox(Min, Min + FVector(16.0)).ExpandBy(16.0);
+				const FVector Min = FVector(Publication.Atoms[SourceIndex++]->Section) * VoxelBlock::Size;
+				LocalBounds = FBox(Min, Min + FVector(VoxelBlock::Size)).ExpandBy(16.0);
 			}
 			else if (Publication.CoarseChanges.IsValidIndex(SourceIndex - Publication.Atoms.Num()))
 				LocalBounds = Publication.CoarseChanges[SourceIndex++ - Publication.Atoms.Num()].Item->OwnershipBounds.ExpandBy(16.0);
@@ -140,29 +135,43 @@ struct FResidentPromotion
 	void AdvanceAtom()
 	{
 		if (Atom->bResidentResourcesReady.Load()) { Atom = nullptr; return; }
-		const auto* Geometry = Atom->FineGeometry.Get();
+		const auto Geometry = Atom->FineGeometry.Pin();
 		switch (Stage)
 		{
-		case 0: bItemReady &= Promote(Atom->MetadataLease); ++Stage; return;
+		case 0:
+			bItemReady &= Promote(Atom->MetadataLease);
+			if (Atom->Evidence.Owner.Kind == EVoxelFineOwnerKind::F0 || Atom->Evidence.Owner.Kind == EVoxelFineOwnerKind::F1Plus)
+			{
+				const auto Source = StaticCastSharedPtr<const FVoxelFineShardEvidence>(Atom->Evidence.GeometryLease);
+				if (Source)
+				{
+					bItemReady &= Promote(Source->MetadataLease);
+				}
+			}
+			++Stage; return;
 		case 1:
-			if (!Geometry || Geometry->bResidentResourcesReady.Load()) { Stage = 4; return; }
+			if (!Geometry || Geometry->bResidentResourcesReady.Load()) { Stage = 3; return; }
 			bGeometryReady = Promote(Geometry->MetadataLease); ++Stage; return;
-		case 2: if (Geometry && Geometry->Boundary) bGeometryReady &= Promote(Geometry->Boundary->ResourceLease); ++Stage; return;
-		case 3:
+		case 2:
+			if (!Geometry) bGeometryReady = true;
 			if (Geometry && Geometry->Pieces.IsValidIndex(Index))
 			{
 				const auto& Piece = Geometry->Pieces[Index++];
 				if (Piece.Mesh) bGeometryReady &= Promote(Piece.Mesh->ResourceLease);
 				return;
 			}
-			if (Geometry) Geometry->bResidentResourcesReady.Store(bGeometryReady);
+			if (Geometry)
+			{
+				for (const auto& Blocking : Geometry->BlockingGeometry)
+				{
+					if (Blocking) bGeometryReady &= Promote(Blocking->ResourceLease);
+				}
+				Geometry->bResidentResourcesReady.Store(bGeometryReady);
+			}
 			bItemReady &= bGeometryReady;
 			Index = 0; ++Stage; return;
-		case 4:
+		case 3:
 			if (Atom->Chunks.IsValidIndex(Index)) { bItemReady &= PromoteChunk(Atom->Chunks[Index++].Get()); return; }
-			Index = 0; ++Stage; return;
-		case 5:
-			if (Atom->DrawRanges.IsValidIndex(Index)) { bItemReady &= PromoteChunk(Atom->DrawRanges[Index++].Chunk.Get()); return; }
 			Atom->bResidentResourcesReady.Store(bItemReady);
 			Atom = nullptr; return;
 		default: checkNoEntry();
@@ -179,7 +188,6 @@ struct FResidentPromotion
 		case 1: bItemReady &= Promote(Item->Geometry->MetadataLease); ++Stage; return;
 		case 2:
 			bItemReady &= Promote(Source->ResourceLease);
-			if (Source->FrozenVoxelProxy) bItemReady &= Promote(Source->FrozenVoxelProxy->ResourceLease);
 			if (Source->FrozenSurface) bItemReady &= Promote(Source->FrozenSurface->ResourceLease);
 			if (Source->FrozenMacro) bItemReady &= Promote(Source->FrozenMacro->ResourceLease);
 			if (Source->FrozenWater) bItemReady &= Promote(Source->FrozenWater->ResourceLease);

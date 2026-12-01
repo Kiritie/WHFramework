@@ -24,8 +24,8 @@ void FVoxelGenerationPlanCoordinator::LogStorageDiagnostics(const double InNow)
 	if (!bDependencyStorageLogged && Storage->States.Num() >= 30000)
 	{
 	bDependencyStorageLogged = true;
-	uint64 SubscriptionBytes[9] = {};
-	uint64 SubscriptionEdges[9] = {};
+	uint64 SubscriptionBytes[int32(EVoxelGenerationConsumerKind::WorldFact) + 1] = {};
+	uint64 SubscriptionEdges[UE_ARRAY_COUNT(SubscriptionBytes)] = {};
 	uint64 DonationBytes = 0;
 	uint64 DonationEdges = 0;
 	for (const auto& Pair : Storage->Consumers)
@@ -42,11 +42,11 @@ void FVoxelGenerationPlanCoordinator::LogStorageDiagnostics(const double InNow)
 		DonationBytes += VoxelGenerationAllocation::AllocatedBytes(Pair.Value.Donations);
 		DonationEdges += Pair.Value.Donations.Num();
 	}
-	UE_LOG(LogTemp, Display, TEXT("Voxel plan dependency storage: F0=%llu/%llu Fine=%llu/%llu Proxy=%llu/%llu Heightfield=%llu/%llu Spawn=%llu/%llu Environment=%llu/%llu Interaction=%llu/%llu WorldFact=%llu/%llu donations=%llu/%llu (edges/bytes)"),
+	UE_LOG(LogTemp, Display, TEXT("Voxel plan dependency storage: F0=%llu/%llu Fine=%llu/%llu Heightfield=%llu/%llu Environment=%llu/%llu Interaction=%llu/%llu WorldFact=%llu/%llu donations=%llu/%llu (edges/bytes)"),
 		SubscriptionEdges[1], SubscriptionBytes[1], SubscriptionEdges[2], SubscriptionBytes[2],
 		SubscriptionEdges[3], SubscriptionBytes[3], SubscriptionEdges[4], SubscriptionBytes[4],
 		SubscriptionEdges[5], SubscriptionBytes[5], SubscriptionEdges[6], SubscriptionBytes[6],
-		SubscriptionEdges[7], SubscriptionBytes[7], SubscriptionEdges[8], SubscriptionBytes[8], DonationEdges, DonationBytes);
+		DonationEdges, DonationBytes);
 	}
 	const auto LogMap = [this](const TCHAR* Name, const auto& Map, const int32 Capacity, const auto& Lease)
 	{

@@ -18,6 +18,7 @@ struct WHFRAMEWORK_API FVoxelOverlayPreflightStatus
 	bool bReady = true;
 	bool bFailed = false;
 	FString Error;
+	bool bRetryOnExternalCapacityRelease = false;
 };
 
 /** Immutable, worker-safe project composition applied to an exact generated section. */

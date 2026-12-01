@@ -27,14 +27,14 @@ bool FVoxelCoverageVerticalIsolationTest::RunTest(const FString& InParameters)
 	FVoxelCoverageLocalSnapshot Before;
 	Index.Capture({}, FIntVector(16), Before);
 	TestEqual(TEXT("Local query sees one ground atom"), Before.Records.Num(), 1);
-	const auto Elevated = MakeRecord(EVoxelTerrainRepresentation::VoxelProxy, FIntVector(0, 0, 1024), 0, 2);
+	const auto Elevated = MakeRecord(EVoxelTerrainRepresentation::Fine, FIntVector(0, 0, 1024), 0, 1);
 	if (!TestTrue(TEXT("Proxy at the same XY and distant Z is indexed"), Index.Upsert(Elevated, Error))) return false;
 	TestTrue(TEXT("Adding a vertically distant owner preserves the ground read guard"), Index.IsCurrent(Before));
 	FVoxelCoverageLocalSnapshot After;
 	Index.Capture({}, FIntVector(16), After);
 	TestEqual(TEXT("Vertical query avoids the distant record"), After.ExaminedRecords, 1);
 	TestEqual(TEXT("Vertical query retains only ground coverage"), After.Records.Num(), 1);
-	const auto LocalProxy = MakeRecord(EVoxelTerrainRepresentation::VoxelProxy, {}, 0, 2);
+	const auto LocalProxy = MakeRecord(EVoxelTerrainRepresentation::Fine, {}, 0, 1);
 	if (!TestTrue(TEXT("A local ownership alternative is indexed"), Index.Upsert(LocalProxy, Error))) return false;
 	TestFalse(TEXT("Local membership changes invalidate the captured read guard"), Index.IsCurrent(After));
 

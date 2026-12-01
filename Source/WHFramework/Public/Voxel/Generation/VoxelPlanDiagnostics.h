@@ -8,7 +8,10 @@ enum class EVoxelGenerationPlanKind : uint8
 	Cave,
 	Structure,
 	Feature,
-	Ecology
+	Ecology,
+	HydrologyTopology,
+	HydrologyPath,
+	Count
 };
 
 struct WHFRAMEWORK_API FVoxelPlanDiagnostics

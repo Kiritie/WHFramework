@@ -13,7 +13,6 @@
 
 struct FVoxelSectionCollisionResult;
 struct FVoxelSectionMeshResult;
-struct FVoxelVoxelProxyData;
 struct FVoxelSurfaceTileData;
 struct FVoxelWaterSurfaceTileData;
 struct FVoxelMacroTileData;
@@ -41,12 +40,9 @@ enum class EVoxelTaskKind : uint8
 	GenerateExactBase,
 	BuildCollision,
 	BuildFineMesh,
-	BuildVoxelProxy,
 	BuildSurface,
 	BuildWater,
 	BuildMacro,
-	BuildViewTransition,
-	BuildVolumeTransition,
 	BuildViewCoverage,
 	DecodeOverlay,
 	EncodeRegion,
@@ -58,7 +54,6 @@ enum class EVoxelTaskKind : uint8
 	ProjectBackground,
 	BuildInterest,
 	BuildGenerationPlan,
-	GenerateVoxelProxy,
 	GenerateSurface,
 	GenerateMacro,
 	BuildNavigation,
@@ -166,7 +161,6 @@ struct WHFRAMEWORK_API FVoxelTaskResult
 	bool bCanceled = false;
 	// 队列容量置换保留准入年龄；生产者可沿原 Stamp 重试，区别于主动撤销。
 	bool bAdmissionDisplaced = false;
-	bool bKnownEmptyMesh = false;
 	bool bContinue = false;
 	// Worker 已证明下一片不需要主线程或外部准入；仅在同一有界执行时间片内续跑。
 	bool bContinueImmediately = false;
@@ -188,17 +182,15 @@ struct WHFRAMEWORK_API FVoxelTaskResult
 	uint64 RejectedOutputLeaseBytes = 0;
 
 	TArray<FVoxelBlockState> BaseBlocks;
+	TOptional<uint64> PlainNaturalCustomRegionMask;
 	TArray<uint8> Payload;
 
 	TSharedPtr<FVoxelSectionCollisionResult, ESPMode::ThreadSafe> Collision;
 	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> FineMesh;
-	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> VoxelProxyMesh;
-	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> VolumeBoundaryMesh;
 	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> SurfaceMesh;
 	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> WaterMesh;
 	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> MacroMesh;
 
-	TSharedPtr<FVoxelVoxelProxyData, ESPMode::ThreadSafe> VoxelProxy;
 	TSharedPtr<FVoxelSurfaceTileData, ESPMode::ThreadSafe> Surface;
 	TSharedPtr<FVoxelWaterSurfaceTileData, ESPMode::ThreadSafe> Water;
 	TSharedPtr<FVoxelMacroTileData, ESPMode::ThreadSafe> Macro;
@@ -458,7 +450,6 @@ struct WHFRAMEWORK_API FVoxelTaskBudget
 	int32 MaxHeavyCompletedResultsPerFrame = 1;
 
 	int32 MaxFineApplyPerFrame = 8;
-	int32 MaxVoxelLODApplyPerFrame = 12;
 	int32 MaxSurfaceApplyPerFrame = 16;
 	int32 MaxMacroApplyPerFrame = 24;
 
@@ -553,6 +544,7 @@ struct WHFRAMEWORK_API FVoxelTaskDiagnostics
 	int32 Running = 0;
 	int32 NativeInFlight = 0;
 	int32 CompletedAwaitingApply = 0;
+	int32 PeakCompletedAwaitingApply = 0;
 	uint64 ContinuationSlicesRetired = 0;
 	uint64 BorrowedKindSlots = 0;
 	int32 Critical = 0;
@@ -561,6 +553,7 @@ struct WHFRAMEWORK_API FVoxelTaskDiagnostics
 	uint64 CriticalAdmissionDeferrals = 0;
 	double LastAdmissionMilliseconds = 0.0;
 	double LastResultApplyMilliseconds = 0.0;
+	double MaximumResultApplyWaitMilliseconds = 0.0;
 	bool bWorkerSelectionFault = false;
 	bool bCompletedSelectionFault = false;
 	EVoxelTerrainResourceAdmission CompletedSelectionAdmission = EVoxelTerrainResourceAdmission::Granted;
@@ -639,6 +632,7 @@ public:
 
 	// 预检当前队列容量与优先级，不置换旧任务；Enqueue仍执行最终校验。
 	bool CanEnqueue(FVoxelTaskRequest& InRequest);
+	bool HasCompletionCapacity(EVoxelTerrainServiceBand InBand) const;
 	bool Enqueue(FVoxelTaskRequest&& InRequest);
 	uint64 GetQueueAdmissionVersion() const;
 	void SetPaused(bool bInPaused);
@@ -771,10 +765,12 @@ private:
 
 		uint64 Sequence = 0;
 		double QueuedAt = 0.0;
+		double RetiredAt = 0.0;
 		double DistanceScore = 0.0;
 		double ForwardScore = 0.0;
 		FGuid SourceStableKey;
 		EVoxelTerrainServiceBand ServiceBand = EVoxelTerrainServiceBand::None;
+		EVoxelTerrainServiceBand ExecutionBand = EVoxelTerrainServiceBand::None;
 		uint64 ServiceChargeSerial = 0;
 		bool bServiceNear = false;
 		bool bServiceSettled = false;
@@ -938,6 +934,7 @@ private:
 	uint64 ReservedBytes = 0;
 	uint64 QueuedInputBytes = 0;
 	uint64 RunningContinuationInputBytes = 0;
+	int32 OutstandingCompletionsByBand[int32(EVoxelTerrainServiceBand::Count)] = {};
 	int32 CriticalTaskCount = 0;
 	uint64 CriticalAdmissionDeferrals = 0;
 };

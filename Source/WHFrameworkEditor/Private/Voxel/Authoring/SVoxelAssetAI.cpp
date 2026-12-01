@@ -8,6 +8,8 @@
 #include "FileHelpers.h"
 #include "IAssetTools.h"
 #include "IDetailsView.h"
+#include "ISettingsModule.h"
+#include "PropertyEditorDelegates.h"
 #include "Misc/PackageName.h"
 #include "PropertyEditorModule.h"
 #include "Modules/ModuleManager.h"
@@ -82,10 +84,15 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 	DetailArgs.bAllowSearch = false;
 	DetailArgs.bHideSelectionTip = true;
 	Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(DetailArgs);
+	Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& Row)
+	{
+		return Row.Property.GetOwnerStruct() != UAIModelRequestOptions::StaticClass()
+			|| Row.Property.GetFName() == GET_MEMBER_NAME_CHECKED(UAIModelRequestOptions, VariantPrompts);
+	}));
 	Details->SetObject(Options.Get());
 	Details->OnFinishedChangingProperties().AddSP(this, &SVoxelAssetAI::SettingsChanged);
 	RefreshScopeChoices();
-	Status = LOCTEXT("Initial", "Set a model, request limit and output-token budget, describe a change, then preview the data sent to the service.");
+	Status = LOCTEXT("Initial", "Configure the shared AI service and budgets in project settings, describe a change, then preview the request.");
 	ChildSlot
 	[
 		SNew(SScrollBox)
@@ -94,9 +101,18 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
 			[
+				SNew(SButton).Text(LOCTEXT("OpenAISettings", "Open AI project settings"))
+				.OnClicked_Lambda([]
+				{
+					FModuleManager::LoadModuleChecked<ISettingsModule>(TEXT("Settings")).ShowViewer(TEXT("Project"), TEXT("WHFramework"), TEXT("AIModelSettings"));
+					return FReply::Handled();
+				})
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(4)
+			[
 				SNew(SExpandableArea)
 				.InitiallyCollapsed(true)
-				.HeaderContent()[SNew(STextBlock).Text(LOCTEXT("Settings", "Service, budgets, variant prompts and allowed scope"))]
+				.HeaderContent()[SNew(STextBlock).Text(LOCTEXT("Settings", "Request-specific options"))]
 				.BodyContent()[SNew(SBox).IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })[Details.ToSharedRef()]]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
@@ -245,6 +261,11 @@ void SVoxelAssetAI::SettingsChanged(const FPropertyChangedEvent& InEvent)
 
 FReply SVoxelAssetAI::UseSelectionScope()
 {
+	if (const UVoxelAsset* Source = Asset.Get(); Source && Source->GetRenderMode() == EVoxelAssetRenderMode::LowPoly)
+	{
+		Status = LOCTEXT("LowPolySelectionUnsupported", "Grid selection is only available in Pixel mode; choose a part scope instead.");
+		return FReply::Handled();
+	}
 	FGuid Part;
 	TArray<FIntVector> Selection;
 	if (!OnGetSelection.IsBound() || !OnGetSelection.Execute(Part, Selection) || !Part.IsValid()
@@ -374,6 +395,7 @@ FReply SVoxelAssetAI::PreviewRequest()
 		Status = LOCTEXT("AssetGone", "The source is unavailable or another request is still running.");
 		return FReply::Handled();
 	}
+	Options->LoadModelDefaults();
 	if (Options->MaxRequests < 1 || Options->MaxRequests > 100 || Options->SessionOutputTokenBudget < 1 || Options->SessionOutputTokenBudget > 1000000)
 	{
 		Status = LOCTEXT("SetBudgets", "Set Max Requests and Session Output Token Budget explicitly before generating. These limits are not a monetary estimate.");
@@ -760,12 +782,22 @@ void SVoxelAssetAI::StartValidation()
 	const FGuid Epoch = StageEpoch;
 	const EVoxelAssetAIScope Scope = FrozenScope;
 	const FGuid ScopeId = FrozenScopeId;
+	const EVoxelAssetRenderMode Mode = Asset.IsValid() ? Asset->GetRenderMode() : EVoxelAssetRenderMode::Pixel;
 	// 后台只读取值快照，不访问源 UObject、选区控件或 HttpRequest。
-	StageTask = Async(EAsyncExecution::ThreadPool, [Source = FrozenData, Edits = SelectedEdits, Scope, ScopeId, Selection = FrozenSelection, Epoch, Cancellation]()
+	StageTask = Async(EAsyncExecution::ThreadPool, [Source = FrozenData, Edits = SelectedEdits, Scope, ScopeId, Selection = FrozenSelection, Epoch, Cancellation, Mode]()
 	{
 		FStageResult Result;
 		Result.Epoch = Epoch;
-		Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get());
+		Result.bValid = !Edits.ContainsByPredicate([Mode](const FVoxelAssetEdit& Edit) { return !FVoxelAssetEditing::SupportsEdit(Mode, Edit.Type); });
+		if (!Result.bValid)
+		{
+			Result.Error = TEXT("An operation is unavailable in this asset's creation mode.");
+		}
+		else
+		{
+			Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get()) &&
+				FVoxelAssetEditing::ValidateForMode(Result.Data, Mode, Result.Error, &Cancellation.Get());
+		}
 		if (Result.bValid && !Cancellation->Load())
 		{
 			Result.bValid = FVoxelAssetAIContract::CheckScope(Source, Result.Data, Scope, ScopeId, Result.Error, Selection);

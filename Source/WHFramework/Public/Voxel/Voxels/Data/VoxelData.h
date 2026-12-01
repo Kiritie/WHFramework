@@ -54,18 +54,17 @@ public:
 	UPROPERTY(VisibleAnywhere, Category="Voxel|Baked")
 	TArray<FVoxelBakedModelSection> BakedModel;
 
+	/** Static mesh Build product with the authored LODs, for instanced world rendering. */
+	UPROPERTY(VisibleAnywhere, Category="Voxel|Baked")
+	TSoftObjectPtr<UStaticMesh> WorldRenderMesh;
+
 	UPROPERTY(VisibleAnywhere, Category="Voxel|Baked")
 	FGuid BakedModelBuildId;
 
 	/** Placement adjustment from the center of the cell's bottom face, in centimeters. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Voxel|Rendering")
 	FVector ModelOffsetCm = FVector::ZeroVector;
-	/** White texture-array slice used with the model's per-section vertex color. */
-	UPROPERTY(VisibleAnywhere, Category="Voxel|Baked")
-	FVoxelBakedFaceRef BakedModelFace;
 
-	UPROPERTY(VisibleAnywhere, Category="Voxel|Baked")
-	int32 BakedModelFaceVersion = 0;
 
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(VisibleAnywhere, Category="Voxel|Source")

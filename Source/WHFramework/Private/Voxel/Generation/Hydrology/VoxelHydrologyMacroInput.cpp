@@ -48,7 +48,9 @@ EVoxelHydrologyClosureRead FVoxelHydrologyMacroInput::Read(const FVoxelGeneratio
         OutError = TEXT("Invalid hydrology macro input settings");
         return EVoxelHydrologyClosureRead::Failed;
     }
-    if (!IsCell(InCell, Settings.HydrologyCellSize))
+    const int64 MinimumCell = VoxelGeneration::FloorDivideWide(VoxelGeneration::WorldCellMin, Settings.HydrologyCellSize);
+    const int64 MaximumCell = VoxelGeneration::FloorDivideWide(VoxelGeneration::WorldCellMaxExclusive - 1, Settings.HydrologyCellSize);
+    if (InCell.X < MinimumCell || InCell.X > MaximumCell || InCell.Y < MinimumCell || InCell.Y > MaximumCell)
     {
         OutError = TEXT("Invalid hydrology component cell outside world domain");
         return EVoxelHydrologyClosureRead::Failed;
@@ -93,34 +95,23 @@ EVoxelHydrologyClosureRead FVoxelHydrologyMacroInput::Read(const FVoxelGeneratio
             FIntVector(0, 0, Settings.SeaLevel), 0x4F4345414E524543ull, 0);
     }
 
-    const int32 OwnerRadius = int32((int64(Settings.HydrologyHaloCells) +
-        Settings.HydrologyRegionSide - 1) / Settings.HydrologyRegionSide);
+    const int64 Side = Settings.HydrologyRegionSide;
+    const int64 Halo = Settings.HydrologyHaloCells;
+    const int64 MinimumOwner = VoxelGeneration::FloorDivideWide(MinimumCell, Side);
+    const int64 MaximumOwner = VoxelGeneration::FloorDivideWide(MaximumCell, Side);
+    // 只有 halo 覆盖当前格的区域才可能提供湖泊。按原有 Y、X 顺序遍历精确范围。
+    const int64 FirstX = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) - Halo, Side));
+    const int64 LastX = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) + Halo, Side));
+    const int64 FirstY = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) - Halo, Side));
+    const int64 LastY = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) + Halo, Side));
     bool bMissing = false;
     bool bHasLakeReceiver = false;
-    for (int32 OffsetY = -OwnerRadius; OffsetY <= OwnerRadius; ++OffsetY)
+    for (int64 LakeOwnerY = FirstY; LakeOwnerY <= LastY; ++LakeOwnerY)
     {
-        for (int32 OffsetX = -OwnerRadius; OffsetX <= OwnerRadius; ++OffsetX)
+        for (int64 LakeOwnerX = FirstX; LakeOwnerX <= LastX; ++LakeOwnerX)
         {
-            const int64 LakeOwnerX = int64(Owner.Coordinate.X) + OffsetX;
-            const int64 LakeOwnerY = int64(Owner.Coordinate.Y) + OffsetY;
-            if (LakeOwnerX < MIN_int32 || LakeOwnerY < MIN_int32 || LakeOwnerX > MAX_int32 || LakeOwnerY > MAX_int32)
-            {
-                continue;
-            }
             const FVoxelHydrologyRegionKey LakeOwner{FIntPoint(int32(LakeOwnerX), int32(LakeOwnerY))};
-            if (!IsRegion(LakeOwner, Settings))
-            {
-                continue;
-            }
-            const int64 LakeMinimumX = LakeOwnerX * Settings.HydrologyRegionSide - Settings.HydrologyHaloCells;
-            const int64 LakeMinimumY = LakeOwnerY * Settings.HydrologyRegionSide - Settings.HydrologyHaloCells;
-            const int64 LakeSide = int64(Settings.HydrologyRegionSide) + int64(Settings.HydrologyHaloCells) * 2;
-            if (InCell.X < LakeMinimumX || InCell.X >= LakeMinimumX + LakeSide ||
-                InCell.Y < LakeMinimumY || InCell.Y >= LakeMinimumY + LakeSide)
-            {
-                continue;
-            }
-            const FVoxelHydrologyPlan* LakeTile = InLookup(LakeOwner);
+            const FVoxelHydrologyPlan* LakeTile = LakeOwner == Owner ? Tile : InLookup(LakeOwner);
             if (!LakeTile)
             {
                 if (!InRequestTile(LakeOwner, OutError))

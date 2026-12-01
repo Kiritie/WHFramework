@@ -1,4 +1,6 @@
-﻿#include "Voxel/Streaming/VoxelInterestManager.h"
+#include "Voxel/Streaming/VoxelInterestManager.h"
+
+#include "Voxel/Collision/VoxelCollisionGroup.h"
 
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
@@ -10,11 +12,6 @@
 #include "Voxel/Streaming/VoxelTerrainDomainPlanner.h"
 #include "Voxel/Task/VoxelTerrainPriority.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
-
-const FVoxelTerrainGeometry* FVoxelInterestSet::FindGeometry(const FVoxelViewKey& InKey) const
-{
-	return Geometry.Find({EVoxelTerrainRepresentation::VoxelProxy, InKey.Coordinate, InKey.Level});
-}
 
 const FVoxelTerrainGeometry* FVoxelInterestSet::FindGeometry(const FVoxelSurfaceTileKey& InKey) const
 {
@@ -28,7 +25,29 @@ const FVoxelTerrainGeometry* FVoxelInterestSet::FindGeometry(const FVoxelMacroTi
 
 namespace
 {
-	constexpr int32 InterestSectionSide = 16;
+	constexpr int32 InterestSectionSide = VoxelBlock::Size;
+
+	bool IsFineEntryAhead(const FVoxelStreamingSource& InSource, const FVoxelFineResidency& InResidency,
+		const FVoxelFineShardKey& InShard)
+	{
+		const auto& Current = InResidency.GetCurrent();
+		const auto& Pending = InResidency.GetPending();
+		if (!Pending.IsSet() || Current.Shards.Contains(InShard) || !Pending->Shards.Contains(InShard))
+		{
+			return false;
+		}
+
+		const FVector Shift = FVector(Pending->Anchor) - FVector(Current.Anchor);
+		FVector Direction = InSource.VelocityCellsPerSecond;
+		if (Shift.Z == 0.0) Direction.Z = 0.0;
+		if (FVector::DotProduct(Direction, Shift) <= 0.0) Direction = Shift;
+		const FVector Travel = Direction.GetSafeNormal() * (FVector(Pending->Bounds.Max) - FVector(Pending->Bounds.Min)).Size();
+		const FVector Start(InSource.Center);
+		const FVoxelGenerationBounds Bounds = InShard.Bounds();
+		const FBox SweptGuard = FBox(FVector(Bounds.Min), FVector(Bounds.Max)).ExpandBy(InSource.View.CollisionGuardRadiusCells);
+		return FMath::LineBoxIntersection(SweptGuard, Start, Start + Travel, Travel);
+	}
+
 	int32 CeilDividePositive(
 		const int32 InValue,
 		const int32 InDivisor)
@@ -125,25 +144,9 @@ bool FVoxelInterestManager::InitializeFineResidency(FVoxelFineResidency& InOutRe
 	const FVoxelStreamingSource& InSource, const FVoxelWorldManifest& InManifest,
 	const FVoxelViewSettings& InSettings, FString& OutError) const
 {
-	FVoxelFineWindowSettings Window = InSettings.Fine.WindowSettings(InSource.View);
-	const int64 Side = Window.PreferredShardSideCells;
-	const int64 Extra = (int64(CustomModelPaddingCells) + Side - 1) / Side * Side;
-	const int64 Radius = int64(Window.RadiusCells) + Extra;
-	const int64 Vertical = int64(Window.VerticalHalfExtentCells) + Extra;
-	if (Radius > MAX_int32 || Vertical > MAX_int32 ||
-		int64(InSource.View.FineLevel0RadiusCells) + CustomModelPaddingCells > MAX_int32 - 32 ||
-		int64(InSource.View.FineLevel0VerticalHalfExtentCells) + CustomModelPaddingCells > MAX_int32 - 32 ||
-		int64(InSource.View.CollisionGuardRadiusCells) + CustomModelPaddingCells > MAX_int32 - 32)
-	{
-		OutError = TEXT("Oversized: custom model Fine demand");
-		return false;
-	}
-	Window.RadiusCells = int32(Radius);
-	Window.VerticalHalfExtentCells = int32(Vertical);
+	const FVoxelFineWindowSettings Window = InSettings.Fine.WindowSettings(InSource.View);
 	return InOutResidency.Initialize(InSource.Id, Window, InSource.Center,
-		InSource.View.FineLevel0RadiusCells + CustomModelPaddingCells,
-		InSource.View.FineLevel0VerticalHalfExtentCells + CustomModelPaddingCells,
-		InSource.View.CollisionGuardRadiusCells + CustomModelPaddingCells,
+		InSource.View.CollisionGuardRadiusCells,
 		InManifest.Settings.MinZ, InManifest.Settings.MaxZ, OutError);
 }
 
@@ -197,11 +200,6 @@ FVoxelInterestSet FVoxelInterestManager::Compute(
 			return Prepared;
 		}
 
-		AddViewSource(
-			Source,
-			InManifest,
-			InViewSettings,
-			Prepared, true, true, true);
 	}
 	while (Layout.IsPending())
 	{
@@ -226,35 +224,14 @@ void FVoxelInterestManager::BuildSourceExact(const FVoxelStreamingSource& InSour
 	AddExactSource(InSource, InManifest, InSettings, OutInterest, InPrevious, InFineResidency);
 }
 
-void FVoxelInterestManager::BuildSourceProxy(const FVoxelStreamingSource& InSource,
-	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-	FVoxelInterestSet& OutInterest) const
-{
-	AddViewSource(InSource, InManifest, InSettings, OutInterest, true, false, false);
-}
-
-void FVoxelInterestManager::BuildSourceSurface(const FVoxelStreamingSource& InSource,
-	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-	FVoxelInterestSet& OutInterest) const
-{
-	AddViewSource(InSource, InManifest, InSettings, OutInterest, false, true, false);
-}
-
-void FVoxelInterestManager::BuildSourceMacro(const FVoxelStreamingSource& InSource,
-	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
-	FVoxelInterestSet& OutInterest) const
-{
-	AddViewSource(InSource, InManifest, InSettings, OutInterest, false, false, true);
-}
-
 FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamingSource> InSources,
 	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InViewSettings,
-	FVoxelInterestSet Result, const FVoxelInterestSet* InPrevious, const bool bInRebuildCoarse, FVoxelTerrainDomainPlanner* InPersistentCoarse) const
+FVoxelInterestSet Result, const FVoxelInterestSet* InPrevious, const bool bInRebuildCoarse, FVoxelTerrainDomainPlanner* InPersistentCoarse, const bool bAllowPendingCoarse) const
 {
 	if (!Result.PlanningError.IsEmpty() || InManifest.Settings.MinZ >= InManifest.Settings.MaxZ ||
-		InManifest.Settings.MinZ % 16 != 0 || InManifest.Settings.MaxZ % 16 != 0)
+		InManifest.Settings.MinZ % VoxelBlock::Size != 0 || InManifest.Settings.MaxZ % VoxelBlock::Size != 0)
 	{
-		if (Result.PlanningError.IsEmpty()) Result.PlanningError = TEXT("世界竖向边界必须为有效16-cell对齐范围");
+		if (Result.PlanningError.IsEmpty()) Result.PlanningError = TEXT("世界竖向边界必须与体素区段对齐");
 		return Result;
 	}
 	int32 FineCount = 0;
@@ -262,35 +239,33 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 	const int64 PageCount64 = int64(FineCount) + Result.FineShardPages.Num();
 	if (PageCount64 > MAX_int32)
 	{ Result.PlanningError = TEXT("Oversized: Fine Page plan rows"); return Result; }
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FinePlanLease, FineScratchLease;
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FinePlanLease;
 	if (Resources)
 	{
 		const uint64 PlanBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFinePagePlan>() +
 			VoxelBoundedAllocation::SetBytes<FVoxelFinePageKey>(int32(PageCount64)) +
 			VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelFinePageKey>(FineCount) +
 			VoxelBoundedAllocation::WorkerSharedBytes<TSet<FIntVector>>() + VoxelBoundedAllocation::SetBytes<FIntVector>(FineCount);
-		const uint64 ScratchBytes = 2 * VoxelBoundedAllocation::SetBytes<FIntVector>(FineCount) +
-			VoxelBoundedAllocation::ArrayBytes<FIntVector>(FineCount);
 		const auto Limits = Resources->Snapshot().Limits;
-		if (PlanBytes > Limits.InputBytes || ScratchBytes > Limits.WorkingBytes)
+		if (PlanBytes > Limits.InputBytes)
 		{ Result.PlanningError = TEXT("Oversized: Fine Page plan capacity"); return Result; }
-		if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, PlanBytes, FinePlanLease) ||
-			!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Working, FMath::Max<uint64>(1, ScratchBytes), FineScratchLease))
+		if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, PlanBytes, FinePlanLease))
 		{ Result.PlanningError = TEXT("CapacityBlocked: Fine Page plan capacity"); return Result; }
 	}
-	TSet<FIntVector> PlannedFineSections;
-	PlannedFineSections.Reserve(FineCount);
+	const auto FineSections = FinePlanLease ? VoxelBoundedAllocation::MakeWorkerShared<TSet<FIntVector>>(FinePlanLease) :
+		MakeShared<TSet<FIntVector>, ESPMode::ThreadSafe>();
+	FineSections->Reserve(FineCount);
 	for (const auto& Pair : Result.Exact)
 	{
-		if (Pair.Value.bFineRender) PlannedFineSections.Add(Pair.Key);
+		if (Pair.Value.bFineRender) FineSections->Add(Pair.Key);
 	}
 	auto FinePages = FinePlanLease ? VoxelBoundedAllocation::MakeWorkerShared<FVoxelFinePagePlan>(FinePlanLease) :
 		MakeShared<FVoxelFinePagePlan, ESPMode::ThreadSafe>();
 	FinePages->Pages.Reserve(int32(PageCount64));
 	FinePages->SectionOwners.Reserve(FineCount);
-	for (const FIntVector& Section : PlannedFineSections)
+	for (const FIntVector& Section : *FineSections)
 	{
-		const FVoxelFinePageKey Page{Section, 0};
+		const FVoxelFinePageKey Page = FVoxelFinePageKey::FromSection(Section);
 		FinePages->Pages.Add(Page);
 		FinePages->SectionOwners.Add(Section, Page);
 	}
@@ -299,19 +274,22 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		FinePages->Pages.Add(Pair.Key);
 	}
 	Result.FinePagePlan = FinePages;
-	if (bInRebuildCoarse || !InPrevious)
+	bool bRetainCoarse = !bInRebuildCoarse && InPrevious;
+	if (!bRetainCoarse && !FVoxelTerrainDomainPlanner::Build(InSources, InManifest, InViewSettings, Result, Result.PlanningError, InPersistentCoarse))
 	{
-		if (!FVoxelTerrainDomainPlanner::Build(InSources, InManifest, InViewSettings, Result, Result.PlanningError, InPersistentCoarse)) return Result;
+		if (!bAllowPendingCoarse || !InPrevious || !Result.PlanningError.StartsWith(TEXT("PlanningPending"))) return Result;
+		// 移动窗口先提交最新近景和碰撞，粗域游标继续推进，沿用上一版粗域直到可整体交接。
+		Result.PlanningError.Reset();
+		bRetainCoarse = true;
 	}
-	else
+	if (bRetainCoarse)
 	{
 		const int64 GeometryRows64 = int64(InPrevious->Geometry.Num()) + FinePages->Pages.Num();
 		if (GeometryRows64 > MAX_int32)
 		{ Result.PlanningError = TEXT("Oversized: retained coarse geometry rows"); return Result; }
 		if (Resources)
 		{
-			const uint64 Bytes = VoxelBoundedAllocation::SetBytes<FVoxelViewKey>(InPrevious->VoxelProxy.Num()) +
-				VoxelBoundedAllocation::SetBytes<FVoxelSurfaceTileKey>(InPrevious->Surface.Num()) +
+			const uint64 Bytes = VoxelBoundedAllocation::SetBytes<FVoxelSurfaceTileKey>(InPrevious->Surface.Num()) +
 				VoxelBoundedAllocation::SetBytes<FVoxelMacroTileKey>(InPrevious->Macro.Num()) +
 				VoxelBoundedAllocation::SetBytes<FVoxelTerrainSpatialKey>(InPrevious->ResolutionFloorPages.Num()) +
 				VoxelBoundedAllocation::MapBytes<FVoxelTerrainSpatialKey, FVoxelTerrainGeometry>(int32(GeometryRows64));
@@ -322,7 +300,6 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 			{ Result.PlanningError = TEXT("CapacityBlocked: retained coarse geometry capacity"); return Result; }
 		}
 		Result.CoarseFailedRootCount = InPrevious->CoarseFailedRootCount;
-		Result.VoxelProxy = InPrevious->VoxelProxy;
 		Result.Surface = InPrevious->Surface;
 		Result.Macro = InPrevious->Macro;
 		Result.ResolutionFloorPages = InPrevious->ResolutionFloorPages;
@@ -340,61 +317,12 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		{
 			if (const auto* Old = InPrevious->Sources.Find(Pair.Key))
 			{
-				for (int32 Stage = 0; Stage < 3; ++Stage) Pair.Value.FirstSideCells[Stage] = Old->FirstSideCells[Stage];
+				for (int32 Stage = 0; Stage < VoxelStreamingGeometry::CoarseStageCount; ++Stage) Pair.Value.FirstSideCells[Stage] = Old->FirstSideCells[Stage];
 			}
 		}
 	}
 	if (!ReserveFinalization(Result, FineCount, Result.PlanningError)) return Result;
-	// 精细边界需要真实相邻数据；只增加数据依赖，不扩张碰撞、模拟或可见几何。
-	TArray<FIntVector> FineKeys;
-	FineKeys.Reserve(FineCount);
-	for (const auto& Pair : Result.Exact)
-	{
-		if (Pair.Value.bFineRender)
-		{
-			FineKeys.Add(Pair.Key);
-		}
-	}
-	const auto FineSnapshot = FinePlanLease ? VoxelBoundedAllocation::MakeWorkerShared<TSet<FIntVector>>(FinePlanLease) :
-		MakeShared<TSet<FIntVector>, ESPMode::ThreadSafe>();
-	FineSnapshot->Reserve(FineCount);
-	FineSnapshot->Append(FineKeys);
-	Result.FineSections = FineSnapshot;
-	for (const FIntVector& Key : FineKeys)
-	{
-		for (const FVoxelStreamingSource& Source : InSources)
-		{
-			const FVoxelSourceInterest* Contribution = Result.Sources.Find(Source.Id);
-			if (Source.Has(EVoxelStreamingCapability::Readiness) && Source.Has(EVoxelStreamingCapability::FineVisual) &&
-				Contribution && Contribution->FineDataSections.Contains(Key))
-			{
-				Result.PlayableFineKeys.Add(Key);
-				break;
-			}
-		}
-	}
-	// 当前位置与预测位置之间都属于关键范围，前瞻距离不能把当前位置排除在外。
-	TSet<FIntVector> CriticalFine;
-	CriticalFine.Reserve(FineCount);
-	for (const FIntVector& Key : Result.PlayableFineKeys)
-	{
-		FVoxelExactDemand& Demand = Result.Exact.FindChecked(Key);
-		Demand.bMovementCriticalFine = true;
-		Demand.bMovementCriticalData = true;
-		CriticalFine.Add(Key);
-	}
-	for (const FIntVector& Key : CriticalFine)
-	{
-		for (int32 Axis = 0; Axis < 3; ++Axis)
-		{
-			for (const int32 Sign : {-1, 1})
-			{
-				FIntVector Neighbor = Key;
-				Neighbor[Axis] += Sign;
-				if (FVoxelExactDemand* Demand = Result.Exact.Find(Neighbor)) Demand->bMovementCriticalData = true;
-			}
-		}
-	}
+	Result.FineSections = FineSections;
 	// 排序随不可变范围快照在后台完成，主线程只消费索引，不重新分配、排序数万个节点。
 	auto Distance = [&InSources](const FBox& Bounds, const bool bColumn, const bool bFullOnly, const int32 InPriority)
 	{
@@ -413,7 +341,6 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		const int32 FVoxelStreamingSourceView::* RadiusField, const int32 WorldRadius = 0)
 	{
 		int32 Priority = MAX_int32;
-		int32 RefinementPriority = MAX_int32;
 		int32 NearestPriority = MAX_int32;
 		double NearestDistanceSquared = MAX_dbl;
 		for (const FVoxelStreamingSource& Source : InSources)
@@ -426,9 +353,6 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 			FVector Position(Source.Center);
 			if (bColumn) Position.Z = 0.0;
 			const double DistanceSquared = Bounds.ComputeSquaredDistanceToPoint(Position);
-			if (RadiusField == &FVoxelStreamingSourceView::VoxelProxyRadiusCells &&
-				DistanceSquared <= FMath::Square(static_cast<double>(Source.View.FineRadiusCells)))
-				RefinementPriority = FMath::Min(RefinementPriority, Source.GetSchedulingPriority());
 			if (DistanceSquared < NearestDistanceSquared)
 			{
 				NearestDistanceSquared = DistanceSquared;
@@ -442,7 +366,7 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 				Priority = FMath::Min(Priority, Source.GetSchedulingPriority());
 			}
 		}
-		return RefinementPriority != MAX_int32 ? RefinementPriority : Priority != MAX_int32 ? Priority : NearestPriority;
+		return Priority != MAX_int32 ? Priority : NearestPriority;
 	};
 	for (const auto& Pair : Result.Exact)
 	{
@@ -453,17 +377,6 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		const FVector Center(Pair.Key * InterestSectionSide + FIntVector(InterestSectionSide / 2));
 		A.Priority = Pair.Value.Priority;
 		A.DistanceCells = Distance(FBox(Center, Center), false, false, A.Priority);
-	}
-	for (const FVoxelViewKey& Key : Result.VoxelProxy)
-	{
-		FVoxelViewAdmission& A = Result.Admissions.AddDefaulted_GetRef();
-		A.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-		A.ProxyKey = Key;
-		const FVoxelGenerationBounds Bounds = Key.GetBounds();
-		const FBox Box(FVector(Bounds.Min), FVector(Bounds.Max));
-		A.Priority = ViewPriority(Box, false, &FVoxelStreamingSourceView::VoxelProxyRadiusCells);
-		A.DistanceCells = Distance(Box, false, false, A.Priority);
-		Result.VoxelProxyPriorities.Add(Key, A.Priority);
 	}
 	for (const FVoxelSurfaceTileKey& Key : Result.Surface)
 	{
@@ -525,7 +438,7 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		{
 			continue;
 		}
-		DependencyIndex.AnyRecord(Pair.Key * 16 - FIntVector(1), Pair.Key * 16 + FIntVector(17),
+		DependencyIndex.AnyRecord(Pair.Key * InterestSectionSide - FIntVector(1), (Pair.Key + FIntVector(1)) * InterestSectionSide + FIntVector(1),
 			[&Result](const FVoxelCoverageRecord& Record)
 			{
 				Result.CriticalDependencies.Add(Record.Geometry.Key);
@@ -541,26 +454,6 @@ FVoxelInterestSet FVoxelInterestManager::Finalize(TConstArrayView<FVoxelStreamin
 		Result.AdmissionLanes[static_cast<uint8>(Result.Admissions[Index].Kind)].Add(Index);
 	}
 
-	for (auto& Pair : Result.Sources)
-	{
-		if (!Pair.Value.GetFineShards().IsEmpty())
-		{
-			continue;
-		}
-		FVoxelGenerationBounds& Bounds = Pair.Value.FineBounds;
-		Bounds = {};
-		for (const FIntVector& Section : Pair.Value.FineDataSections)
-		{
-			const FIntVector Min = Section * InterestSectionSide;
-			const FIntVector Max = Min + FIntVector(InterestSectionSide);
-			if (!Bounds.IsValid()) Bounds = {Min, Max};
-			else
-			{
-				Bounds.Min = Bounds.Min.ComponentMin(Min);
-				Bounds.Max = Bounds.Max.ComponentMax(Max);
-			}
-		}
-	}
 	if (!RefreshPriorities(InSources, InViewSettings.DefaultSourceView.FineLevel0RadiusCells, Result, Result.PlanningError, Resources, Consumer))
 	{
 		return Result;
@@ -604,7 +497,13 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 	const auto RefreshDemand = [&DataSources, &InOutInterest, &OutError, InP0RadiusCells](const FIntVector& Section, FVoxelExactDemand& Demand)
 	{
 		FVoxelTerrainGeometry Geometry;
-		Geometry.Key = {EVoxelTerrainRepresentation::Fine, Section, 0};
+		Geometry.Key = FVoxelTerrainSpatialKey::FineSection(Section);
+		FVoxelTerrainGeometry GroupGeometry;
+		GroupGeometry.Key = {EVoxelTerrainRepresentation::Fine, VoxelCollisionGroup::Coordinate(Section), 1};
+		constexpr int32 GroupSide = VoxelCollisionGroup::SideCells;
+		const FIntVector GroupAnchor = VoxelCollisionGroup::Anchor(Section);
+		const bool bHasGroup = Demand.bCollision && InOutInterest.FineShardDemands.Contains(
+			{GroupAnchor * InterestSectionSide, GroupSide});
 		bool bFound = false;
 		for (const FVoxelStreamingSource& Source : DataSources)
 		{
@@ -613,17 +512,45 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 			const bool bDataContribution = Contribution->DataSections.Contains(Section);
 			if (!bDataContribution && !Contribution->CollisionSections.Contains(Section)) continue;
 			FVoxelTerrainTaskRole Role;
-			Role.bInteractive = Contribution->F0CoreSections.Contains(Section) ||
-				SectionIntersectsRadius(Section, Source.Center, Source.ExactRadius);
-			Role.bCollisionGuard = Contribution->FineResidency ?
-				(Source.Has(EVoxelStreamingCapability::Collision) && Contribution->FineResidency->GetGuard().Contains(Section)) ||
-					Contribution->SimulationSections.Contains(Section) :
-				Contribution->CollisionSections.Contains(Section);
-			Role.bAheadPrefetch = Contribution->FineDataSections.Contains(Section) && !Contribution->F0CoreSections.Contains(Section);
+			Role.bInteractive = SectionIntersectsRadius(Section, Source.Center, Source.ExactRadius);
+			if (Contribution->FineResidency)
+			{
+				Role.bCollisionGuard = Contribution->SimulationSections.Contains(Section);
+				if (!Role.bCollisionGuard && Source.Has(EVoxelStreamingCapability::Collision))
+				{
+					const auto& Guard = Contribution->FineResidency->GetGuard();
+					Role.bCollisionGuard = Guard.Contains(Section);
+					if (bHasGroup && Demand.bMovementCriticalCollision)
+					{
+						// 碰撞由锚点提交，组内其余分片也必须及时提供精确数据。
+						for (int32 Member = 0; Member < VoxelCollisionGroup::MemberCount && !Role.bCollisionGuard; ++Member)
+						{
+							Role.bCollisionGuard = Guard.Contains(VoxelCollisionGroup::Member(GroupAnchor, Member));
+						}
+					}
+				}
+			}
+			else
+			{
+				Role.bCollisionGuard = Contribution->CollisionSections.Contains(Section);
+			}
+			if (Demand.bCollision && Contribution->FineResidency && Source.Has(EVoxelStreamingCapability::Collision))
+			{
+				const FIntVector Min = Section * InterestSectionSide;
+				for (int32 Side = InterestSectionSide; Side <= 64 && !Role.bAheadPrefetch; Side *= 2)
+				{
+					FIntVector ShardMin;
+					if (FVoxelFineSpatial::TrySnap(Min, Side, ShardMin))
+						Role.bAheadPrefetch = IsFineEntryAhead(Source, *Contribution->FineResidency, {ShardMin, Side});
+				}
+			}
 			FVoxelTerrainServicePriority Candidate;
-			if (!FVoxelTerrainPriority::Resolve(Geometry, Role, MakeArrayView(&Source, 1), Source.View.FineLevel0RadiusCells, Candidate, OutError)) return false;
+			const bool bBackgroundCollision = !bDataContribution && !Role.bInteractive && !Role.bCollisionGuard && !Role.bAheadPrefetch;
+			const bool bUseGroupPriority = bHasGroup && (Role.bCollisionGuard || bBackgroundCollision);
+			if (!FVoxelTerrainPriority::Resolve(bUseGroupPriority ? GroupGeometry : Geometry,
+				Role, MakeArrayView(&Source, 1), Source.View.FineLevel0RadiusCells, Candidate, OutError)) return false;
 			// 全窗口碰撞只补后台覆盖；近身数据、模拟和其他 Source 仍按各自真实需求提升优先级。
-			if (!bDataContribution && !Role.bInteractive && !Role.bCollisionGuard && !Role.bAheadPrefetch)
+			if (bBackgroundCollision)
 				Candidate.Band = EVoxelTerrainServiceBand::P6;
 			if (!bFound || FVoxelTerrainWorkSelection::HigherPriority(Candidate, Demand.ServicePriority))
 			{
@@ -664,7 +591,6 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 	InOutInterest.FinePageServicePriorities.Reset();
 	InOutInterest.GeometryServicePriorities.Reset();
 	InOutInterest.FinePagePriorities.Reset();
-	InOutInterest.VoxelProxyPriorities.Reset();
 	InOutInterest.SurfacePriorities.Reset();
 	InOutInterest.MacroPriorities.Reset();
 	InOutInterest.CriticalFinePages.Reset();
@@ -674,45 +600,39 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 	InOutInterest.FinePagePriorities.Reserve(PageCount);
 	InOutInterest.CriticalFinePages.Reserve(PageCount);
 	InOutInterest.GeometryServicePriorities.Reserve(InOutInterest.Geometry.Num());
-	InOutInterest.VoxelProxyPriorities.Reserve(InOutInterest.VoxelProxy.Num());
 	InOutInterest.SurfacePriorities.Reserve(InOutInterest.Surface.Num());
 	InOutInterest.MacroPriorities.Reserve(InOutInterest.Macro.Num());
 	for (auto& Pair : InOutInterest.FineShardDemands)
 	{
 		const FVoxelFineShardKey& Shard = Pair.Key;
+		if (Pair.Value.bCollisionOnly)
+		{
+			Pair.Value.ServicePriority = InOutInterest.Exact.FindChecked(Shard.Min / InterestSectionSide).ServicePriority;
+			continue;
+		}
 		FVoxelTerrainGeometry Geometry;
 		Geometry.Key = {EVoxelTerrainRepresentation::Fine, Shard.Min / Shard.SideCells,
 			uint8(FMath::FloorLog2(uint32(Shard.SideCells / 16)))};
 		bool bFound = false;
+		Pair.Value.bCriticalDependency = false;
+		const FIntVector First = Shard.Min / InterestSectionSide;
+		const int32 Side = Shard.SideCells / InterestSectionSide;
 		for (const FVoxelStreamingSource& Source : VisualSources)
 		{
 			const auto* Contribution = InOutInterest.Sources.Find(Source.Id);
 			if (!Contribution || !Contribution->GetFineShards().Contains(Shard)) continue;
 			FVoxelTerrainTaskRole Role;
-			const auto IntersectsShard = [&Shard](const FIntVector& Section)
+			const TSet<FIntVector>& Guard = Contribution->FineResidency && Source.Has(EVoxelStreamingCapability::Collision)
+				? Contribution->FineResidency->GetGuard() : Contribution->CollisionSections;
+			for (int32 Index = 0; Index < Side * Side * Side && !Role.bCollisionGuard; ++Index)
 			{
-				return FVoxelFineSpatial::Intersects(Shard.Bounds(), {Section * 16, (Section + FIntVector(1)) * 16});
-			};
-			for (const FIntVector& Section : Contribution->F0CoreSections)
-			{
-				if (IntersectsShard(Section)) { Role.bInteractive = true; break; }
+				const FIntVector Section = First + FIntVector(Index % Side, (Index / Side) % Side, Index / (Side * Side));
+				Role.bCollisionGuard = Guard.Contains(Section) ||
+					(Contribution->FineResidency && Contribution->SimulationSections.Contains(Section));
 			}
-			if (!Role.bInteractive)
-			{
-				const TSet<FIntVector>& Guard = Contribution->FineResidency && Source.Has(EVoxelStreamingCapability::Collision) ?
-					Contribution->FineResidency->GetGuard() : Contribution->CollisionSections;
-				for (const FIntVector& Section : Guard)
-				{
-					if (IntersectsShard(Section)) { Role.bCollisionGuard = true; break; }
-				}
-				if (!Role.bCollisionGuard && Contribution->FineResidency)
-				{
-					for (const FIntVector& Section : Contribution->SimulationSections)
-					{
-						if (IntersectsShard(Section)) { Role.bCollisionGuard = true; break; }
-					}
-				}
-			}
+			Role.bAheadPrefetch = Contribution->FineResidency &&
+				Source.Has(EVoxelStreamingCapability::Collision) && IsFineEntryAhead(Source, *Contribution->FineResidency, Shard);
+			Pair.Value.bCriticalDependency |= Role.bCollisionGuard || Role.bAheadPrefetch;
 			FVoxelTerrainServicePriority Candidate;
 			if (!FVoxelTerrainPriority::Resolve(Geometry, Role, MakeArrayView(&Source, 1), Source.View.FineLevel0RadiusCells, Candidate, OutError)) return false;
 			if (!bFound || FVoxelTerrainWorkSelection::HigherPriority(Candidate, Pair.Value.ServicePriority))
@@ -775,9 +695,6 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 		InOutInterest.GeometryServicePriorities.Add(Pair.Key, Priority);
 		switch (Pair.Key.Representation)
 		{
-		case EVoxelTerrainRepresentation::VoxelProxy:
-			InOutInterest.VoxelProxyPriorities.Add({Pair.Key.Coordinate, Pair.Key.Level}, Priority.SourcePriority);
-			break;
 		case EVoxelTerrainRepresentation::Surface:
 			InOutInterest.SurfacePriorities.Add({FIntPoint(Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y), Pair.Key.Level}, Priority.SourcePriority);
 			break;
@@ -795,9 +712,6 @@ bool FVoxelInterestManager::RefreshPriorities(TConstArrayView<FVoxelStreamingSou
 		{
 		case EVoxelViewAdmissionKind::Fine:
 			Priority = &InOutInterest.Exact.FindChecked(Admission.FineKey).ServicePriority;
-			break;
-		case EVoxelViewAdmissionKind::VoxelProxy:
-			Priority = InOutInterest.GeometryServicePriorities.Find({EVoxelTerrainRepresentation::VoxelProxy, Admission.ProxyKey.Coordinate, Admission.ProxyKey.Level});
 			break;
 		case EVoxelViewAdmissionKind::Surface:
 			Priority = InOutInterest.GeometryServicePriorities.Find({EVoxelTerrainRepresentation::Surface,
@@ -848,7 +762,7 @@ void FVoxelInterestManager::SortExactDemands(FVoxelInterestSet& Result)
 
 	Result.Exact.GetKeys(Result.ExactOrder);
 	Result.ExactOrder.Sort(
-		[&Result, &IsCritical](const FIntVector& Left, const FIntVector& Right)
+		[&Result](const FIntVector& Left, const FIntVector& Right)
 		{
 			const FVoxelExactDemand& A = Result.Exact.FindChecked(Left);
 			const FVoxelExactDemand& B = Result.Exact.FindChecked(Right);
@@ -856,6 +770,14 @@ void FVoxelInterestManager::SortExactDemands(FVoxelInterestSet& Result)
 			if (A.ServicePriority != B.ServicePriority)
 			{
 				return FVoxelTerrainWorkSelection::HigherPriority(A.ServicePriority, B.ServicePriority);
+			}
+			if (A.ServicePriority.Band == EVoxelTerrainServiceBand::P6)
+			{
+				const FIntVector LeftGroup = VoxelCollisionGroup::Coordinate(Left);
+				const FIntVector RightGroup = VoxelCollisionGroup::Coordinate(Right);
+				if (LeftGroup.X != RightGroup.X) return LeftGroup.X < RightGroup.X;
+				if (LeftGroup.Y != RightGroup.Y) return LeftGroup.Y < RightGroup.Y;
+				if (LeftGroup.Z != RightGroup.Z) return LeftGroup.Z < RightGroup.Z;
 			}
 			if (Left.X != Right.X)
 			{
@@ -892,13 +814,11 @@ bool FVoxelInterestManager::ReserveDemands(FVoxelInterestSet& InOutInterest, FVo
 	const uint64 OldBytes = InOutInterest.GetAllocatedBytes();
 	using VoxelGenerationAllocation::AllocatedBytes;
 	const uint64 OldTables = AllocatedBytes(InOutInterest.Exact) + AllocatedBytes(InOutInterest.Warmup);
-	const uint64 OldSource = AllocatedBytes(InOutSource.DataSections) + AllocatedBytes(InOutSource.FineDataSections) +
-		AllocatedBytes(InOutSource.F0CoreSections) + AllocatedBytes(InOutSource.CollisionSections) + AllocatedBytes(InOutSource.SimulationSections);
+	const uint64 OldSource = AllocatedBytes(InOutSource.DataSections) + AllocatedBytes(InOutSource.CollisionSections) + AllocatedBytes(InOutSource.SimulationSections);
 	const uint64 NewTables = FMath::Max<uint64>(AllocatedBytes(InOutInterest.Exact), VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelExactDemand>(DemandCount)) +
 		FMath::Max<uint64>(AllocatedBytes(InOutInterest.Warmup), VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelExactDemand>(DemandCount));
 	const uint64 PerSet = VoxelBoundedAllocation::SetBytes<FIntVector>(SourceCount);
 	const uint64 NewSource = FMath::Max<uint64>(PerSet, AllocatedBytes(InOutSource.DataSections)) +
-		FMath::Max<uint64>(PerSet, AllocatedBytes(InOutSource.FineDataSections)) + FMath::Max<uint64>(PerSet, AllocatedBytes(InOutSource.F0CoreSections)) +
 		FMath::Max<uint64>(PerSet, AllocatedBytes(InOutSource.CollisionSections)) + FMath::Max<uint64>(PerSet, AllocatedBytes(InOutSource.SimulationSections));
 	const uint64 NewBytes = OldBytes - OldTables - OldSource + NewTables + NewSource;
 	const uint64 Peak = OldBytes + NewBytes;
@@ -908,8 +828,9 @@ bool FVoxelInterestManager::ReserveDemands(FVoxelInterestSet& InOutInterest, FVo
 		FMath::Max<uint64>(1, Peak), InOutInterest.DemandLease)) || !InOutInterest.DemandLease->Resize(FMath::Max<uint64>(1, Peak)))
 	{ OutError = TEXT("CapacityBlocked: exact demand allocation peak"); return false; }
 	InOutInterest.Exact.Reserve(DemandCount); InOutInterest.Warmup.Reserve(DemandCount);
-	InOutSource.DataSections.Reserve(SourceCount); InOutSource.FineDataSections.Reserve(SourceCount);
-	InOutSource.F0CoreSections.Reserve(SourceCount); InOutSource.CollisionSections.Reserve(SourceCount); InOutSource.SimulationSections.Reserve(SourceCount);
+	InOutSource.DataSections.Reserve(SourceCount);
+	InOutSource.CollisionSections.Reserve(SourceCount);
+	InOutSource.SimulationSections.Reserve(SourceCount);
 	check(InOutInterest.GetAllocatedBytes() <= NewBytes);
 	const bool bResized = InOutInterest.DemandLease->Resize(FMath::Max<uint64>(1, NewBytes));
 	check(bResized);
@@ -939,12 +860,12 @@ void FVoxelInterestManager::AddExactSource(
 		return;
 	}
 	FString Error;
-	TSet<FIntVector> Core;
 	TSet<FIntVector> Guard;
 	TSet<FIntVector> ExplicitData;
 	FVoxelFineSpatialCapacity ExplicitCapacity{Resources, Consumer, EVoxelTerrainResourcePool::Working};
 	FVoxelFineSpatialCapacity GuardCapacity = ExplicitCapacity;
 	const bool bFine = InSource.Has(EVoxelStreamingCapability::FineVisual);
+	const bool bUseFixedFineGroups = InViewSettings.Fine.MaximumPageLevel == 1;
 	if (bFine)
 	{
 		if (!InFineResidency)
@@ -970,16 +891,17 @@ void FVoxelInterestManager::AddExactSource(
 			return;
 		}
 	}
-	if (InSource.ExactRadius >= 0 && !FVoxelFineSpatial::GatherCore(InSource.Center,
+	const bool bUsesInteractionData = !bFine || !InSource.bLocalView;
+	if (bUsesInteractionData && InSource.ExactRadius >= 0 && !FVoxelFineSpatial::GatherDataCylinder(InSource.Center,
 		InSource.ExactRadius, FMath::Max(1, InSource.ExactRadius),
 		InManifest.Settings.MinZ, InManifest.Settings.MaxZ, ExplicitData, Error, &ExplicitCapacity))
 	{
 		InOutInterest.PlanningError = MoveTemp(Error);
 		return;
 	}
-	const TSet<FIntVector>& CoreKeys = bFine ? InFineResidency->GetCore() : Core;
 	const TSet<FIntVector>& GuardKeys = bFine && InSource.Has(EVoxelStreamingCapability::Collision) ? InFineResidency->GetGuard() : Guard;
-	const int64 MaximumKeys = int64(CoreKeys.Num()) * 7 + GuardKeys.Num() + ExplicitData.Num();
+	const int64 GuardKeyCapacity = int64(GuardKeys.Num()) * (bUseFixedFineGroups ? VoxelCollisionGroup::MemberCount : 1);
+	const int64 MaximumKeys = GuardKeyCapacity + ExplicitData.Num();
 	if (MaximumKeys > MAX_int32 || !ReserveDemands(InOutInterest, SourceInterest, int32(MaximumKeys), Error))
 	{ InOutInterest.PlanningError = MaximumKeys > MAX_int32 ? TEXT("Oversized: exact demand rows") : MoveTemp(Error); return; }
 	const bool bReadiness = InSource.Has(EVoxelStreamingCapability::Readiness);
@@ -996,33 +918,7 @@ void FVoxelInterestManager::AddExactSource(
 		Demand.bExact = true;
 		Demand.bWarmupData |= bReadiness;
 	}
-	for (const FIntVector& Key : CoreKeys)
-	{
-		SourceInterest.F0CoreSections.Add(Key);
-		FVoxelExactDemand& Demand = AddData(Key);
-		Demand.bExact = true;
-		Demand.bFineRender = true;
-		Demand.bFineData = true;
-		Demand.bMovementCriticalFine = true;
-		Demand.bMovementCriticalData = true;
-		Demand.bWarmupData |= bReadiness;
-		SourceInterest.FineDataSections.Add(Key);
-		for (int32 Axis = 0; Axis < 3; ++Axis)
-		{
-			for (const int32 Sign : {-1, 1})
-			{
-				FIntVector Neighbor = Key;
-				Neighbor[Axis] += Sign;
-				if (int64(Neighbor.Z) * 16 < InManifest.Settings.MaxZ &&
-					(int64(Neighbor.Z) + 1) * 16 > InManifest.Settings.MinZ)
-				{
-					AddData(Neighbor).bMovementCriticalData = true;
-					SourceInterest.FineDataSections.Add(Neighbor);
-				}
-			}
-		}
-	}
-	for (const FIntVector& Key : GuardKeys)
+	const auto AddCollisionGuard = [&](const FIntVector& Key)
 	{
 		FVoxelExactDemand& Demand = AddData(Key);
 		Demand.bCollision = true;
@@ -1031,6 +927,23 @@ void FVoxelInterestManager::AddExactSource(
 		Demand.bWarmupData |= bReadiness;
 		Demand.bWarmupCollision |= bReadiness;
 		SourceInterest.CollisionSections.Add(Key);
+	};
+	for (const FIntVector& Key : GuardKeys)
+	{
+		if (!bUseFixedFineGroups)
+		{
+			AddCollisionGuard(Key);
+			continue;
+		}
+		const FIntVector Anchor = VoxelCollisionGroup::Anchor(Key);
+		if (SourceInterest.CollisionSections.Contains(Anchor)) continue;
+		for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+		{
+			const FIntVector Member = VoxelCollisionGroup::Member(Anchor, Index);
+			if (int64(Member.Z) * InterestSectionSide < InManifest.Settings.MaxZ &&
+				(int64(Member.Z) + 1) * InterestSectionSide > InManifest.Settings.MinZ)
+				AddCollisionGuard(Member);
+		}
 	}
 	if (!BuildSimulationDemand(InSource, InManifest, InOutInterest, Error))
 	{
@@ -1076,6 +989,7 @@ void FVoxelInterestManager::AddExactSource(
 		{
 			const int32 Side = Shard.SideCells / InterestSectionSide;
 			const FIntVector Base = Shard.Min / InterestSectionSide;
+			const bool bAhead = IsFineEntryAhead(InSource, *InFineResidency, Shard);
 			for (int32 Z = 0; Z < Side; ++Z)
 			{
 				const int32 SectionZ = Base.Z + Z;
@@ -1090,6 +1004,8 @@ void FVoxelInterestManager::AddExactSource(
 						FVoxelExactDemand& Demand = InOutInterest.Exact.FindOrAdd(Key);
 						Demand.bData = true;
 						Demand.bCollision = true;
+						Demand.bMovementCriticalData |= bAhead;
+						Demand.bMovementCriticalCollision |= bAhead;
 					}
 				}
 			}
@@ -1108,7 +1024,6 @@ void FVoxelInterestManager::AddExactSource(
 			Warmup.bData = true;
 			Warmup.bWarmupData = true;
 			Warmup.bWarmupCollision |= Demand.bWarmupCollision || GuardKeys.Contains(Key) || SourceInterest.SimulationSections.Contains(Key);
-			Warmup.bFineRender |= CoreKeys.Contains(Key);
 		}
 	}
 }
@@ -1190,8 +1105,10 @@ bool FVoxelInterestManager::BuildFineShardDemand(const FVoxelStreamingSource& In
 		}
 		FVoxelFineShardDemand& Demand = InOutInterest.FineShardDemands.FindOrAdd(Key);
 		++Demand.SourceReferences;
-		const FIntVector First = Key.Min / 16;
-		const int32 Count = Key.SideCells / 16;
+		Demand.bCriticalDependency |= InSource.Has(EVoxelStreamingCapability::Collision) &&
+			IsFineEntryAhead(InSource, InResidency, Key);
+		const FIntVector First = Key.Min / InterestSectionSide;
+		const int32 Count = Key.SideCells / InterestSectionSide;
 		for (int32 Z = 0; Z < Count && !Demand.bCriticalDependency; ++Z)
 		{
 			for (int32 Y = 0; Y < Count && !Demand.bCriticalDependency; ++Y)
@@ -1199,7 +1116,7 @@ bool FVoxelInterestManager::BuildFineShardDemand(const FVoxelStreamingSource& In
 				for (int32 X = 0; X < Count; ++X)
 				{
 					const FIntVector Section = First + FIntVector(X, Y, Z);
-					if (InResidency.GetCore().Contains(Section) || InResidency.GetGuard().Contains(Section))
+					if (InResidency.GetGuard().Contains(Section))
 					{
 						Demand.bCriticalDependency = true;
 						break;
@@ -1210,16 +1127,4 @@ bool FVoxelInterestManager::BuildFineShardDemand(const FVoxelStreamingSource& In
 	}
 	OutError.Reset();
 	return true;
-}
-
-void FVoxelInterestManager::AddViewSource(
-	const FVoxelStreamingSource& InSource,
-	const FVoxelWorldManifest& InManifest,
-	const FVoxelViewSettings& InViewSettings,
-	FVoxelInterestSet& InOutInterest,
-	const bool bBuildProxy,
-	const bool bBuildSurface,
-	const bool bBuildMacro) const
-{
-	// Coarse domains are computed together in Finalize from the actual preceding frontier.
 }

@@ -9,6 +9,9 @@
 #include "Materials/Material.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "Rig/IKRigDefinition.h"
+#include "Rig/Solvers/IKRigLimbSolver.h"
+#include "Rig/Solvers/IKRigSetTransform.h"
+#include "RigEditor/IKRigController.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #include "UObject/UObjectHash.h"
@@ -18,7 +21,7 @@ bool FVoxelAssetBuildProductUpdate::Supports(FName Kind)
 {
 	return Kind == TEXT("StaticMesh") || Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("PartMesh") ||
 		Kind == TEXT("SkeletalMesh") || Kind == TEXT("Material") || Kind == TEXT("PhysicsAsset") ||
-		Kind == TEXT("Animation") || Kind == TEXT("Icon") || Kind == TEXT("IKRig") || Kind == TEXT("Retargeter");
+		Kind == TEXT("Animation") || Kind == TEXT("Icon") || Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") || Kind == TEXT("Retargeter");
 }
 
 bool FVoxelAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject& Staged, const TMap<UObject*, UObject*>& References, FString& OutError)
@@ -60,11 +63,115 @@ bool FVoxelAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject
 	{
 		if (UTexture2D* Target = Cast<UTexture2D>(&Existing)) return VoxelTextureBuildPrivate::CopyIcon(*Target, *CastChecked<UTexture2D>(&Staged), OutError);
 	}
-	else if ((Kind == TEXT("IKRig") && Existing.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Existing.IsA<UIKRetargeter>()))
+	else if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) && Existing.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Existing.IsA<UIKRetargeter>()))
 	{
+		TMap<FName, FIKRigLimbSolverSettings> LimbSettings;
+		TMap<FName, FIKRigSetTransformSettings> TransformSettings;
+		TMap<FName, TPair<float, float>> GoalWeights;
+		TMap<FName, bool> SolverEnabled;
+		if (Kind == TEXT("RuntimeIKRig") && !References.IsEmpty())
+		{
+			const UIKRigDefinition& Rig = *CastChecked<UIKRigDefinition>(&Existing);
+			for (const UIKRigEffectorGoal* Goal : Rig.GetGoalArray())
+				if (Goal) GoalWeights.Add(Goal->GoalName, TPair<float, float>(Goal->PositionAlpha, Goal->RotationAlpha));
+			for (const FInstancedStruct& Solver : Rig.GetSolverStructs())
+			{
+				if (const FIKRigLimbSolver* Limb = Solver.GetPtr<FIKRigLimbSolver>())
+				{
+					if (SolverEnabled.Contains(Limb->Settings.GoalName)) { OutError = TEXT("Runtime IK has multiple solvers for one goal; refusing to overwrite custom settings."); return false; }
+					LimbSettings.Add(Limb->Settings.GoalName, Limb->Settings);
+					SolverEnabled.Add(Limb->Settings.GoalName, Limb->IsEnabled());
+				}
+				else if (const FIKRigSetTransform* Transform = Solver.GetPtr<FIKRigSetTransform>())
+				{
+					if (SolverEnabled.Contains(Transform->Settings.Goal)) { OutError = TEXT("Runtime IK has multiple solvers for one goal; refusing to overwrite custom settings."); return false; }
+					TransformSettings.Add(Transform->Settings.Goal, Transform->Settings);
+					SolverEnabled.Add(Transform->Settings.Goal, Transform->IsEnabled());
+				}
+				else
+				{
+					OutError = TEXT("Runtime IK contains a custom solver that cannot yet be merged safely.");
+					return false;
+				}
+			}
+		}
 		Existing.Modify();
 		Existing.PreEditChange(nullptr);
-		UEngine::CopyPropertiesForUnrelatedObjects(&Staged, &Existing);
+		TMap<UObject*, UObject*> CopiedSubobjects;
+		if (const UIKRigDefinition* SourceRig = Cast<UIKRigDefinition>(&Staged))
+		{
+			// 引擎未将 IK 目标标记为 Instanced，复制时需要显式映射到目标资产。
+			for (UIKRigEffectorGoal* Goal : SourceRig->GetGoalArray())
+			{
+				if (!Goal)
+				{
+					OutError = TEXT("The staged IK rig contains an invalid goal.");
+					return false;
+				}
+				UIKRigEffectorGoal* Copy = DuplicateObject<UIKRigEffectorGoal>(Goal, &Existing);
+				if (!Copy)
+				{
+					OutError = TEXT("Cannot copy an IK goal into the existing rig.");
+					return false;
+				}
+				CopiedSubobjects.Add(Goal, Copy);
+			}
+		}
+		UEngine::FCopyPropertiesForUnrelatedObjectsParams CopyParams;
+		CopyParams.OptionalReplacementMappings = &CopiedSubobjects;
+		UEngine::CopyPropertiesForUnrelatedObjects(&Staged, &Existing, CopyParams);
+		if (const UIKRigDefinition* TargetRig = Cast<UIKRigDefinition>(&Existing))
+		{
+			const UIKRigDefinition* SourceRig = CastChecked<UIKRigDefinition>(&Staged);
+			if (TargetRig->GetGoalArray().Num() != SourceRig->GetGoalArray().Num() ||
+				TargetRig->GetGoalArray().ContainsByPredicate([&Existing](const UIKRigEffectorGoal* Goal)
+				{
+					return !Goal || Goal->GetOuter() != &Existing;
+				}))
+			{
+				OutError = TEXT("The updated IK rig does not own the expected goals.");
+				return false;
+			}
+		}
+		if (Kind == TEXT("RuntimeIKRig") && !References.IsEmpty())
+		{
+			UIKRigDefinition& Rig = *CastChecked<UIKRigDefinition>(&Existing);
+			for (UIKRigEffectorGoal* Goal : Rig.GetGoalArray())
+			{
+				if (!Goal) continue;
+				if (const TPair<float, float>* Weights = GoalWeights.Find(Goal->GoalName))
+				{
+					Goal->PositionAlpha = Weights->Key;
+					Goal->RotationAlpha = Weights->Value;
+				}
+			}
+			UIKRigController* Controller = UIKRigController::GetController(&Rig);
+			if (!Controller) { OutError = TEXT("Cannot restore runtime IK settings after build."); return false; }
+			for (int32 Index = 0; Index < Controller->GetNumSolvers(); ++Index)
+			{
+				FInstancedStruct* Solver = Controller->GetSolverStructAtIndex(Index);
+				if (FIKRigLimbSolver* Limb = Solver ? Solver->GetMutablePtr<FIKRigLimbSolver>() : nullptr)
+				{
+					if (const bool* Enabled = SolverEnabled.Find(Limb->Settings.GoalName)) Limb->SetEnabled(*Enabled);
+					if (const FIKRigLimbSolverSettings* Previous = LimbSettings.Find(Limb->Settings.GoalName))
+					{
+						const FName Start = Limb->Settings.StartBone, End = Limb->Settings.EndBone, Goal = Limb->Settings.GoalName;
+						Limb->Settings = *Previous;
+						Limb->Settings.StartBone = Start; Limb->Settings.EndBone = End; Limb->Settings.GoalName = Goal;
+					}
+				}
+				else if (FIKRigSetTransform* Transform = Solver ? Solver->GetMutablePtr<FIKRigSetTransform>() : nullptr)
+				{
+					if (const bool* Enabled = SolverEnabled.Find(Transform->Settings.Goal)) Transform->SetEnabled(*Enabled);
+					if (const FIKRigSetTransformSettings* Previous = TransformSettings.Find(Transform->Settings.Goal))
+					{
+						const FName Bone = Transform->Settings.BoneToAffect, Goal = Transform->Settings.Goal;
+						Transform->Settings = *Previous;
+						Transform->Settings.BoneToAffect = Bone; Transform->Settings.Goal = Goal;
+					}
+				}
+			}
+		}
 		TArray<UObject*> Objects;
 		GetObjectsWithOuter(&Existing, Objects, EGetObjectsFlags::IncludeNestedObjects);
 		Objects.Add(&Existing);
@@ -124,7 +231,7 @@ bool FVoxelAssetBuildProductUpdate::RebindNew(FName Kind, UObject& Staged, const
 		}
 		return Object;
 	};
-	if ((Kind == TEXT("IKRig") && Staged.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Staged.IsA<UIKRetargeter>()))
+	if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) && Staged.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Staged.IsA<UIKRetargeter>()))
 	{
 		Staged.Modify();
 		TArray<UObject*> Objects;

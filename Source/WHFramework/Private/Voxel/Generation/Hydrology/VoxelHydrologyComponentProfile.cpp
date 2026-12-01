@@ -6,6 +6,23 @@
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
 
+FVoxelRiverRoutePoint FVoxelHydrologyComponentBuild::BuildProfilePoint(const FVoxelHydrologyComponentNode& Node) const
+{
+    FVoxelRiverRoutePoint Point;
+    Point.Position = Node.Cell;
+    Point.Accumulation = Node.Accumulation;
+    Point.WaterZ = Node.ChannelWaterZ;
+    const auto& Settings = Recipe->Settings;
+    const uint64 Relative = FMath::Max<uint64>(1, Point.Accumulation / FMath::Max<uint64>(1, Settings.RiverSourceAccumulation));
+    const int32 Growth = FMath::Clamp(int32(FMath::FloorLog2(uint32(FMath::Min<uint64>(Relative, MAX_uint32)))), 0, Settings.RiverMaxGrowthLevels);
+    Point.WaterHalfWidth = Settings.RiverBaseHalfWidth + Growth * Settings.RiverWidthGrowthPerLevel;
+    Point.BedHalfWidth = FMath::Max(1, Point.WaterHalfWidth - 1);
+    Point.Depth = Settings.RiverBaseDepth + Growth * Settings.RiverDepthGrowthPerLevel;
+    Point.BankWidth = Settings.RiverBankWidth;
+    Point.ShoreWidth = FMath::Max(Settings.RiverBankWidth + 1, Settings.RiverShoreWidth);
+    return Point;
+}
+
 bool FVoxelHydrologyComponentBuild::BuildGeometry(FString& OutError, const TAtomic<bool>* InCancel)
 {
     auto& Plan = Result.Plan;
@@ -34,7 +51,7 @@ bool FVoxelHydrologyComponentBuild::BuildGeometry(FString& OutError, const TAtom
         if (!Nodes.IsValidIndex(Node.Parent))
         { OutError = TEXT("HydrologyComponentConflict: macro channel has no downstream node"); return false; }
         const auto& Parent = Nodes[Node.Parent];
-        if (Parent.RoutePoint.WaterZ > Node.RoutePoint.WaterZ || Parent.Cell == Node.Cell)
+        if (Parent.ChannelWaterZ > Node.ChannelWaterZ || Parent.Cell == Node.Cell)
         { OutError = TEXT("HydrologyComponentConflict: invalid macro downstream profile"); return false; }
         if (!bCertifiedGeometryRouteStarted)
         {
@@ -52,8 +69,8 @@ bool FVoxelHydrologyComponentBuild::BuildGeometry(FString& OutError, const TAtom
         {
             return FIntPoint(int32((int64(First.X) + Second.X) / 2), int32((int64(First.Y) + Second.Y) / 2));
         };
-        FVoxelRiverRoutePoint Start = Node.RoutePoint;
-        FVoxelRiverRoutePoint End = Parent.RoutePoint;
+        FVoxelRiverRoutePoint Start = BuildProfilePoint(Node);
+        FVoxelRiverRoutePoint End = BuildProfilePoint(Parent);
         // A selected source may also receive an existing river. Only a true headwater
         // starts at its cell; internal selected sources must retain the shared joint.
         if (!Node.bHeadwater) Start.Position = Midpoint(Node.Cell, Parent.Cell);

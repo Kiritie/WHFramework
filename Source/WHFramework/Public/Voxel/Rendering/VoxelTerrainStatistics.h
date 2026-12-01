@@ -11,7 +11,6 @@ enum class EVoxelTerrainMetricRepresentation : uint8
     F1,
     F2,
     F3Plus,
-    Proxy,
     Surface,
     Macro,
     Count

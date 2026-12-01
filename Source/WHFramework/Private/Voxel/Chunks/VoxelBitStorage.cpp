@@ -1,8 +1,9 @@
 #include "Voxel/Chunks/VoxelBitStorage.h"
+#include "Voxel/Runtime/VoxelBlockState.h"
 void FVoxelBitStorage::Clear(){Bits=0;Count=0;Mask=0;Words.Empty();}
 bool FVoxelBitStorage::Reset(uint8 B,int32 N)
 {
-    if(B<1||B>32||N<0||N>4096)return false;
+    if(B<1||B>32||N<0||N>VoxelBlock::Volume)return false;
     Bits=B;Count=N;Mask=(uint64(1)<<B)-1;
     Words.Empty();Words.SetNumZeroed(int32((uint64(B)*N+63)/64));return true;
 }
@@ -26,7 +27,7 @@ void FVoxelBitStorage::Set(int32 I,uint32 V)
 }
 bool FVoxelBitStorage::Import(uint8 B,int32 N,const TArray<uint64>& W)
 {
-    if(B<1||B>32||N<0||N>4096||W.Num()!=int32((uint64(B)*N+63)/64))return false;
+    if(B<1||B>32||N<0||N>VoxelBlock::Volume||W.Num()!=int32((uint64(B)*N+63)/64))return false;
     const uint32 Tail=uint32(uint64(B)*N%64);
     if(Tail&&W.Num()&&(W.Last()>>Tail)!=0)return false;
     FVoxelBitStorage T;if(!T.Reset(B,N))return false;T.Words=W;*this=MoveTemp(T);return true;

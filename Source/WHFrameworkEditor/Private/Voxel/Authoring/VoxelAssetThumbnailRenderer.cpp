@@ -38,7 +38,6 @@ struct FVoxelAssetThumbnailJob
 class FVoxelAssetThumbnailScene final : public FThumbnailPreviewScene
 {
 public:
-	FVoxelAssetThumbnailFraming Framing;
 	FVoxelAssetThumbnailScene()
 	{
 		Component = NewObject<UProceduralMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
@@ -89,14 +88,10 @@ protected:
 	{
 		const FBoxSphereBounds Bounds = Component->Bounds;
 		const USceneThumbnailInfo* Info = GetDefault<USceneThumbnailInfo>();
-		const bool bCustom = Framing.bUseCustomBounds && !Framing.Center.ContainsNaN() && !Framing.HalfExtent.ContainsNaN() &&
-			Framing.HalfExtent.GetMin() > 0.0;
-		const FVector Focus = bCustom ? Component->GetComponentTransform().TransformPosition(Framing.Center) : Bounds.Origin;
-		const float Radius = static_cast<float>(bCustom ? Framing.HalfExtent.Size() : Bounds.SphereRadius);
-		OutOrigin = -Focus;
-		OutOrbitPitch = FMath::Clamp(Info->OrbitPitch + Framing.PitchOffset, -89.9f, 89.9f);
-		OutOrbitYaw = Info->OrbitYaw + Framing.YawOffset;
-		OutOrbitZoom = FMath::Max(1.0f, Radius * 1.15f * FMath::Clamp(Framing.DistanceScale, 0.05f, 10.f) /
+		OutOrigin = -Bounds.Origin;
+		OutOrbitPitch = Info->OrbitPitch;
+		OutOrbitYaw = Info->OrbitYaw;
+		OutOrbitZoom = FMath::Max(1.0f, Bounds.SphereRadius * 1.15f /
 			FMath::Tan(FMath::DegreesToRadians(InFOVDegrees) * 0.5f) + Info->OrbitZoom);
 	}
 
@@ -197,9 +192,9 @@ struct FVoxelAssetThumbnailState
 			Entry.Job->Revision = InAsset.Revision;
 			Entry.Job->Data = InAsset.Data;
 			const TSharedPtr<FVoxelAssetThumbnailJob, ESPMode::ThreadSafe> Job = Entry.Job;
-			Job->Future = Async(EAsyncExecution::ThreadPool, [Job, Mode = InAsset.RenderMode, PixelRenderParts = InAsset.PixelRenderParts]
+			Job->Future = Async(EAsyncExecution::ThreadPool, [Job, Mode = InAsset.GetRenderMode()]
 			{
-				Job->bSuccess = FVoxelAssetMesh::Build(Job->Data, Job->Mesh, Job->Error, &Job->bCancelled, FGuid(), true, Mode, PixelRenderParts);
+				Job->bSuccess = FVoxelAssetMesh::Build(Job->Data, Job->Mesh, Job->Error, &Job->bCancelled, FGuid(), true, Mode);
 				Job->bDone.Store(true);
 			});
 			if (!Ticker.IsValid()) Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FVoxelAssetThumbnailState::Tick), 0.1f);
@@ -248,7 +243,6 @@ void UVoxelAssetThumbnailRenderer::Draw(UObject* Object, int32 X, int32 Y, uint3
 	const FVoxelAssetThumbnailJob* Job = State->GetMesh(*Asset, true);
 	if (!Job || !Job->Mesh.Bounds.IsValid || Job->Mesh.Sections.IsEmpty()) return;
 	if (!State->Scene) State->Scene = MakeUnique<FVoxelAssetThumbnailScene>();
-	State->Scene->Framing = Asset->ThumbnailFraming;
 	if (State->DisplayedAsset != Asset || State->DisplayedRevision != Job->Revision)
 	{
 		State->Scene->SetMesh(*Job);
@@ -411,8 +405,8 @@ bool FVoxelAssetThumbnailSaveTest::RunTest(const FString& Parameters)
 	Asset->ThumbnailFraming.Center = VerifyMesh.Bounds.GetCenter();
 	Asset->ThumbnailFraming.HalfExtent = FVector(Asset->Data.Parts[0].CellSizeCm * 0.55f);
 	const TArray<uint8> Cropped = SaveAndRead();
-	TestTrue(TEXT("A local focus box changes the saved framing without a voxel build"),
-		Cropped.Num() == After.Num() && Cropped != After && CountPalettePixels(Cropped, 0) > 16 && !Asset->LastBuild.Id.IsValid());
+	TestTrue(TEXT("Icon framing does not change the whole-asset thumbnail"),
+		Cropped.Num() == After.Num() && Cropped == After && !Asset->LastBuild.Id.IsValid());
 	IFileManager::Get().Delete(*Filename, false, true);
 	return true;
 }

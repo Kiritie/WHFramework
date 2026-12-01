@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Voxel/Generation/VoxelGenerationTypes.h"
+#include "Voxel/Rendering/VoxelStreamingGeometry.h"
 
 struct FVoxelStreamingSource;
 struct FVoxelViewSettings;
@@ -11,7 +12,12 @@ struct WHFRAMEWORK_API FVoxelFinePageKey
 {
 	FIntVector Coordinate = FIntVector::ZeroValue;
 	uint8 Level = 0;
-	static constexpr int32 BaseSide = 16;
+	static constexpr int32 BaseSide = VoxelStreamingGeometry::SpatialBaseSideCells;
+
+	static FVoxelFinePageKey FromSection(const FIntVector& InSection)
+	{
+		return {InSection, VoxelStreamingGeometry::FineSectionLevel};
+	}
 
 	int32 GetSide() const { return BaseSide << Level; }
 	FVoxelGenerationBounds GetBounds() const

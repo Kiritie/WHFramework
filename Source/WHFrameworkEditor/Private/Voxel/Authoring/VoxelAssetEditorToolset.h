@@ -12,6 +12,14 @@ class UVoxelAssetEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** 核验事务备份中恢复的生成包，并更新当前构建清单；需单独保存源资产。 */
+	UFUNCTION(meta = (AICallable))
+	static FString AdoptRestoredBuildProduct(const FString& SourcePath, const FString& ExpectedRevision, const FString& ExpectedBuild, const FString& ProductPath, const FString& BackupBuild);
+
+	/** 为旧版 IK 节点补充稳定身份，使用源资产事务并保留已有有效 ID。 */
+	UFUNCTION(meta = (AICallable))
+	static FString MigrateIKIdentities(const FString& SourcePath, const FString& ExpectedRevision);
+
 	/** 按放置坐标批量修改预制体单元；JSON 提供每格的预期值和目标值，修改后需单独保存。 */
 	UFUNCTION(meta = (AICallable))
 	static FString EditPrefabCells(const FString& AssetPath, const FString& EditsJson);
@@ -28,6 +36,10 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString CapturePreview(const FString& SourcePath, int32 Width = 1024, int32 Height = 1024);
 
+	/** 按当前预览姿态采集主体并留边；Scale 为 1、2 或 4，Angle 为 Current、Front、Back、Left、Right、FrontLeft 或 FrontRight，Background 为 Light、Gray、Dark 或 Transparent。 */
+	UFUNCTION(meta = (AICallable))
+	static FString CapturePreviewSubject(const FString& SourcePath, int32 Scale = 1, const FString& Angle = TEXT("Current"), const FString& Background = TEXT("Light"));
+
 	/** 读取当前体素预览的方向光与天空光状态；不修改源资产。 */
 	UFUNCTION(meta = (AICallable))
 	static FString GetPreviewLighting(const FString& SourcePath);
@@ -42,7 +54,7 @@ public:
 
 	/** 使用标准工厂创建未保存的体素源资产；ClassPath 为空时使用框架基础类。 */
 	UFUNCTION(meta = (AICallable))
-	static FString CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath);
+	static FString CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath, const FString& RenderMode = TEXT("Pixel"));
 
 	/** 将源数据复制到独立的体素资产，保留目标资产的身份和管理路径；需单独保存。 */
 	UFUNCTION(meta = (AICallable))
@@ -64,13 +76,33 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString ImportSnapshot(const FString& SourcePath, const FString& ExpectedRevision, const FString& Filename);
 
+	/** 从主文件与独立部件文件一次导入低多边形表面、厘米偏移和可选顶点权重。 */
+	UFUNCTION(meta = (AICallable))
+	static FString ImportPolygonAssembly(const FString& SourcePath, const FString& ExpectedRevision, const FString& Filename);
+
+	/** 导入低多边形部件的顶点、三角索引、顶点色和权重。PaletteId 为空时沿用已有绑定或首项。 */
+	UFUNCTION(meta = (AICallable))
+	static FString ImportPolygonSurface(const FString& SourcePath, const FString& ExpectedRevision, const FString& PartId, const FString& Filename, const FString& PaletteId = TEXT(""));
+
+	/** 导出可重新导入的低多边形部件顶点、三角索引、顶点色和权重；完整资产使用快照。 */
+	UFUNCTION(meta = (AICallable))
+	static FString ExportPolygonSurface(const FString& SourcePath, const FString& PartId, const FString& Filename);
+
+	/** 按顶点索引和骨骼名导入权重，校验当前网格、参考骨架和源版本。 */
+	UFUNCTION(meta = (AICallable))
+	static FString ImportPolygonWeights(const FString& SourcePath, const FString& ExpectedRevision, const FString& PartId, const FString& Filename);
+
+	/** 导出当前部件的顶点权重和绑定模板。 */
+	UFUNCTION(meta = (AICallable))
+	static FString ExportPolygonWeights(const FString& SourcePath, const FString& PartId, const FString& Filename);
+
 	/** 按源资产 GUID 查询其路径及所属挂载点下的外部资产目录。 */
 	UFUNCTION(meta = (AICallable))
 	static FString FindSourceByGuid(const FString& SourceGuid);
 
 	/** 返回可提交的操作类型及字段结构。 */
 	UFUNCTION(meta = (AICallable))
-	static FString DescribeEdits();
+	static FString DescribeEdits(const FString& SourcePath = TEXT(""));
 
 	/** 使用读取时的版本提交操作数组或模型响应格式的全部操作组；资产需单独保存。 */
 	UFUNCTION(meta = (AICallable))
@@ -78,7 +110,8 @@ public:
 
 	/** 设置静态网格 LOD 的三角形比例和屏幕阈值；需单独保存并重新构建。 */
 	UFUNCTION(meta = (AICallable))
-	static FString SetStaticLOD(const FString& SourcePath, const FString& ExpectedRevision, const TArray<float>& TriangleRatios, const TArray<float>& ScreenSizes);
+	static FString SetStaticLOD(const FString& SourcePath, const FString& ExpectedRevision, const TArray<float>& TriangleRatios,
+		const TArray<float>& ScreenSizes, bool bEnableStaticFoliageWind = false);
 
 	/** 修改指定部件的局部变换，不传输或替换其体素单元；需单独保存并重新构建。 */
 	UFUNCTION(meta = (AICallable))

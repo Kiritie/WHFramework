@@ -239,5 +239,10 @@ FPrimaryAssetId UInventoryProfile::GetPrimaryAssetId() const
 
 bool UInventoryProfile::Compile(FInventoryProfileDefinition& OutDefinition, FString& OutError) const
 {
-    return FInventoryProfileDefinition::Build(GetPrimaryAssetId(), Groups, OutDefinition, OutError);
+    if (!FInventoryProfileDefinition::Build(GetPrimaryAssetId(), Groups, OutDefinition, OutError))
+    {
+        return false;
+    }
+    OutDefinition.Tags = Tags;
+    return true;
 }

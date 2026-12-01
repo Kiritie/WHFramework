@@ -1,7 +1,9 @@
 #include "Voxel/Streaming/VoxelEmergeManager.h"
 
 #include "EngineGlobals.h"
+#include "Misc/ScopeExit.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
@@ -251,6 +253,8 @@ void FVoxelEmergeManager::ClearDemandRebuild()
 	DemandRebuild.Critical.Empty();
 	DemandRebuild.Ready.Values.Empty();
 	DemandRebuild.Ready.Empty();
+	DemandRebuild.BackgroundReady.Values.Empty();
+	DemandRebuild.BackgroundReady.Empty();
 	DemandRebuild.Queued.Empty();
 	DemandRebuild.Lease.Reset();
 	DemandRebuild.bActive = false;
@@ -263,6 +267,7 @@ struct FVoxelExactBaseGenerationWork
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> BaseLease;
 	TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
+	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
 	TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> Retention;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> FactResources;
 	FVoxelGenerationConsumerKey Consumer;
@@ -291,12 +296,40 @@ struct FVoxelExactBaseGenerationWork
 			Retention ? &Retention->GetResourceLease().Get() : nullptr);
 		bWaitingCapacity.Store(false);
 		Result.OutputResourceLease = BaseLease;
-		Result.BaseBlocks.Reserve(4096);
-		Result.BaseBlocks.SetNumUninitialized(4096);
+		Result.BaseBlocks.Reserve(VoxelBlock::Volume);
+		Result.BaseBlocks.SetNumUninitialized(VoxelBlock::Volume);
 		// 结果尚未发布；失败或续算时由调度器丢弃，可直接写入原 Base 租约。
 		Result.bSuccess = Generator->GenerateSectionWindow(Section, FVoxelSectionWindow(), MakeArrayView(Result.BaseBlocks),
 			Result.Error, &InCancel, BaseLease.Get(), true);
 		Result.bCanceled = InCancel.Load();
+		if (Result.bSuccess && !Result.bCanceled &&
+			Generator->GetRuntimeConfig()->TerrainType != EVoxelTerrainType::Superflat)
+		{
+			uint64 CustomRegionMask = 0;
+			bool bHasStatefulBlocks = false;
+			for (int32 Index = 0; Index < Result.BaseBlocks.Num(); ++Index)
+			{
+				if ((Index & 1023) == 0 && InCancel.Load())
+				{
+					Result.bSuccess = false;
+					Result.bCanceled = true;
+					return Result;
+				}
+				const FVoxelBlockState State = Result.BaseBlocks[Index];
+				if (!Registry->IsValid(State))
+				{
+					Result.bSuccess = false;
+					Result.Error = TEXT("Voxel natural base contains an invalid block state");
+					return Result;
+				}
+				if (State.IsAir()) continue;
+				const auto* Definition = Registry->Find(State.TypeId);
+				bHasStatefulBlocks |= Definition->EntityKind != 0;
+				if (Definition->Shape == EVoxelShapeKind::Custom)
+					CustomRegionMask |= VoxelCustomRegions::Bit(VoxelCoord::Unlinear(uint16(Index)));
+			}
+			if (!bHasStatefulBlocks) Result.PlainNaturalCustomRegionMask = CustomRegionMask;
+		}
 		if (!Result.bSuccess && !Result.bCanceled && Result.Error.StartsWith(TEXT("CapacityBlocked")))
 		{
 			CapacityVersion.Store(BeforeBuild);
@@ -394,6 +427,7 @@ struct FVoxelEnvironmentColumnWork
 {
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
+	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
 	TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> Retention;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> FactResources;
 	FVoxelGenerationConsumerKey Consumer;
@@ -604,6 +638,11 @@ FVoxelEmergeManager::FVoxelEmergeManager(
 		return PlanCoordinator->Ensure(Dependencies, WorkClass, Priority, Consumer);
 	};
 	PlanningServices.Release = [this](const FVoxelGenerationConsumerKey& Consumer) { PlanCoordinator->ReleaseConsumer(Consumer); };
+	PlanningServices.ReadSubscribedHydrology = [this](const FVoxelGenerationConsumerKey& Consumer, EVoxelWorkClass WorkClass,
+		const FVoxelTerrainServicePriority& Priority, FVoxelGenerationDependencyStatus& Status)
+	{
+		return PlanCoordinator->TryGetEnvironmentGeometryReadiness(Consumer, WorkClass, Priority, Status);
+	};
 	PlanningServices.Cancel = [this](const FVoxelTaskStamp& Expected)
 	{
 		Scheduler.CancelMatching([&Expected](EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
@@ -621,12 +660,12 @@ FVoxelEmergeManager::FVoxelEmergeManager(
 	PlanCoordinator->SetConsumerWakeCallback(
 		[this](const FVoxelGenerationConsumerKey& Consumer)
 		{
-			OnGenerationFactsReady(Consumer);
+			OnGenerationFactsReady(Consumer, true);
 		});
 	Generator->SetTypedOverlayConsumerWakeCallback(
 		[this](const FVoxelGenerationConsumerKey& Consumer)
 		{
-			OnGenerationFactsReady(Consumer);
+			OnGenerationFactsReady(Consumer, false);
 		});
 	Generator->SetOverlayServicePriorityDonation(
 		[this](const FVoxelTaskStamp& Stamp, const EVoxelWorkClass InClass, const FVoxelTerrainServicePriority& InPriority)
@@ -663,11 +702,11 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	if (InNow - LastAdmissionDiagnosticTime >= 5.0)
 	{
 		UE_LOG(LogTemp, Display,
-			TEXT("Voxel emerge admission: desired=%llu applied=%llu priority=%llu/%llu rebuild=%d phase=%d cursor=%d waitingCapacity=%d admission=%d budgetMs=%.3f exact=%d critical=%d ready=%d blocked=%d fallback=%d planPending=%d overlayPending=%d enqueued=%d"),
+			TEXT("Voxel emerge admission: desired=%llu applied=%llu priority=%llu/%llu rebuild=%d phase=%d cursor=%d waitingCapacity=%d admission=%d budgetMs=%.3f exact=%d critical=%d ready=%d blocked=%d fallback=%d planPending=%d overlayPending=%d enqueued=%d readyBackground=%d"),
 			InInterestRevision, CurrentInterestRevision, InInterest.PriorityRevision, CurrentPriorityRevision,
 			DemandRebuild.bActive, DemandRebuild.Phase, DemandRebuild.Cursor, bTickWaitingCapacity,
-			static_cast<int32>(LastResourceAdmission), (Deadline - Started) * 1000.0, CurrentDemand.Num(), CriticalAdmissionKeys.Num(), QueuedCriticalSections.Num(), WaitingPlanSections.Num(), CriticalFallbackCursor,
-			PlanPendingAttempts, OverlayPendingAttempts, EnqueuedTasks);
+			static_cast<int32>(LastResourceAdmission), (Deadline - Started) * 1000.0, CurrentDemand.Num(), CriticalAdmissionKeys.Num(), ReadyCriticalSections.Num(), WaitingPlanSections.Num(), CriticalFallbackCursor,
+			PlanPendingAttempts, OverlayPendingAttempts, EnqueuedTasks, ReadyBackgroundSections.Num());
 		int32 Reported = 0;
 		for (const auto& Pair : WaitingPlanSections)
 		{
@@ -769,13 +808,18 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 				Visit(Lease);
 			}
 		});
-	if (CurrentInterestRevision != InInterestRevision || CurrentPriorityRevision != InInterest.PriorityRevision || DemandRebuild.bActive)
+	if (CurrentInterestRevision != InInterestRevision || DemandRebuild.bActive)
 	{
-		if (!RebuildDemand(InInterest, InInterestRevision, Deadline) || CurrentInterestRevision != InInterestRevision ||
-			CurrentPriorityRevision != InInterest.PriorityRevision)
+		if (!RebuildDemand(InInterest, InInterestRevision, Deadline) || CurrentInterestRevision != InInterestRevision)
 		{
 			return;
 		}
+	}
+	if (CurrentPriorityRevision != InInterest.PriorityRevision)
+	{
+		const double RefreshDeadline = FMath::Lerp(FPlatformTime::Seconds(), Deadline, 0.5);
+		RefreshDemandPriorities(InInterest, RefreshDeadline);
+		if (LastResourceAdmission == EVoxelTerrainResourceAdmission::InvalidRequest) return;
 	}
 	if (FPlatformTime::Seconds() >= Deadline)
 	{
@@ -798,6 +842,7 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	constexpr int32 ReadySteps = 16;
 	constexpr int32 ExternalSteps = 32;
 	constexpr int32 LaneSteps = 32;
+	constexpr int32 BackgroundScanSteps = 8 * LaneSteps;
 	constexpr int32 CandidateLimit = ReadySteps + ExternalSteps + 2 * LaneSteps;
 	FVoxelGenerationWorkspace Workspace(Resources, Consumer);
 	TArray<FVoxelTerrainServiceCandidate> Candidates;
@@ -817,7 +862,6 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		{
 			return true;
 		}
-		Captured.Add(Key);
 		const FVoxelExactDemand* Demand = FindDemand(Key);
 		if (!Demand)
 		{
@@ -834,10 +878,13 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 			return true;
 		}
 		const auto* Waiting = WaitingPlanSections.Find(Key);
-		if (Waiting && InNow < Waiting->RetryAfterSeconds)
+		if (Waiting && (InNow < Waiting->RetryAfterSeconds ||
+			(Section && Waiting->Stamp == Section->Stamp && Waiting->bTaskSubmitted &&
+				(!Section->PendingPublish || Section->PendingPublish->Kind == EVoxelTaskKind::None))))
 		{
 			return true;
 		}
+		Captured.Add(Key);
 		const uint64 Token = Section ? Section->Stamp.Token : 0;
 		FAdmissionServiceAge* Age = AdmissionAges.Find(Key);
 		const bool bNewAge = !Age || (Age->SectionToken != 0 && Token != Age->SectionToken);
@@ -879,7 +926,28 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		}
 		const bool bDequeued = ReadyCriticalSections.Dequeue(Woken);
 		check(bDequeued);
-		QueuedCriticalSections.Remove(Woken);
+		QueuedReadySections.Remove(Woken);
+	}
+	TArray<int32, TInlineAllocator<ReadySteps>> BackgroundWakeCandidates;
+	ON_SCOPE_EXIT
+	{
+		for (const int32 Index : BackgroundWakeCandidates)
+		{
+			if (Candidates[Index].bRunnable) WakeDemandedSection(CandidateKeys[Index]);
+		}
+	};
+	for (int32 Attempt = 0; Attempt < ReadySteps && FPlatformTime::Seconds() < Deadline && ReadyBackgroundSections.Peek(Woken); ++Attempt)
+	{
+		const int32 CandidateIndex = Candidates.Num();
+		if (!CaptureCandidate(Woken))
+		{
+			DeferTickAdmission(BeforeAdmission, Error);
+			return;
+		}
+		const bool bDequeued = ReadyBackgroundSections.Dequeue(Woken);
+		check(bDequeued);
+		QueuedReadySections.Remove(Woken);
+		if (Candidates.Num() != CandidateIndex) BackgroundWakeCandidates.Add(CandidateIndex);
 	}
 	// 独立数据消费者不修改已提交的 Interest；局部稀疏游标仍进入同一服务选择器。
 	for (int32 Step = 0; Step < ExternalSteps && !ExternalDataDemands.IsEmpty() && FPlatformTime::Seconds() < Deadline; ++Step)
@@ -896,7 +964,12 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	{
 		const auto& Lane = AdmissionLanes[LaneIndex];
 		int32& Scan = NextAdmissionIndices[LaneIndex];
-		for (int32 Attempt = 0; Attempt < FMath::Min(LaneSteps, Lane.Num()) && FPlatformTime::Seconds() < Deadline; ++Attempt)
+		const bool bBackground = LaneIndex != 0;
+		const int32 CandidateEnd = Candidates.Num() + LaneSteps - (bBackground ? BackgroundWakeCandidates.Num() : 0);
+		// 已完成的源区块仍留在需求顺序中。尾段允许多看一些条目，候选额度与帧截止时间不变。
+		const int32 ScanLimit = FMath::Min(bBackground ? BackgroundScanSteps : LaneSteps, Lane.Num());
+		for (int32 Attempt = 0; Attempt < ScanLimit && Candidates.Num() < CandidateEnd &&
+			FPlatformTime::Seconds() < Deadline; ++Attempt)
 		{
 			const int32 Index = Scan % Lane.Num();
 			if (!CaptureCandidate(OrderedKeys[Lane[Index]]))
@@ -1009,7 +1082,8 @@ bool FVoxelEmergeManager::OnTask(FVoxelTaskResult&& InResult)
 		FinishAttempt();
 		return true;
 	}
-	if (!Runtime.PublishBase(Key, ExpectedStamp, MoveTemp(InResult.BaseBlocks), Error, InResult.OutputResourceLease))
+	if (!Runtime.PublishBase(Key, ExpectedStamp, MoveTemp(InResult.BaseBlocks), Error, InResult.OutputResourceLease,
+		InResult.PlainNaturalCustomRegionMask))
 	{
 		if (Error.StartsWith(TEXT("CapacityBlocked:")))
 		{
@@ -1400,8 +1474,7 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureEnvironmentGeometry(
 		!FMath::IsFinite(InDistanceScore) || InDistanceScore < 0.0 || !FMath::IsFinite(InForwardScore) ||
 		!InGeometry.Validate(Error))
 		return {false, true, TEXT("InvalidRequest: environment geometry or consumer")};
-	const bool bProxy = InGeometry.Key.Representation == EVoxelTerrainRepresentation::VoxelProxy;
-	if (!bProxy && InGeometry.Key.Representation != EVoxelTerrainRepresentation::Surface &&
+	if (InGeometry.Key.Representation != EVoxelTerrainRepresentation::Surface &&
 		InGeometry.Key.Representation != EVoxelTerrainRepresentation::Macro)
 		return {false, true, TEXT("InvalidRequest: environment geometry representation")};
 	FIntVector Min, Max;
@@ -1413,10 +1486,7 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureEnvironmentGeometry(
 		return {false, true, TEXT("InvalidRequest: environment geometry sample count")};
 	const auto& Settings = Generator->GetRuntimeConfig()->Recipe->Settings;
 	const auto& Trees = Settings.Ecology.Tree;
-	const int64 TreePadding = bProxy ?
-		(FMath::Max<int64>(1, (int64(Trees.CrownRadius) - 1) / Step) + 1) * Step :
-		FMath::Max<int64>(Step, Trees.bEnabled ? Trees.CrownRadius : 0);
-	const int64 Padding = bProxy && !Trees.bEnabled ? Step : TreePadding;
+	const int64 Padding = FMath::Max<int64>(Step, Trees.bEnabled ? Trees.CrownRadius : 0);
 	if (Padding > MAX_int32 || !VoxelStreamingGeometry::TrySamplingBounds(InGeometry,
 		FIntVector(int32(Padding), int32(Padding), 0), FIntVector(int32(Padding), int32(Padding), 0),
 		Min, Max, Error))
@@ -1426,12 +1496,10 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureEnvironmentGeometry(
 	FIntVector PageMin, PageMax;
 	if (!InGeometry.Key.TryBounds(InGeometry.WorldMinZ, InGeometry.WorldMaxZ, PageMin, PageMax))
 		return {false, true, TEXT("InvalidRequest: environment page bounds")};
-	const FIntPoint Origin = bProxy ? FIntPoint(PageMin.X - Step + Step / 2, PageMin.Y - Step + Step / 2) :
-		FIntPoint(PageMin.X, PageMin.Y);
-	const int32 Width = int32(Cells) + (bProxy ? 2 : 1);
-	const bool bTrees = InGeometry.Key.Representation != EVoxelTerrainRepresentation::Macro &&
-		Trees.bEnabled && (bProxy || FMath::Max<int64>(Trees.MaxHeight,
-		int64(Trees.CrownRadius) * 2 + 1) >= Step);
+	const FIntPoint Origin(PageMin.X, PageMin.Y);
+	const int32 Width = int32(Cells) + 1;
+	const bool bTrees = InGeometry.Key.Representation == EVoxelTerrainRepresentation::Surface &&
+		Trees.bEnabled && FMath::Max<int64>(Trees.MaxHeight, int64(Trees.CrownRadius) * 2 + 1) >= Step;
 	FExternalFactConsumer* Consumer = ExternalFactConsumers.Find(InConsumer);
 	if (Consumer && (!Consumer->SamplingGeometry.IsSet() || Consumer->SamplingGeometry.GetValue() != InGeometry))
 		return {false, true, TEXT("InvalidRequest: same consumer changed its sampling geometry")};
@@ -1614,7 +1682,6 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::AdvanceEnvironmentGeometry
 	Request.ForwardScore = InForwardScore;
 	Request.SourceStableKey = InConsumer.OwnerId;
 	Request.ServiceBand = InWorkClass == EVoxelWorkClass::Critical ? EVoxelTerrainServiceBand::P0 :
-		Work->Stamp.GeometryIdentity.Key.Representation == EVoxelTerrainRepresentation::VoxelProxy ? EVoxelTerrainServiceBand::P3 :
 		Work->Stamp.GeometryIdentity.Key.Representation == EVoxelTerrainRepresentation::Surface ? EVoxelTerrainServiceBand::P4 : EVoxelTerrainServiceBand::P5;
 	if (!Request.bBlockBound && !Request.BindGetBlockReason(Resources, InConsumer, [Work] { return Work->GetBlockReason(); }, Error))
 		return AdmissionFailure(MoveTemp(Error));
@@ -1932,7 +1999,9 @@ void FVoxelEmergeManager::Reset()
 	CriticalAdmissionKeys.Empty();
 	ReadyCriticalSections.Empty();
 	ReadyCriticalSections.Values.Empty();
-	QueuedCriticalSections.Empty();
+	ReadyBackgroundSections.Empty();
+	ReadyBackgroundSections.Values.Empty();
+	QueuedReadySections.Empty();
 	CriticalFallbackCursor = 0;
 	WaitingPlanSections.Empty();
 	ExternalFactConsumers.Empty();
@@ -1959,6 +2028,8 @@ void FVoxelEmergeManager::Reset()
 
 	CurrentInterestRevision = 0;
 	CurrentPriorityRevision = 0;
+	RefreshingPriorityRevision = 0;
+	PriorityRefreshCursor = 0;
 	NextAdmissionIndices[0] = 0;
 	NextAdmissionIndices[1] = 0;
 	LastAdmissionDiagnosticTime = 0.0;
@@ -1978,7 +2049,7 @@ void FVoxelEmergeManager::SetRemoteOverlayResolver(TFunction<bool(const FIntVect
 
 FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 	const FVoxelGenerationConsumerKey& InConsumer, const FVoxelGenerationBounds& InBounds,
-	const FVoxelTerrainServicePriority& InPriority, const bool bInAllowContinuation)
+	const FVoxelTerrainServicePriority& InPriority, const bool bInAllowContinuation, const double InDeadlineSeconds)
 {
 	check(IsInGameThread());
 	if (!InConsumer.IsValid() || InConsumer.WorldEpoch != Runtime.Epoch() || !InBounds.IsValid())
@@ -2037,6 +2108,17 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 		}
 	}
 	const EVoxelWorkClass WorkClass = InPriority.Band <= EVoxelTerrainServiceBand::P1 ? EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
+	const auto PrepareOverlay = [&]()
+	{
+		const double Started = FPlatformTime::Seconds();
+		auto Result = Generator->EnsureOverlayConsumerReady(InConsumer, InBounds, WorkClass, InPriority);
+		if (bInAllowContinuation)
+		{
+			const double Elapsed = FPlatformTime::Seconds() - Started;
+			OverlayPreparationSeconds = FMath::Lerp(OverlayPreparationSeconds, Elapsed, 0.15);
+		}
+		return Result;
+	};
 	if (Consumer->ContinuationPriority.IsSet() && !bInAllowContinuation)
 	{
 		Consumer->ContinuationPriority.Reset();
@@ -2047,47 +2129,61 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 		const bool bNaturalNeedsAdvance = Consumer->bNaturalNeedsAdvance;
 		const bool bPriorityChanged = Consumer->ContinuationPriority.GetValue() != InPriority;
 		const uint64 NaturalWakeSerial = Consumer->NaturalWakeSerial;
-		const auto Overlay = Generator->EnsureOverlayConsumerReady(InConsumer, InBounds, WorkClass, InPriority);
+		const auto Overlay = PrepareOverlay();
 		Consumer = ExternalFactConsumers.Find(InConsumer);
 		if (!Consumer) return {};
 		Consumer->ContinuationPriority.Reset();
 		if (Overlay.bFailed) return {false, true, Overlay.Error};
+		if (Overlay.bRetryOnExternalCapacityRelease) return {false, false, Overlay.Error};
 		const bool bReady = bNaturalReady && Overlay.bReady;
 		return {bReady, false, {}, !bReady && (bNaturalNeedsAdvance || bPriorityChanged || Consumer->WakeSerial != NaturalWakeSerial)};
 	}
 	const uint64 NaturalWakeSerial = Consumer->WakeSerial;
+	const uint64 NaturalChange = Consumer->NaturalChangeSerial;
 	FVoxelGenerationDependencyStatus Natural;
 	if (Consumer->NaturalWaitPriority.IsSet() && Consumer->NaturalWaitPriority.GetValue() == InPriority &&
-		Consumer->NaturalWaitWakeSerial == NaturalWakeSerial)
+		Consumer->NaturalWaitWakeSerial == NaturalChange)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerationFactsUnchangedWait);
 	}
 	else
 	{
 		Consumer->NaturalWaitPriority.Reset();
-		Natural = PlanCoordinator->Ensure(Consumer->Dependencies.Values, WorkClass, InPriority, InConsumer);
+		Natural = PlanCoordinator->Ensure(Consumer->Dependencies.Values, WorkClass, InPriority,
+			InConsumer, Consumer->Retention.Get(), true);
 		if (Natural.bFailed) return Natural;
 		Consumer = ExternalFactConsumers.Find(InConsumer);
 		if (!Consumer) return {};
 		if (!Natural.bReady && !Natural.bNeedsAdvance && Natural.Error.IsEmpty())
 		{
 			Consumer->NaturalWaitPriority = InPriority;
-			Consumer->NaturalWaitWakeSerial = NaturalWakeSerial;
+			Consumer->NaturalWaitWakeSerial = NaturalChange;
 		}
 	}
 	if (bInAllowContinuation)
 	{
 		if (!Natural.Error.IsEmpty()) return Natural;
-		// 保留同一Consumer的输入与租约，下一次预算机会只推进Overlay。
-		Consumer->ContinuationPriority = InPriority;
-		Consumer->NaturalWakeSerial = NaturalWakeSerial;
-		Consumer->bNaturalReady = Natural.bReady;
-		Consumer->bNaturalNeedsAdvance = Natural.bNeedsAdvance;
-		return {false, false, {}, true};
+		// 只为尚未执行的项目预检预留时间，使用该阶段的近期耗时。
+		const double OverlayReserve = FMath::Max(0.00025, OverlayPreparationSeconds);
+		if (FPlatformTime::Seconds() + OverlayReserve >= InDeadlineSeconds)
+		{
+			// 保留同一Consumer的输入与租约，下一次预算机会只推进Overlay。
+			Consumer->ContinuationPriority = InPriority;
+			Consumer->NaturalWakeSerial = NaturalWakeSerial;
+			Consumer->bNaturalReady = Natural.bReady;
+			Consumer->bNaturalNeedsAdvance = Natural.bNeedsAdvance;
+			return {false, false, {}, true};
+		}
 	}
-	const auto Overlay = Generator->EnsureOverlayConsumerReady(InConsumer, InBounds, WorkClass, InPriority);
+	const auto Overlay = PrepareOverlay();
 	if (Overlay.bFailed) return {false, true, Overlay.Error};
-	return {Natural.bReady && Overlay.bReady, false, {}};
+	if (Overlay.bRetryOnExternalCapacityRelease) return {false, false, Overlay.Error};
+	const bool bReady = Natural.bReady && Overlay.bReady;
+	Consumer = ExternalFactConsumers.Find(InConsumer);
+	if (!Consumer) return {};
+	const bool bNeedsAdvance = bInAllowContinuation && !bReady &&
+		(Natural.bNeedsAdvance || Consumer->WakeSerial != NaturalWakeSerial);
+	return {bReady, false, {}, bNeedsAdvance};
 }
 
 void FVoxelEmergeManager::ReleaseGenerationFacts(const FVoxelGenerationConsumerKey& InConsumer)
@@ -2339,12 +2435,99 @@ EVoxelWorkClass FVoxelEmergeManager::ResolveWorkClass(const FVoxelExactDemand& I
 		return EVoxelWorkClass::Critical;
 	}
 	if (InDemand.ServicePriority.Band == EVoxelTerrainServiceBand::P6 && InDemand.bCollision &&
-		!InDemand.bExact && !InDemand.bSimulation && !InDemand.bFineData && !InDemand.bFineRender)
+		!InDemand.bExact && !InDemand.bSimulation && !InDemand.bFineRender)
 	{
 		return EVoxelWorkClass::Background;
 	}
 
 	return InDemand.bExact || InDemand.bCollision || InDemand.bSimulation ? EVoxelWorkClass::ExactData : EVoxelWorkClass::Visible;
+}
+
+void FVoxelEmergeManager::RefreshDemandPriorities(const FVoxelInterestSet& InInterest, const double InDeadline)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_EmergeRefreshDemandPriorities);
+	// DemandRevision 不变时，需求与队列分类不变，只更新优先级和扫描顺序。
+	if (RefreshingPriorityRevision != InInterest.PriorityRevision)
+	{
+		RefreshingPriorityRevision = InInterest.PriorityRevision;
+		PriorityRefreshCursor = 0;
+	}
+	if (InInterest.ExactOrder.Num() != OrderedKeys.Num() || InInterest.Exact.Num() != CurrentDemand.Num() ||
+		InInterest.ExactAdmissionLanes[0].Num() != AdmissionLanes[0].Num() ||
+		InInterest.ExactAdmissionLanes[1].Num() != AdmissionLanes[1].Num())
+	{
+		DeferTickAdmission(0, TEXT("InvalidRequest: priority-only emerge update changed demand counts"));
+		return;
+	}
+	while (PriorityRefreshCursor < InInterest.ExactOrder.Num() && FPlatformTime::Seconds() < InDeadline)
+	{
+		const FIntVector Key = InInterest.ExactOrder[PriorityRefreshCursor];
+		const auto* Next = InInterest.Exact.Find(Key);
+		auto* Current = CurrentDemand.Find(Key);
+		if (!Next || !Current || IsCriticalDemand(*Next) != IsCriticalDemand(*Current))
+		{
+			DeferTickAdmission(0, TEXT("InvalidRequest: priority-only emerge update changed demand identity"));
+			return;
+		}
+		RefreshSectionPriority(Key, *Current, *Next);
+		*Current = *Next;
+		++PriorityRefreshCursor;
+	}
+	if (PriorityRefreshCursor < InInterest.ExactOrder.Num()) return;
+
+	const auto CopyOrder = [](auto& Destination, const auto& Source)
+	{
+		if (!Source.IsEmpty())
+		{
+			FMemory::Memcpy(Destination.GetData(), Source.GetData(), Source.Num() * sizeof(Source[0]));
+		}
+	};
+	CopyOrder(OrderedKeys, InInterest.ExactOrder);
+	for (int32 Lane = 0; Lane < 2; ++Lane)
+	{
+		CopyOrder(AdmissionLanes[Lane], InInterest.ExactAdmissionLanes[Lane]);
+	}
+	if (CriticalAdmissionKeys.Num() == AdmissionLanes[0].Num())
+	{
+		for (int32 Index = 0; Index < CriticalAdmissionKeys.Num(); ++Index)
+		{
+			CriticalAdmissionKeys[Index] = OrderedKeys[AdmissionLanes[0][Index]];
+		}
+	}
+	CurrentPriorityRevision = InInterest.PriorityRevision;
+	RefreshingPriorityRevision = 0;
+	PriorityRefreshCursor = 0;
+	UpdateExactTaskPriorities();
+}
+
+void FVoxelEmergeManager::RefreshSectionPriority(const FIntVector& InKey,
+	const FVoxelExactDemand& InPrevious, const FVoxelExactDemand& InNext)
+{
+	const auto* Waiting = WaitingPlanSections.Find(InKey);
+	if (Waiting && Waiting->Dependencies.Lease &&
+		(ResolveWorkClass(InPrevious) != ResolveWorkClass(InNext) || InPrevious.ServicePriority != InNext.ServicePriority))
+	{
+		const auto Consumer = Waiting->Consumer;
+		const auto WorkClass = ResolveWorkClass(InNext);
+		const auto Priority = InNext.ServicePriority;
+		PlanCoordinator->Ensure(Waiting->Dependencies.Values, WorkClass, Priority, Consumer);
+		const FIntVector Min = InKey * VoxelBlock::Size;
+		Generator->EnsureOverlayConsumerReady(Consumer, {Min, Min + FIntVector(VoxelBlock::Size)}, WorkClass, Priority);
+	}
+}
+
+void FVoxelEmergeManager::UpdateExactTaskPriorities()
+{
+	Scheduler.UpdateServicePriorities([this](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp,
+		EVoxelWorkClass& WorkClass, FVoxelTerrainServicePriority& Priority)
+	{
+		if (Kind != EVoxelTaskKind::GenerateExactBase && Kind != EVoxelTaskKind::DecodeOverlay) return;
+		if (const FVoxelExactDemand* Demand = FindDemand(Stamp.Section))
+		{
+			WorkClass = ResolveWorkClass(*Demand);
+			Priority = Demand->ServicePriority;
+		}
+	});
 }
 
 bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
@@ -2390,10 +2573,14 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 				bReserved = VoxelGenerationAllocation::Private::ReserveArray(&Budget, DemandRebuild.Ready.Values, InInterest.ExactOrder.Num(), Error);
 				break;
 			case 6:
+				bReserved = VoxelGenerationAllocation::Private::ReserveArray(&Budget, DemandRebuild.BackgroundReady.Values, InInterest.ExactOrder.Num(), Error);
+				break;
+			case 7:
 				bReserved = VoxelGenerationAllocation::Private::ReserveSet<FIntVector>(&Budget, DemandRebuild.Queued, InInterest.ExactOrder.Num(), Error);
 				break;
 			default:
 				DemandRebuild.Ready.Values.SetNumUninitialized(InInterest.ExactOrder.Num());
+				DemandRebuild.BackgroundReady.Values.SetNumUninitialized(InInterest.ExactOrder.Num());
 				DemandRebuild.Phase = 1;
 				DemandRebuild.Cursor = 0;
 				continue;
@@ -2448,23 +2635,25 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 		}
 		if (DemandRebuild.Phase == 4 || DemandRebuild.Phase == 5)
 		{
-			const int32 Count = DemandRebuild.Phase == 4 ? ReadyCriticalSections.Num() : DemandRebuild.Critical.Num();
+			const int32 CriticalReadyCount = ReadyCriticalSections.Num();
+			const int32 Count = DemandRebuild.Phase == 4 ? CriticalReadyCount + ReadyBackgroundSections.Num() : DemandRebuild.Critical.Num();
 			if (DemandRebuild.Cursor == Count)
 			{
 				++DemandRebuild.Phase;
 				DemandRebuild.Cursor = 0;
 				continue;
 			}
-			const FIntVector Key = DemandRebuild.Phase == 4 ? ReadyCriticalSections.At(DemandRebuild.Cursor) :
-				DemandRebuild.Critical[DemandRebuild.Cursor];
+			const int32 Index = DemandRebuild.Cursor++;
+			const FIntVector Key = DemandRebuild.Phase == 5 ? DemandRebuild.Critical[Index] :
+				Index < CriticalReadyCount ? ReadyCriticalSections.At(Index) : ReadyBackgroundSections.At(Index - CriticalReadyCount);
 			const auto* Demand = DemandRebuild.Demand.Find(Key);
-			if (Demand && IsCriticalDemand(*Demand) && !DemandRebuild.Queued.Contains(Key))
+			if (Demand && !DemandRebuild.Queued.Contains(Key))
 			{
-				const bool bEnqueued = DemandRebuild.Ready.Enqueue(Key);
+				auto& Queue = IsCriticalDemand(*Demand) ? DemandRebuild.Ready : DemandRebuild.BackgroundReady;
+				const bool bEnqueued = Queue.Enqueue(Key);
 				check(bEnqueued);
 				DemandRebuild.Queued.Add(Key);
 			}
-			++DemandRebuild.Cursor;
 			continue;
 		}
 		if (DemandRebuild.Phase == 6)
@@ -2478,7 +2667,8 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 			}
 			Swap(CriticalAdmissionKeys, DemandRebuild.Critical);
 			Swap(ReadyCriticalSections, DemandRebuild.Ready);
-			Swap(QueuedCriticalSections, DemandRebuild.Queued);
+			Swap(ReadyBackgroundSections, DemandRebuild.BackgroundReady);
+			Swap(QueuedReadySections, DemandRebuild.Queued);
 			Swap(DemandStorageLease, DemandRebuild.Lease);
 			if (DemandStorageLease)
 			{
@@ -2486,6 +2676,8 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 			}
 			CurrentInterestRevision = DemandRebuild.InterestRevision;
 			CurrentPriorityRevision = DemandRebuild.PriorityRevision;
+			RefreshingPriorityRevision = 0;
+			PriorityRefreshCursor = 0;
 			NextAdmissionIndices[0] = !bSameDemandRevision || AdmissionLanes[0].IsEmpty() ? 0 :
 				NextAdmissionIndices[0] % AdmissionLanes[0].Num();
 			NextAdmissionIndices[1] = AdmissionLanes[1].IsEmpty() ? 0 : NextAdmissionIndices[1] % AdmissionLanes[1].Num();
@@ -2526,15 +2718,9 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 			const FIntVector Key = OrderedKeys[DemandRebuild.Cursor++];
 			const FVoxelExactDemand* Previous = DemandRebuild.Demand.Find(Key);
 			const FVoxelExactDemand* Next = FindDemand(Key);
-			const auto* Waiting = WaitingPlanSections.Find(Key);
-			if (Previous && Next && Waiting && Waiting->Dependencies.Lease &&
-				(ResolveWorkClass(*Previous) != ResolveWorkClass(*Next) || Previous->ServicePriority != Next->ServicePriority))
+			if (Previous && Next)
 			{
-				const auto Consumer = Waiting->Consumer;
-				const FVoxelExactDemand Demand = *Next;
-				PlanCoordinator->Ensure(Waiting->Dependencies.Values, ResolveWorkClass(Demand), Demand.ServicePriority, Consumer);
-				const FIntVector Min = Key * 16;
-				Generator->EnsureOverlayConsumerReady(Consumer, {Min, Min + FIntVector(16)}, ResolveWorkClass(Demand), Demand.ServicePriority);
+				RefreshSectionPriority(Key, *Previous, *Next);
 			}
 			continue;
 		}
@@ -2544,19 +2730,7 @@ bool FVoxelEmergeManager::RebuildDemand(const FVoxelInterestSet& InInterest,
 			return (Kind == EVoxelTaskKind::GenerateExactBase || Kind == EVoxelTaskKind::DecodeOverlay) &&
 				Stamp.OwnerId == GenerationOwnerId && Stamp.WorldEpoch == Runtime.Epoch() && !FindDemand(Stamp.Section);
 		});
-		Scheduler.UpdateServicePriorities([this](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp,
-			EVoxelWorkClass& WorkClass, FVoxelTerrainServicePriority& Priority)
-		{
-			if (Kind != EVoxelTaskKind::GenerateExactBase && Kind != EVoxelTaskKind::DecodeOverlay)
-			{
-				return;
-			}
-			if (const FVoxelExactDemand* Demand = FindDemand(Stamp.Section))
-			{
-				WorkClass = ResolveWorkClass(*Demand);
-				Priority = Demand->ServicePriority;
-			}
-		});
+		UpdateExactTaskPriorities();
 		LastResourceAdmission = EVoxelTerrainResourceAdmission::Granted;
 		return true;
 	}
@@ -2734,6 +2908,10 @@ bool FVoxelEmergeManager::SubmitExactRequest(FVoxelSection& InSection, const FIn
 	Request.SourceStableKey = InDemand.ServicePriority.SourceStableKey;
 	Request.DistanceScore = InDemand.DistanceCells;
 	Request.ForwardScore = InDemand.ForwardScore;
+	if (!Scheduler.HasCompletionCapacity(FVoxelTaskScheduler::ResolveServicePriority(Request).Band))
+	{
+		return false;
+	}
 	FString Error;
 	if (Request.Kind == EVoxelTaskKind::GenerateExactBase)
 	{
@@ -2747,6 +2925,7 @@ bool FVoxelEmergeManager::SubmitExactRequest(FVoxelSection& InSection, const FIn
 			InWaiting.BaseWork = VoxelBoundedAllocation::MakeWorkerShared<FVoxelExactBaseGenerationWork>(Lease);
 			InWaiting.BaseWork->MetadataLease = MoveTemp(Lease);
 			InWaiting.BaseWork->Generator = Generator;
+			InWaiting.BaseWork->Registry = Registry;
 			InWaiting.BaseWork->Retention = InWaiting.Retention;
 			InWaiting.BaseWork->FactResources = Scheduler.GetRuntimeResources();
 			InWaiting.BaseWork->Consumer = InWaiting.Consumer;
@@ -2754,7 +2933,7 @@ bool FVoxelEmergeManager::SubmitExactRequest(FVoxelSection& InSection, const FIn
 		}
 		const auto Work = InWaiting.BaseWork;
 		const uint64 BaseBytes = VoxelBoundedAllocation::WorkerSharedBytes<TArray<FVoxelBlockState>>() +
-			VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(4096);
+			VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(VoxelBlock::Volume);
 		Request.SetRequiredBindingInput(Work->MetadataLease->Bytes(), 1 + int32(Work->BaseLease.IsValid()));
 		if (!Work->BaseLease)
 		{
@@ -2936,9 +3115,9 @@ bool FVoxelEmergeManager::RequestBase(
 	const uint64 Version = FactResources->ReleaseVersionExcludingOwner(Waiting->Consumer);
 	if (!Waiting->Dependencies.Lease)
 	{
-		const FIntVector Min = InKey * 16;
+		const FIntVector Min = InKey * VoxelBlock::Size;
 		FString Error;
-		if (!PlanCoordinator->GatherForBounds({ Min, Min + FIntVector(16) }, Waiting->Consumer, Waiting->Dependencies, Error))
+		if (!PlanCoordinator->GatherForBounds({ Min, Min + FIntVector(VoxelBlock::Size) }, Waiting->Consumer, Waiting->Dependencies, Error))
 		{
 			if (Error.StartsWith(TEXT("CapacityBlocked")))
 			{
@@ -2956,7 +3135,7 @@ bool FVoxelEmergeManager::RequestBase(
 	}
 	if (!Waiting->Retention)
 	{
-		const FIntVector Min = InKey * 16;
+		const FIntVector Min = InKey * VoxelBlock::Size;
 		FString Error;
 		if (!PlanCoordinator->RetainDependencies(Waiting->Dependencies.Values, FIntPoint(Min.X + 8, Min.Y + 8),
 			Waiting->Consumer, Waiting->Retention, Error))
@@ -2980,7 +3159,7 @@ bool FVoxelEmergeManager::RequestBase(
 	}
 	const FVoxelGenerationDependencyStatus PlanStatus = PlanCoordinator->Ensure(
 		Waiting->Dependencies.Values,
-		ResolveWorkClass(Demand), Demand.ServicePriority, Waiting->Consumer, Waiting->Retention.Get());
+		ResolveWorkClass(Demand), Demand.ServicePriority, Waiting->Consumer, Waiting->Retention.Get(), true);
 	if (PlanStatus.bFailed)
 	{
 		CurrentSection->Status = EVoxelSectionStatus::Failed;
@@ -2993,7 +3172,7 @@ bool FVoxelEmergeManager::RequestBase(
 		return false;
 	}
 	const FVoxelOverlayPreflightStatus OverlayStatus =
-		Generator->EnsureOverlayConsumerReady(Waiting->Consumer, {InKey * 16, InKey * 16 + FIntVector(16)},
+		Generator->EnsureOverlayConsumerReady(Waiting->Consumer, {InKey * VoxelBlock::Size, InKey * VoxelBlock::Size + FIntVector(VoxelBlock::Size)},
 			ResolveWorkClass(Demand), Demand.ServicePriority);
 	if (OverlayStatus.bFailed)
 	{
@@ -3136,13 +3315,14 @@ FVoxelEmergeManager::~FVoxelEmergeManager()
 	Reset();
 }
 
-void FVoxelEmergeManager::OnGenerationFactsReady(const FVoxelGenerationConsumerKey& InConsumer)
+void FVoxelEmergeManager::OnGenerationFactsReady(const FVoxelGenerationConsumerKey& InConsumer, const bool bNaturalChanged)
 {
 	if (InConsumer.WorldEpoch != Runtime.Epoch()) return;
 	if (auto* Consumer = ExternalFactConsumers.Find(InConsumer))
 	{
 		check(Consumer->WakeSerial < MAX_uint64);
 		++Consumer->WakeSerial;
+		if (bNaturalChanged) ++Consumer->NaturalChangeSerial;
 	}
 	if (InConsumer.Kind == EVoxelGenerationConsumerKind::WorldFact)
 	{
@@ -3159,17 +3339,20 @@ void FVoxelEmergeManager::OnGenerationFactsReady(const FVoxelGenerationConsumerK
 	if (Waiting && Waiting->Consumer == InConsumer && Runtime.IsCurrentStamp(InConsumer.Min, Waiting->Stamp))
 	{
 		Waiting->RetryAfterSeconds = 0.0;
-		WakeCriticalSection(InConsumer.Min);
+		WakeDemandedSection(InConsumer.Min);
 	}
 }
 
 void FVoxelEmergeManager::WakeCriticalSection(const FIntVector& InKey)
 {
 	const FVoxelExactDemand* Demand = CurrentDemand.Find(InKey);
-	if (!Demand || !IsCriticalDemand(*Demand))
-	{
-		return;
-	}
+	if (Demand && IsCriticalDemand(*Demand)) WakeDemandedSection(InKey);
+}
+
+void FVoxelEmergeManager::WakeDemandedSection(const FIntVector& InKey)
+{
+	const auto* Demand = CurrentDemand.Find(InKey);
+	if (!Demand || (!Demand->bData && !IsCriticalDemand(*Demand))) return;
 	FWaitingPlanSection* Waiting = WaitingPlanSections.Find(InKey);
 	if (Waiting && !Runtime.IsCurrentStamp(InKey, Waiting->Stamp))
 	{
@@ -3179,15 +3362,28 @@ void FVoxelEmergeManager::WakeCriticalSection(const FIntVector& InKey)
 	{
 		Waiting->RetryAfterSeconds = 0.0;
 	}
-	if (!QueuedCriticalSections.Contains(InKey))
+	if (!QueuedReadySections.Contains(InKey))
 	{
-		const bool bEnqueued = ReadyCriticalSections.Enqueue(InKey);
+		auto& Queue = IsCriticalDemand(*Demand) ? ReadyCriticalSections : ReadyBackgroundSections;
+		const bool bEnqueued = Queue.Enqueue(InKey);
 		if (!bEnqueued)
 		{
 			DeferTickAdmission(Scheduler.GetTerrainResources()->ReleaseVersionExcludingOwner(GetAdmissionConsumer()),
-				TEXT("InvalidRequest: critical ready queue exceeds admitted demand capacity"));
+				TEXT("InvalidRequest: ready queue exceeds admitted demand capacity"));
 			return;
 		}
-		QueuedCriticalSections.Add(InKey);
+		QueuedReadySections.Add(InKey);
+	}
+	// 重建过程中，复制游标可能已越过该通知；同步写入尚未提交的队列。
+	if (DemandRebuild.bActive && DemandRebuild.Phase >= 4 && DemandRebuild.Phase <= 6)
+	{
+		const auto* NextDemand = DemandRebuild.Demand.Find(InKey);
+		if (NextDemand && (NextDemand->bData || IsCriticalDemand(*NextDemand)) && !DemandRebuild.Queued.Contains(InKey))
+		{
+			auto& Queue = IsCriticalDemand(*NextDemand) ? DemandRebuild.Ready : DemandRebuild.BackgroundReady;
+			const bool bEnqueued = Queue.Enqueue(InKey);
+			check(bEnqueued);
+			DemandRebuild.Queued.Add(InKey);
+		}
 	}
 }

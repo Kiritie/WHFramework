@@ -5,24 +5,60 @@
 #include "Ability/AbilityItemTypes.h"
 #include "Widget/WidgetMountTypes.h"
 #include "Ability/Actor/AbilityActorBase.h"
+#include "Ability/Attributes/TestingAttributeToolset.h"
 #include "Ability/Item/AbilityItemBase.h"
+#include "Ability/Inventory/TestingInventoryToolset.h"
+#include "Ability/TestingAbilityActionToolset.h"
+#include "Animation/TestingAnimationToolset.h"
 #include "Ability/Spawner/AbilitySpawnerBase.h"
 #include "Character/Base/CharacterBase.h"
 #include "Common/Base/WHActor.h"
+#include "Input/TestingInputToolset.h"
+#include "Misc/CoreDelegates.h"
 #include "ObjectPool/ObjectPoolModuleTypes.h"
 #include "Pawn/Base/PawnBase.h"
 #include "SaveGame/SaveGameAsyncExecutor.h"
+#include "Task/TestingTaskToolset.h"
+#include "Testing/TestingContextToolset.h"
+#include "ToolsetRegistry/UToolsetRegistry.h"
 #include "Voxel/Components/VoxelMeshComponent.h"
 #include "Voxel/VoxelModuleTypes.h"
 #include "Voxel/Save/InventoryVoxelEntityCodec.h"
 #include "Widget/Common/CommonOptionSelector.h"
 #include "Widget/WidgetModuleTypes.h"
+#include "Widget/TestingWidgetToolset.h"
 #include "UObject/CoreRedirects.h"
 
 #define LOCTEXT_NAMESPACE "FWHFrameworkModule"
 
+namespace
+{
+	TArray<UClass*> GetFrameworkTestingToolsetClasses()
+	{
+		return { UTestingContextToolset::StaticClass(), UTestingInputToolset::StaticClass(), UTestingAttributeToolset::StaticClass(),
+			UTestingInventoryToolset::StaticClass(), UTestingTaskToolset::StaticClass(), UTestingWidgetToolset::StaticClass(),
+			UTestingAbilityActionToolset::StaticClass(), UTestingAnimationToolset::StaticClass() };
+	}
+
+	void RegisterFrameworkTestingToolsets()
+	{
+		for (UClass* Toolset : GetFrameworkTestingToolsetClasses())
+		{
+			UToolsetRegistry::RegisterToolsetClass(Toolset);
+		}
+	}
+}
+
 void FWHFrameworkModule::StartupModule()
 {
+	if (UToolsetRegistry::IsAvailable())
+	{
+		RegisterFrameworkTestingToolsets();
+	}
+	else
+	{
+		TestingToolsetRegistrationHandle = FCoreDelegates::GetOnPostEngineInit().AddStatic(&RegisterFrameworkTestingToolsets);
+	}
 	if (!FInventoryVoxelEntityCodec::Register())
 	{
 		UE_LOG(LogTemp, Fatal, TEXT("WHFramework inventory entity codec registration failed"));
@@ -64,6 +100,14 @@ void FWHFrameworkModule::StartupModule()
 
 void FWHFrameworkModule::ShutdownModule()
 {
+	FCoreDelegates::GetOnPostEngineInit().Remove(TestingToolsetRegistrationHandle);
+	if (UToolsetRegistry::IsAvailable())
+	{
+		for (UClass* Toolset : GetFrameworkTestingToolsetClasses())
+		{
+			UToolsetRegistry::UnregisterToolsetClass(Toolset);
+		}
+	}
 	FSaveGameAsyncExecutor::DrainRetiredTasks();
 	FObjectPoolSpawnParameterRegistry::Clear();
 }

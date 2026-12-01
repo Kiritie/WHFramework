@@ -6,7 +6,7 @@
 #include "Voxel/Collision/VoxelCollisionPresenter.h"
 #include "Voxel/Runtime/VoxelChangeHierarchy.h"
 
-// 既有 Scheduler 的有界 continuation；只读两个实际回执根，不读取 UObject。
+// 从同一组不可变回执根按需读取；工作线程不读取 UObject。
 class WHFRAMEWORK_API FVoxelFineFeedbackCapture
 {
 public:
@@ -14,10 +14,10 @@ public:
 		TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> InVisual,
 		TSharedPtr<const FVoxelCollisionCoverageSnapshot, ESPMode::ThreadSafe> InPhysics,
 		const FVoxelChangeHierarchy& InHierarchy, const FVoxelWorldManifest& InManifest,
-		uint64 InShapeRevision, uint64 InRootSerial, bool bInCaptureShards,
+		uint64 InShapeRevision, uint64 InRootSerial,
 		TSharedRef<FVoxelFineResidencyFeedback, ESPMode::ThreadSafe> InFeedback);
-	bool Advance(int32 InMaximumShards, const TAtomic<bool>& InCancel);
 	FVoxelFineSectionCoverage ReadSection(const FIntVector& InSection) const;
+	FVoxelFineShardReadiness ReadShard(const FVoxelFineShardKey& InShard) const;
 	TSharedRef<const FVoxelFineResidencyFeedback, ESPMode::ThreadSafe> GetFeedback() const;
 	uint64 GetRenderSerial() const;
 	uint64 GetPhysicsSerial() const;
@@ -25,14 +25,11 @@ public:
 
 private:
 	FVoxelFineSectionCoverage BuildSectionCoverage(const FIntVector& InSection) const;
-	FVoxelFineSectionCoverage CaptureSection(const FIntVector& InSection);
 	TSharedRef<const FVoxelInterestSet, ESPMode::ThreadSafe> Interest;
 	TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> Visual;
 	TSharedPtr<const FVoxelCollisionCoverageSnapshot, ESPMode::ThreadSafe> Physics;
 	FVoxelChangeHierarchySnapshot Hierarchy;
 	FVoxelWorldManifest Manifest;
 	uint64 ShapeRevision = 0;
-	bool bCaptureShards = false;
 	TSharedRef<FVoxelFineResidencyFeedback, ESPMode::ThreadSafe> Feedback;
-	int32 ShardCursor = 0;
 };

@@ -255,10 +255,9 @@ bool FVoxelNavigationNativeTileTest::RunTest(const FString& InParameters)
 	{
 		const auto* Body = Module->CollisionPresenter->FindBody(Lower);
 		FVoxelSectionSnapshot DiagnosticSnapshot;
-		AddInfo(FString::Printf(TEXT("Collision pipeline: body=%d prepared=%d preparing=%d sync=%d failed=%d capacityBlocked=%d requestBlocked=%d selectionAdmission=%d schedulerAdmission=%d snapshot=%d retirement=%d"),
+		AddInfo(FString::Printf(TEXT("Collision pipeline: body=%d prepared=%d preparing=%d sync=%d failed=%d capacityBlocked=%d selectionAdmission=%d schedulerAdmission=%d snapshot=%d retirement=%d"),
 			Body != nullptr, Body && Body->Prepared.IsValid(), Body && Body->PreparingComponent.IsValid(), Body && Body->Sync.IsValid(),
 			Body && Body->bHasFailure, Body && Body->bCapacityBlocked,
-			Body && Body->AdmissionRequest.IsSet() ? int32(Body->AdmissionRequest->Blocked) : 0,
 			int32(Module->CollisionPresenter->Selection.GetLastResourceAdmission()), int32(Module->Scheduler->GetLastResourceAdmission()),
 			Module->Runtime->CaptureSnapshot(Lower, DiagnosticSnapshot), Module->GetPhysicsRetirement().IsValid()));
 		return false;

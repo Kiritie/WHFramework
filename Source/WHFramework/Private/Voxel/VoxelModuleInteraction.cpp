@@ -34,6 +34,7 @@
 #include "Scene/Object/SceneObjectPlacement.h"
 #include "Scene/Object/SceneObjectActor.h"
 #include "Scene/Object/SceneObjectRecord.h"
+#include "Scene/Object/Voxel/VoxelSceneObjectData.h"
 #include "Scene/SceneModule.h"
 #include "Scene/Object/SceneTimer.h"
 #include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
@@ -484,8 +485,54 @@ bool UVoxelModule::AppendPrefabObjects(const FVoxelPrefabSaveData& InPrefab, con
 	FInventoryBatchRequest& InOutRequest, FString& OutError)
 {
 	if (InPrefab.Objects.IsEmpty()) return true;
-	OutError = TEXT("Prefab scene object placement is unavailable for this world");
-	return false;
+	UInventoryModule* Store = UInventoryModule::GetPtr(GetWorld());
+	if (!Store || !Store->IsReady() || Store->IsArchiveFrozen())
+	{
+		OutError = TEXT("Prefab scene object store is unavailable");
+		return false;
+	}
+	TMap<FGuid, FGuid> ObjectIds;
+	for (const FVoxelPrefabObject& Source : InPrefab.Objects)
+	{
+		ObjectIds.Add(Source.SourceId, FGuid::NewGuid());
+	}
+	for (const FVoxelPrefabObject& Source : InPrefab.Objects)
+	{
+		const int64 X = int64(InOrigin.X) + Source.Offset.X;
+		const int64 Y = int64(InOrigin.Y) + Source.Offset.Y;
+		const int64 Z = int64(InOrigin.Z) + Source.Offset.Z;
+		const UVoxelSceneObjectData* Definition = Cast<UVoxelSceneObjectData>(USceneObjectData::ResolveAsset(Source.Definition));
+		const FInventoryItemDefinition* Item = Store->GetRegistry().Find(Source.Definition);
+		if (!Definition || !Item || Item->UsePolicy != EInventoryUsePolicy::PlaceSceneObject ||
+			Item->PlaceableSceneObject != Source.Definition ||
+			X <= -int64(VoxelBlock::MaxAbsCoordinate) || X >= VoxelBlock::MaxAbsCoordinate ||
+			Y <= -int64(VoxelBlock::MaxAbsCoordinate) || Y >= VoxelBlock::MaxAbsCoordinate ||
+			Z < 0 || Z >= VoxelBlock::MaxAbsCoordinate)
+		{
+			OutError = TEXT("Prefab scene object definition, state or anchor is unsupported");
+			return false;
+		}
+		FSceneObjectRecord Object;
+		Object.Id = ObjectIds.FindChecked(Source.SourceId);
+		Object.ObjectData = Source.Definition;
+		Object.ActorClass = Item->SceneObjectClass;
+		Object.bVoxelGrid = true;
+		Object.VoxelAnchor = FIntVector(int32(X), int32(Y), int32(Z));
+		Object.Transform = Source.RelativeTransform;
+		Object.Transform.AddToTranslation(FVector(Object.VoxelAnchor) * BlockSize());
+		Object.bActive = Source.bActive;
+		Object.bLocked = Source.bLocked;
+		Object.bCollisionEnabled = Source.bCollisionEnabled;
+		Object.bLightVisible = Source.bLightVisible;
+		Object.MotionAlpha = Source.MotionAlpha;
+		if (!Definition->RestorePrefabState(*GetWorld(), Source, ObjectIds, Object, OutError)) return false;
+		FInventoryDomainRedo& Change = InOutRequest.DomainChanges.AddDefaulted_GetRef();
+		Change.Domain = TEXT("Scene.Object");
+		Change.EntityId = Object.Id;
+		Change.TargetRevision = 1;
+		if (!FSceneObjectRecordCodec::Encode(Object, Change.AfterBytes, OutError)) return false;
+	}
+	return true;
 }
 
 bool UVoxelModule::GatherPrefabTransientObjects(TArray<FSceneObjectRecord>& OutRecords, FString& OutError) const

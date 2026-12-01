@@ -276,26 +276,24 @@ bool AScenePlacementPreview::PresentBlock(const FVoxelRuntimeDefinition& InBlock
 			SetActorHiddenInGame(true);
 			return false;
 		}
-		TArray<FVector> Vertices;
-		TArray<int32> Triangles;
-		TArray<FVector> Normals;
-		TArray<FVector2D> UVs;
-		AppendPreviewShape(InGeometry, FVector::ZeroVector, InBlockSize, Vertices, Triangles, Normals, UVs);
-		for (const FVoxelBakedModelSection& Section : InBlock.BakedModel)
+		if (InBlock.Shape == EVoxelShapeKind::Custom)
 		{
-			const int32 Base = Vertices.Num();
-			for (int32 Index = 0; Index < Section.PositionsCm.Num(); ++Index)
-			{
-				Vertices.Add(Section.PositionsCm[Index] + InBlock.ModelOffsetCm + FVector(InBlockSize * 0.5, InBlockSize * 0.5, 0.0));
-				Normals.Add(Section.Normals[Index]);
-				UVs.Add(Section.UVs[Index]);
-			}
-			for (const int32 Index : Section.Indices) Triangles.Add(Base + Index);
+			auto* Model = Cast<UStaticMesh>(InBlock.WorldRenderMesh.TryLoad());
+			const FVector Offset = InBlock.ModelOffsetCm + FVector(InBlockSize * 0.5, InBlockSize * 0.5, 0);
+			if (!AddMesh(Model, FTransform(Offset), *Material)) { SetActorHiddenInGame(true); return false; }
 		}
-		UProceduralMeshComponent* Component = NewObject<UProceduralMeshComponent>(this);
-		Component->SetupAttachment(RootComponent);
-		Component->CreateMeshSection(0, Vertices, Triangles, Normals, UVs, TArray<FColor>(), TArray<FProcMeshTangent>(), false);
-		RegisterPreviewMesh(*Component, *Material);
+		else
+		{
+			TArray<FVector> Vertices;
+			TArray<int32> Triangles;
+			TArray<FVector> Normals;
+			TArray<FVector2D> UVs;
+			AppendPreviewShape(InGeometry, FVector::ZeroVector, InBlockSize, Vertices, Triangles, Normals, UVs);
+			UProceduralMeshComponent* Component = NewObject<UProceduralMeshComponent>(this);
+			Component->SetupAttachment(RootComponent);
+			Component->CreateMeshSection(0, Vertices, Triangles, Normals, UVs, TArray<FColor>(), TArray<FProcMeshTangent>(), false);
+			RegisterPreviewMesh(*Component, *Material);
+		}
 		bBlockGeometry = true;
 		BlockTypeId = InBlock.TypeId;
 		BlockShape = InBlock.Shape;

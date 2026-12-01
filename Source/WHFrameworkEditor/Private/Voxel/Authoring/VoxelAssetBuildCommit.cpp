@@ -1,5 +1,8 @@
 #include "VoxelAssetBuildCommit.h"
+#include "VoxelAssetIconSource.h"
 
+#include "EditorFramework/AssetImportData.h"
+#include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -69,6 +72,8 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		!Backup.Capture(Source, Previous, Staged, OutError)) return false;
 	TSet<FString> TouchedFiles;
 	bool bSourceChanged = false;
+	UTexture2D* ReboundIcon = nullptr;
+	FAssetImportInfo PreviousIconImport;
 	auto Rollback = [&]()
 	{
 		const FString Failure = OutError;
@@ -77,6 +82,10 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		{
 			Source.LastBuild = Previous;
 			Source.MarkPackageDirty();
+		}
+		if (ReboundIcon && ReboundIcon->AssetImportData)
+		{
+			ReboundIcon->AssetImportData->SourceData = PreviousIconImport;
 		}
 		const bool bMemoryRestored = Batch.Restore(RestoreError);
 		if (!bMemoryRestored) OutError = Failure + TEXT(" In-memory rollback failed: ") + RestoreError;
@@ -109,21 +118,39 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		FString OldFile, NewFile;
 		TArray64<uint8> Bytes;
 		if (Previous.SourceFiles.Num() != 1 || Staged.SourceFiles.Num() != 1 ||
-			!FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(Previous.SourceFiles[0], TEXT("")), OldFile, TEXT(".png")) ||
-			!FPackageName::TryConvertLongPackageNameToFilename(FPaths::ChangeExtension(Staged.SourceFiles[0], TEXT("")), NewFile, TEXT(".png")) ||
+			!VoxelAssetIconSource::Resolve(Previous.SourceFiles[0], OldFile) ||
+			!VoxelAssetIconSource::ResolveExisting(Staged.SourceFiles[0], NewFile) ||
 			!FFileHelper::LoadFileToArray(Bytes, *NewFile))
 		{
 			OutError = TEXT("Cannot read the staged icon source.");
 			Rollback();
 			return false;
 		}
+		const FString* PreviousHash = Previous.SourceHashes.Find(Previous.SourceFiles[0]);
+		if (IFileManager::Get().FileExists(*OldFile) && (!PreviousHash || FVoxelAssetBaker::FileHash(OldFile) != *PreviousHash))
+		{
+			OutError = TEXT("The destination icon source already exists with different contents.");
+			Rollback();
+			return false;
+		}
+		const FVoxelAssetProductReplacement* IconReplacement = Plan.Replacements.FindByPredicate([](const FVoxelAssetProductReplacement& Item) { return Item.Kind == TEXT("Icon"); });
+		ReboundIcon = IconReplacement ? Cast<UTexture2D>(IconReplacement->Existing.TryLoad()) : nullptr;
+		if (!ReboundIcon || !ReboundIcon->AssetImportData)
+		{
+			OutError = TEXT("The existing icon has no import source metadata.");
+			Rollback();
+			return false;
+		}
+		PreviousIconImport = ReboundIcon->AssetImportData->GetSourceData();
 		TouchedFiles.Add(FPaths::ConvertRelativePathToFull(OldFile));
-		if (!Backup.Checkpoint(TouchedFiles, OutError) || !FVoxelEditorAssetIO::SaveBytesAtomically(Bytes, OldFile, OutError) ||
+		if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(OldFile), true) || !Backup.Checkpoint(TouchedFiles, OutError) || !FVoxelEditorAssetIO::SaveBytesAtomically(Bytes, OldFile, OutError) ||
 			!Backup.Checkpoint(TouchedFiles, OutError))
 		{
 			Rollback();
 			return false;
 		}
+		ReboundIcon->AssetImportData->Modify();
+		ReboundIcon->AssetImportData->Update(OldFile);
 	}
 	if (!Batch.Save([&TouchedFiles, &Backup](UObject& Product, FString& Error)
 	{
@@ -224,7 +251,7 @@ bool FVoxelAssetBuildCommitRebuildTest::RunTest(const FString& Parameters)
 	FVoxelAssetBuild FirstStage;
 	FVoxelAssetBuild First;
 	const FString Hash = FVoxelAssetBaker::SourceFingerprint(*Source);
-	if (!FVoxelAssetBaker::Build(Source->Data, Hash, FGuid::NewGuid(), [] { return false; }, FirstStage, Error, Source->RenderMode, Source->PixelRenderParts) ||
+	if (!FVoxelAssetBaker::Build(Source->Data, Hash, FGuid::NewGuid(), [] { return false; }, FirstStage, Error, Source->GetRenderMode(), Source->ThumbnailFraming) ||
 		!FVoxelAssetBuildCommit::Execute(*Source, FirstStage, [] { return false; }, First, Error))
 	{
 		AddError(TEXT("First build: ") + Error);
@@ -249,7 +276,7 @@ bool FVoxelAssetBuildCommitRebuildTest::RunTest(const FString& Parameters)
 	if (!TestNotEqual(TEXT("The geometry edit changes the source fingerprint"), Hash, EditedHash)) return false;
 	FVoxelAssetBuild SecondStage;
 	FVoxelAssetBuild Second;
-	if (!FVoxelAssetBaker::Build(Source->Data, EditedHash, FGuid::NewGuid(), [] { return false; }, SecondStage, Error, Source->RenderMode, Source->PixelRenderParts) ||
+	if (!FVoxelAssetBaker::Build(Source->Data, EditedHash, FGuid::NewGuid(), [] { return false; }, SecondStage, Error, Source->GetRenderMode(), Source->ThumbnailFraming) ||
 		!FVoxelAssetBuildCommit::Execute(*Source, SecondStage, [] { return false; }, Second, Error))
 	{
 		AddError(TEXT("Repeated build: ") + Error);

@@ -119,11 +119,11 @@ bool FVoxelViewPublisher::SetTerrainStage(const FGuid& InGroup, const int32 InTe
 
 bool FVoxelViewPublisher::Stage(const FGuid& InGroup, FVoxelViewSourceId& InOutSourceId,
 	const FVector& InLocation, const double InScale, FVoxelSectionMeshResult&& InMesh,
-	const int32 InTerrainStage, const bool bInTransition)
+	const int32 InTerrainStage)
 {
 	if (!InMesh.bValidated && !InMesh.ValidateAndCache()) return false;
 	return StageImmutable(InGroup, InOutSourceId, InLocation, InScale,
-		MakeShared<const FVoxelSectionMeshResult, ESPMode::ThreadSafe>(MoveTemp(InMesh)), InTerrainStage, bInTransition);
+		MakeShared<const FVoxelSectionMeshResult, ESPMode::ThreadSafe>(MoveTemp(InMesh)), InTerrainStage);
 }
 
 bool FVoxelViewPublisher::StageImmutable(
@@ -132,8 +132,7 @@ bool FVoxelViewPublisher::StageImmutable(
 	const FVector& InLocation,
 	const double InScale,
 	TSharedPtr<const FVoxelSectionMeshResult, ESPMode::ThreadSafe> InMesh,
-	const int32 InTerrainStage,
-	const bool bInTransition)
+	const int32 InTerrainStage)
 {
 	const FPendingGroup* Group = FindPendingGroup(InGroup);
 	if (!InMesh || !InMesh->bValidated || !Group || Group->bCommitted || !Module.GetWorld() || !Module.GetMaterialSet() ||
@@ -147,8 +146,7 @@ bool FVoxelViewPublisher::StageImmutable(
 	}
 	if (!InMesh->Stamp.bHasGeometryIdentity)
 	{
-		const auto Representation = Group->Key.Representation == 1 || Group->Key.Representation == 6 ?
-			EVoxelTerrainRepresentation::VoxelProxy : Group->Key.Representation == 2 || Group->Key.Representation == 4 ?
+		const auto Representation = Group->Key.Representation == 2 ?
 			EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
 		if (!Module.GetCurrentInterest().Geometry.Contains({Representation, Group->Key.Coordinate, Group->Key.Level})) return false;
 	}
@@ -159,8 +157,7 @@ bool FVoxelViewPublisher::StageImmutable(
 		Entry.NativeStamp = InMesh->Stamp;
 		if (!Entry.NativeStamp.bHasGeometryIdentity)
 		{
-			const auto Representation = Group->Key.Representation == 1 || Group->Key.Representation == 6 ?
-				EVoxelTerrainRepresentation::VoxelProxy : Group->Key.Representation == 2 || Group->Key.Representation == 4 ?
+			const auto Representation = Group->Key.Representation == 2 ?
 				EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
 			const FVoxelTerrainSpatialKey Key{Representation, Group->Key.Coordinate, Group->Key.Level};
 			const auto* Geometry = Module.GetCurrentInterest().Geometry.Find(Key);
@@ -173,8 +170,7 @@ bool FVoxelViewPublisher::StageImmutable(
 			Entry.NativeStamp.bHasGeometryIdentity = true;
 			Entry.NativeStamp.GeometryIdentity = *Geometry;
 			const auto& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
-			Entry.NativeStamp.Revision = Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-				Hierarchy.GetVoxelProxyRevision({Key.Coordinate, Key.Level}) : Representation == EVoxelTerrainRepresentation::Surface ?
+			Entry.NativeStamp.Revision = Representation == EVoxelTerrainRepresentation::Surface ?
 				Hierarchy.GetSurfaceRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}) :
 				Hierarchy.GetMacroRevision({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
 		}
@@ -183,7 +179,6 @@ bool FVoxelViewPublisher::StageImmutable(
 	Entry.bRetiring = false;
 	Entry.GroupKey = Group->Key;
 	OwnerSources.FindOrAdd(Group->Key).Add(FVoxelViewSourceId(InOutSourceId));
-	Entry.bTransition = bInTransition;
 	Entry.bDirty |= Entry.Source != InMesh || Entry.Location != InLocation || Entry.Scale != InScale;
 	Entry.Location = InLocation;
 	Entry.Scale = InScale;
@@ -257,7 +252,6 @@ bool FVoxelViewPublisher::CaptureCoverageSource(const FVoxelViewSourceId InSourc
 		OutSource.LocalWorldBoxes = Projected->LocalWorldBoxes;
 		OutSource.CommonBoxes = Projected->CommonBoxes;
 		OutSource.TerrainStage = Projected->TerrainStage;
-		OutSource.bTransition = Projected->bTransition;
 	}
 	else
 	{
@@ -275,7 +269,6 @@ bool FVoxelViewPublisher::CaptureCoverageSource(const FVoxelViewSourceId InSourc
 		}
 		OutSource.LocalWorldBoxes = Entry->LocalWorldBoxes;
 		OutSource.TerrainStage = Entry->TerrainStage;
-		OutSource.bTransition = Entry->bTransition;
 	}
 	OutSource.PreviousExclusions = Projected ? Projected->Exclusions : Entry->Exclusions;
 	OutSource.bSourceDirty = !bInRetainPresented && Entry->bDirty;
@@ -783,7 +776,7 @@ FVoxelViewPublisher::FUpdate FVoxelViewPublisher::TakePendingUpdate(const int32 
 void FVoxelViewPublisher::StartCommittedGroups()
 {
 	if (PendingGroups.IsEmpty()) return;
-	// Include uncommitted owners so a parent/child or seam handoff remains atomic.
+	// Include uncommitted owners so a parent/child handoff remains atomic.
 	// Independent committed components can start without the rest of the world.
 	TArray<FVoxelPublishFootprint> Footprints;
 	TMap<FVoxelPublishGroupKey, int32> KeyIndices;
@@ -792,11 +785,7 @@ void FVoxelViewPublisher::StartCommittedGroups()
 		FVoxelPublishFootprint& Footprint = Footprints.AddDefaulted_GetRef();
 		Footprint.Key = Pair.Value.Key;
 		Footprint.bIndependentInitial = IsIndependentInitial(Footprint.Key, Pair.Value.bInitialLayout);
-		Footprint.bTransition = Footprint.Key.Representation == 4 || Footprint.Key.Representation == 5;
-		if (!Footprint.bTransition)
-		{
-			Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Footprint.Key, Module.BlockSize(), Module.GetViewSettings().Lod);
-		}
+		Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Footprint.Key, Module.BlockSize(), Module.GetViewSettings().Lod);
 		KeyIndices.Add(Footprint.Key, Footprints.Num() - 1);
 	}
 	for (const auto& Owner : KeyIndices)
@@ -815,7 +804,7 @@ void FVoxelViewPublisher::StartCommittedGroups()
 				Entry.Location + Entry.Bounds.Max * Entry.Scale)
 			: FBox(ForceInit);
 		Footprints[*Index].Bounds += FVoxelPublishGroupPlanner::PublicationBounds(
-			Entry.GroupKey, Module.BlockSize(), Entry.PresentedWorldBounds, Desired, Entry.bTransition, Module.GetViewSettings().Lod);
+			Entry.GroupKey, Module.BlockSize(), Entry.PresentedWorldBounds, Desired, Module.GetViewSettings().Lod);
 	}
 	}
 	TArray<int32> GroupIndices;
@@ -940,9 +929,7 @@ void FVoxelViewPublisher::AdvancePendingPlan(const double InDeadlineSeconds)
 		FVoxelPublishFootprint Footprint;
 		Footprint.Key = Pair.Value.Key;
 		Footprint.bIndependentInitial = IsIndependentInitial(Footprint.Key, Pair.Value.bInitialLayout);
-		Footprint.bTransition = Footprint.Key.Representation == 4 || Footprint.Key.Representation == 5;
-		if (!Footprint.bTransition)
-			Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Footprint.Key, Module.BlockSize(), Module.GetViewSettings().Lod);
+		Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Footprint.Key, Module.BlockSize(), Module.GetViewSettings().Lod);
 		if (const auto* Sources = OwnerSources.Find(Footprint.Key))
 			for (const auto& SourceId : *Sources)
 			{
@@ -956,7 +943,7 @@ void FVoxelViewPublisher::AdvancePendingPlan(const double InDeadlineSeconds)
 				const double Scale = Update ? Update->Scale : Entry->Scale;
 				const FBox Desired = Bounds.IsValid ? FBox(Location + Bounds.Min * Scale, Location + Bounds.Max * Scale) : FBox(ForceInit);
 				Footprint.Bounds += FVoxelPublishGroupPlanner::PublicationBounds(Footprint.Key, Module.BlockSize(),
-					Entry->PresentedWorldBounds, Desired, Entry->bTransition, Module.GetViewSettings().Lod);
+					Entry->PresentedWorldBounds, Desired, Module.GetViewSettings().Lod);
 			}
 		Plan.KeyIndices.Add(Footprint.Key, Plan.Footprints.Num());
 		Plan.Footprints.Add(Footprint);
@@ -1018,7 +1005,6 @@ void FVoxelViewPublisher::AdvancePendingPlan(const double InDeadlineSeconds)
 		Target.Keys.Add(Group.Key);
 		Target.Bounds += Plan.Footprints[Index].Bounds;
 		if (Plan.Footprints[Index].Bounds.IsValid) Target.ChangedBounds.Add(Plan.Footprints[Index].Bounds);
-		Target.bTransition |= Plan.Footprints[Index].bTransition;
 		Target.TerrainStage = FMath::Min(Target.TerrainStage, Group.TerrainStage);
 		Plan.SelectedKeys.Add(Group.Key, *Selected);
 		Plan.Publication->bInitialLayout = Plan.Publication->Callbacks.IsEmpty() ? Group.bInitialLayout : Plan.Publication->bInitialLayout && Group.bInitialLayout;
@@ -1140,7 +1126,6 @@ void FVoxelViewPublisher::AdvancePreparedPlan(const FPublicationRef& Publication
 				(bMeshChange && (**Update).bSourceDirty) ||
 				(NativeWork != ENativeUpdateWork::None && !bSparseClipping);
 			const bool bLogicalChange = !bInPreparedCoverage || Publication->OwnershipChanges.Contains(Entry->GroupKey);
-			Footprint.bTransition = Entry->bTransition && (bPhysicalChange || bLogicalChange || bClippingChange);
 			const FBox Bounds = Update ? (**Update).Bounds : Entry->Bounds;
 			const FVector Location = Update ? (**Update).Location : Entry->Location;
 			const double Scale = Update ? (**Update).Scale : Entry->Scale;
@@ -1149,8 +1134,8 @@ void FVoxelViewPublisher::AdvancePreparedPlan(const FPublicationRef& Publication
 				: FBox(ForceInit);
 			if (bPhysicalChange)
 				Footprint.Bounds = FVoxelPublishGroupPlanner::PublicationBounds(
-					Entry->GroupKey, Module.BlockSize(), Entry->PresentedWorldBounds, Desired, Entry->bTransition, Module.GetViewSettings().Lod);
-			else if (bLogicalChange && !Entry->bTransition)
+					Entry->GroupKey, Module.BlockSize(), Entry->PresentedWorldBounds, Desired, Module.GetViewSettings().Lod);
+			else if (bLogicalChange)
 				Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Entry->GroupKey, Module.BlockSize(), Module.GetViewSettings().Lod);
 			if (bClippingChange && !bPhysicalChange)
 			{
@@ -1190,8 +1175,7 @@ void FVoxelViewPublisher::AdvancePreparedPlan(const FPublicationRef& Publication
 		Footprint.Key = Key;
 		Footprint.bIndependentInitial = IsIndependentInitial(Key, Publication->bInitialLayout);
 		const bool bLogicalChange = Publication->OwnershipChanges.Contains(Key);
-		Footprint.bTransition = bLogicalChange && (Key.Representation == 4 || Key.Representation == 5);
-		if (bLogicalChange && !Footprint.bTransition)
+		if (bLogicalChange)
 			Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Key, Module.BlockSize(), Module.GetViewSettings().Lod);
 		return;
 	}
@@ -1225,7 +1209,6 @@ void FVoxelViewPublisher::AdvancePreparedPlan(const FPublicationRef& Publication
 		}
 		Group.Bounds += Footprint.Bounds;
 		if (Footprint.Bounds.IsValid) Group.ChangedBounds.Add(Footprint.Bounds);
-		Group.bTransition |= Footprint.bTransition;
 		return;
 	}
 	if (Plan.Phase == 7)
@@ -1325,7 +1308,6 @@ void FVoxelViewPublisher::BuildGroups(const FPublicationRef& Publication, const 
 				(bMeshChange && (**Update).bSourceDirty) ||
 				(NativeWork != ENativeUpdateWork::None && !bSparseClipping);
 			const bool bLogicalChange = !bInPreparedCoverage || Publication->OwnershipChanges.Contains(Entry->GroupKey);
-			Footprint.bTransition = Entry->bTransition && (bPhysicalChange || bLogicalChange || bClippingChange);
 			const FBox Bounds = Update ? (**Update).Bounds : Entry->Bounds;
 			const FVector Location = Update ? (**Update).Location : Entry->Location;
 			const double Scale = Update ? (**Update).Scale : Entry->Scale;
@@ -1334,8 +1316,8 @@ void FVoxelViewPublisher::BuildGroups(const FPublicationRef& Publication, const 
 				: FBox(ForceInit);
 			if (bPhysicalChange)
 				Footprint.Bounds = FVoxelPublishGroupPlanner::PublicationBounds(
-					Entry->GroupKey, Module.BlockSize(), Entry->PresentedWorldBounds, Desired, Entry->bTransition, Module.GetViewSettings().Lod);
-			else if (bLogicalChange && !Entry->bTransition)
+					Entry->GroupKey, Module.BlockSize(), Entry->PresentedWorldBounds, Desired, Module.GetViewSettings().Lod);
+			else if (bLogicalChange)
 				Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Entry->GroupKey, Module.BlockSize(), Module.GetViewSettings().Lod);
 			if (bClippingChange && !bPhysicalChange)
 			{
@@ -1362,8 +1344,7 @@ void FVoxelViewPublisher::BuildGroups(const FPublicationRef& Publication, const 
 		Footprint.Key = Pair.Key;
 		Footprint.bIndependentInitial = IsIndependentInitial(Pair.Key, Publication->bInitialLayout);
 		const bool bLogicalChange = !bInPreparedCoverage || Publication->OwnershipChanges.Contains(Pair.Key);
-		Footprint.bTransition = bLogicalChange && (Pair.Key.Representation == 4 || Pair.Key.Representation == 5);
-		if (bLogicalChange && !Footprint.bTransition)
+		if (bLogicalChange)
 			Footprint.Bounds = FVoxelPublishGroupPlanner::OwnershipBounds(Pair.Key, Module.BlockSize(), Module.GetViewSettings().Lod);
 	}
 
@@ -1390,7 +1371,6 @@ void FVoxelViewPublisher::BuildGroups(const FPublicationRef& Publication, const 
 		}
 		Group.Bounds += Footprints[Index].Bounds;
 		if (Footprints[Index].Bounds.IsValid) Group.ChangedBounds.Add(Footprints[Index].Bounds);
-		Group.bTransition |= Footprints[Index].bTransition;
 	}
 	for (FGroup& Group : Publication->Groups)
 	{
@@ -1452,13 +1432,12 @@ void FVoxelViewPublisher::DeferSaturatedGroups(const FPublicationRef& Publicatio
 			Accepted.Add(MoveTemp(Group));
 			continue;
 		}
-		// 整个真实连接组退回待提交区，保留更新的输入；不能拆开父子或接缝交接。
+		// 整个真实连接组退回待提交区，保留更新的输入；保持新旧覆盖的原子交接。
 		const FGroupPriority Priority = GroupPriority(Group);
 		const auto PriorityBounds = MakeShared<FDeferredPriorityDemand, ESPMode::ThreadSafe>();
 		PriorityBounds->Bounds = Group.ChangedBounds.IsEmpty() ? TArray<FBox>{Group.Bounds} : Group.ChangedBounds;
 		PriorityBounds->Serial = Publication->Serial;
 		PriorityBounds->TerrainStage = GroupStage(Group);
-		PriorityBounds->bTransition = Group.bTransition;
 		for (const auto& Key : Group.Keys)
 		{
 			SetOwnerActive(Key, Publication->Serial, false);
@@ -1666,7 +1645,6 @@ void FVoxelViewPublisher::AdvancePriorities()
 		{
 			Plan.SpatialDemand = {};
 			Plan.SpatialDemand.ChangedBounds = Deferred->Bounds;
-			Plan.SpatialDemand.bTransition = Deferred->bTransition;
 			for (const FBox& Bounds : Deferred->Bounds) if (Bounds.IsValid) Plan.SpatialDemand.Bounds += Bounds;
 			Plan.SpatialPriority = BoundsPriority(Deferred->Bounds, Deferred->TerrainStage);
 			check(Deferred->Serial > 0);
@@ -1799,7 +1777,6 @@ void FVoxelViewPublisher::UpdateGroupPriorities(TMap<FVoxelPublishGroupKey, FGro
 		FGroup Demand;
 		Demand.Bounds = FBox(ForceInit);
 		Demand.ChangedBounds = Deferred->Bounds;
-		Demand.bTransition = Deferred->bTransition;
 		for (const FBox& Bounds : Deferred->Bounds)
 			if (Bounds.IsValid) Demand.Bounds += Bounds;
 		const FGroupPriority Priority = BoundsPriority(Deferred->Bounds, Deferred->TerrainStage);
@@ -1869,19 +1846,18 @@ bool FVoxelViewPublisher::IsIndependentInitial(const FVoxelPublishGroupKey& InKe
 
 bool FVoxelViewPublisher::GroupsInteract(const FGroup& InFirst, const FGroup& InSecond)
 {
-	if (InFirst.bIndependentInitial && InSecond.bIndependentInitial && !InFirst.bTransition && !InSecond.bTransition)
+	if (InFirst.bIndependentInitial && InSecond.bIndependentInitial)
 	{
 		for (const auto& Key : InFirst.Keys)
 			if (InSecond.Keys.Contains(Key)) return true;
 		return false;
 	}
 	if (!InFirst.Bounds.IsValid || !InSecond.Bounds.IsValid) return false;
-	const bool bTransition = InFirst.bTransition || InSecond.bTransition;
-	const auto Interacts = [bTransition](const FBox& A, const FBox& B)
+	const auto Interacts = [](const FBox& A, const FBox& B)
 	{
 		const double X = FMath::Min(A.Max.X, B.Max.X) - FMath::Max(A.Min.X, B.Min.X);
 		const double Y = FMath::Min(A.Max.Y, B.Max.Y) - FMath::Max(A.Min.Y, B.Min.Y);
-		return bTransition ? (X >= 0.0 && Y > 0.0) || (Y >= 0.0 && X > 0.0) : X > 0.0 && Y > 0.0;
+		return X > 0.0 && Y > 0.0;
 	};
 	if (!Interacts(InFirst.Bounds, InSecond.Bounds)) return false;
 	const TConstArrayView<FBox> First = InFirst.ChangedBounds.IsEmpty()
@@ -2598,8 +2574,16 @@ bool FVoxelViewPublisher::HasUnsettledPresentation(FVoxelViewSourceId InSourceId
 
 EVoxelCoverageSourceDisposition FVoxelViewPublisher::ClassifyCoverageSource(FVoxelViewSourceId InSourceId, const bool bInWanted) const
 {
+	if (bInWanted) return EVoxelCoverageSourceDisposition::Include;
 	const FEntry* Entry = Entries.Find(InSourceId);
-	if (bInWanted || (Entry && Entry->bPresented && !Entry->bHidden)) return EVoxelCoverageSourceDisposition::Include;
+	if (Entry && Entry->bPresented && !Entry->bHidden)
+	{
+		FUpdate Retained;
+		// 未通过当前呈现根校验的旧正文只保留原状，避免阻塞组内新覆盖发布。
+		return CaptureCoverageSource(InSourceId, true, Retained) && IsNativeUpdateCurrent(Retained)
+			? EVoxelCoverageSourceDisposition::Include
+			: EVoxelCoverageSourceDisposition::PreserveWithoutUpdate;
+	}
 	return HasUnsettledPresentation(InSourceId) ? EVoxelCoverageSourceDisposition::WaitForPresentation :
 		EVoxelCoverageSourceDisposition::SuppressUnpresented;
 }

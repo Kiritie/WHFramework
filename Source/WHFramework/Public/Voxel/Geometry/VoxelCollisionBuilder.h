@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Voxel/Chunks/VoxelSectionSnapshot.h"
+#include "Voxel/Collision/VoxelCollisionGroup.h"
 #include "Voxel/Task/VoxelTaskScheduler.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
@@ -19,10 +20,15 @@ struct WHFRAMEWORK_API FVoxelSectionCollisionResult
 	uint8 UnknownHaloMask = 0;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
 	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FineGeometry;
+	const FVoxelSectionCollisionResult* FineBlockingGeometry = nullptr;
 	int32 FineVertexCount = 0;
 	int32 FineIndexCount = 0;
+	int32 FineSideCells = VoxelBlock::Size;
+	uint8 FineNonemptyAtoms = 0;
+	uint8 GroupUnknownHaloMasks[VoxelCollisionGroup::MemberCount] = {};
 
-	bool BindFineGeometry(TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> InGeometry, const FIntVector& InSection);
+	bool BindFineGeometry(TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> InGeometry,
+		const FIntVector& InSection, int32 InSideCells = VoxelBlock::Size);
 	int32 GetVertexCount() const { return FineGeometry ? FineVertexCount : Vertices.Num(); }
 	int32 GetIndexCount() const { return FineGeometry ? FineIndexCount : Triangles.Num(); }
 
@@ -45,7 +51,11 @@ public:
 		const FVoxelShapeRegistry& InShapes,
 		FVoxelSectionCollisionResult& OutResult,
 		const TAtomic<bool>* InCancel = nullptr,
-		double InBlockSizeCm = 0.0);
+		double InBlockSizeCm = 0.0,
+		const TFunctionRef<bool(uint64)>* InReserveOutput = nullptr);
+	static bool BuildGroup(TConstArrayView<FVoxelSectionSnapshot> InSnapshots,
+		const FVoxelRegistrySnapshot& InRegistry, const FVoxelShapeRegistry& InShapes,
+		FVoxelSectionCollisionResult& OutResult, const TAtomic<bool>& InCancel, double InBlockSizeCm);
 
 private:
 	static bool VisitQuads(

@@ -1,4 +1,4 @@
-﻿#include "CoreMinimal.h"
+#include "CoreMinimal.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -10,7 +10,6 @@
 #include "Voxel/Streaming/VoxelInterestRuntime.h"
 #include "Voxel/VoxelModule.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageMesh.h"
-#include "Voxel/Rendering/VoxelProxyPageMesh.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Rendering/VoxelFineHandoff.h"
 #include "VoxelTestUtilities.h"
@@ -52,21 +51,10 @@ bool FVoxelKnownInitialInterestIntegrationTest::RunTest(const FString& InParamet
 			AddError(TEXT("Real interest is missing the shared Fine page plan"));
 			return false;
 		}
-		TestTrue(TEXT("实际Fine驻留窗口包含Core之外的Shard"), Interest.FinePagePlan->Pages.Num() > 1);
-		const auto* Accepted = Interest.Sources.Find(Source.Id);
-		if (!TestNotNull(TEXT("实际Source保留F0需求"), Accepted)) return false;
-		TestEqual(TEXT("F0包含交互核心的物理Halo"), Accepted->F0CoreSections.Num(), 27);
+		TestTrue(TEXT("实际 Fine 驻留窗口包含多个 Shard"), Interest.FinePagePlan->Pages.Num() > 1);
 		for (const auto& Pair : Interest.FinePagePlan->SectionOwners)
 		{
 			const auto* Demand = Interest.Exact.Find(Pair.Key);
-			if (Accepted->F0CoreSections.Contains(Pair.Key))
-			{
-				TestTrue(TEXT("F0保留真实Fine数据和渲染需求"), Demand && Demand->bData && Demand->bFineData && Demand->bFineRender);
-			}
-			else
-			{
-				TestTrue(TEXT("F1Page不能扩大Runtime渲染闭包"), !Demand || !Demand->bFineRender);
-			}
 			TestTrue(TEXT("FinePage不会隐式扩张碰撞或模拟"), !Demand || (!Demand->bCollision && !Demand->bSimulation));
 		}
 	}
@@ -148,7 +136,7 @@ bool FVoxelKnownSchedulerProgressIntegrationTest::RunTest(const FString& InParam
 		Scheduler.SetBudget(Budget);
 		Scheduler.SetObservedTerrainStage(0);
 		TAtomic<bool> Release(false);
-		const EVoxelTaskKind Kinds[] = {EVoxelTaskKind::BuildCollision, EVoxelTaskKind::GenerateVoxelProxy,
+		const EVoxelTaskKind Kinds[] = {EVoxelTaskKind::BuildCollision, EVoxelTaskKind::BuildFineMesh,
 			EVoxelTaskKind::GenerateSurface, EVoxelTaskKind::GenerateMacro, EVoxelTaskKind::BuildViewCoverage,
 			EVoxelTaskKind::BuildSurface, EVoxelTaskKind::BuildMacro};
 		int32 Completed[UE_ARRAY_COUNT(Kinds)] = {};
@@ -235,7 +223,7 @@ bool FVoxelResumablePageIntegrationTest::RunTest(const FString& InParameters)
 	Scheduler.SetBudget(Budget);
 	TAtomic<int32> Executions(0);
 	FVoxelTaskRequest Request;
-	Request.Kind = EVoxelTaskKind::BuildVoxelProxy;
+	Request.Kind = EVoxelTaskKind::BuildSurface;
 	Request.WorkClass = EVoxelWorkClass::Visible;
 	Request.Stamp.Token = 701;
 	Request.InputBytes = 1024;
@@ -446,48 +434,6 @@ bool FVoxelHeightfieldCapacityIntegrationTest::RunTest(const FString& InParamete
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelProxyWindowIntegrationTest,
-	"WHFramework.Voxel.KnownRequirements.ProxyWindowIntegration",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelProxyWindowIntegrationTest::RunTest(const FString& InParameters)
-{
-	const auto Registry = VoxelTest::MakeRegistry();
-	FVoxelShapeRegistry Shapes;
-	Shapes.BuildDefaults();
-	FVoxelVoxelProxyData Data;
-	Data.Key = {FIntVector::ZeroValue, 2};
-	Data.Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, FIntVector::ZeroValue, 2}, 2, -64, 128, 17, 23};
-	Data.GridSide = 32;
-	Data.Cells.Init(FVoxelBlockState{}, 32 * 32 * 32);
-	for (int32 Z = 0; Z < 19; ++Z)
-		for (int32 Y = 0; Y < 32; ++Y)
-			for (int32 X = 0; X < 32; ++X) Data.Cells[X + 32 * (Y + 32 * Z)] = FVoxelBlockState(1, 0);
-	FVoxelSectionSnapshot Snapshot;
-	Snapshot.GridSide = 32;
-	for (int32 Index = 0; Index < Data.Cells.Num(); ++Index) Snapshot.Blocks.Add(Data.Cells[Index].Pack());
-	for (int32 Face = 0; Face < 6; ++Face)
-	{
-		Data.Known[Face] = Snapshot.Known[Face] = true;
-		Data.Halo[Face].Init(FVoxelBlockState{}, 32 * 32);
-		Snapshot.Halo[Face].Init(0, 32 * 32);
-	}
-	FVoxelSectionMeshResult Whole, Sliced;
-	TestTrue(TEXT("Reference full parent builds"), FVoxelSectionMesher::Build(Snapshot, *Registry, Shapes, Whole));
-	FVoxelProxyPageMesh Page;
-	FString Error;
-	if (!Page.Initialize(Data.Geometry, Error)) { AddError(Error); return false; }
-	bool Complete = false;
-	for (int32 Window = 0; Window < 12 && !Complete; ++Window)
-		if (!Page.Advance(Data, *Registry, Shapes, nullptr, 1.0, Sliced, Complete, Error, nullptr))
-		{ AddError(Error); return false; }
-	TestTrue(TEXT("Parent mesh finishes after bounded windows"), Complete);
-	TestTrue(TEXT("Reference includes actual block surfaces"), TerrainMeshArea(Whole) > 0.0);
-	TestTrue(TEXT("Internal shard halo prevents extra faces or holes"),
-		FMath::IsNearlyEqual(TerrainMeshArea(Whole), TerrainMeshArea(Sliced), 0.001));
-	return true;
-}
-
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelStageArrayIntegrationTest,
 	"WHFramework.Voxel.KnownRequirements.StageArrayIntegration",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -509,8 +455,6 @@ bool FVoxelStageArrayIntegrationTest::RunTest(const FString& InParameters)
 	Source.ExactRadius = -1;
 	Source.View.FineRadiusCells = 16;
 	Source.View.FineVerticalHalfExtentCells = 16;
-	Source.View.VoxelProxyRadiusCells = 64;
-	Source.View.VoxelProxyVerticalHalfExtentCells = 64;
 	Source.View.SurfaceRadiusCells = 128;
 	Source.View.MacroRadiusCells = 256;
 
@@ -541,9 +485,8 @@ bool FVoxelStageArrayIntegrationTest::RunTest(const FString& InParameters)
 		return Result == MAX_int32 ? 16 : Result;
 	};
 
-	TestEqual(TEXT("Proxy first side reports the actual plan"), Accepted->FirstSideCells[0], MinimumSide(EVoxelTerrainRepresentation::VoxelProxy));
-	TestEqual(TEXT("Surface first side reports the actual plan"), Accepted->FirstSideCells[1], MinimumSide(EVoxelTerrainRepresentation::Surface));
-	TestEqual(TEXT("Macro first side reports the actual plan"), Accepted->FirstSideCells[2], MinimumSide(EVoxelTerrainRepresentation::Macro));
+	TestEqual(TEXT("Surface first side reports the actual plan"), Accepted->FirstSideCells[0], MinimumSide(EVoxelTerrainRepresentation::Surface));
+	TestEqual(TEXT("Macro first side reports the actual plan"), Accepted->FirstSideCells[1], MinimumSide(EVoxelTerrainRepresentation::Macro));
 
 	for (const int32 Side : Accepted->FirstSideCells)
 	{

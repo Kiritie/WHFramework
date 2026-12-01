@@ -180,6 +180,15 @@ bool FVoxelAssetAnimationLayersTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Locked layer rejects edits"), FAnimationAuthoring::SetLayerKey(Clip, Layer.Id, Bones[0].Id, LayerKey, Error));
 	TestFalse(TEXT("Locked layer rejects retime"), FAnimationAuthoring::Retime(Clip, 20, Error));
 	Clip.Layers[0].bLocked = false;
+	TestTrue(TEXT("Copy keys on the selected layer"), FAnimationAuthoring::MoveKeys(Clip, Bones[0].Id, 0, 0, 3, true, Error, Layer.Id));
+	TestTrue(TEXT("Move keys on the selected layer"), FAnimationAuthoring::MoveKeys(Clip, Bones[0].Id, 3, 3, 1, false, Error, Layer.Id));
+	TestEqual(TEXT("Layer key moves to frame four"), Clip.Layers[0].Tracks[0].Keys.Last().Frame, 4);
+	TestEqual(TEXT("Base track remains at its original key count"), Clip.Tracks[0].Keys.Num(), 2);
+	TestEqual(TEXT("Base track retains its last frame"), Clip.Tracks[0].Keys.Last().Frame, 10);
+	Clip.Layers[0].bLocked = true;
+	TestFalse(TEXT("Locked layer rejects key range edits"), FAnimationAuthoring::MoveKeys(Clip, Bones[0].Id, 4, 4, 1, false, Error, Layer.Id));
+	TestEqual(TEXT("Rejected edit preserves layer frame"), Clip.Layers[0].Tracks[0].Keys.Last().Frame, 4);
+	Clip.Layers[0].bLocked = false;
 	TestTrue(TEXT("Author playback interval"), FAnimationAuthoring::SetPlaybackRange(Clip, true, 2, 8, Error));
 	TestTrue(TEXT("Playback loops within interval"), FMath::IsNearlyEqual(FAnimationAuthoring::MapPlaybackFrame(Clip, 9.0), 3.0, 0.001));
 	TestTrue(TEXT("Retime layers and tangents"), FAnimationAuthoring::Retime(Clip, 20, Error));

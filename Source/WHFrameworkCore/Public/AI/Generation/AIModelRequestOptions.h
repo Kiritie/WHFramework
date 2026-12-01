@@ -14,6 +14,7 @@ class WHFRAMEWORKCORE_API UAIModelRequestOptions : public UObject
 public:
 	UAIModelRequestOptions();
 	virtual void PostInitProperties() override;
+	void LoadModelDefaults();
 
 	UPROPERTY(EditAnywhere, Category = "Service", meta = (GetOptions = "GetProviders"))
 	FName Provider;

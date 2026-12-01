@@ -30,4 +30,22 @@ public:
 
 	UPROPERTY(Config, EditAnywhere, Category = "Service")
 	FString KeyEnvironmentVariable;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Service", meta = (ClampMin = "1", ClampMax = "3600"))
+	float TimeoutSeconds = 180.0f;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Service", meta = (ClampMin = "1"))
+	int32 MaxInputBytes = 16 * 1024 * 1024;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Service", meta = (ClampMin = "1"))
+	int32 MaxResponseBytes = 4 * 1024 * 1024;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Generation", meta = (ClampMin = "256", ClampMax = "65536"))
+	int32 MaxOutputTokens = 16384;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Generation", meta = (ClampMin = "0", ClampMax = "100"))
+	int32 MaxRequests = 0;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Generation", meta = (ClampMin = "0", ClampMax = "1000000"))
+	int32 SessionOutputTokenBudget = 0;
 };

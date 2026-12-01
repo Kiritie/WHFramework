@@ -15,16 +15,15 @@ namespace
         {
             return EVoxelCollisionRangeStatus::Pending;
         }
-        const FVector MinCell = InBounds.Min / InModule.BlockSize();
-        const FVector MaxCell = InBounds.Max / InModule.BlockSize();
-        const FIntVector MinimumCell(FMath::FloorToInt(MinCell.X), FMath::FloorToInt(MinCell.Y), FMath::FloorToInt(MinCell.Z));
-        const FIntVector MaximumCell(FMath::FloorToInt(MaxCell.X), FMath::FloorToInt(MaxCell.Y), FMath::FloorToInt(MaxCell.Z));
-        const auto FloorSection = [](const int32 InCell)
+        FIntVector MinimumCell;
+        FIntVector MaximumCell;
+        if (!VoxelCoord::FromWorld(InBounds.Min, InModule.BlockSize(), MinimumCell) ||
+            !VoxelCoord::FromWorld(InBounds.Max, InModule.BlockSize(), MaximumCell))
         {
-            return FMath::FloorToInt(static_cast<double>(InCell) / 16.0);
-        };
-        const FIntVector Minimum(FloorSection(MinimumCell.X), FloorSection(MinimumCell.Y), FloorSection(MinimumCell.Z));
-        const FIntVector Maximum(FloorSection(MaximumCell.X), FloorSection(MaximumCell.Y), FloorSection(MaximumCell.Z));
+            return EVoxelCollisionRangeStatus::Pending;
+        }
+        const FVoxelSectionKey Minimum = VoxelCoord::Section(MinimumCell);
+        const FVoxelSectionKey Maximum = VoxelCoord::Section(MaximumCell);
         const int64 Count = int64(Maximum.X - Minimum.X + 1) * (Maximum.Y - Minimum.Y + 1) * (Maximum.Z - Minimum.Z + 1);
         if (Count <= 0 || Count > 512)
         {
@@ -38,7 +37,7 @@ namespace
             {
                 for (int32 X = Minimum.X; X <= Maximum.X; ++X)
                 {
-                    if (int64(Z) * 16 >= Settings.MaxZ || int64(Z) * 16 + 16 <= Settings.MinZ)
+                    if (int64(Z) * VoxelBlock::Size >= Settings.MaxZ || (int64(Z) + 1) * VoxelBlock::Size <= Settings.MinZ)
                     {
                         continue;
                     }

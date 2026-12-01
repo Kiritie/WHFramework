@@ -1,4 +1,5 @@
 #include "Scene/Object/Voxel/VoxelSceneObjectData.h"
+#include "Voxel/VoxelModuleTypes.h"
 
 UVoxelSceneObjectData::UVoxelSceneObjectData()
 {
@@ -21,6 +22,17 @@ bool UVoxelSceneObjectData::UsesFloorAnchor() const
 {
 	return SupportMode == EVoxelSceneObjectSupportMode::AnyFloor || SupportMode == EVoxelSceneObjectSupportMode::EveryFloorCell ||
 		SupportMode == EVoxelSceneObjectSupportMode::FloorAndBackWall;
+}
+
+bool UVoxelSceneObjectData::RestorePrefabState(UWorld& InWorld, const FVoxelPrefabObject& InSource,
+	const TMap<FGuid, FGuid>& InObjectIds, FSceneObjectRecord& InOutRecord, FString& OutError) const
+{
+	if (!InSource.State.IsEmpty())
+	{
+		OutError = TEXT("Prefab object state requires a restore implementation");
+		return false;
+	}
+	return true;
 }
 
 bool UVoxelSceneObjectData::GetPlacementFootprint(TConstArrayView<uint8> InState,

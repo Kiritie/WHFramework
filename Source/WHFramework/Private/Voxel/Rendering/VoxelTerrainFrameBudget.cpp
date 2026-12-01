@@ -78,7 +78,6 @@ FVoxelTerrainFrameAllocation FVoxelTerrainFrameBudget::Observe(const FVoxelTerra
 	Result.BackgroundMinimumMilliseconds = Settings.MinimumBackgroundMilliseconds;
 	const double Span = Settings.MaximumTerrainMilliseconds - Floor;
 	Result.BackgroundScale = Span > 0.0 ? FMath::Clamp((Result.TotalMilliseconds - Floor) / Span, 0.0, 1.0) : 0.0;
-	Result.ProxyScale = FMath::Clamp(Result.BackgroundScale / 0.35, 0.0, 1.0);
 	Result.SurfaceScale = FMath::Clamp((Result.BackgroundScale - 0.20) / 0.55, 0.0, 1.0);
 	Result.MacroScale = FMath::Clamp((Result.BackgroundScale - 0.50) / 0.50, 0.0, 1.0);
 	// Worker 并发独立于渲染发布预算，避免 GPU 压力把后台数据生成也压成串行。

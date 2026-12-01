@@ -7,11 +7,8 @@
 #include "Voxel/Rendering/VoxelTerrainStagePlanner.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
-#include "Voxel/Rendering/VoxelProxyBuilder.h"
-#include "Voxel/Rendering/VoxelProxyPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Tests/VoxelTestUtilities.h"
-#include "Voxel/Geometry/VoxelBoundaryTransition.h"
 #include "Voxel/VoxelModule.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelActualSamplingLodTest,
@@ -21,7 +18,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelActualSamplingLodTest,
 bool FVoxelActualSamplingLodTest::RunTest(const FString& InParameters)
 {
 	FString Error;
-	const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::VoxelProxy, FIntVector(-1, 0, 0), 3};
+	const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::Surface, FIntVector(-1, 0, 0), 3};
 	for (const int32 Step : {2, 4, 8, 16, 32, 64})
 	{
 		const FVoxelTerrainGeometry Geometry{Spatial, Step, -128, 256, 17, 23};
@@ -69,11 +66,6 @@ bool FVoxelActualSamplingLodTest::RunTest(const FString& InParameters)
 		VoxelStreamingGeometry::BuildShards(Finer, 15, 512, Shards, Error));
 	TestEqual(TEXT("Rejected execution limits retain the previous shard plan"), Shards.Num(), 1);
 
-	FVoxelProxyPageBuild ProxyBuild;
-	TestTrue(TEXT("Production Proxy page admits explicit finer geometry"), ProxyBuild.Initialize(Finer, Error));
-	const uint64 ProxyRetainedBytes = ProxyBuild.MaximumRetainedBytes();
-	TestFalse(TEXT("Invalid Proxy page initialization is rejected"), ProxyBuild.Initialize(Invalid, Error));
-	TestEqual(TEXT("Rejected Proxy initialization preserves the old admitted geometry"), ProxyBuild.MaximumRetainedBytes(), ProxyRetainedBytes);
 	FVoxelHeightfieldPageBuild HeightfieldBuild;
 	const FVoxelTerrainGeometry Surface{{EVoxelTerrainRepresentation::Surface, FIntVector::ZeroValue, 1}, 1, -128, 256, 17, 23};
 	TestTrue(TEXT("Production heightfield page admits explicit column geometry"), HeightfieldBuild.Initialize(Surface, Error));
@@ -83,7 +75,7 @@ bool FVoxelActualSamplingLodTest::RunTest(const FString& InParameters)
 
 	FIntVector SamplingMin;
 	FIntVector SamplingMax;
-	const FVoxelTerrainGeometry Edge{{EVoxelTerrainRepresentation::VoxelProxy, FIntVector(MAX_int32 / 32 - 1, 0, 0), 1}, 2, -128, 256, 17, 23};
+	const FVoxelTerrainGeometry Edge{{EVoxelTerrainRepresentation::Surface, FIntVector(MAX_int32 / 32 - 1, 0, 0), 1}, 2, -128, 256, 17, 23};
 	TestTrue(TEXT("Representable geometry has valid unpadded sampling bounds"),
 		VoxelStreamingGeometry::TrySamplingBounds(Edge, FIntVector::ZeroValue, FIntVector::ZeroValue, SamplingMin, SamplingMax, Error));
 	const FIntVector RetainedMin = SamplingMin;
@@ -94,28 +86,6 @@ bool FVoxelActualSamplingLodTest::RunTest(const FString& InParameters)
 		VoxelStreamingGeometry::TrySamplingBounds(Edge, FIntVector(-1, 0, 0), FIntVector::ZeroValue, SamplingMin, SamplingMax, Error));
 	TestEqual(TEXT("Rejected sampling bounds preserve the previous minimum"), SamplingMin, RetainedMin);
 	TestEqual(TEXT("Rejected sampling bounds preserve the previous maximum"), SamplingMax, RetainedMax);
-
-	const auto Config = VoxelTest::MakeGenerationConfig();
-	const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
-	const FVoxelVoxelProxyBuilder Builder(Config, Cache);
-	FVoxelVoxelProxyData RetainedData;
-	RetainedData.Geometry = Coarser;
-	RetainedData.Revision = 73;
-	RetainedData.Cells.Add(FVoxelBlockState(1, 0));
-	const TArray<FVoxelTerrainBuildShard> InvalidWindows{
-		{FIntVector::ZeroValue, FIntVector(16, 8, 16)},
-		{FIntVector(1, 0, 0), FIntVector(16)},
-		{FIntVector::ZeroValue, FIntVector(-1)},
-		{FIntVector(128, 0, 0), FIntVector(16)},
-		{FIntVector::ZeroValue, FIntVector(129)}};
-	for (const FVoxelTerrainBuildShard& Window : InvalidWindows)
-	{
-		TestFalse(TEXT("Production Proxy builder rejects invalid windows before sampling"),
-			Builder.BuildNatural({Spatial.Coordinate, Spatial.Level}, RetainedData, Error, nullptr, Finer, &Window));
-		TestTrue(TEXT("Rejected Proxy sampling preserves the original geometry"), RetainedData.Geometry == Coarser);
-		TestEqual(TEXT("Rejected Proxy sampling preserves the original revision"), RetainedData.Revision, uint64(73));
-		TestEqual(TEXT("Rejected Proxy sampling preserves the original payload"), RetainedData.Cells.Num(), 1);
-	}
 
 	FVoxelTerrainStageSource Strict;
 	Strict.Source.Center = FIntVector::ZeroValue;
@@ -129,10 +99,10 @@ bool FVoxelActualSamplingLodTest::RunTest(const FString& InParameters)
 	FVoxelTerrainStagePlan CombinedPlan;
 	const TArray<FVoxelTerrainStageSource> Sources{Relaxed, Strict};
 	if (!TestTrue(TEXT("Production planner resolves the strict local source"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, MakeArrayView(&Strict, 1),
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, MakeArrayView(&Strict, 1),
 			3, 64, -32, 64, 8.0, 17, 23, StrictPlan, Error)) ||
 		!TestTrue(TEXT("Production planner resolves overlapping source projections"),
-		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::VoxelProxy, Sources,
+		FVoxelTerrainStagePlanner::Build(EVoxelTerrainRepresentation::Surface, Sources,
 			3, 64, -32, 64, 8.0, 17, 23, CombinedPlan, Error))) return false;
 	TestEqual(TEXT("Relaxed source cannot coarsen the strict spatial plan"), CombinedPlan.Pages.Num(), StrictPlan.Pages.Num());
 	for (const auto& Pair : StrictPlan.Pages)
@@ -272,157 +242,6 @@ bool FVoxelPublisherStageAndIndexTest::RunTest(const FString& InParameters)
 	Publisher.Reset();
 	World->DestroyWorld(false);
 	GEngine->DestroyWorldContext(World);
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelEmptyTransitionConvergenceTest,
-	"WHFramework.Voxel.Rendering.EmptyTransitionConvergence",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelEmptyTransitionConvergenceTest::RunTest(const FString& InParameters)
-{
-	FString BuildError;
-	(void)InParameters;
-	UVoxelModule* Module = NewObject<UVoxelModule>();
-	FVoxelTaskScheduler Scheduler(true);
-	Scheduler.SetObservedTerrainStage(3);
-	Module->Runtime = MakeUnique<FVoxelWorldRuntime>(7, true, VoxelTest::MakeRegistry(),
-		VoxelTest::MakeGenerator(), Scheduler.GetTerrainResources());
-	FVoxelViewManager Manager(*Module, Scheduler, 7);
-	const FVoxelViewKey Node{FIntVector::ZeroValue, 1};
-	const FVoxelPublishGroupKey Owner{1, FIntPoint::ZeroValue, 1};
-	auto& Interest = const_cast<FVoxelInterestSet&>(Module->GetCurrentInterest());
-	Manager.GetInputRoot().ProxyWanted.Add(Node);
-	Manager.VoxelProxyReady.Add(Node);
-	auto Data = MakeShared<FVoxelVoxelProxyData, ESPMode::ThreadSafe>();
-	Data->Key = Node;
-	Data->Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Node.Coordinate, Node.Level}, 2, -128, 256, 17, 23};
-	Interest.Geometry.Add(Data->Geometry.Key, Data->Geometry);
-	Data->Revision = 1;
-	Manager.VoxelProxyData.Add(Node, Data);
-	Manager.CommitTerrainOwnership(Owner, MakeArrayView(&Node, 1));
-	Manager.RebuildVolumeTransitions({Node});
-	const double Deadline = FPlatformTime::Seconds() + 5.0;
-	while (Scheduler.ActiveCount() > 0 && FPlatformTime::Seconds() < Deadline)
-	{
-		Scheduler.Tick([](FVoxelTaskResult&&) {}, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	Manager.RebuildVolumeTransitions({Node});
-	const uint64 Signature = Manager.DesiredVolumeSignatures.FindRef(Node);
-	Manager.PreparedVolumeSignatures.Add(Node, Signature);
-	Manager.PreparedVolumeMeshes.Add(Node, MakeShared<FVoxelSectionMeshResult, ESPMode::ThreadSafe>());
-	Manager.ResolveTransitionVisibility();
-	Manager.Publisher->Tick();
-	TestEqual(TEXT("Empty seam result commits its signature without an SourceId"), Manager.VolumeTransitionSignatures.FindRef(Node), Signature);
-	TestFalse(TEXT("Empty seam preparation is released after its logical commit"), Manager.PreparedVolumeSignatures.Contains(Node));
-	Manager.bCoverageDirty = false;
-	Manager.bCoverageDirtyFull = false;
-	Manager.ResolveTransitionVisibility();
-	Manager.Publisher->Tick();
-	TestFalse(TEXT("Stable empty seam no longer dirties coverage repeatedly"), Manager.bCoverageDirty);
-	Scheduler.StopAndJoin();
-	Manager.Reset();
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelFineProxyDependenciesTest,
-	"WHFramework.Voxel.Rendering.FineProxyDependencies",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelFineProxyDependenciesTest::RunTest(const FString& InParameters)
-{
-	(void)InParameters;
-	UVoxelModule* Module = NewObject<UVoxelModule>();
-	FVoxelTaskScheduler Scheduler(true);
-	Scheduler.SetObservedTerrainStage(0);
-	Module->Runtime = MakeUnique<FVoxelWorldRuntime>(11, true, VoxelTest::MakeRegistry(),
-		VoxelTest::MakeGenerator(), Scheduler.GetTerrainResources());
-	FVoxelViewManager Manager(*Module, Scheduler, 11);
-	const FVoxelViewKey Dependency{FIntVector::ZeroValue, 1};
-	const FVoxelViewKey Distant{FIntVector(10, 0, 0), 1};
-	auto& Interest = const_cast<FVoxelInterestSet&>(Module->GetCurrentInterest());
-	Interest.CriticalDependencies.Add({EVoxelTerrainRepresentation::VoxelProxy, Dependency.Coordinate, Dependency.Level});
-	FVoxelViewAdmission Admission;
-	Admission.Kind = EVoxelViewAdmissionKind::VoxelProxy;
-	Admission.ProxyKey = Dependency;
-	TestEqual(TEXT("Fine dependency is admitted in the Fine stage"), Manager.AdmissionTerrainStage(Admission), 0);
-	Admission.ProxyKey = Distant;
-	TestEqual(TEXT("Independent Proxy retains its coarse admission stage"), Manager.AdmissionTerrainStage(Admission), 1);
-	TestTrue(TEXT("Indirect coarse seam needed by Fine is interactive without a direct Fine patch"),
-		Manager.VolumeTransitionWorkClass(Dependency) == EVoxelWorkClass::Interactive);
-	TestTrue(TEXT("Independent coarse seam remains boundary work"),
-		Manager.VolumeTransitionWorkClass(Distant) == EVoxelWorkClass::Boundary);
-	TAtomic<int32> Executed[2];
-	Executed[0].Store(0);
-	Executed[1].Store(0);
-	int32 Applied[2] = {};
-	for (int32 Index = 0; Index < 2; ++Index)
-	{
-		FVoxelTaskRequest Request;
-		Request.Kind = EVoxelTaskKind::BuildVoxelProxy;
-		Request.Stamp.ViewKey = Index == 0 ? Dependency : Distant;
-		Request.Stamp.Token = Index;
-		Request.TerrainStage = Manager.VoxelProxyTerrainStage(Request.Stamp.ViewKey);
-		Request.WorkClass = Request.TerrainStage == 0 ? EVoxelWorkClass::Interactive : EVoxelWorkClass::Boundary;
-		Request.ReservedBytes = 1024;
-		Request.Execute = [Index, &Executed](const TAtomic<bool>& Cancel)
-		{
-			++Executed[Index];
-			FVoxelTaskResult Result;
-			Result.bSuccess = !Cancel.Load();
-			return Result;
-		};
-		TestTrue(TEXT("Dependency fixture enters scheduler"), Scheduler.Enqueue(MoveTemp(Request)));
-	}
-	const auto Apply = [&Applied](FVoxelTaskResult&& Result)
-	{
-		if (Result.bSuccess && Result.Stamp.Token < 2) ++Applied[Result.Stamp.Token];
-	};
-	const double FineDeadline = FPlatformTime::Seconds() + 5.0;
-	while ((Applied[0] == 0 || Applied[1] == 0) && FPlatformTime::Seconds() < FineDeadline)
-	{
-		Scheduler.Tick(Apply, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	TestEqual(TEXT("Fine-dependent Proxy builds and applies through Stage zero"), Applied[0], 1);
-	TestEqual(TEXT("Independent Proxy executes while observed Stage remains zero"), Executed[1].Load(), 1);
-	Scheduler.SetObservedTerrainStage(1);
-	const double CoarseDeadline = FPlatformTime::Seconds() + 5.0;
-	while (Applied[1] == 0 && FPlatformTime::Seconds() < CoarseDeadline)
-	{
-		Scheduler.Tick(Apply, 8.0);
-		FPlatformProcess::Sleep(0.001f);
-	}
-	TestEqual(TEXT("Independent Proxy resumes when the coarse stage opens"), Applied[1], 1);
-	Interest.Admissions = {Admission};
-	Manager.VoxelProxyReady.Add(Distant);
-	const auto ReadyProxy = MakeShared<FVoxelVoxelProxyData, ESPMode::ThreadSafe>();
-	ReadyProxy->Key = Distant;
-	ReadyProxy->Geometry = {{EVoxelTerrainRepresentation::VoxelProxy, Distant.Coordinate, Distant.Level}, 2, -128, 256, 17, 23};
-	Interest.Geometry.Add(ReadyProxy->Geometry.Key, ReadyProxy->Geometry);
-	Manager.VoxelProxyData.Add(Distant, ReadyProxy);
-	TestFalse(TEXT("Proxy fixture is ready but has not transferred visible ownership"), Manager.IsAdmissionPresented(Admission));
-	FVoxelViewAdmission Surface;
-	Surface.Kind = EVoxelViewAdmissionKind::Surface;
-	Interest.Admissions.Add(Surface);
-	Manager.bTerrainBuildStageDirty = true;
-	Manager.RefreshTerrainBuildStage();
-	TestEqual(TEXT("Ready Proxy permits its Surface replacement to build before ownership transfer"), Scheduler.GetObservedTerrainStage(), 2);
-	FVoxelViewAdmission Fine;
-	Fine.Kind = EVoxelViewAdmissionKind::Fine;
-	Interest.Admissions.Add(Fine);
-	Manager.FineReady.Add(Fine.FineKey);
-	Manager.bTerrainBuildStageDirty = true;
-	Manager.RefreshTerrainBuildStage();
-	TestEqual(TEXT("Ready but unpresented Fine still holds the playable stage gate"), Scheduler.GetObservedTerrainStage(), 0);
-	Manager.VisibleTerrainNodes.Add({Fine.FineKey, 0});
-	Manager.PresentedFineSectionOwners.Add(Fine.FineKey, {Fine.FineKey, 0});
-	Manager.bTerrainBuildStageDirty = true;
-	Manager.RefreshTerrainBuildStage();
-	TestEqual(TEXT("Derived ownership still requires a Native Fine receipt before opening the stage"), Scheduler.GetObservedTerrainStage(), 0);
-	Scheduler.StopAndJoin();
-	Manager.Reset();
 	return true;
 }
 

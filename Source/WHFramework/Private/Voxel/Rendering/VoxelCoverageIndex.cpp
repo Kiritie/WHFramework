@@ -530,32 +530,26 @@ bool FVoxelCoverageIndex::AccumulateRetainedInputs(const FVoxelTerrainResources&
 	const int32 SharedStorageSerialCount = AncestorCount;
 	for (const auto* Index : InIndexes)
 		if (Index && !AddLease(Index->Root ? Index->Root->Lease : nullptr)) return false;
-	const auto Visit = [&](auto&& Self, const FNode* const* Nodes) -> bool
+	const auto AddNode = [](const FNode* Node, const FNode** Nodes, int32& Count)
 	{
-		const FNode* Shared = nullptr;
-		bool bDifferent = false;
-		for (int32 Index = 0; Index < InIndexes.Num(); ++Index)
+		if (!Node) return;
+		for (int32 Index = 0; Index < Count; ++Index)
+			if (Nodes[Index] == Node) return;
+		Nodes[Count++] = Node;
+	};
+	const auto Visit = [&](auto&& Self, const FNode* const* Nodes, const int32 Count) -> bool
+	{
+		if (Count == 0) return true;
+		if (Count > 1)
 		{
-			if (!Nodes[Index]) continue;
-			if (!Shared) Shared = Nodes[Index];
-			else bDifferent |= Shared != Nodes[Index];
-		}
-		if (!Shared) return true;
-		if (bDifferent)
-		{
-			const FNode* Independent[32] = {};
-			int32 IndependentCount = 0;
 			bool bDisjoint = true;
-			for (int32 Index = 0; Index < InIndexes.Num() && bDisjoint; ++Index)
+			for (int32 Index = 0; Index < Count && bDisjoint; ++Index)
 			{
 				const FNode* Node = Nodes[Index];
-				if (!Node) continue;
 				if (Node->AggregateLedger != &InResources) { bDisjoint = false; break; }
-				bool bRepeated = false;
-				for (int32 Previous = 0; Previous < IndependentCount; ++Previous)
+				for (int32 Previous = 0; Previous < Index; ++Previous)
 				{
-					const FNode* Other = Independent[Previous];
-					if (Node == Other) { bRepeated = true; break; }
+					const FNode* Other = Nodes[Previous];
 					if (Node->MinimumSerial <= Other->MaximumSerial && Other->MinimumSerial <= Node->MaximumSerial)
 					{
 						bDisjoint = false;
@@ -563,19 +557,17 @@ bool FVoxelCoverageIndex::AccumulateRetainedInputs(const FVoxelTerrainResources&
 					}
 				}
 				if (!bDisjoint) break;
-				if (bRepeated) continue;
 				for (const uint64 Serial : InExcludedSerials)
 					if (Serial >= Node->MinimumSerial && Serial <= Node->MaximumSerial) bDisjoint = false;
 				for (int32 Ancestor = 0; Ancestor < SharedStorageSerialCount; ++Ancestor)
 					if (Ancestors[Ancestor] >= Node->MinimumSerial && Ancestors[Ancestor] <= Node->MaximumSerial) bDisjoint = false;
-				Independent[IndependentCount++] = Node;
 			}
 			// 租约编号区间不交才可相加；共享 COW 路径及排除项继续沿原路径精确去重。
 			if (bDisjoint)
 			{
-				for (int32 Index = 0; Index < IndependentCount; ++Index)
+				for (int32 Index = 0; Index < Count; ++Index)
 				{
-					const FNode* Node = Independent[Index];
+					const FNode* Node = Nodes[Index];
 					if (Node->AggregateInputBytes > MAX_uint64 - InOutBytes ||
 						Node->AggregateLeaseCount > MAX_int32 - InOutLeaseCount) return false;
 					InOutBytes += Node->AggregateInputBytes;
@@ -584,7 +576,8 @@ bool FVoxelCoverageIndex::AccumulateRetainedInputs(const FVoxelTerrainResources&
 				return true;
 			}
 		}
-		if (!bDifferent && Shared->AggregateLedger == &InResources)
+		const FNode* Shared = Nodes[0];
+		if (Count == 1 && Shared->AggregateLedger == &InResources)
 		{
 			bool bExcludedRange = false;
 			for (const uint64 Serial : InExcludedSerials)
@@ -599,31 +592,33 @@ bool FVoxelCoverageIndex::AccumulateRetainedInputs(const FVoxelTerrainResources&
 			}
 		}
 		const int32 Before = AncestorCount;
-		for (int32 Index = 0; Index < InIndexes.Num(); ++Index)
-			if (Nodes[Index] && !AddLease(Nodes[Index]->Lease)) return false;
+		for (int32 Index = 0; Index < Count; ++Index)
+			if (!AddLease(Nodes[Index]->Lease)) return false;
 		const int32 PathCount = AncestorCount;
 		for (int32 Slot = 0; Slot < 4; ++Slot)
 		{
-			for (int32 Index = 0; Index < InIndexes.Num(); ++Index)
-				if (Nodes[Index] && !AddLease(Nodes[Index]->RecordLeases[Slot])) return false;
+			for (int32 Index = 0; Index < Count; ++Index)
+				if (!AddLease(Nodes[Index]->RecordLeases[Slot])) return false;
 			AncestorCount = PathCount;
 		}
 		for (int32 Child = 0; Child < 8; ++Child)
 		{
-			const FNode* Children[32] = {};
-			for (int32 Index = 0; Index < InIndexes.Num(); ++Index)
-				Children[Index] = Nodes[Index] ? Nodes[Index]->Children[Child].Get() : nullptr;
-			if (!Self(Self, Children)) return false;
+			const FNode* Children[32];
+			int32 ChildCount = 0;
+			for (int32 Index = 0; Index < Count; ++Index)
+				AddNode(Nodes[Index]->Children[Child].Get(), Children, ChildCount);
+			if (!Self(Self, Children, ChildCount)) return false;
 		}
 		AncestorCount = Before;
 		return true;
 	};
 	for (int32 Slot = 0; Slot < 12; ++Slot)
 	{
-		const FNode* Nodes[32] = {};
-		for (int32 Index = 0; Index < InIndexes.Num(); ++Index)
-			Nodes[Index] = InIndexes[Index] && InIndexes[Index]->Root ? InIndexes[Index]->Root->Nodes[Slot].Get() : nullptr;
-		if (!Visit(Visit, Nodes)) return false;
+		const FNode* Nodes[32];
+		int32 Count = 0;
+		for (const auto* Index : InIndexes)
+			if (Index && Index->Root) AddNode(Index->Root->Nodes[Slot].Get(), Nodes, Count);
+		if (!Visit(Visit, Nodes, Count)) return false;
 	}
 	return true;
 }

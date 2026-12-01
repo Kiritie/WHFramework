@@ -13,7 +13,7 @@ enum class EVoxelAssetRenderMode : uint8
 {
 	None = 0 UMETA(Hidden),
 	Pixel,
-	LowPoly
+	LowPoly UMETA(DisplayName = "Low Poly")
 };
 
 UENUM()
@@ -36,6 +36,43 @@ struct WHFRAMEWORK_API FVoxelAssetWeight
 
 	UPROPERTY(EditAnywhere)
 	float Weight = 1.0f;
+};
+
+USTRUCT()
+struct WHFRAMEWORK_API FVoxelAssetSurfaceVertex
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FVector PositionCm = FVector::ZeroVector;
+
+	UPROPERTY()
+	FVector Normal = FVector::UpVector;
+
+	UPROPERTY()
+	FVector2D UV = FVector2D::ZeroVector;
+
+	UPROPERTY()
+	FColor Color = FColor::White;
+
+	UPROPERTY()
+	TArray<FVoxelAssetWeight> Weights;
+};
+
+USTRUCT()
+struct WHFRAMEWORK_API FVoxelAssetPolygonSurface
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FGuid Palette;
+
+	UPROPERTY()
+	TArray<FVoxelAssetSurfaceVertex> Vertices;
+
+	// 零基索引，按右手叉积朝向外法线。每三个索引描述一个三角面。
+	UPROPERTY()
+	TArray<int32> Indices;
 };
 
 USTRUCT()
@@ -154,6 +191,10 @@ struct WHFRAMEWORK_API FVoxelAssetPart
 	// New variable-size voxels use centimeters in part-local space. Legacy cells remain readable.
 	UPROPERTY(EditAnywhere)
 	TArray<FVoxelAssetCuboid> Cuboids;
+
+	// 低多边形源的部件局部顶点，坐标单位为厘米。
+	UPROPERTY()
+	FVoxelAssetPolygonSurface PolygonSurface;
 };
 
 USTRUCT()
@@ -291,6 +332,38 @@ struct WHFRAMEWORK_API FVoxelAssetLOD
 	int32 SectionBudget = 1000;
 };
 
+UENUM()
+enum class EVoxelRuntimeIKSolver : uint8
+{
+	Limb,
+	BoneTransform
+};
+
+USTRUCT()
+struct WHFRAMEWORK_API FVoxelAssetIKChain
+{
+	GENERATED_BODY()
+
+	UPROPERTY(VisibleAnywhere)
+	FGuid Id;
+
+	UPROPERTY(EditAnywhere, meta = (DisplayName = "Name"))
+	FName Goal;
+
+	// BoneTransform drives EndBone directly; Limb solves the chain from StartBone to EndBone.
+	UPROPERTY(EditAnywhere)
+	EVoxelRuntimeIKSolver Solver = EVoxelRuntimeIKSolver::Limb;
+
+	UPROPERTY(EditAnywhere)
+	FGuid StartBone;
+
+	UPROPERTY(EditAnywhere)
+	FGuid EndBone;
+
+	UPROPERTY(EditAnywhere)
+	bool bLocked = false;
+};
+
 USTRUCT()
 struct WHFRAMEWORK_API FVoxelAssetData
 {
@@ -316,6 +389,9 @@ struct WHFRAMEWORK_API FVoxelAssetData
 	TArray<FAnimationAuthoringBone> Bones;
 
 	UPROPERTY(EditAnywhere)
+	TArray<FVoxelAssetIKChain> RuntimeIKChains;
+
+	UPROPERTY(EditAnywhere)
 	TArray<FAnimationAuthoringClip> Clips;
 
 	UPROPERTY(EditAnywhere)
@@ -335,6 +411,10 @@ struct WHFRAMEWORK_API FVoxelAssetData
 
 	UPROPERTY(EditAnywhere)
 	FVoxelAssetLOD LOD;
+
+	/** Include the voxel world's height-weighted wind in static mesh Build products. */
+	UPROPERTY(EditAnywhere, Category="Build")
+	bool bStaticFoliageWind = false;
 };
 
 USTRUCT(BlueprintType)

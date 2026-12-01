@@ -78,3 +78,4 @@ struct WHFRAMEWORK_API FInteractionOptionView
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnInteractionOptionsChanged);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnInteractionTargetsChanged);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnInteractionCancelled);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnInteractionParticipantCancelled, AActor*, Interactor);

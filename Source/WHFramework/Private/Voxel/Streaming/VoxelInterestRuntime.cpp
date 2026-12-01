@@ -1,5 +1,6 @@
 #include "Voxel/Streaming/VoxelInterestRuntime.h"
 
+#include "Algo/AllOf.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
@@ -14,14 +15,13 @@ uint64 FVoxelInterestDelta::GetAllocatedBytes() const
 		AllocatedBytes(AddedSimulation) + AllocatedBytes(RemovedSimulation) +
 		AllocatedBytes(AddedFine) + AllocatedBytes(RemovedFine) +
 		AllocatedBytes(FineResidency.Added) + AllocatedBytes(FineResidency.Removed) + AllocatedBytes(FineResidency.Retained) +
-		AllocatedBytes(AddedProxy) + AllocatedBytes(RemovedProxy) +
 		AllocatedBytes(AddedSurface) + AllocatedBytes(RemovedSurface) +
 		AllocatedBytes(AddedMacro) + AllocatedBytes(RemovedMacro) + AllocatedBytes(ChangedGeometry);
 }
 
 namespace
 {
-	constexpr int32 RuntimeInterestSectionSide = 16;
+	constexpr int32 RuntimeInterestSectionSide = VoxelBlock::Size;
 	template <typename KeyType, typename ValueType> bool SameRuntimeMap(const TMap<KeyType, ValueType>& InA, const TMap<KeyType, ValueType>& InB)
 	{
 		if (InA.Num() != InB.Num())
@@ -48,7 +48,6 @@ namespace
 		InOutDemand.bCollision |= InDemand.bCollision;
 		InOutDemand.bSimulation |= InDemand.bSimulation;
 		InOutDemand.bFineRender |= InDemand.bFineRender;
-		InOutDemand.bFineData |= InDemand.bFineData;
 		InOutDemand.bWarmupData |= InDemand.bWarmupData;
 		InOutDemand.bWarmupCollision |= InDemand.bWarmupCollision;
 		InOutDemand.bMovementCriticalFine |= InDemand.bMovementCriticalFine;
@@ -68,7 +67,7 @@ namespace
 	bool SameDemandSemantics(const FVoxelExactDemand& InA, const FVoxelExactDemand& InB)
 	{
 		return InA.bData == InB.bData && InA.bExact == InB.bExact && InA.bCollision == InB.bCollision && InA.bSimulation == InB.bSimulation &&
-			   InA.bFineRender == InB.bFineRender && InA.bFineData == InB.bFineData && InA.bWarmupData == InB.bWarmupData &&
+			   InA.bFineRender == InB.bFineRender && InA.bWarmupData == InB.bWarmupData &&
 			   InA.bWarmupCollision == InB.bWarmupCollision && InA.bMovementCriticalCollision == InB.bMovementCriticalCollision &&
 			   InA.bMovementCriticalFine == InB.bMovementCriticalFine && InA.bMovementCriticalData == InB.bMovementCriticalData;
 	}
@@ -183,7 +182,7 @@ EVoxelSourceChange FVoxelInterestRuntime::ClassifySourceChange(const FVoxelStrea
 		Changed |= EVoxelSourceChange::RuntimeDemand;
 	}
 	const FVoxelResolvedViewRanges Steps = VoxelViewLod::ResolveReplanSteps(InB, InSettings, InAccepted);
-	if (Snap3D(InA.Center, InSettings.Fine.ShardSideCells * 2) != Snap3D(InB.Center, InSettings.Fine.ShardSideCells * 2))
+	if (Snap3D(InA.GetLayoutCenter(), InSettings.Fine.ShardSideCells * 2) != Snap3D(InB.GetLayoutCenter(), InSettings.Fine.ShardSideCells * 2))
 	{
 		Changed |= EVoxelSourceChange::PageLayout;
 	}
@@ -192,12 +191,9 @@ EVoxelSourceChange FVoxelInterestRuntime::ClassifySourceChange(const FVoxelStrea
 		Changed |= EVoxelSourceChange::PageLayout | EVoxelSourceChange::CoarseTopology;
 	}
 	if (InA.VerticalFovDegrees != InB.VerticalFovDegrees || InA.ViewportHeightPixels != InB.ViewportHeightPixels ||
-		A.VoxelProxyRadiusCells != B.VoxelProxyRadiusCells ||
-		A.VoxelProxyVerticalHalfExtentCells != B.VoxelProxyVerticalHalfExtentCells ||
 		A.SurfaceRadiusCells != B.SurfaceRadiusCells || A.MacroRadiusCells != B.MacroRadiusCells ||
-		Snap3D(InA.Center, Steps.Proxy) != Snap3D(InB.Center, Steps.Proxy) ||
-		Snap2D(InA.Center, Steps.Surface) != Snap2D(InB.Center, Steps.Surface) ||
-		Snap2D(InA.Center, Steps.Macro) != Snap2D(InB.Center, Steps.Macro))
+		Snap2D(InA.GetLayoutCenter(), Steps.Surface) != Snap2D(InB.GetLayoutCenter(), Steps.Surface) ||
+		Snap2D(InA.GetLayoutCenter(), Steps.Macro) != Snap2D(InB.GetLayoutCenter(), Steps.Macro))
 	{
 		Changed |= EVoxelSourceChange::CoarseTopology;
 	}
@@ -208,17 +204,6 @@ bool FVoxelInterestRuntime::NeedsUpdate(const FVoxelStreamingSource& InPrevious,
 	const FVoxelStreamingSource& InCurrent, const FVoxelViewSettings& InSettings, const FVoxelSourceInterest* InAccepted)
 {
 	return ClassifySourceChange(InPrevious, InCurrent, InSettings, InAccepted) != EVoxelSourceChange::None;
-}
-
-bool FVoxelInterestRuntime::HasPendingFineWindow() const
-{
-	if (!SourceRoot) return false;
-	for (const auto& Pair : SourceRoot->Values)
-	{
-		const auto& State = *Pair.Value;
-		if (State.bHasFineResidency && State.FineResidency.GetPending().IsSet()) return true;
-	}
-	return false;
 }
 
 bool FVoxelInterestRuntime::NeedsCoverageFeedback() const
@@ -236,10 +221,12 @@ bool FVoxelInterestRuntime::NeedsCoverageFeedback() const
 bool FVoxelInterestRuntime::Update(TConstArrayView<FVoxelStreamingSource> InSources,
 	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
 	FVoxelInterestSet& OutInterest, FVoxelInterestDelta& OutDelta,
-	bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback, const FVoxelFineSectionLookup* InSectionLookup)
+	bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback, const FVoxelFineSectionLookup* InSectionLookup,
+	const FVoxelFineShardLookup* InShardLookup)
 {
 	TSharedPtr<FVoxelInterestSet, ESPMode::ThreadSafe> Snapshot;
-	const bool bChanged = UpdateSnapshot(InSources, InManifest, InSettings, Snapshot, OutDelta, bOutSnapshot, InFeedback, InSectionLookup);
+	const bool bChanged = UpdateSnapshot(InSources, InManifest, InSettings, Snapshot, OutDelta, bOutSnapshot, InFeedback,
+		InSectionLookup, InShardLookup);
 	if (Snapshot) OutInterest = *Snapshot;
 	else if (LatestInterest) OutInterest = *LatestInterest;
 	return bChanged;
@@ -248,7 +235,8 @@ bool FVoxelInterestRuntime::Update(TConstArrayView<FVoxelStreamingSource> InSour
 bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource> InSources,
 	const FVoxelWorldManifest& InManifest, const FVoxelViewSettings& InSettings,
 	TSharedPtr<FVoxelInterestSet, ESPMode::ThreadSafe>& OutInterest, FVoxelInterestDelta& OutDelta,
-	bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback, const FVoxelFineSectionLookup* InSectionLookup)
+	bool& bOutSnapshot, const FVoxelFineResidencyFeedback* InFeedback, const FVoxelFineSectionLookup* InSectionLookup,
+	const FVoxelFineShardLookup* InShardLookup)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_InterestRuntimeUpdate);
 	OutInterest.Reset();
@@ -315,7 +303,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		ActiveIds.Add(Source.Id);
 	}
 	bool bAnyChanged = false;
-	bool bPlanChanged = bPolicyChanged || CoarsePlanner.HasRetryReady();
+	bool bPlanChanged = bPolicyChanged || HasPlanningRetry();
 	TSharedPtr<FVoxelFineResidencyLeases, ESPMode::ThreadSafe> CandidateLeases;
 	TSharedPtr<FVoxelFinePageLayout, ESPMode::ThreadSafe> CandidateLayout;
 	const auto EditLeases = [&]() -> FVoxelFineResidencyLeases*
@@ -386,6 +374,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		const EVoxelSourceChange Change = ClassifySourceChange(State.Source, Source, InSettings, PreviousInterest.Sources.Find(Source.Id));
 		FVoxelStreamingSource PreviousAtCurrentCenter = State.Source;
 		PreviousAtCurrentCenter.Center = Source.Center;
+		PreviousAtCurrentCenter.InitialLayoutCenter = Source.InitialLayoutCenter;
 		const bool bCoarseSettingsChanged = bPolicyChanged || EnumHasAnyFlags(
 			ClassifySourceChange(PreviousAtCurrentCenter, Source, InSettings, PreviousInterest.Sources.Find(Source.Id)),
 			EVoxelSourceChange::CoarseTopology);
@@ -404,7 +393,9 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			FVoxelFineMovementDelta Movement;
 			if (bPolicyChanged || !State.bHasFineResidency || EnumHasAnyFlags(Change, EVoxelSourceChange::FineResidency))
 			{
-				if (!Manager.InitializeFineResidency(State.FineResidency, Source, InManifest, InSettings, ConfigurationError))
+				FVoxelStreamingSource LayoutSource = Source;
+				LayoutSource.Center = Source.GetLayoutCenter();
+				if (!Manager.InitializeFineResidency(State.FineResidency, LayoutSource, InManifest, InSettings, ConfigurationError))
 				{
 					OutInterest.Reset();
 					return false;
@@ -419,10 +410,10 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 				OutInterest.Reset();
 				return false;
 			}
-			bRuntimeChanged |= Movement.bCoreChanged || Movement.bGuardChanged;
+			bRuntimeChanged |= Movement.bGuardChanged;
 			const uint64 PreviousResidency = State.FineResidency.GetResidencyRevision();
 			FVoxelFineMigrationDecision Migration;
-			if (!State.FineResidency.PrepareWindow(Source.Center, Source.VelocityCellsPerSecond,
+			if (!Source.InitialLayoutCenter && !State.FineResidency.PrepareWindow(Source.Center, Source.VelocityCellsPerSecond,
 				InFeedback ? InFeedback->PreparationSeconds : InSettings.Fine.MinimumPreparationSeconds, Migration, ConfigurationError, false))
 			{
 				OutInterest.Reset();
@@ -445,11 +436,14 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 					State.FineResidency.EvaluateSafety(Safety, Coverage, SafetyResult, ConfigurationError, false))
 				{
 					bTravelBarrier = !SafetyResult.IsSafe();
-					if (State.FineResidency.GetPending().IsSet() && !bTravelBarrier)
+					if (!Source.InitialLayoutCenter && State.FineResidency.GetPending().IsSet() && !bTravelBarrier)
 					{
 						TVoxelFineSetDelta<FVoxelFineShardKey> Committed;
 						State.FineResidency.CommitPending(State.FineResidency.GetPending()->Serial,
-							[InFeedback](const FVoxelFineShardKey& Key) { return InFeedback->Shards.FindRef(Key); },
+							[InFeedback, InShardLookup](const FVoxelFineShardKey& Key)
+							{
+								return InShardLookup ? (*InShardLookup)(Key) : InFeedback->Shards.FindRef(Key);
+							},
 							[&Coverage](const FIntVector& Key) { return Coverage(Key).bWholeCollisionCommitted; },
 							Safety, Coverage, Committed, ConfigurationError, false);
 					}
@@ -477,7 +471,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			}
 			if (bPolicyChanged || !bHadFineResidency || EnumHasAnyFlags(Change, EVoxelSourceChange::PageLayout))
 			{
-				if (!EditLayout() || !EditLayout()->SetSource(Source.Id, Source.Center, ConfigurationError)) return false;
+				if (!EditLayout() || !EditLayout()->SetSource(Source.Id, Source.GetLayoutCenter(), ConfigurationError)) return false;
 			}
 		}
 		else if (State.bHasFineResidency)
@@ -516,25 +510,19 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			bAnyChanged = true;
 		}
 		const FVoxelResolvedViewRanges Steps = VoxelViewLod::ResolveReplanSteps(Source, InSettings, PreviousInterest.Sources.Find(Source.Id));
-		const FIntVector ProxyAnchor = Snap3D(Source.Center, Steps.Proxy);
-		const FIntPoint SurfaceAnchor = Snap2D(Source.Center, Steps.Surface);
-		const FIntPoint MacroAnchor = Snap2D(Source.Center, Steps.Macro);
-		if (bCoarseSettingsChanged || State.ProxyAnchor != ProxyAnchor)
-		{
-			State.ProxyAnchor = ProxyAnchor;
-			State.ProxyPlanCenter = Source.Center;
-			bCoarsePlanChanged = true;
-		}
+		// 地表和宏观窗口分别按各自的步长移动。
+		const FIntPoint SurfaceAnchor = Snap2D(Source.GetLayoutCenter(), Steps.Surface);
+		const FIntPoint MacroAnchor = Snap2D(Source.GetLayoutCenter(), Steps.Macro);
 		if (bCoarseSettingsChanged || State.SurfaceAnchor != SurfaceAnchor)
 		{
 			State.SurfaceAnchor = SurfaceAnchor;
-			State.SurfacePlanCenter = Source.Center;
+			State.SurfacePlanCenter = Source.GetLayoutCenter();
 			bCoarsePlanChanged = true;
 		}
 		if (bCoarseSettingsChanged || State.MacroAnchor != MacroAnchor)
 		{
 			State.MacroAnchor = MacroAnchor;
-			State.MacroPlanCenter = Source.Center;
+			State.MacroPlanCenter = Source.GetLayoutCenter();
 			bCoarsePlanChanged = true;
 		}
 		bPlanChanged |= bRuntimeChanged || bCoarsePlanChanged || bResidencyChanged;
@@ -595,8 +583,6 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		for (const auto& Source : State.Exact->Sources)
 		{
 			SourceBytes += VoxelBoundedAllocation::SetBytes<FIntVector>(Source.Value.DataSections.Num()) +
-				VoxelBoundedAllocation::SetBytes<FIntVector>(Source.Value.FineDataSections.Num()) +
-				VoxelBoundedAllocation::SetBytes<FIntVector>(Source.Value.F0CoreSections.Num()) +
 				VoxelBoundedAllocation::SetBytes<FIntVector>(Source.Value.CollisionSections.Num()) +
 				VoxelBoundedAllocation::SetBytes<FIntVector>(Source.Value.SimulationSections.Num());
 		}
@@ -606,6 +592,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		PageShardRows64 += Pair.Value.Shards.Num();
 		PageBytes += VoxelBoundedAllocation::ArrayBytes<FVoxelFineShardKey>(Pair.Value.Shards.Num());
 	}
+	if (bUseFineGeometryForCollision) ShardRows64 += ExactRows64;
 	if (ExactRows64 > MAX_int32 || WarmupRows64 > MAX_int32 || ShardRows64 > MAX_int32 || PageShardRows64 > MAX_int32)
 	{ ConfigurationError = TEXT("Oversized: composed interest rows"); return false; }
 	const int32 ExactRows = int32(ExactRows64), WarmupRows = int32(WarmupRows64), ShardRows = int32(ShardRows64);
@@ -632,21 +619,16 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		FVoxelSourceInterest& SourceInterest = Prepared.Sources.FindOrAdd(Source.Id);
 		SourceInterest.Source = Source;
 		SourceInterest.bHasStageCenters = true;
-		SourceInterest.StageCenters[0] = State.ProxyPlanCenter;
-		SourceInterest.StageCenters[1] = State.SurfacePlanCenter;
-		SourceInterest.StageCenters[2] = State.MacroPlanCenter;
+		SourceInterest.StageCenters[0] = State.SurfacePlanCenter;
+		SourceInterest.StageCenters[1] = State.MacroPlanCenter;
 		for (const FVoxelInterestSet* Layer : { State.Exact.Get() })
 		{
 			if (const FVoxelSourceInterest* Part = Layer->Sources.Find(Source.Id))
 			{
 				SourceInterest.DataSections.Reserve(Part->DataSections.Num());
-				SourceInterest.FineDataSections.Reserve(Part->FineDataSections.Num());
-				SourceInterest.F0CoreSections.Reserve(Part->F0CoreSections.Num());
 				SourceInterest.CollisionSections.Reserve(Part->CollisionSections.Num());
 				SourceInterest.SimulationSections.Reserve(Part->SimulationSections.Num());
 				for (const FIntVector& Key : Part->DataSections) SourceInterest.DataSections.Add(Key);
-				for (const FIntVector& Key : Part->FineDataSections) SourceInterest.FineDataSections.Add(Key);
-				for (const FIntVector& Key : Part->F0CoreSections) SourceInterest.F0CoreSections.Add(Key);
 				for (const FIntVector& Key : Part->CollisionSections) SourceInterest.CollisionSections.Add(Key);
 				for (const FIntVector& Key : Part->SimulationSections) SourceInterest.SimulationSections.Add(Key);
 			}
@@ -677,7 +659,42 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	{
 		for (const FVoxelFineShardKey& Shard : Pair.Value.Shards) Prepared.FineShardOwners.Add(Shard, Pair.Key);
 	}
-	FVoxelInterestSet Next = Manager.Finalize(InSources, InManifest, InSettings, MoveTemp(Prepared), &PreviousInterest, bCoarsePlanChanged, &CoarsePlanner);
+	if (bUseFineGeometryForCollision)
+	{
+		for (const auto& Pair : Prepared.Exact)
+		{
+			if ((!Pair.Value.bCollision && !Pair.Value.bWarmupCollision) || Pair.Value.bFineRender) continue;
+			const FIntVector Min = Pair.Key * VoxelBlock::Size;
+			bool bHasVisualMesh = false;
+			for (int32 Side = VoxelBlock::Size; Side <= 64 && !bHasVisualMesh; Side *= 2)
+			{
+				FIntVector Snapped;
+				if (FVoxelFineSpatial::TrySnap(Min, Side, Snapped))
+				{
+					const auto* Existing = Prepared.FineShardDemands.Find({Snapped, Side});
+					bHasVisualMesh = Existing && !Existing->bCollisionOnly;
+				}
+			}
+			if (!bHasVisualMesh)
+			{
+				auto& Demand = Prepared.FineShardDemands.FindOrAdd({Min, VoxelBlock::Size});
+				Demand.bCollisionOnly = true;
+				Demand.bCriticalDependency = Pair.Value.bMovementCriticalCollision || Pair.Value.bWarmupCollision;
+			}
+		}
+	}
+	const bool bAllowPendingCoarse = !bPolicyChanged && PreviousInterest.PublicationRevision != 0 &&
+		InSources.Num() == PreviousInterest.Sources.Num() &&
+		Algo::AllOf(InSources, [&PreviousInterest](const FVoxelStreamingSource& Source)
+		{
+			const auto* Previous = PreviousInterest.Sources.Find(Source.Id);
+			return !Source.InitialLayoutCenter && Previous && Previous->Source.Capabilities == Source.Capabilities &&
+				Previous->Source.Purpose == Source.Purpose && Previous->Source.View.SurfaceRadiusCells == Source.View.SurfaceRadiusCells &&
+				Previous->Source.View.MacroRadiusCells == Source.View.MacroRadiusCells;
+		});
+	const bool bPublishFineFirst = bAllowPendingCoarse && bCoarsePlanChanged && (bResidencyChanged || bLayoutChanged);
+	FVoxelInterestSet Next = Manager.Finalize(InSources, InManifest, InSettings, MoveTemp(Prepared), &PreviousInterest,
+		bCoarsePlanChanged && !bPublishFineFirst, &CoarsePlanner, bAllowPendingCoarse);
 	for (auto& Pair : Next.FineShardDemands)
 	{
 		const auto* Previous = PreviousInterest.FineShardDemands.Find(Pair.Key);
@@ -711,7 +728,6 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			VoxelBoundedAllocation::SetBytes<FVoxelFineShardKey>(Next.FineShardDemands.Num()) +
 			VoxelBoundedAllocation::SetBytes<FVoxelFineShardKey>(PreviousInterest.FineShardDemands.Num()) +
 			VoxelBoundedAllocation::SetBytes<FVoxelFineShardKey>(FMath::Min(Next.FineShardDemands.Num(), PreviousInterest.FineShardDemands.Num())) +
-			VoxelBoundedAllocation::SetBytes<FVoxelViewKey>(Next.VoxelProxy.Num()) + VoxelBoundedAllocation::SetBytes<FVoxelViewKey>(PreviousInterest.VoxelProxy.Num()) +
 			VoxelBoundedAllocation::SetBytes<FVoxelSurfaceTileKey>(Next.Surface.Num()) + VoxelBoundedAllocation::SetBytes<FVoxelSurfaceTileKey>(PreviousInterest.Surface.Num()) +
 			VoxelBoundedAllocation::SetBytes<FVoxelMacroTileKey>(Next.Macro.Num()) + VoxelBoundedAllocation::SetBytes<FVoxelMacroTileKey>(PreviousInterest.Macro.Num()) +
 			VoxelBoundedAllocation::ArrayBytes<FVoxelTerrainSpatialKey>(Next.Geometry.Num());
@@ -748,17 +764,14 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	}
 	for (const auto& Pair : PreviousInterest.FineShardDemands)
 		if (!Next.FineShardDemands.Contains(Pair.Key)) OutDelta.FineResidency.Removed.Add(Pair.Key);
-	OutDelta.AddedProxy.Reserve(Next.VoxelProxy.Num()); OutDelta.RemovedProxy.Reserve(PreviousInterest.VoxelProxy.Num());
 	OutDelta.AddedSurface.Reserve(Next.Surface.Num()); OutDelta.RemovedSurface.Reserve(PreviousInterest.Surface.Num());
 	OutDelta.AddedMacro.Reserve(Next.Macro.Num()); OutDelta.RemovedMacro.Reserve(PreviousInterest.Macro.Num());
 	OutDelta.ChangedGeometry.Reserve(Next.Geometry.Num());
 	OutDelta.bFineResidencyChanged = bResidencyChanged;
 	OutDelta.bPageLayoutChanged = bLayoutChanged;
-	Difference(PreviousInterest.VoxelProxy, Next.VoxelProxy, OutDelta.AddedProxy, OutDelta.RemovedProxy);
 	Difference(PreviousInterest.Surface, Next.Surface, OutDelta.AddedSurface, OutDelta.RemovedSurface);
 	Difference(PreviousInterest.Macro, Next.Macro, OutDelta.AddedMacro, OutDelta.RemovedMacro);
 	OutDelta.bVisualPartitionChanged = !OutDelta.AddedFine.IsEmpty() || !OutDelta.RemovedFine.IsEmpty() ||
-		!OutDelta.AddedProxy.IsEmpty() || !OutDelta.RemovedProxy.IsEmpty() ||
 		!OutDelta.AddedSurface.IsEmpty() || !OutDelta.RemovedSurface.IsEmpty() ||
 		!OutDelta.AddedMacro.IsEmpty() || !OutDelta.RemovedMacro.IsEmpty() || bResidencyChanged || bLayoutChanged;
 	for (const auto& Pair : Next.Geometry)
@@ -786,24 +799,14 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	bool bChanged = !OutDelta.AddedExact.IsEmpty() || !OutDelta.RemovedExact.IsEmpty() ||
 		OutDelta.bVisualPartitionChanged || Next.Warmup.Num() != PreviousInterest.Warmup.Num() ||
 		Next.Sources.Num() != PreviousInterest.Sources.Num() ||
-		!SamePriorities(Next.VoxelProxyPriorities, PreviousInterest.VoxelProxyPriorities) ||
 		!SamePriorities(Next.SurfacePriorities, PreviousInterest.SurfacePriorities) ||
 		!SamePriorities(Next.MacroPriorities, PreviousInterest.MacroPriorities);
-	if (!bChanged)
-	{
-		bChanged = Next.PlayableFineKeys.Num() != PreviousInterest.PlayableFineKeys.Num();
-		for (const FIntVector& Key : Next.PlayableFineKeys)
-		{
-			if (!PreviousInterest.PlayableFineKeys.Contains(Key)) { bChanged = true; break; }
-		}
-	}
 	if (!bChanged)
 	{
 		for (const auto& Pair : Next.Sources)
 		{
 			const FVoxelSourceInterest* Previous = PreviousInterest.Sources.Find(Pair.Key);
 			if (!Previous || !SameRuntimeSet(Pair.Value.DataSections, Previous->DataSections) ||
-				!SameRuntimeSet(Pair.Value.FineDataSections, Previous->FineDataSections) ||
 				!SameRuntimeSet(Pair.Value.CollisionSections, Previous->CollisionSections))
 			{
 				bChanged = true;
@@ -836,8 +839,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		}
 	}
 	bool bDemandChanged = Next.Exact.Num() != PreviousInterest.Exact.Num() || Next.Warmup.Num() != PreviousInterest.Warmup.Num();
-	bool bPriorityChanged = !SamePriorities(Next.VoxelProxyPriorities, PreviousInterest.VoxelProxyPriorities) ||
-							!SamePriorities(Next.SurfacePriorities, PreviousInterest.SurfacePriorities) ||
+	bool bPriorityChanged = 					!SamePriorities(Next.SurfacePriorities, PreviousInterest.SurfacePriorities) ||
 							!SamePriorities(Next.MacroPriorities, PreviousInterest.MacroPriorities);
 	for (const auto& Pair : Next.Exact)
 	{
@@ -862,6 +864,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	LatestSettings = InSettings;
 	LatestCustomModelPaddingCells = CustomModelPaddingCells;
 	bHasSettings = true;
+	bCoarseRefreshDeferred = bPublishFineFirst;
 	SourceRoot = CandidateRoot;
 	if (CandidateLeases) FineLeases = MoveTemp(CandidateLeases);
 	if (CandidateLayout) FineLayout = MoveTemp(CandidateLayout);
@@ -883,4 +886,5 @@ void FVoxelInterestRuntime::Reset()
 	LatestSettings = {};
 	FineDemandSequence = 0;
 	bHasSettings = false;
+	bCoarseRefreshDeferred = false;
 }

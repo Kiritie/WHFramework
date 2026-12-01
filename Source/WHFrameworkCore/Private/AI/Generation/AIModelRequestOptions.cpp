@@ -12,11 +12,22 @@ void UAIModelRequestOptions::PostInitProperties()
 {
 	Super::PostInitProperties();
 	if (HasAnyFlags(RF_ClassDefaultObject)) return;
+	LoadModelDefaults();
+}
+
+void UAIModelRequestOptions::LoadModelDefaults()
+{
 	const UAIModelSettings* Defaults = GetDefault<UAIModelSettings>();
 	Provider = Defaults->Provider;
 	Endpoint = Defaults->Endpoint;
 	Model = Defaults->Model;
 	KeyEnvironmentVariable = Defaults->KeyEnvironmentVariable;
+	TimeoutSeconds = Defaults->TimeoutSeconds;
+	MaxInputBytes = Defaults->MaxInputBytes;
+	MaxResponseBytes = Defaults->MaxResponseBytes;
+	MaxOutputTokens = Defaults->MaxOutputTokens;
+	MaxRequests = Defaults->MaxRequests;
+	SessionOutputTokenBudget = Defaults->SessionOutputTokenBudget;
 }
 
 FAIRequestSettings UAIModelRequestOptions::GetRequestSettings() const

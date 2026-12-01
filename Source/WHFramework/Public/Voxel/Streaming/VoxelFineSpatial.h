@@ -60,7 +60,7 @@ struct WHFRAMEWORK_API FVoxelFineWindowSettings
 	double MinimumPreparationSeconds = 0.5;
 	double MaximumPreparationSeconds = 8.0;
 
-	bool Validate(int32 InCoreRadiusCells, int32 InGuardRadiusCells, FString& OutError) const;
+	bool Validate(int32 InGuardRadiusCells, FString& OutError) const;
 };
 
 template<typename KeyType>
@@ -135,7 +135,7 @@ public:
 	static bool BuildWindow(const FIntVector& InAnchor, const FVoxelFineWindowSettings& InSettings,
 		int32 InWorldMinZ, int32 InWorldMaxZ, uint64 InSerial, FVoxelFineWindow& OutWindow, FString& OutError,
 		FVoxelFineSpatialCapacity* InCapacity = nullptr);
-	static bool GatherCore(const FIntVector& InCenter, int32 InRadiusCells, int32 InVerticalHalfExtentCells,
+	static bool GatherDataCylinder(const FIntVector& InCenter, int32 InRadiusCells, int32 InVerticalHalfExtentCells,
 		int32 InWorldMinZ, int32 InWorldMaxZ, TSet<FIntVector>& OutSections, FString& OutError,
 		FVoxelFineSpatialCapacity* InCapacity = nullptr);
 	static bool GatherSweptGuard(const FVector& InStart, const FVector& InEnd, int32 InRadiusCells,

@@ -11,10 +11,13 @@
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Interaction/VoxelSceneEditing.h"
 #include "Voxel/Prefabs/VoxelPrefabEditCapture.h"
+#include "Voxel/Prefabs/Data/VoxelPrefabData.h"
+#include "ScopedTransaction.h"
 #include "Voxel/Runtime/VoxelOverlaySnapshot.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/VoxelModule.h"
+#include "Voxel/Voxels/VoxelItemBridge.h"
 
 namespace VoxelSceneEditorToolset
 {
@@ -281,6 +284,90 @@ FString UVoxelSceneEditorToolset::ApplySceneEdits(const FString& ReadId, const F
 	}
 	Reads.Remove(Id);
 	return TEXT("Scene edits applied: ") + Summary;
+}
+
+FString UVoxelSceneEditorToolset::LoadPrefab(int32 Instance, const FString& AssetPath, FIntVector Origin)
+{
+	UWorld* World = VoxelSceneEditorToolset::FindWorld(Instance);
+	UVoxelModule* Voxel = World ? UVoxelModule::GetPtr(World) : nullptr;
+	UVoxelPrefabData* Asset = LoadObject<UVoxelPrefabData>(nullptr, *AssetPath);
+	FVoxelPrefabSaveData Data;
+	FString Error;
+	if (!World || World->GetNetMode() != NM_Standalone || !Voxel || !Voxel->IsAuthority() || !Voxel->IsReady() || !Asset)
+		return TEXT("Error: a ready standalone scene and an existing prefab are required.");
+	if (!Asset->DecodePlacementCells(Data, Error) || !Voxel->ApplyPrefab(Data, Origin, Error))
+		return TEXT("Error: ") + Error;
+	return TEXT("Prefab applied to scene.");
+}
+
+FString UVoxelSceneEditorToolset::UpdatePrefab(const FString& ReadId, const FString& AssetPath, FIntVector Origin, bool bApply)
+{
+	using namespace VoxelSceneEditorToolset;
+	FGuid Id;
+	if (!IsInGameThread() || !FGuid::Parse(ReadId, Id)) return TEXT("Error: invalid scene read ID.");
+	const TSharedPtr<FRead>* Found = Reads.Find(Id);
+	if (!Found) return TEXT("Error: scene read not found.");
+	const FRead& Read = **Found;
+	UVoxelPrefabData* Asset = LoadObject<UVoxelPrefabData>(nullptr, *AssetPath);
+	UVoxelModule* Voxel = Read.Voxel.Get();
+	if (!IsCurrent(Read) || !Read.bDone || !Read.Error.IsEmpty() || !Read.Snapshot || Read.Cells.IsEmpty() || !Asset || Asset->GetOutermost()->IsDirty())
+		return TEXT("Error: a completed current scene read and a clean existing prefab are required.");
+	FVoxelPrefabSaveData Data;
+	FIntVector AssetOffset;
+	FString Error;
+	if (!Voxel->BuildPrefabFromEdits(Read.Cells, *Read.Snapshot, Data, Error) || !Asset->GetPlacementOffset(AssetOffset, Error) || Data.Cells.Num() != Read.Cells.Num())
+		return TEXT("Error: ") + (Error.IsEmpty() ? TEXT("Prefab capture did not preserve the cell count.") : Error);
+	const FIntVector Center = Read.Cells[0].Position - Data.Cells[0].Offset;
+	auto Rebase = [&](FIntVector& Position) -> bool
+	{
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const int64 Value = int64(Position[Axis]) + Center[Axis] - Origin[Axis] - AssetOffset[Axis];
+			if (Value < -int64(VoxelBlock::MaxAbsCoordinate) || Value >= VoxelBlock::MaxAbsCoordinate) return false;
+			Position[Axis] = static_cast<int32>(Value);
+		}
+		return true;
+	};
+	for (FVoxelPrefabCell& Cell : Data.Cells) if (!Rebase(Cell.Offset)) return TEXT("Error: rebased cell is out of bounds.");
+	for (FVoxelPrefabObject& Object : Data.Objects) if (!Rebase(Object.Offset)) return TEXT("Error: rebased object is out of bounds.");
+	FVoxelPrefabSaveData Original;
+	if (!Asset->DecodeCells(Original, Error)) return TEXT("Error: ") + Error;
+	TSet<FIntVector> CapturedPositions;
+	for (const FVoxelPrefabCell& Cell : Data.Cells) CapturedPositions.Add(Cell.Offset);
+	for (const FVoxelPrefabCell& OriginalCell : Original.Cells)
+	{
+		if (CapturedPositions.Contains(OriginalCell.Offset)) continue;
+		FIntVector WorldPosition;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const int64 Value = int64(OriginalCell.Offset[Axis]) + AssetOffset[Axis] + Origin[Axis];
+			if (Value < -int64(VoxelBlock::MaxAbsCoordinate) || Value >= VoxelBlock::MaxAbsCoordinate)
+				return TEXT("Error: original prefab cell is out of scene bounds.");
+			WorldPosition[Axis] = static_cast<int32>(Value);
+		}
+		FVoxelBlockState State;
+		if (WorldPosition.Z < 0 || !Voxel->GetRuntime()->TryGetBlock(WorldPosition, State))
+			return TEXT("Error: an original prefab cell is not loaded in the scene.");
+		FVoxelPrefabCell Cell;
+		Cell.Offset = OriginalCell.Offset;
+		Cell.bClear = State.IsAir();
+		if (!Cell.bClear && !FVoxelItemBridge::ToItem(*Read.Registry, State, 1, Cell.Item))
+			return TEXT("Error: an original prefab cell could not be converted.");
+		Data.Cells.Add(MoveTemp(Cell));
+	}
+	if (Data.Objects.Num() < Original.Objects.Num())
+		return TEXT("Error: scene capture omitted original prefab objects.");
+	if (!IsCurrent(Read)) return TEXT("Error: the scene changed during prefab capture.");
+	if (!UVoxelPrefabData::ValidateCells(Data, *Read.Registry, Error)) return TEXT("Error: ") + Error;
+	if (bApply)
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("VoxelSceneEditor", "UpdatePrefab", "Update voxel prefab from scene"));
+		Asset->Modify();
+		if (!Asset->SetPackedData(Data, Error)) return TEXT("Error: ") + Error;
+		Asset->PostEditChange();
+		Asset->MarkPackageDirty();
+	}
+	return FString::Printf(TEXT("%s prefab: %d cells, %d objects. Save the asset explicitly."), bApply ? TEXT("Updated") : TEXT("Validated"), Data.Cells.Num(), Data.Objects.Num());
 }
 
 bool UVoxelSceneEditorToolset::CloseSceneRead(const FString& ReadId)

@@ -45,9 +45,7 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
 	for (const FVoxelBakedModelSection& Section : BakedModel)
 	{
 		const int32 VertexCount = Section.PositionsCm.Num();
-		if (VertexCount == 0 || Section.Normals.Num() != VertexCount || Section.UVs.Num() != VertexCount ||
-			Section.VertexColors.Num() != VertexCount ||
-			Section.Indices.IsEmpty() || Section.Indices.Num() % 3 != 0 ||
+		if (VertexCount == 0 || Section.Indices.IsEmpty() || Section.Indices.Num() % 3 != 0 ||
 			Section.Indices.ContainsByPredicate([VertexCount](int32 Index) { return Index < 0 || Index >= VertexCount; }))
 		{
 			E = TEXT("Published voxel model has invalid vertex or triangle data");
@@ -55,10 +53,7 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
 		}
 		for (int32 Index = 0; Index < VertexCount; ++Index)
 		{
-			const FLinearColor& Color = Section.VertexColors[Index];
-			if (Section.PositionsCm[Index].ContainsNaN() || Section.Normals[Index].ContainsNaN() ||
-				!FMath::IsFinite(Section.UVs[Index].X) || !FMath::IsFinite(Section.UVs[Index].Y) ||
-				!FMath::IsFinite(Color.R) || !FMath::IsFinite(Color.G) || !FMath::IsFinite(Color.B) || !FMath::IsFinite(Color.A))
+			if (Section.PositionsCm[Index].ContainsNaN())
 			{
 				E = TEXT("Published voxel model contains non-finite vertex data");
 				return false;
@@ -69,6 +64,11 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
 		(Shape == EVoxelShapeKind::Custom && (!BakedModelBuildId.IsValid() || ModelOffsetCm.ContainsNaN())))
 	{
 		E = TEXT("Custom mesh shape requires published voxel model geometry");
+		return false;
+	}
+	if (Shape == EVoxelShapeKind::Custom && WorldRenderMesh.IsNull())
+	{
+		E = TEXT("Instanced voxel rendering requires a custom shape and a published static mesh");
 		return false;
 	}
     if (EntityKind != 0)
@@ -103,33 +103,7 @@ bool UVoxelData::ValidateDefinition(bool Render,FString&E)const
         if(BakeVersion!=3||BakedFaces.Num()!=6)
         {E=TEXT("Missing texture-array bake version 3");return false;}
         FVoxelRuntimeFaceRef R;for(const auto&F:BakedFaces)if(!F.ToRuntime(R)){E=TEXT("Invalid baked face");return false;}
-		if (!BakedModel.IsEmpty() && (BakedModelFaceVersion != 1 || !BakedModelFace.ToRuntime(R) || R.Frames != 1 || R.FPS != 0))
-		{E=TEXT("Missing baked voxel model color slice");return false;}
-		if (Shape == EVoxelShapeKind::Custom)
-		{
-			FVoxelRuntimeFaceRef ModelFace;
-			if (!BakedModelFace.ToRuntime(ModelFace))
-			{
-				E = TEXT("Custom voxel model color slice is invalid");
-				return false;
-			}
-			for (const FVoxelBakedFaceRef& Face : BakedFaces)
-			{
-				FVoxelRuntimeFaceRef ProxyFace;
-				if (!Face.ToRuntime(ProxyFace) || ProxyFace.Bank != ModelFace.Bank || ProxyFace.Layer != ModelFace.Layer ||
-					ProxyFace.Frames != ModelFace.Frames || ProxyFace.FPS != ModelFace.FPS)
-				{
-					E = TEXT("Custom voxel proxy faces must use the baked model color slice");
-					return false;
-				}
-			}
-		}
-		for (const FVoxelBakedModelSection& Section : BakedModel)
-		{
-			if (Section.BakedMaterialBank < 0 || Section.BakedMaterialBank > 65535 ||
-				uint8(Section.BakedRenderGroup) > uint8(EVoxelRenderGroup::Emissive))
-			{E=TEXT("Missing baked voxel model material");return false;}
-		}
+
     }
     E.Reset();return true;
 }

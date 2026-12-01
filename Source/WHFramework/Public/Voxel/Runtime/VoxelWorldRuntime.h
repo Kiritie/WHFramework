@@ -146,6 +146,7 @@ public:
 	bool ReleaseSectionPin(const FIntVector& InSection, const FVoxelRuntimeSectionIdentity& InIdentity);
 	void SetSectionEventCallback(TFunction<void(const FIntVector&, const FVoxelSectionStamp&, EVoxelRuntimeSectionEvent)> InCallback);
 
+	void ReleaseMaterializedBase(const FIntVector& InSection);
 	bool TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const;
 	// 仅枚举可能与世界空间包围盒相交的 Custom 来源格；输出为调用方持有的临时内存。
 	EVoxelCustomSourceQuery GatherCustomSources(const FBox& InBounds, double InBlockSize,
@@ -156,7 +157,8 @@ public:
 		const FVoxelSectionStamp& InStamp,
 		TArray<FVoxelBlockState>&& InBaseBlocks,
 		FString& OutError,
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InResourceLease = nullptr);
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InResourceLease = nullptr,
+		TOptional<uint64> InPlainNaturalCustomRegionMask = {});
 	bool PublishFinal(
 		const FIntVector& InSection,
 		uint64 InRevision,
@@ -233,6 +235,12 @@ public:
 private:
 	friend class FVoxelResidencyManager;
 	void NotifySectionEvent(const FIntVector& InSection, EVoxelRuntimeSectionEvent InEvent);
+	bool ReadNaturalBlock(const FVoxelSection& InSection, const FIntVector& InPosition,
+		FVoxelBlockState& OutState, FString& OutError) const;
+	bool BuildNaturalBlocks(const FVoxelSection& InSection, const FIntVector& InKey,
+		TArray<FVoxelBlockState>& OutBlocks, const FVoxelTerrainResourceLease* InOutputLease, FString& OutError) const;
+	bool PackSnapshotWindow(const FVoxelSection& InSection, const FIntVector& InKey,
+		const FVoxelSectionWindow& InWindow, TArrayView<uint32> OutPackets) const;
 	bool ValidateState(const FVoxelBlockState& InState) const;
 	bool ValidateTerrainState(int64 InZ, const FVoxelBlockState& InState, FString& OutError) const;
 	bool ValidateSection(

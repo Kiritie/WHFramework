@@ -103,6 +103,7 @@ private:
 		uint64 InputFingerprint = 0;
 		uint64 Fingerprint = 0;
 		const FVoxelHydrologyRegionGraph* SliceGraph = nullptr;
+		int32 NextSliceRegion = INDEX_NONE;
 	};
 
 	struct FNode
@@ -168,6 +169,7 @@ private:
 	FVoxelHydrologyNetworkResult Result;
 	TVoxelGenerationPagedArray<FNode> Nodes;
 	TArray<FRegion> Regions;
+	int32 FirstSliceRegion = INDEX_NONE;
 	TMap<FIntPoint, int32> ByCell;
 	TMap<FIntPoint, int32> ByRegion;
 	TArray<FEvent> Frontier;

@@ -7,6 +7,7 @@
 
 #include "AudioModuleTypes.generated.h"
 
+class UAudioComponent;
 class USoundBase;
 
 DECLARE_DYNAMIC_DELEGATE(FOnSoundPlayFinishDelegate);

@@ -621,16 +621,14 @@ namespace
 	{
 		const int64 Side = int64(16) << Index.MaximumLevel;
 		const FVoxelTerrainSpatialKey Root{Representation, FIntVector(int32(VoxelStreamingGeometry::FloorDivide(Point.X, Side)),
-			int32(VoxelStreamingGeometry::FloorDivide(Point.Y, Side)), Representation == EVoxelTerrainRepresentation::VoxelProxy ?
-			int32(VoxelStreamingGeometry::FloorDivide(Point.Z, Side)) : 0), Index.MaximumLevel};
+			int32(VoxelStreamingGeometry::FloorDivide(Point.Y, Side)), 0), Index.MaximumLevel};
 		const auto Found = FindStageSpatialRoot(Index, Root);
 		const auto* Node = Found.Get();
 		for (uint8 Level = Index.MaximumLevel; Node && !Node->bPage && Level > 0; --Level)
 		{
 			const int64 ChildSide = int64(16) << (Level - 1);
 			const int32 Child = (uint32(VoxelStreamingGeometry::FloorDivide(Point.X, ChildSide)) & 1) |
-				((uint32(VoxelStreamingGeometry::FloorDivide(Point.Y, ChildSide)) & 1) << 1) |
-				(Representation == EVoxelTerrainRepresentation::VoxelProxy ? ((uint32(VoxelStreamingGeometry::FloorDivide(Point.Z, ChildSide)) & 1) << 2) : 0);
+				((uint32(VoxelStreamingGeometry::FloorDivide(Point.Y, ChildSide)) & 1) << 1);
 			Node = Node->Children[Child].Get();
 		}
 		return Node && Node->bPage ? Node : nullptr;

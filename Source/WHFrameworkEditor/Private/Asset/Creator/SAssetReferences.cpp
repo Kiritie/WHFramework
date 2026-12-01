@@ -12,6 +12,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Styling/AppStyle.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Layout/SScrollBox.h"
@@ -162,6 +163,7 @@ void SAssetReferences::Reload()
 void SAssetReferences::Select(const TSharedPtr<FJsonObject>& InEntry)
 {
 	Selected = InEntry;
+	SelectedOwnedOutputs.Reset();
 	Details->ClearChildren();
 	FString Target;
 	Selected->TryGetStringField(TEXT("target"), Target);
@@ -180,7 +182,7 @@ void SAssetReferences::Select(const TSharedPtr<FJsonObject>& InEntry)
 	if (!bOwnershipKnown)
 	{
 		Details->AddSlot().AutoHeight().Padding(8, 2)
-		[SNew(STextBlock).Text(LOCTEXT("OwnershipUnknown", "Output ownership has not been recorded for this publication."))];
+		[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("OwnershipUnknown", "This older publication has no recorded ownership. Select only outputs belonging to this publication; leave shared assets unselected, then save ownership."))];
 	}
 	Details->AddSlot().AutoHeight().Padding(8)
 	[
@@ -239,6 +241,18 @@ void SAssetReferences::Select(const TSharedPtr<FJsonObject>& InEntry)
 		FString Path;
 		if (!Value->TryGetString(Path)) continue;
 		CurrentPaths.Add(Path);
+		if (!bOwnershipKnown)
+		{
+			Details->AddSlot().AutoHeight().Padding(8, 2)
+			[SNew(SCheckBox)
+				.OnCheckStateChanged_Lambda([this, Path](ECheckBoxState State)
+				{
+					if (State == ECheckBoxState::Checked) SelectedOwnedOutputs.Add(Path);
+					else SelectedOwnedOutputs.Remove(Path);
+				})
+				[SNew(STextBlock).Text(FText::FromString(Path))]];
+			continue;
+		}
 		Details->AddSlot().AutoHeight().Padding(8, 2)
 		[
 			SNew(SButton).Text(FText::FromString(Path + (OwnedPaths.Contains(Path) ? TEXT("  [Owned]") : TEXT(""))))
@@ -248,6 +262,11 @@ void SAssetReferences::Select(const TSharedPtr<FJsonObject>& InEntry)
 				return FReply::Handled();
 			})
 		];
+	}
+	if (!bOwnershipKnown)
+	{
+		Details->AddSlot().AutoHeight().Padding(8)
+		[SNew(SButton).Text(LOCTEXT("SaveOwnership", "Save Publication Ownership")).OnClicked(this, &SAssetReferences::SaveOwnership)];
 	}
 	for (const FString& Path : OwnedPaths)
 	{
@@ -262,6 +281,22 @@ void SAssetReferences::Select(const TSharedPtr<FJsonObject>& InEntry)
 			})
 		];
 	}
+}
+
+FReply SAssetReferences::SaveOwnership()
+{
+	FString PublicationId;
+	Selected->TryGetStringField(TEXT("publicationId"), PublicationId);
+	FGuid Id;
+	FString Error;
+	TArray<FString> Paths = SelectedOwnedOutputs.Array();
+	Paths.Sort();
+	if (!FGuid::Parse(PublicationId, Id) || !FAssetCreationPlan::SetPublicationOwnership(Id, Paths, Error))
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Error.IsEmpty() ? TEXT("Invalid publication GUID.") : Error));
+	}
+	Reload();
+	return FReply::Handled();
 }
 
 FReply SAssetReferences::DeleteSelected()

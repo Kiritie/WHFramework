@@ -363,10 +363,10 @@ void FVoxelCommittedJournal::Visit(const FVoxelGenerationBounds& InBounds,
 	TFunctionRef<void(const FIntVector&)> InVisit) const
 {
 	if (!InBounds.IsValid()) return;
-	const FIntVector Minimum(VoxelGeneration::FloorDivide(InBounds.Min.X, 16),
-		VoxelGeneration::FloorDivide(InBounds.Min.Y, 16), VoxelGeneration::FloorDivide(InBounds.Min.Z, 16));
-	const FIntVector Maximum(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, 16),
-		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, 16), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, 16));
+	const FIntVector Minimum(VoxelGeneration::FloorDivide(InBounds.Min.X, VoxelBlock::Size),
+		VoxelGeneration::FloorDivide(InBounds.Min.Y, VoxelBlock::Size), VoxelGeneration::FloorDivide(InBounds.Min.Z, VoxelBlock::Size));
+	const FIntVector Maximum(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, VoxelBlock::Size),
+		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, VoxelBlock::Size), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, VoxelBlock::Size));
 	VisitBounds(Root, 0, 0, 0, 0, Minimum, Maximum, InVisit);
 }
 

@@ -27,15 +27,15 @@ bool FVoxelOverlaySnapshotSet::VisitModifiedOverlays(const FVoxelGenerationBound
 		FIntVector Min;
 		for (int32 Axis = 0; Axis < 3; ++Axis)
 		{
-			const int64 Cell = int64(Section[Axis]) * 16;
-			if (Cell < MIN_int32 || Cell > MAX_int32 - 16)
+			const int64 Cell = int64(Section[Axis]) * VoxelBlock::Size;
+			if (Cell < MIN_int32 || Cell > MAX_int32 - VoxelBlock::Size)
 			{
 				OutError = TEXT("InvalidRequest: Overlay Section bounds overflow");
 				return false;
 			}
 			Min[Axis] = int32(Cell);
 		}
-		if (InBounds.Intersects({Min, Min + FIntVector(16)}) && !InVisit(Section, Snapshot))
+		if (InBounds.Intersects({Min, Min + FIntVector(VoxelBlock::Size)}) && !InVisit(Section, Snapshot))
 		{
 			if (OutError.IsEmpty()) OutError = TEXT("InvalidRequest: Overlay visitor rejected input");
 			return false;
@@ -74,7 +74,7 @@ bool FVoxelOverlaySnapshotSet::EnumerateModifiedSections(const FVoxelGenerationB
 			OutSections.Reset();
 			return false;
 		}
-		const FVoxelGenerationBounds Bounds{ Pair.Key * 16, (Pair.Key + FIntVector(1)) * 16 };
+		const FVoxelGenerationBounds Bounds{ Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size };
 		if (Bounds.Intersects(InBounds))
 		{
 			OutSections.Add(Pair.Key);
@@ -88,7 +88,7 @@ bool FVoxelOverlaySnapshotSet::EnumerateModifiedSections(const FVoxelGenerationB
 			return false;
 		}
 		check(Pair.Value && !Sections.Contains(Pair.Key));
-		if (InBounds.Intersects({Pair.Key * 16, (Pair.Key + FIntVector(1)) * 16})) OutSections.Add(Pair.Key);
+		if (InBounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size})) OutSections.Add(Pair.Key);
 	}
 	return true;
 }

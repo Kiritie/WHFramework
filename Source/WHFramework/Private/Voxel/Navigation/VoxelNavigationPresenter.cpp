@@ -9,6 +9,7 @@
 #include "Voxel/Geometry/VoxelShapeRegistry.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Generation/VoxelSectionWindow.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 #include "Voxel/Rendering/VoxelTerrainFrameContext.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
@@ -40,6 +41,27 @@ namespace
 
 }
 
+struct FVoxelNavigationBlockSource
+{
+	TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe> Natural;
+	TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe> Overlay;
+
+	bool Capture(const FVoxelWorldRuntime& InRuntime, const FIntVector& InKey, FVoxelSectionSnapshot& OutSnapshot)
+	{
+		const auto* Section = InRuntime.FindSection(InKey);
+		if (!Section || Section->Status != EVoxelSectionStatus::DataReady) return false;
+		const auto Committed = InRuntime.FindCommittedOverlay(InKey);
+		if ((Committed && Committed->Revision != Section->CommittedRevision) ||
+			(!Committed && (Section->CommittedRevision != 0 || !Section->Overlay.IsEmpty()))) return false;
+		OutSnapshot.Section = InKey;
+		OutSnapshot.Stamp = Section->Stamp;
+		OutSnapshot.Revision = Section->CommittedRevision;
+		Natural = Section->BaseBlocks;
+		Overlay = Committed;
+		return true;
+	}
+};
+
 struct FVoxelNavigationWorker
 {
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources;
@@ -47,6 +69,10 @@ struct FVoxelNavigationWorker
 	FVoxelSectionSnapshot Section;
 	FVoxelSectionSnapshot Above;
 	FVoxelSectionSnapshot SecondAbove;
+	FVoxelNavigationBlockSource SectionSource;
+	FVoxelNavigationBlockSource AboveSource;
+	FVoxelNavigationBlockSource SecondAboveSource;
+	TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
 	FVoxelNavigationInputVersion Version;
 	TSharedPtr<FVoxelNavigationSectionConsumers, ESPMode::ThreadSafe> Consumers;
 	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
@@ -59,6 +85,38 @@ struct FVoxelNavigationWorker
 	{
 		return bCapacityBlocked && Resources->ReleaseVersionExcludingOwner(Consumer) <= BlockedReleaseVersion ?
 			EVoxelTaskBlockReason::Memory : EVoxelTaskBlockReason::None;
+	}
+
+	bool Materialize(FVoxelNavigationBlockSource& InSource, FVoxelSectionSnapshot& InOutSnapshot,
+		const TAtomic<bool>& InCancel, FString& OutError)
+	{
+		if (!InOutSnapshot.Blocks.IsEmpty()) return true;
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ScratchLease;
+		TArray<FVoxelBlockState> Scratch;
+		if (!InSource.Natural)
+		{
+			const uint64 Bytes = VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(VoxelBlock::Volume);
+			const auto Admission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Working, Bytes, ScratchLease,
+				0, InputLease->Bytes(), 1);
+			if (Admission != EVoxelTerrainResourceAdmission::Granted)
+			{
+				OutError = Admission == EVoxelTerrainResourceAdmission::CapacityBlocked ?
+					TEXT("CapacityBlocked: navigation natural blocks") : TEXT("Invalid navigation natural block capacity");
+				return false;
+			}
+			Scratch.SetNumUninitialized(VoxelBlock::Volume);
+			if (!Generator->GenerateSectionWindow(InOutSnapshot.Section, FVoxelSectionWindow(), MakeArrayView(Scratch),
+				OutError, &InCancel, ScratchLease.Get(), true)) return false;
+		}
+		const auto& Natural = InSource.Natural ? *InSource.Natural : Scratch;
+		if (Natural.Num() != VoxelBlock::Volume) return false;
+		InOutSnapshot.Blocks.Reserve(VoxelBlock::Volume);
+		InOutSnapshot.Blocks.SetNumUninitialized(VoxelBlock::Volume);
+		for (int32 Index = 0; Index < Natural.Num(); ++Index) InOutSnapshot.Blocks[Index] = Natural[Index].Pack();
+		if (InSource.Overlay)
+			for (const auto& Cell : InSource.Overlay->Blocks) InOutSnapshot.Blocks[Cell.Key] = Cell.Value.Pack();
+		InSource = {};
+		return true;
 	}
 
 	FVoxelTaskResult Execute(const TAtomic<bool>& InCancel)
@@ -93,7 +151,10 @@ struct FVoxelNavigationWorker
 				TEXT("InvalidRequest: navigation result metadata");
 			return false;
 		};
-		if (GrantMetadata(EVoxelTerrainResourcePool::Input, VoxelBoundedAllocation::WorkerSharedBytes<FVoxelNavigationTaskPayload>(), PayloadLease) &&
+		const bool bInputsReady = !Generator || (Materialize(SectionSource, Section, InCancel, Result.Error) &&
+			(!Version.AboveToken || Materialize(AboveSource, Above, InCancel, Result.Error)) &&
+			(!Version.SecondAboveToken || Materialize(SecondAboveSource, SecondAbove, InCancel, Result.Error)));
+		if (bInputsReady && GrantMetadata(EVoxelTerrainResourcePool::Input, VoxelBoundedAllocation::WorkerSharedBytes<FVoxelNavigationTaskPayload>(), PayloadLease) &&
 			GrantMetadata(EVoxelTerrainResourcePool::Staged, VoxelBoundedAllocation::WorkerSharedBytes<FVoxelNavigationSurface>() +
 				VoxelBoundedAllocation::WorkerSharedBytes<FVoxelNavigationSurfaceAccess>(), SurfaceLease))
 		{
@@ -573,9 +634,11 @@ bool FVoxelNavigationPresenter::RequestSection(const FIntVector& InSection)
 	const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
 	if (!Admission.Worker)
 	{
+		const bool bStandalone = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+		const uint64 HaloBytes = bStandalone ? 0 : 6 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(VoxelBlock::FaceArea);
 		const uint64 InputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelNavigationWorker>() +
-			(Version.SecondAboveToken ? 3 : (Version.AboveToken ? 2 : 1)) * (VoxelBoundedAllocation::InitialGrowBytes<uint32>(4096) +
-				6 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(256));
+			(Version.SecondAboveToken ? 3 : (Version.AboveToken ? 2 : 1)) *
+			(VoxelBoundedAllocation::InitialGrowBytes<uint32>(VoxelBlock::Volume) + HaloBytes);
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease;
 		const auto InputAdmission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input, InputBytes, InputLease,
 			0, StorageLease ? StorageLease->Bytes() : 0, int32(StorageLease.IsValid()) + 1);
@@ -598,9 +661,16 @@ bool FVoxelNavigationPresenter::RequestSection(const FIntVector& InSection)
 		Worker->Consumers = InputLeases.FindChecked(InSection).Consumers;
 		Worker->Registry = Module.GetRegistry();
 		Worker->Shapes = Module.GetShapes();
-		if (!Module.GetRuntime()->CaptureSnapshot(InSection, Worker->Section, Worker->InputLease) ||
-			(Version.AboveToken && !Module.GetRuntime()->CaptureSnapshot(InSection + FIntVector(0, 0, 1), Worker->Above, Worker->InputLease)) ||
-			(Version.SecondAboveToken && !Module.GetRuntime()->CaptureSnapshot(InSection + FIntVector(0, 0, 2), Worker->SecondAbove, Worker->InputLease)))
+		if (bStandalone) Worker->Generator = Module.GetGenerator();
+		const auto& Runtime = *Module.GetRuntime();
+		const auto Capture = [&](const FIntVector& Key, FVoxelNavigationBlockSource& Source, FVoxelSectionSnapshot& Snapshot)
+		{
+			if (bStandalone) return Worker->Generator && Source.Capture(Runtime, Key, Snapshot);
+			return Runtime.CaptureSnapshot(Key, Snapshot, Worker->InputLease);
+		};
+		if (!Capture(InSection, Worker->SectionSource, Worker->Section) ||
+			(Version.AboveToken && !Capture(InSection + FIntVector(0, 0, 1), Worker->AboveSource, Worker->Above)) ||
+			(Version.SecondAboveToken && !Capture(InSection + FIntVector(0, 0, 2), Worker->SecondAboveSource, Worker->SecondAbove)))
 		{
 			Admission.Worker.Reset();
 			return false;
@@ -795,7 +865,7 @@ bool FVoxelNavigationPresenter::ApplyPrepared(const FIntVector& InSection)
 		Component->AttachToComponent(Owner->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
 		Component->RegisterComponent();
 	}
-	Component->SetWorldLocation(FVector(InSection * 16) * Module.BlockSize());
+	Component->SetWorldLocation(FVector(InSection * VoxelBlock::Size) * Module.BlockSize());
 	Payload->Surface->WorkReceipt = Payload->WorkReceipt;
 	Component->Apply(Payload->Surface);
 	PublishedVersions.FindOrAdd(InSection) = Version;

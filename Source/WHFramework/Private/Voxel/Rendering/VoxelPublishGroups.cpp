@@ -2,25 +2,10 @@
 
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
-#include "Voxel/Rendering/VoxelViewTypes.h"
 #include "Voxel/Rendering/VoxelStreamingGeometry.h"
 
 namespace
 {
-	bool IsTransitionOwner(
-		const FVoxelPublishFootprint& InTransition,
-		const FVoxelPublishFootprint& InOwner)
-	{
-		if (!InTransition.bTransition || InOwner.bTransition ||
-			InTransition.Key.Coordinate != InOwner.Key.Coordinate ||
-			InTransition.Key.Level != InOwner.Key.Level)
-		{
-			return false;
-		}
-		return (InTransition.Key.Representation == 4 && InOwner.Key.Representation == 2) ||
-			(InTransition.Key.Representation == 5 && InOwner.Key.Representation == 3);
-	}
-
 	bool Interacts(
 		const FVoxelPublishFootprint& A,
 		const FVoxelPublishFootprint& B)
@@ -37,12 +22,6 @@ namespace
 		const double Y =
 			FMath::Min(A.Bounds.Max.Y, B.Bounds.Max.Y) -
 			FMath::Max(A.Bounds.Min.Y, B.Bounds.Min.Y);
-
-		if (A.bTransition || B.bTransition)
-		{
-			return (X >= 0.0 && Y > 0.0) ||
-				(Y >= 0.0 && X > 0.0);
-		}
 
 		const double Z = FMath::Min(A.Bounds.Max.Z, B.Bounds.Max.Z) - FMath::Max(A.Bounds.Min.Z, B.Bounds.Min.Z);
 		return X > 0.0 && Y > 0.0 && (A.Key.Representation >= 2 || B.Key.Representation >= 2 || Z > 0.0);
@@ -129,7 +108,6 @@ bool FVoxelPublishGroupContinuation::Add(const FVoxelPublishFootprint& InFootpri
 	GroupIndices.Add(INDEX_NONE);
 	if (const int32* Previous = Keys.Find(InFootprint.Key)) Parents[FindRoot(*Previous)] = Index;
 	else Keys.Add(InFootprint.Key, Index);
-	if (!InFootprint.bTransition) Owners.Add(InFootprint.Key, Index);
 	if (InFootprint.Bounds.IsValid)
 	{
 		FInterval Node;
@@ -159,20 +137,6 @@ bool FVoxelPublishGroupContinuation::Advance(const int32 InMaximumOperations, co
 		if (Phase == 1)
 		{
 			if (!Footprints.IsValidIndex(Cursor)) { Phase = 2; Cursor = 0; continue; }
-			const auto& Transition = Footprints[Cursor];
-			if (Transition.bTransition)
-			{
-				auto Owner = Transition.Key;
-				if (Owner.Representation == 4) Owner.Representation = 2;
-				else if (Owner.Representation == 5) Owner.Representation = 3;
-				if (const int32* Index = Owners.Find(Owner); Index && IsTransitionOwner(Transition, Footprints[*Index]))
-					Parents[FindRoot(*Index)] = FindRoot(Cursor);
-			}
-			++Cursor;
-		}
-		else if (Phase == 2)
-		{
-			if (!Footprints.IsValidIndex(Cursor)) { Phase = 3; Cursor = 0; continue; }
 			const auto& Current = Footprints[Cursor];
 			if (!Current.Bounds.IsValid) { ++Cursor; bQueryStarted = false; continue; }
 			if (!bQueryStarted)
@@ -192,20 +156,20 @@ bool FVoxelPublishGroupContinuation::Advance(const int32 InMaximumOperations, co
 			++ComparedFootprints;
 			if (Interacts(Current, Other)) Parents[FindRoot(Node.Footprint)] = FindRoot(Cursor);
 		}
-		else if (Phase == 3)
+		else if (Phase == 2)
 		{
-			if (!Footprints.IsValidIndex(Cursor)) { Phase = 4; return true; }
+			if (!Footprints.IsValidIndex(Cursor)) { Phase = 3; return true; }
 			const int32 Root = FindRoot(Cursor);
 			GroupIndices[Cursor++] = Ordinals.FindOrAdd(Root, Ordinals.Num());
 		}
 		else return true;
 	}
-	return Phase == 4;
+	return Phase == 3;
 }
 
 const TArray<int32>& FVoxelPublishGroupContinuation::GetGroupIndices() const
 {
-	check(Phase == 4);
+	check(Phase == 3);
 	return GroupIndices;
 }
 
@@ -227,15 +191,12 @@ FBox FVoxelPublishGroupPlanner::OwnershipBounds(
 	switch (InKey.Representation)
 	{
 	case 0:
-	case 1:
-		BaseSide = FVoxelViewKey().GetSide();
+		BaseSide = VoxelBlock::Size;
 		break;
 	case 2:
-	case 4:
 		BaseSide = 16;
 		break;
 	case 3:
-	case 5:
 		BaseSide = 16;
 		break;
 	default:
@@ -256,9 +217,9 @@ FBox FVoxelPublishGroupPlanner::PublicationBounds(
 	const double InBlockSize,
 	const FBox& InPresentedBounds,
 	const FBox& InDesiredBounds,
-	const bool bInTransition, const FVoxelLodTopologySettings& InLod)
+	const FVoxelLodTopologySettings& InLod)
 {
-	FBox Bounds = bInTransition ? FBox(ForceInit) : OwnershipBounds(InKey, InBlockSize, InLod);
+	FBox Bounds = OwnershipBounds(InKey, InBlockSize, InLod);
 	Bounds += InPresentedBounds;
 	Bounds += InDesiredBounds;
 	return Bounds;
@@ -308,7 +269,6 @@ void FVoxelPublishGroupPlanner::Build(
 		}
 		Active.Add(Index);
 	}
-	TMap<FVoxelPublishGroupKey, int32> Owners;
 	TMap<FVoxelPublishGroupKey, int32> Keys;
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
@@ -316,24 +276,6 @@ void FVoxelPublishGroupPlanner::Build(
 		if (const int32* Other = Keys.Find(InFootprints[Index].Key))
 			Parents[FindRoot(Parents, *Other)] = FindRoot(Parents, Index);
 		else Keys.Add(InFootprints[Index].Key, Index);
-		if (!InFootprints[Index].bTransition)
-		{
-			Owners.Add(InFootprints[Index].Key, Index);
-		}
-	}
-	for (int32 Index = 0; Index < Count; ++Index)
-	{
-		const FVoxelPublishFootprint& Transition = InFootprints[Index];
-		if (!Transition.bTransition) continue;
-		FVoxelPublishGroupKey OwnerKey = Transition.Key;
-		if (OwnerKey.Representation == 4) OwnerKey.Representation = 2;
-		else if (OwnerKey.Representation == 5) OwnerKey.Representation = 3;
-		else continue;
-		if (const int32* OwnerIndex = Owners.Find(OwnerKey);
-			OwnerIndex && IsTransitionOwner(Transition, InFootprints[*OwnerIndex]))
-		{
-			Parents[FindRoot(Parents, *OwnerIndex)] = FindRoot(Parents, Index);
-		}
 	}
 
 	TMap<int32, int32> Ordinals;

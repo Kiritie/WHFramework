@@ -1,4 +1,5 @@
 #include "Voxel/Authoring/VoxelAssetEditing.h"
+#include "VoxelAssetIconSource.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
@@ -203,6 +204,24 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 		Journal->SetArrayField(TEXT("Assets"), Entries);
 		TArray<FString> Filenames;
 		IFileManager::Get().FindFiles(Filenames, *(FPackageName::LongPackageNameToFilename(InAsset.Data.Paths.Meshes) / TEXT("*.png")), true, false);
+		FString ManagedIconPlaceholder;
+		const FString Placeholder = InAsset.Data.Paths.Meshes / (InAsset.Data.Id.ToString(EGuidFormats::Digits) + TEXT(".png"));
+		if (!VoxelAssetIconSource::Resolve(Placeholder, ManagedIconPlaceholder))
+		{
+			OutReport = TEXT("Cannot resolve the managed icon source directory.");
+			return false;
+		}
+		TArray<FString> ExternalFilenames;
+		IFileManager::Get().FindFiles(ExternalFilenames, *(FPaths::GetPath(ManagedIconPlaceholder) / TEXT("*.png")), true, false);
+		for (const FString& Filename : ExternalFilenames)
+		{
+			if (Filenames.Contains(Filename))
+			{
+				OutReport = TEXT("An icon source exists in both Content and Assets: ") + Filename;
+				return false;
+			}
+			Filenames.Add(Filename);
+		}
 		TArray<TSharedPtr<FJsonValue>> Files;
 		for (const FString& Filename : Filenames)
 		{
@@ -214,8 +233,13 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 			}
 			const FString Old = InAsset.Data.Paths.Meshes / Filename;
 			const FString New = (InAsset.GetManagedRoot() / InAsset.Data.Id.ToString(EGuidFormats::Digits)) / Filename;
-			const FString OldFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(Old, TEXT("")), TEXT(".png"));
-			const FString NewFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(New, TEXT("")), TEXT(".png"));
+			FString OldFile;
+			FString NewFile;
+			if (!VoxelAssetIconSource::ResolveExisting(Old, OldFile) || !VoxelAssetIconSource::Resolve(New, NewFile))
+			{
+				OutReport = TEXT("An icon source path cannot be resolved: ") + Filename;
+				return false;
+			}
 			const FString Hash = FVoxelAssetBaker::FileHash(OldFile);
 			if (Hash.IsEmpty() || IFileManager::Get().FileExists(*NewFile))
 			{
@@ -240,8 +264,8 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 				OutReport = TEXT("A recorded icon source is missing, outside the old directory, or has changed: ") + SourceFile;
 				return false;
 			}
-			const FString Filename = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(SourceFile, TEXT("")), TEXT(".png"));
-			if (FVoxelAssetBaker::FileHash(Filename) != *ExpectedHash)
+			FString Filename;
+			if (!VoxelAssetIconSource::ResolveExisting(SourceFile, Filename) || FVoxelAssetBaker::FileHash(Filename) != *ExpectedHash)
 			{
 				OutReport = TEXT("A recorded icon source is missing or has changed: ") + SourceFile;
 				return false;
@@ -395,8 +419,13 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 			OutReport = TEXT("Invalid source-file relocation entry; inspect the journal: ") + JournalFile;
 			return false;
 		}
-		const FString OldFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(Old, TEXT("")), TEXT(".png"));
-		const FString NewFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(New, TEXT("")), TEXT(".png"));
+		FString OldFile;
+		FString NewFile;
+		if (!VoxelAssetIconSource::ResolveExisting(Old, OldFile) || !VoxelAssetIconSource::Resolve(New, NewFile))
+		{
+			OutReport = TEXT("An icon source path cannot be resolved; inspect the journal: ") + JournalFile;
+			return false;
+		}
 		const bool bOldExists = IFileManager::Get().FileExists(*OldFile);
 		const bool bNewExists = IFileManager::Get().FileExists(*NewFile);
 		if (bOldExists && !bNewExists && !bMoved)
@@ -451,7 +480,8 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 		if (const FString* NewFile = RemappedFiles.Find(SourceFile))
 		{
 			const FString* Hash = UpdatedBuild.SourceHashes.Find(SourceFile);
-			if (!Hash || *Hash != FVoxelAssetBaker::FileHash(FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(*NewFile, TEXT("")), TEXT(".png"))))
+			FString Filename;
+			if (!Hash || !VoxelAssetIconSource::ResolveExisting(*NewFile, Filename) || *Hash != FVoxelAssetBaker::FileHash(Filename))
 			{
 				OutReport = TEXT("A build source file does not match its saved hash; inspect the journal: ") + JournalFile;
 				return false;
@@ -462,8 +492,9 @@ bool FVoxelAssetEditing::ExecuteManagedRelocation(UVoxelAsset& InAsset, FString&
 			UpdatedBuild.SourceHashes.Add(SourceFile, PreservedHash);
 		}
 		const FString* FinalHash = UpdatedBuild.SourceHashes.Find(SourceFile);
+		FString Filename;
 		if (FPaths::GetPath(SourceFile) != NewDirectory || !FinalHash || FinalHash->IsEmpty() ||
-			FVoxelAssetBaker::FileHash(FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(SourceFile, TEXT("")), TEXT(".png"))) != *FinalHash)
+			!VoxelAssetIconSource::ResolveExisting(SourceFile, Filename) || FVoxelAssetBaker::FileHash(Filename) != *FinalHash)
 		{
 			OutReport = TEXT("A build source file was not included in the relocation journal: ") + SourceFile;
 			return false;
@@ -528,7 +559,8 @@ bool FVoxelAssetRelocationResumeTest::RunTest(const FString& Parameters)
 	const FString OldImage = OldDirectory / ImageName;
 	const FString NewImage = NewDirectory / ImageName;
 	const FString OldImageFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(OldImage, TEXT("")), TEXT(".png"));
-	const FString NewImageFile = FPackageName::LongPackageNameToFilename(FPaths::ChangeExtension(NewImage, TEXT("")), TEXT(".png"));
+	FString NewImageFile;
+	if (!TestTrue(TEXT("The new icon source resolves outside Content"), VoxelAssetIconSource::Resolve(NewImage, NewImageFile))) return false;
 	FAssetRegistryModule::AssetCreated(Source);
 	ON_SCOPE_EXIT
 	{
