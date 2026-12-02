@@ -49,6 +49,13 @@ struct WHFRAMEWORK_API FVoxelTerrainPageCostLimits
 	bool Accepts(const FVoxelTerrainPageCost& InCost) const;
 };
 
+struct FVoxelTerrainStageOutputCounts
+{
+	int64 Pages = 0;
+	int64 ResolutionFloorPages = 0;
+	int32 FailedRoots = 0;
+};
+
 // Runtime 候选只复制根引用；变化节点采用 COW，旧候选不能改写已接受的缓存。
 struct WHFRAMEWORK_API FVoxelTerrainStageCache
 {
@@ -76,6 +83,9 @@ struct WHFRAMEWORK_API FVoxelTerrainStageCache
 	bool IsRetryReady() const;
 	bool HasPendingWork() const;
 	uint64 GetOutputVersion() const;
+	FVoxelTerrainStageOutputCounts GetOutputCounts() const;
+	const FVoxelTerrainGeometry* FindPageAt(EVoxelTerrainRepresentation InRepresentation, const FIntVector& InCell) const;
+	bool VisitPages(TFunctionRef<bool(const FVoxelTerrainGeometry&, bool)> InVisitor) const;
 	bool AccumulateRetainedInput(const FVoxelTerrainResources& InResources, const FVoxelTerrainStageCache* InOther,
 		TConstArrayView<uint64> InExcludedSerials, uint64& InOutBytes, int32& InOutLeaseCount, bool bInIncludeCoverage = true) const;
 	void VisitRetainedCoverage(TFunctionRef<void(const FVoxelCoverageIndex&)> InVisitor) const;
@@ -105,6 +115,13 @@ struct WHFRAMEWORK_API FVoxelTerrainStagePlan
 	TMap<FVoxelTerrainSpatialKey, FVoxelTerrainPageCost> Costs;
 };
 
+enum class EVoxelTerrainStageExport : uint8
+{
+	Always,
+	WhenChanged,
+	CacheOnly
+};
+
 class WHFRAMEWORK_API FVoxelTerrainStagePlanner
 {
 public:
@@ -117,7 +134,7 @@ public:
 		int32 InMaximumSamplesPerAxis, int32 InWorldMinZ, int32 InWorldMaxZ, double InTargetPixels,
 		uint64 InGeneratorIdentity, uint64 InMaterialRevision, FVoxelTerrainStagePlan& OutPlan, FString& OutError,
 		const FVoxelCoverageIndex* InPredecessorCoverage, const FVoxelTerrainPageCostLimits& InCostLimits,
-		FVoxelTerrainStageCache& InCache, int32 InRootBudget = 64, bool bInExportUnchangedOutput = true);
+		FVoxelTerrainStageCache& InCache, int32 InRootBudget = 64, EVoxelTerrainStageExport InExport = EVoxelTerrainStageExport::Always);
 	static bool ExportCurrentPlan(FVoxelTerrainStageCache& InCache, FVoxelTerrainStagePlan& OutPlan, FString& OutError,
 		bool bInInputAlreadyAccounted = false);
 

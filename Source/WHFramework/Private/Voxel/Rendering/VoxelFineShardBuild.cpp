@@ -239,11 +239,65 @@ FVoxelFineShardSampler::FVoxelFineShardSampler(TSharedRef<const FVoxelGeneration
 {
 }
 
+bool FVoxelFineNeighborBases::CopyWindow(const FIntVector& InOffset, const FVoxelSectionWindow& InWindow,
+	TArrayView<FVoxelBlockState> OutBlocks) const
+{
+	for (uint8 Face = 0; Face < UE_ARRAY_COUNT(Faces); ++Face)
+	{
+		if (VoxelCoord::Direction(Face) != InOffset) continue;
+		if (NaturalAirFaces & (1 << Face))
+		{
+			check(InWindow.Num() == OutBlocks.Num());
+			for (auto& Block : OutBlocks) Block = FVoxelBlockState{};
+			return true;
+		}
+		const auto Base = Faces[Face].Pin();
+		if (!Base) return false;
+		check(Base->Num() == VoxelBlock::Volume && InWindow.Num() == OutBlocks.Num());
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineReuseNeighborWindow);
+		const FIntVector Size = InWindow.Max - InWindow.Min;
+		const FVoxelBlockState* First = Base->GetData() + VoxelCoord::Linear(InWindow.Min);
+		if (Size.X == VoxelBlock::Size && Size.Y == VoxelBlock::Size)
+		{
+			FMemory::Memcpy(OutBlocks.GetData(), First, OutBlocks.Num() * sizeof(FVoxelBlockState));
+			return true;
+		}
+		FVoxelBlockState* Destination = OutBlocks.GetData();
+		for (int32 Z = 0; Z < Size.Z; ++Z)
+		{
+			const FVoxelBlockState* Slice = First + Z * VoxelBlock::FaceArea;
+			if (Size.X == VoxelBlock::Size)
+			{
+				const int32 Count = Size.X * Size.Y;
+				FMemory::Memcpy(Destination, Slice, Count * sizeof(FVoxelBlockState));
+				Destination += Count;
+				continue;
+			}
+			for (int32 Y = 0; Y < Size.Y; ++Y)
+			{
+				const FVoxelBlockState* Row = Slice + Y * VoxelBlock::Size;
+				if (Size.X == 1) *Destination = *Row;
+				else FMemory::Memcpy(Destination, Row, Size.X * sizeof(FVoxelBlockState));
+				Destination += Size.X;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
 void FVoxelFineShardSampler::SetCenterBases(
 	TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> InBases)
 {
 	check(!bInitialized);
 	CenterBases = InBases;
+}
+
+void FVoxelFineShardSampler::SetNeighborBases(const FVoxelFineNeighborBases& InBases, const bool bInRequireExistingBases)
+{
+	check(!bInitialized);
+	NeighborBases = &InBases;
+	bRequireExistingBases = bInRequireExistingBases;
 }
 
 void FVoxelFineShardSampler::SetExternalModelQuery(const FVoxelRegistrySnapshot& InRegistry, const double InBlockSizeCm,
@@ -680,11 +734,19 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 			if (Base) FrozenBase = MakeArrayView(*Base);
 		}
 		TArray<FVoxelBlockState, TFixedAllocator<VoxelBlock::Volume>> Blocks;
+		bool bReusedNeighbor = false;
 		if (FrozenBase.IsEmpty() && bWithinWorld)
 		{
 			// 本地栈候选仅成功后复制进快照，失败时允许直接丢弃。
 			Blocks.SetNumUninitialized(Window.Num());
-			if (!Generator->GenerateSectionWindow(Key, Window, MakeArrayView(Blocks), OutError, &InCancel, nullptr, true, &ColumnScratch))
+			bReusedNeighbor = NeighborBases && Span == 1 && NeighborBases->CopyWindow(Offset, Window, MakeArrayView(Blocks));
+			if (!bReusedNeighbor && bRequireExistingBases)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineFrozenInputExpired);
+				OutError = TEXT("Fine natural input expired before sampling");
+				return EVoxelFineBuildProgress::Canceled;
+			}
+			if (!bReusedNeighbor && !Generator->GenerateSectionWindow(Key, Window, MakeArrayView(Blocks), OutError, &InCancel, nullptr, true, &ColumnScratch))
 			{
 				if (InCancel.Load())
 				{
@@ -709,7 +771,9 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 		if (ExternalStatus != EVoxelFineBuildProgress::Working) return ExternalStatus;
 		CopySection(Key, Window, Natural);
 #if !UE_BUILD_SHIPPING
-		ReusedNaturalCells += FrozenBase.Num();
+		const int32 ReusedFaceCells = bReusedNeighbor ? Window.Num() : 0;
+		ReusedHaloCells += ReusedFaceCells;
+		ReusedNaturalCells += FrozenBase.Num() + ReusedFaceCells;
 #endif
 		++NextSection;
 		if (InCancel.Load())
@@ -737,9 +801,10 @@ EVoxelFineBuildProgress FVoxelFineShardSampler::Advance(const int32 InMaximumSec
 		const FIntVector Min = Samples->Attempt.Input.Shard.Min;
 		const uint64 ReferenceChecks = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelColumnScratch")) && ColumnScratch.Hits > 0
 			? (ColumnScratch.Hits - 1) / 1024 + 1 : 0;
-		UE_LOG(LogTemp, Display, TEXT("Fine section window sample: min=(%d,%d,%d) side=%d sections=%d outputCells=%llu naturalCells=%llu reusedNaturalCells=%llu fullSectionCells=%llu directSpanBytes=%llu coreColumnsComputed=%llu coreColumnsReused=%llu columnReferenceChecks=%llu"),
+		UE_LOG(LogTemp, Display, TEXT("Fine section window sample: min=(%d,%d,%d) side=%d sections=%d outputCells=%llu naturalCells=%llu reusedNaturalCells=%llu fullSectionCells=%llu directSpanBytes=%llu coreColumnsComputed=%llu coreColumnsReused=%llu columnReferenceChecks=%llu reusedHaloCells=%llu existingInputsOnly=%d"),
 			Min.X, Min.Y, Min.Z, Samples->Snapshot.GridSide, RequiredSections.Num(), OutputCells, NaturalCells, ReusedNaturalCells, uint64(RequiredSections.Num()) * VoxelBlock::Volume,
-			(NaturalCells - ReusedNaturalCells) * sizeof(FVoxelBlockState), ColumnScratch.Misses, ColumnScratch.Hits, ReferenceChecks);
+			(NaturalCells - ReusedNaturalCells) * sizeof(FVoxelBlockState), ColumnScratch.Misses, ColumnScratch.Hits, ReferenceChecks,
+			ReusedHaloCells, bRequireExistingBases ? 1 : 0);
 #endif
 	}
 	OutError.Reset();

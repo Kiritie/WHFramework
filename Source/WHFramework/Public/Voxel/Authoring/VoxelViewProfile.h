@@ -164,6 +164,7 @@ struct WHFRAMEWORK_API FVoxelStreamingPerformanceBudget
 		meta = (ClampMin = "1"))
 	int32 DataAdmissionPerFrame = 128;
 
+	// 有几何的近景结果每帧交接上限。空区段仍受总结果数和主线程耗时预算限制。
 	UPROPERTY(
 		EditAnywhere,
 		BlueprintReadOnly,

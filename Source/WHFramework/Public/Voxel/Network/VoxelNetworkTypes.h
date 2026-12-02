@@ -10,7 +10,7 @@
 class UPackageMap;
 class FVoxelTerrainResourceLease;
 
-static constexpr uint32 VoxelProtocolVersion = 13;
+static constexpr uint32 VoxelProtocolVersion = 15;
 
 USTRUCT()
 struct WHFRAMEWORK_API FVoxelRPCPacket
@@ -173,6 +173,7 @@ struct WHFRAMEWORK_API FVoxelRepresentationRequest
 	uint64 KnownRevision = 0;
 	FVoxelTerrainGeometry Geometry;
 	uint64 Serial = 0;
+	uint32 Part = 0;
 };
 
 // Worker 解码的不可变正文直接交给后续 Worker，租约覆盖其整个引用生命周期。
@@ -189,6 +190,8 @@ struct WHFRAMEWORK_API FVoxelRepresentationReply
 	uint64 Serial = 0;
 	uint64 Revision = 0;
 	EVoxelRepresentationReplyKind Kind = EVoxelRepresentationReplyKind::Retry;
+	uint32 Part = 0;
+	bool bLastPart = true;
 	TArray<uint8> Data;
 	TSharedPtr<const FVoxelRepresentationReplyData, ESPMode::ThreadSafe> SharedData;
 

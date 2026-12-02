@@ -50,7 +50,7 @@ void UVoxelModuleNetworkComponent::AdvanceRepresentationSubscriptions(const doub
 		}
 		const auto Record = State.Retiring.Records[State.RetirementCursor];
 		const auto Type = static_cast<EVoxelRepresentationWireType>(uint8(Record->Geometry.Key.Representation) - 1);
-		if (!IsRepresentationInRange(ObserverCell, Type, {Record->Min, Record->Max}, WorldModule->GetViewSettings()))
+		if (!MayServeRepresentation(Type, {Record->Min, Record->Max}))
 		{
 			const auto Current = State.Index.Find(Record->Geometry.Key);
 			FString Error;
@@ -62,7 +62,10 @@ void UVoxelModuleNetworkComponent::AdvanceRepresentationSubscriptions(const doub
 	{
 		if (!State.PendingWire.IsEmpty())
 		{
-			if (!Send(EVoxelMessage::RepresentationInvalidate, State.PendingWire, EVoxelTransferPriority::Normal)) return;
+			const auto Record = State.Index.Find(State.PendingGeometry.Key);
+			const auto Type = static_cast<EVoxelRepresentationWireType>(uint8(State.PendingGeometry.Key.Representation) - 1);
+			if (Record && Record->Geometry == State.PendingGeometry && MayServeRepresentation(Type, {Record->Min, Record->Max}) &&
+				!Send(EVoxelMessage::RepresentationInvalidate, State.PendingWire, EVoxelTransferPriority::Normal)) return;
 			State.PendingWire.Empty();
 			State.WireLease.Reset();
 			continue;
@@ -118,6 +121,7 @@ void UVoxelModuleNetworkComponent::AdvanceRepresentationSubscriptions(const doub
 			Message.Entries.Add({Record->Geometry, Revision});
 			FString Error;
 			if (!FVoxelNetworkCodec::EncodeRepresentationInvalidate(Message, State.PendingWire, Error)) { Fail(Error); return; }
+			State.PendingGeometry = Record->Geometry;
 			++State.LocalCursor;
 			continue;
 		}
@@ -213,9 +217,9 @@ bool UVoxelModuleNetworkComponent::TryApplyRepresentationReply(const uint64 InSe
 	};
 	const auto& Request = Pending->Request;
 	const FVoxelTerrainSpatialKey Key{static_cast<EVoxelTerrainRepresentation>(uint8(Request.Type) + 1), Request.Key.Coordinate, Request.Key.Level};
-	const auto* Geometry = WorldModule->GetCurrentInterest().Geometry.Find(Key);
+	const auto Interest = WorldModule->GetRemoteRepresentationInterest(Key, &Request.Geometry);
 	if (Pending->RequestSession != Session || Pending->WorldEpoch != WorldModule->GetWorldEpoch() ||
-		Pending->OwnerIncarnation != TaskOwnerIncarnation || !Geometry || *Geometry != Request.Geometry)
+		Pending->OwnerIncarnation != TaskOwnerIncarnation || !Interest)
 	{
 		Remove();
 		return true;
@@ -231,7 +235,7 @@ bool UVoxelModuleNetworkComponent::TryApplyRepresentationReply(const uint64 InSe
 		return true;
 	}
 	FString Error;
-	if (!WorldModule->ApplyRemoteRepresentation(Pending->Reply, Error))
+	if (!WorldModule->ApplyRemoteRepresentation(Pending->Reply, Request.Geometry, Error))
 	{
 		if (Error == TEXT("Remote terrain input capacity deferred") || Error == TEXT("Remote terrain admission deferred"))
 		{
@@ -265,9 +269,9 @@ void UVoxelModuleNetworkComponent::AdvancePendingRepresentations(const double In
 		const uint64 Serial = Entry.Key;
 		const auto& Request = Entry.Value.Request;
 		const FVoxelTerrainSpatialKey Key{static_cast<EVoxelTerrainRepresentation>(uint8(Request.Type) + 1), Request.Key.Coordinate, Request.Key.Level};
-		const auto* Geometry = WorldModule->GetCurrentInterest().Geometry.Find(Key);
+		const auto Interest = WorldModule->GetRemoteRepresentationInterest(Key, &Request.Geometry);
 		if (Entry.Value.RequestSession != Session || Entry.Value.WorldEpoch != WorldModule->GetWorldEpoch() ||
-			Entry.Value.OwnerIncarnation != TaskOwnerIncarnation || !Geometry || *Geometry != Request.Geometry)
+			Entry.Value.OwnerIncarnation != TaskOwnerIncarnation || !Interest)
 		{
 			const uint64 Bytes = Entry.Value.bHasReply ? RetainedRepresentationBytes(Entry.Value.Reply) : 0;
 			check(PendingRepresentationBytes >= Bytes);

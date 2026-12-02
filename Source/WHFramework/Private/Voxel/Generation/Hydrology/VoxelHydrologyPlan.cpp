@@ -11,6 +11,13 @@
 
 namespace
 {
+	bool PreferRiverSection(bool bCandidateWet, double CandidateDistanceSquared, const FVoxelStableId& CandidateId,
+		bool bCurrentWet, double CurrentDistanceSquared, const FVoxelStableId& CurrentId)
+	{
+		if (bCandidateWet != bCurrentWet) return bCandidateWet;
+		return CandidateDistanceSquared < CurrentDistanceSquared || (CandidateDistanceSquared == CurrentDistanceSquared && CandidateId < CurrentId);
+	}
+
 	int32 NextHydrologyPlanCapacity(const int32 InRequired, const int32 InCapacity)
 	{
 		return int32(FMath::Min<int64>(MAX_int32,
@@ -54,7 +61,7 @@ namespace
 		FVoxelRiverShapePoint Result;
 		Result.Position.X = Blend(A.Position.X, B.Position.X);
 		Result.Position.Y = Blend(A.Position.Y, B.Position.Y);
-		Result.WaterZ = Blend(A.WaterZ, B.WaterZ);
+		Result.WaterZ = VoxelHydrology::InterpolateRiverWaterLevel(A.WaterZ, B.WaterZ, Numerator, Denominator);
 		Result.BedHalfWidth = Blend(A.BedHalfWidth, B.BedHalfWidth);
 		Result.WaterHalfWidth = Blend(A.WaterHalfWidth, B.WaterHalfWidth);
 		Result.BankWidth = Blend(A.BankWidth, B.BankWidth);
@@ -243,7 +250,7 @@ namespace
 		};
 		FVoxelRiverMeanderPoint Result;
 		Result.Position = FIntPoint(Blend(A.Position.X, B.Position.X), Blend(A.Position.Y, B.Position.Y));
-		Result.WaterZ = Blend(A.WaterZ, B.WaterZ);
+		Result.WaterZ = VoxelHydrology::InterpolateRiverWaterLevel(A.WaterZ, B.WaterZ, InNumerator, InDenominator);
 		Result.BedHalfWidth = Blend(A.BedHalfWidth, B.BedHalfWidth);
 		Result.WaterHalfWidth = Blend(A.WaterHalfWidth, B.WaterHalfWidth);
 		Result.BankWidth = Blend(A.BankWidth, B.BankWidth);
@@ -505,22 +512,22 @@ namespace
 		}
 		FVoxelGenerationWorkspace Workspace;
 		TArray<int32> DistanceToAnchor;
-		if (!Workspace.ReserveArray(DistanceToAnchor, InShape.Num(), OutError))
+		if (InStrength > 0)
 		{
-			return false;
-		}
-		DistanceToAnchor.SetNum(InShape.Num());
-		int32 Distance = InShape.Num();
-		for (int32 Index = 0; Index < InShape.Num(); ++Index)
-		{
-			Distance = InShape[Index].bAnchor ? 0 : Distance + 1;
-			DistanceToAnchor[Index] = Distance;
-		}
-		Distance = InShape.Num();
-		for (int32 Index = InShape.Num() - 1; Index >= 0; --Index)
-		{
-			Distance = InShape[Index].bAnchor ? 0 : Distance + 1;
-			DistanceToAnchor[Index] = FMath::Min(DistanceToAnchor[Index], Distance);
+			if (!Workspace.ReserveArray(DistanceToAnchor, InShape.Num(), OutError)) return false;
+			DistanceToAnchor.SetNum(InShape.Num());
+			int32 Distance = InShape.Num();
+			for (int32 Index = 0; Index < InShape.Num(); ++Index)
+			{
+				Distance = InShape[Index].bAnchor ? 0 : Distance + 1;
+				DistanceToAnchor[Index] = Distance;
+			}
+			Distance = InShape.Num();
+			for (int32 Index = InShape.Num() - 1; Index >= 0; --Index)
+			{
+				Distance = InShape[Index].bAnchor ? 0 : Distance + 1;
+				DistanceToAnchor[Index] = FMath::Min(DistanceToAnchor[Index], Distance);
+			}
 		}
 		for (int32 Index = 0; Index < InShape.Num(); ++Index)
 		{
@@ -782,17 +789,20 @@ bool FVoxelHydrologyPlan::BuildRiverGeometry(int32 InRiverIndex, FString& OutErr
 		return false;
 	}
 	bool bHasCurve = false;
+	bool bSharpBend = false;
 	if (InCurveControl && River.Points.Num() == 2)
 	{
 		const auto& Start = River.Points[0].Position;
 		const auto& End = River.Points[1].Position;
 		const int64 ChordX = int64(End.X) - Start.X;
 		const int64 ChordY = int64(End.Y) - Start.Y;
-		bHasCurve = double(ChordX) * (int64(InCurveControl->Y) - Start.Y) !=
+		const double Cross = double(ChordX) * (int64(InCurveControl->Y) - Start.Y) -
 			double(ChordY) * (int64(InCurveControl->X) - Start.X);
+		bHasCurve = Cross != 0.0;
+		bSharpBend = 6.0 * FMath::Abs(Cross) > double(ChordX) * ChordX + double(ChordY) * ChordY;
 	}
 	if (!BuildShapeRoute(River.Points, CoreMin, CoreMax,
-		bHasCurve ? FMath::Max(2, RiverShapeSmoothingPasses) : RiverShapeSmoothingPasses,
+		bSharpBend ? FMath::Max(2, RiverShapeSmoothingPasses) : RiverShapeSmoothingPasses,
 		River.ShapePoints, OutError))
 	{
 		return false;
@@ -819,7 +829,7 @@ bool FVoxelHydrologyPlan::BuildRiverGeometry(int32 InRiverIndex, FString& OutErr
         }
     }
 	if (!BuildMeanderRoute(River.ShapePoints, RiverSeed,
-		RiverMeanderStrength, RiverMeanderFrequency,
+		InCurveControl ? 0 : RiverMeanderStrength, RiverMeanderFrequency,
 		RiverMeanderOctaves, RiverMaxMeanderAngle,
 		FMath::Clamp(Grid.CellSize / 2, 2, 4),
 		River.MeanderPoints, OutError, InCancel))
@@ -830,8 +840,17 @@ bool FVoxelHydrologyPlan::BuildRiverGeometry(int32 InRiverIndex, FString& OutErr
 	{
 		River.Min = River.MeanderPoints[0].Position;
 		River.Max = River.Min;
-		for (const FVoxelRiverMeanderPoint& Point : River.MeanderPoints)
+		for (FVoxelRiverMeanderPoint& Point : River.MeanderPoints)
 		{
+			if (InCurveControl)
+			{
+				// 河岸参数归属于世界空间的中心线，只在稀疏曲线顶点求值。
+				const int32 Period = FMath::Max(Grid.CellSize, RiverMeanderFrequency / 2);
+				Point.LeftBankBias = int8(VoxelGeneration::Noise2D(RiverSeed,
+					Point.Position.X, Point.Position.Y, Period, 0x52495645524c424bull) / 256);
+				Point.RightBankBias = int8(VoxelGeneration::Noise2D(RiverSeed,
+					Point.Position.X, Point.Position.Y, Period, 0x524956455252424bull) / 256);
+			}
 			River.Min.X = FMath::Min(River.Min.X, Point.Position.X);
 			River.Min.Y = FMath::Min(River.Min.Y, Point.Position.Y);
 			River.Max.X = FMath::Max(River.Max.X, Point.Position.X);
@@ -870,11 +889,11 @@ bool FVoxelHydrologyPlan::BuildSpatialIndex(FString& OutError, const TAtomic<boo
 				const double Run=FVector2D(double(int64(Down.Position.X)-Up.Position.X),
 					double(int64(Down.Position.Y)-Up.Position.Y)).Size();
 				if (Run>24.0) break;
-				const int64 Drop=int64(Up.WaterZ)-Down.WaterZ;
+				const int64 Drop=int64(Up.GetSurfaceWaterZ())-Down.GetSurfaceWaterZ();
 				if (Drop<8 || double(Drop)*2.0<Run) continue;
 				FVoxelWaterfallSemantic Fall;
-				Fall.Upstream=FIntVector(Up.Position.X,Up.Position.Y,Up.WaterZ);
-				Fall.Downstream=FIntVector(Down.Position.X,Down.Position.Y,Down.WaterZ);
+				Fall.Upstream=FIntVector(Up.Position.X,Up.Position.Y,Up.GetSurfaceWaterZ());
+				Fall.Downstream=FIntVector(Down.Position.X,Down.Position.Y,Down.GetSurfaceWaterZ());
 				Fall.HalfWidthCells=FMath::Min(Up.WaterHalfWidth,Down.WaterHalfWidth);
 				Fall.Id.High=VoxelGeneration::Mix(uint64(uint32(Up.Position.X))<<32 | uint32(Up.Position.Y));
 				Fall.Id.Low=VoxelGeneration::Mix(uint64(uint32(Down.Position.X))<<32 | uint32(Down.Position.Y)) ^ VoxelGeneration::Mix(uint64(uint32(RiverSeed)));
@@ -1139,8 +1158,8 @@ bool FVoxelHydrologyPlan::Sample(int32 InWorldX, int32 InWorldY, int32 InOrigina
             const bool bCurrentReceiver = River.bLake || River.bOcean;
             if (!bHasRiver || (bCandidateReceiver && !bCurrentReceiver) ||
                 (bCandidateReceiver && bCurrentReceiver && Candidate.SurfaceWaterZ > River.SurfaceWaterZ) ||
-                (!bCandidateReceiver && !bCurrentReceiver && (Candidate.RiverDistanceCells < River.RiverDistanceCells ||
-                    (Candidate.RiverDistanceCells == River.RiverDistanceCells && Candidate.RiverId < River.RiverId))))
+                (!bCandidateReceiver && !bCurrentReceiver && PreferRiverSection(Candidate.bRiver, Candidate.RiverDistanceSquared,
+                    Candidate.RiverId, River.bRiver, River.RiverDistanceSquared, River.RiverId)))
             {
                 River = Candidate;
                 bHasRiver = true;
@@ -1163,6 +1182,7 @@ bool FVoxelHydrologyPlan::Sample(int32 InWorldX, int32 InWorldY, int32 InOrigina
         {
             Result.RiverId = River.RiverId;
             Result.RiverDistanceCells = River.RiverDistanceCells;
+            Result.RiverDistanceSquared = River.RiverDistanceSquared;
             Result.BankDistanceCells = River.BankDistanceCells;
             Result.SignedWetEdgeDistanceCells = River.SignedWetEdgeDistanceCells;
             Result.RiverWaterPlane = River.RiverWaterPlane;
@@ -1385,8 +1405,9 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 #endif
                 continue;
             }
-            const bool bFarther = Projection.DistanceCells >= BestDistance;
-            const bool bOutsideWidth = bCompleteRiverIndex && (!bFarther
+            const bool bPreferred = !bHasRiver || PreferRiverSection(Projection.DistanceCells <= Projection.Shape.WaterHalfWidth,
+                Projection.DistanceSquared, River.Id, BestSection.bWet, Result.RiverDistanceSquared, BestRiverId);
+            const bool bOutsideWidth = bCompleteRiverIndex && (bPreferred
 #if !UE_BUILD_SHIPPING
                 || bMeasureSegments
 #endif
@@ -1395,12 +1416,15 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 #if !UE_BUILD_SHIPPING
             if (bMeasureSegments && bOutsideWidth) ++OutsideWidth;
 #endif
-            if (bFarther || bOutsideWidth)
+            if (!bPreferred || bOutsideWidth)
             {
                 continue;
             }
             const int32 Distance = Projection.DistanceCells;
-            const int32 WaterZ = Projection.WaterPlane;
+            // The river, its bed and the emitted voxel water use this same discrete column.
+            // Water (Z + 1) must fit below the uncut terrain top, including between surveyed cross sections.
+            const int32 WaterZ = bCompleteRiverIndex ? int32(FMath::Min<int64>(Projection.WaterPlane,
+                FMath::Max<int64>(MIN_int32, int64(InOriginalGround) - 1))) : Projection.WaterPlane;
             const FVoxelRiverShape& Shape = Projection.Shape;
 
 			FVoxelRiverSection Section;
@@ -1415,9 +1439,20 @@ bool FVoxelHydrologyPlan::SampleRiverInfluence(int32 InWorldX, int32 InWorldY, i
 					Section,
 					Error))
 			{
-                if (bCompleteRiverIndex) Section.GroundPlane = FMath::Min(InOriginalGround,Section.GroundPlane);
+                if (bCompleteRiverIndex)
+                {
+                    if (Section.bWet)
+                    {
+                        const int32 TargetDepth = Section.WaterPlane - Section.GroundPlane;
+                        // Excavate the measured land surface by the cross-section depth. Where it stands
+                        // high above the channel, cut only far enough to establish a real layer of water.
+                        Section.GroundPlane = FMath::Min(WaterZ - 1, InOriginalGround - 1 - TargetDepth);
+                    }
+                    else Section.GroundPlane = InOriginalGround;
+                }
 				BestDistance =
 					Distance;
+                Result.RiverDistanceSquared = Projection.DistanceSquared;
 				BestBankExtent = Shape.WaterHalfWidth + Shape.BankWidth;
                 BestWetExtent = Shape.WaterHalfWidth;
 				BestShoreExtent = BestBankExtent + Shape.ShoreWidth;

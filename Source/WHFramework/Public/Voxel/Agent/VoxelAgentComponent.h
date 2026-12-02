@@ -209,5 +209,6 @@ private:
 	double LastPulse = -10.0;
 	uint64 NextLocalID = 1;
 	uint64 LastRequest = 0;
-	uint64 LastPlacementRequest = 0;
+	FGuid LastPlacementOperation;
+	FGuid LastOperation;
 };

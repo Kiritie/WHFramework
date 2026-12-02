@@ -9,6 +9,11 @@ FGuid UAbilityInventoryBase::GetInventoryId() const
     return State.InventoryId;
 }
 
+FGuid UAbilityInventoryBase::GetOwnerId() const
+{
+    return State.OwnerId;
+}
+
 uint64 UAbilityInventoryBase::GetRevision() const
 {
     return State.Revision;

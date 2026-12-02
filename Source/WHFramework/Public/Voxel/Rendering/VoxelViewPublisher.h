@@ -109,7 +109,8 @@ public:
 	bool HasUnsettledPresentation(FVoxelViewSourceId InSourceId) const;
 	EVoxelCoverageSourceDisposition ClassifyCoverageSource(FVoxelViewSourceId InSourceId, bool bInWanted) const;
 	bool GetPresentedSourceMeshCost(FVoxelViewSourceId InSourceId, uint64& OutVertices, uint64& OutTriangles, uint64& OutBytes) const;
-	bool GetPresentedTriangles(FVoxelViewSourceId InSourceId, uint64& OutTriangles, bool& bOutFinalPartition) const;
+	bool GetPresentedTriangles(FVoxelViewSourceId InSourceId, uint64& OutTriangles, bool& bOutFinalPartition,
+		bool bRequireLatestSource = true) const;
 	FVoxelFrameTimings GetFrameTimings() const { return FrameTimings; }
 	FVoxelTerrainRenderer& GetTerrainRenderer() const { return *TerrainRenderer; }
 	bool IsCurrentAtomEvidence(const FIntVector& InSection, const FVoxelFineOwnerEvidence& InEvidence) const;
@@ -178,6 +179,7 @@ private:
 		TArray<FBox> Exclusions;
 		TArray<FBox> DesiredWorldExclusions;
 		bool bHasDesiredExclusions = false;
+		bool bPresentedFinalPartition = false;
 		TArray<FBox> LocalWorldBoxes;
 		TArray<TObjectPtr<UVoxelMeshComponent>> Components;
 		bool bDirty = true;
@@ -202,6 +204,7 @@ private:
 		TArray<FBox> ChangedBounds;
 		TArray<FBox> LocalWorldBoxes;
 		bool bSourceDirty = true;
+		bool bFinalPartition = false;
 		bool bRetainSource = false;
 		bool bUnchanged = false;
 		int32 GroupIndex = INDEX_NONE;

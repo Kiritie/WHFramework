@@ -22,6 +22,9 @@ public:
 	virtual FNetworkPredictionData_Client* GetPredictionData_Client() const override;
 	virtual float GetMaxSpeed() const override;
 	virtual float GetMaxAcceleration() const override;
+	virtual bool CanAttemptJump() const override;
+	using UCharacterMovementComponent::DoJump;
+	virtual bool DoJump(bool bReplayingMoves, float DeltaTime) override;
 	virtual void UpdateFromCompressedFlags(uint8 InFlags) override;
 	virtual void PhysicsVolumeChanged(APhysicsVolume* InNewVolume) override;
 	virtual void OnMovementModeChanged(EMovementMode InPreviousMode, uint8 InPreviousCustomMode) override;

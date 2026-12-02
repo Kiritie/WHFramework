@@ -1,10 +1,101 @@
 #include "Voxel/Generation/Hydrology/VoxelHydrologyComponent.h"
 
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/Hydrology/VoxelRiverCorridor.h"
 #include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
+#include "Voxel/Generation/VoxelGenerationBinding.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Generation/VoxelGenerationPlanCache.h"
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
+
+namespace
+{
+    // 所有入流、出流及相邻水文区域都用同一世界坐标求控制点。
+    FIntPoint GetRiverControl(const FIntPoint& Cell, const FVoxelGenerationSettings& Settings)
+    {
+        const int32 Amplitude = FMath::Min(Settings.RiverMeanderStrength, Settings.HydrologyCellSize / 4);
+        if (Amplitude == 0) return Cell;
+        int64 XNoise = 0, YNoise = 0;
+        int32 WeightSum = 0;
+        for (int32 Octave = 0; Octave < Settings.RiverMeanderOctaves; ++Octave)
+        {
+            const int32 Weight = 1 << (Settings.RiverMeanderOctaves - Octave - 1);
+            const int32 Period = FMath::Max(Settings.HydrologyCellSize, Settings.RiverMeanderFrequency >> Octave);
+            XNoise += int64(Weight) * VoxelGeneration::Noise2D(Settings.Seed, Cell.X, Cell.Y, Period, 0x5249564552580000ull + Octave);
+            YNoise += int64(Weight) * VoxelGeneration::Noise2D(Settings.Seed, Cell.X, Cell.Y, Period, 0x5249564552590000ull + Octave);
+            WeightSum += Weight;
+        }
+        const int64 Wavelength = FMath::Max(int64(Settings.HydrologyCellSize) * 4, int64(Settings.RiverMeanderFrequency) * 2);
+        const auto Move = [&](const int32 Coordinate, const int32 Along, const int64 Noise, const uint64 Salt)
+        {
+            // 两轴分别沿横向坐标造弯。低频噪声改变相位和幅度，即使单个噪声场处于平坦带也有弯道。
+            const int64 Value = Noise / WeightSum;
+            const int64 PhaseOrigin = int64(VoxelGeneration::Mix(uint64(uint32(Settings.Seed)) ^ Salt) % uint64(Wavelength));
+            int64 Phase = (int64(Along) + PhaseOrigin + Value * Wavelength / 131072) % Wavelength;
+            if (Phase < 0) Phase += Wavelength;
+            const int64 Cycle = Phase * 131072 / Wavelength;
+            const int64 T = Cycle & 65535;
+            const int64 Smooth = (T * T / 65536) * (196608 - 2 * T) / 65536;
+            const int64 Wave = Cycle < 65536 ? Smooth - 32768 : 32768 - Smooth;
+            const int64 Offset = FMath::DivideAndRoundNearest((3 * Wave + Value) * Amplitude, int64(131072));
+            return int32(FMath::Clamp(int64(Coordinate) + Offset, VoxelGeneration::WorldCellMin, VoxelGeneration::WorldCellMaxExclusive - 1));
+        };
+        return FIntPoint(Move(Cell.X, Cell.Y, XNoise, 0x5249564552504858ull),
+            Move(Cell.Y, Cell.X, YNoise, 0x5249564552504859ull));
+    }
+    // Fit only the final meander samples. Regional topology and discharge do not sample a river footprint.
+    bool FitRiverCrossSections(FVoxelRiverRoute& River, const FVoxelHydrologyComponentNode& Source,
+        const FVoxelHydrologyComponentNode& Outlet, const FVoxelTerrainGenerator& Terrain, const TAtomic<bool>* Cancel)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyFitRiverCrossSections);
+        auto& Points = River.MeanderPoints;
+        if (Points.Num() < 2) return true;
+        FVoxelTerrainNoiseBatch CenterNoise, LeftNoise, RightNoise;
+        for (int32 Index = 0; Index < Points.Num(); ++Index)
+        {
+            if ((Index & 15) == 0 && Cancel && Cancel->Load()) return false;
+            auto& Point = Points[Index];
+            const bool bFirst = Index == 0;
+            const bool bLast = Index == Points.Num() - 1;
+            if (bLast && Outlet.bReceiver) continue;
+            // All tributaries and the outgoing owner use the same cross section at a shared node.
+            const FIntPoint Before = bFirst ? Source.Cell : bLast ? Outlet.Cell : Points[Index-1].Position;
+            const FIntPoint After = bFirst ? Source.ParentCell : bLast ? Outlet.ParentCell : Points[Index+1].Position;
+            const int64 NormalX = int64(Before.Y) - After.Y;
+            const int64 NormalY = int64(After.X) - Before.X;
+            const int64 AX = FMath::Abs(NormalX), AY = FMath::Abs(NormalY);
+            const int64 Length8 = 8 * FMath::Max(AX, AY) + 3 * FMath::Min(AX, AY);
+            int32 Cap = Terrain.SampleSurfaceHeight(Point.Position.X, Point.Position.Y, CenterNoise);
+            if (Length8 > 0)
+            {
+                const auto ReadBank = [&](const int32 Side, const int32 Bias, FVoxelTerrainNoiseBatch& Noise)
+                {
+                    const int32 WetWidth = VoxelHydrology::GetRiverSideWaterWidth(Point.WaterHalfWidth, Point.BankWidth, Point.Depth, Bias);
+                    const int64 Distance8 = int64(Side) * 8 * (WetWidth + 1);
+                    const auto Coordinate = [&](const int32 Origin, const int64 Normal)
+                    {
+                        const int64 Offset = FMath::DivideAndRoundNearest(Normal * Distance8, Length8);
+                        return int32(FMath::Clamp(int64(Origin) + Offset, VoxelGeneration::WorldCellMin, VoxelGeneration::WorldCellMaxExclusive - 1));
+                    };
+                    return Terrain.SampleSurfaceHeight(Coordinate(Point.Position.X, NormalX), Coordinate(Point.Position.Y, NormalY), Noise);
+                };
+                Cap = FMath::Min3(Cap, ReadBank(1, Point.LeftBankBias, LeftNoise), ReadBank(-1, Point.RightBankBias, RightNoise));
+            }
+            Point.TerrainWaterCapZ = Cap - 1;
+        }
+        const int32 OutletWater = Points.Last().GetSurfaceWaterZ();
+        int32 PreviousWater = Points[0].GetSurfaceWaterZ();
+        for (int32 Index = 1; Index + 1 < Points.Num(); ++Index)
+        {
+            auto& Point = Points[Index];
+            Point.TerrainWaterCapZ = FMath::Min(Point.TerrainWaterCapZ, FMath::Max(PreviousWater, OutletWater));
+            PreviousWater = Point.GetSurfaceWaterZ();
+        }
+        return true;
+    }
+}
 
 FVoxelRiverRoutePoint FVoxelHydrologyComponentBuild::BuildProfilePoint(const FVoxelHydrologyComponentNode& Node) const
 {
@@ -16,8 +107,9 @@ FVoxelRiverRoutePoint FVoxelHydrologyComponentBuild::BuildProfilePoint(const FVo
     const uint64 Relative = FMath::Max<uint64>(1, Point.Accumulation / FMath::Max<uint64>(1, Settings.RiverSourceAccumulation));
     const int32 Growth = FMath::Clamp(int32(FMath::FloorLog2(uint32(FMath::Min<uint64>(Relative, MAX_uint32)))), 0, Settings.RiverMaxGrowthLevels);
     Point.WaterHalfWidth = Settings.RiverBaseHalfWidth + Growth * Settings.RiverWidthGrowthPerLevel;
-    Point.BedHalfWidth = FMath::Max(1, Point.WaterHalfWidth - 1);
     Point.Depth = Settings.RiverBaseDepth + Growth * Settings.RiverDepthGrowthPerLevel;
+    const int32 WetMargin = FMath::Max(1, FMath::DivideAndRoundUp(3 * (Point.Depth - 1), 2));
+    Point.BedHalfWidth = FMath::Max(1, Point.WaterHalfWidth - WetMargin);
     Point.BankWidth = Settings.RiverBankWidth;
     Point.ShoreWidth = FMath::Max(Settings.RiverBankWidth + 1, Settings.RiverShoreWidth);
     return Point;
@@ -73,8 +165,9 @@ bool FVoxelHydrologyComponentBuild::BuildGeometry(FString& OutError, const TAtom
         FVoxelRiverRoutePoint End = BuildProfilePoint(Parent);
         // A selected source may also receive an existing river. Only a true headwater
         // starts at its cell; internal selected sources must retain the shared joint.
-        if (!Node.bHeadwater) Start.Position = Midpoint(Node.Cell, Parent.Cell);
-        if (Parent.bHasParent && !Parent.bReceiver) End.Position = Midpoint(Parent.Cell, Parent.ParentCell);
+        const FIntPoint Control = GetRiverControl(Parent.Cell, Recipe->Settings);
+        if (!Node.bHeadwater) Start.Position = Midpoint(GetRiverControl(Node.Cell, Recipe->Settings), Control);
+        if (Parent.bHasParent && !Parent.bReceiver) End.Position = Midpoint(Control, GetRiverControl(Parent.ParentCell, Recipe->Settings));
         River.Points.Add(Start);
         River.Points.Add(End);
         bCertifiedGeometryRouteStarted = false;
@@ -97,7 +190,31 @@ bool FVoxelHydrologyComponentBuild::BuildGeometry(FString& OutError, const TAtom
             return false;
         }
         const auto& Parent = Nodes[Nodes[MacroGeometryNode].Parent];
-        if (!Plan.BuildRiverGeometry(MacroGeometryIndex, OutError, InCancel, &Parent.Cell)) return false;
+        const FIntPoint Control = Parent.bReceiver ? Parent.Cell : GetRiverControl(Parent.Cell, Recipe->Settings);
+        const FVoxelTerrainGenerator* Terrain = Config->Samplers.BoundRecipe == &Recipe.Get() ? Config->Samplers.Terrain.Get() : nullptr;
+#if WITH_DEV_AUTOMATION_TESTS
+        if (!Terrain && !Config->InputLease)
+        {
+            if (!UnfrozenTerrain)
+            {
+                FVoxelGenerationSamplers Samplers;
+                if (!FVoxelGenerationSamplers::CreateUnfrozen(Recipe, Cache.GetResources(), Cache.GetControlConsumer(), Samplers, OutError)) return false;
+                UnfrozenTerrain = MoveTemp(Samplers.Terrain);
+            }
+            Terrain = UnfrozenTerrain.Get();
+        }
+#endif
+        if (!Terrain)
+        {
+            OutError = TEXT("Missing immutable terrain sampler for river cross sections");
+            return false;
+        }
+        if (!Plan.BuildRiverGeometry(MacroGeometryIndex, OutError, InCancel, &Control)) return false;
+        if (!FitRiverCrossSections(Plan.Rivers[MacroGeometryIndex], Nodes[MacroGeometryNode], Parent, *Terrain, InCancel))
+        {
+            OutError = TEXT("Canceled");
+            return false;
+        }
         ++MacroGeometryIndex;
         ++MacroGeometryNode;
         if (MacroGeometryIndex < Plan.Rivers.Num())
@@ -145,11 +262,11 @@ bool FVoxelHydrologyComponentBuild::FinalizeProfileResult(FString& OutError,
                 const auto& Up = Points[CertifiedFallStart]; const auto& Down = Points[CertifiedFallEnd];
                 const double Run = FVector2D(double(int64(Down.Position.X)-Up.Position.X),double(int64(Down.Position.Y)-Up.Position.Y)).Size();
                 if (Run>24.0) { ++CertifiedFallStart; CertifiedFallEnd = CertifiedFallStart+1; continue; }
-                const int64 Drop = int64(Up.WaterZ)-Down.WaterZ;
+                const int64 Drop = int64(Up.GetSurfaceWaterZ()) - Down.GetSurfaceWaterZ();
                 if (Drop<8 || double(Drop)*2.0<Run) { ++CertifiedFallEnd; continue; }
                 FVoxelWaterfallSemantic Fall;
-                Fall.Upstream = FIntVector(Up.Position.X,Up.Position.Y,Up.WaterZ);
-                Fall.Downstream = FIntVector(Down.Position.X,Down.Position.Y,Down.WaterZ);
+                Fall.Upstream = FIntVector(Up.Position.X,Up.Position.Y,Up.GetSurfaceWaterZ());
+                Fall.Downstream = FIntVector(Down.Position.X,Down.Position.Y,Down.GetSurfaceWaterZ());
                 Fall.HalfWidthCells = FMath::Min(Up.WaterHalfWidth,Down.WaterHalfWidth);
                 Fall.Id.High = VoxelGeneration::Mix((uint64(uint32(Up.Position.X))<<32)|uint32(Up.Position.Y));
                 Fall.Id.Low = VoxelGeneration::Mix((uint64(uint32(Down.Position.X))<<32)|uint32(Down.Position.Y)) ^ VoxelGeneration::Mix(uint64(uint32(Plan.RiverSeed)));
@@ -236,8 +353,10 @@ bool FVoxelHydrologyComponentBuild::FinalizeProfileResult(FString& OutError,
                 {
                     const auto& P=River.MeanderPoints[CertifiedIndexPoint++];
                     AddPosition(P.Position); Add(uint32(P.WaterZ)); Add(uint32(P.BedHalfWidth)); Add(uint32(P.WaterHalfWidth));
+                    Add(uint32(P.TerrainWaterCapZ));
                     Add(uint32(P.BankWidth)); Add(uint32(P.ShoreWidth)); Add(uint32(P.Depth)); Add(P.Accumulation);
-                    Add(uint32(P.Curvature)); Add(uint32(P.MeanderOffset)); Add(P.bAnchor?1:0); Add(P.bWalkableMargins?1:0); continue;
+                    Add(uint32(P.Curvature)); Add(uint32(P.MeanderOffset)); Add(P.bAnchor?1:0); Add(P.bWalkableMargins?1:0);
+                    Add((uint32(uint8(P.LeftBankBias)) << 8) | uint8(P.RightBankBias)); continue;
                 }
                 ++CertifiedIndexRiver; CertifiedIndexPoint=INDEX_NONE; continue;
             }

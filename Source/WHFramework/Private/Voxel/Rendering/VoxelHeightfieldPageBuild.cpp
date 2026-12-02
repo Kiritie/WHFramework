@@ -49,7 +49,7 @@ uint64 FVoxelHeightfieldPageBuild::MaximumRetainedBytes() const
 	const int32 Count = Side * Side;
 	// Surface + Water 和 Macro 共用较大的 Surface 输出容量模型。
 	return WorkerSharedBytes<FVoxelHeightfieldPageBuild>() + ArrayBytes<FVoxelTerrainBuildShard>(Parts * Parts) +
-		4 * ArrayBytes<int32>(Count) + ArrayBytes<FVoxelBlockState>(Count) + ArrayBytes<uint16>(Count) + 2 * ArrayBytes<uint8>(Count) +
+		4 * ArrayBytes<int32>(Count) + 2 * ArrayBytes<uint64>(Count) + ArrayBytes<FVoxelBlockState>(Count) + ArrayBytes<uint16>(Count) + 2 * ArrayBytes<uint8>(Count) +
 		MaximumDistantBytes();
 }
 
@@ -82,6 +82,7 @@ bool FVoxelHeightfieldPageBuild::Advance(const FVoxelSurfaceProxyBuilder& InBuil
 		SurfacePage.GroundZ.SetNumUninitialized(Count); SurfacePage.WaterZ.SetNumUninitialized(Count);
 		SurfacePage.SurfaceStates.SetNumUninitialized(Count); SurfacePage.Biome.SetNumUninitialized(Count);
 		SurfacePage.Flags.SetNumUninitialized(Count);
+		SurfacePage.RiverWetMask.SetNumZeroed(Count);
 		SurfacePage.DistantCells.Reserve(MaximumWindowDistantCells * Shards.Num());
 		bAllocated = true;
 	}
@@ -92,6 +93,7 @@ bool FVoxelHeightfieldPageBuild::Advance(const FVoxelSurfaceProxyBuilder& InBuil
 	const FIntPoint Offset = Part.LocalMinCells / SurfacePage.Step;
 	CopyGrid(Part.GroundZ, Part.Side, SurfacePage.GroundZ, SurfacePage.Side, Offset);
 	CopyGrid(Part.WaterZ, Part.Side, SurfacePage.WaterZ, SurfacePage.Side, Offset);
+	CopyGrid(Part.RiverWetMask, Part.Side, SurfacePage.RiverWetMask, SurfacePage.Side, Offset);
 	CopyGrid(Part.SurfaceStates, Part.Side, SurfacePage.SurfaceStates, SurfacePage.Side, Offset);
 	CopyGrid(Part.Biome, Part.Side, SurfacePage.Biome, SurfacePage.Side, Offset);
 	CopyGrid(Part.Flags, Part.Side, SurfacePage.Flags, SurfacePage.Side, Offset);
@@ -123,6 +125,7 @@ bool FVoxelHeightfieldPageBuild::Advance(const FVoxelMacroTerrainBuilder& InBuil
 		MacroPage.Height.SetNumUninitialized(Count); MacroPage.WaterHeight.SetNumUninitialized(Count);
 		MacroPage.WaterKind.SetNumUninitialized(Count); MacroPage.SurfaceStates.SetNumUninitialized(Count);
 		MacroPage.ForestCoverage.SetNumUninitialized(Count);
+		MacroPage.RiverWetMask.SetNumZeroed(Count);
 		MacroPage.DistantCells.Reserve(MaximumWindowDistantCells * Shards.Num());
 		bAllocated = true;
 	}
@@ -133,6 +136,7 @@ bool FVoxelHeightfieldPageBuild::Advance(const FVoxelMacroTerrainBuilder& InBuil
 	const FIntPoint Offset = Part.LocalMinCells / MacroPage.Step;
 	CopyGrid(Part.Height, Part.Side, MacroPage.Height, MacroPage.Side, Offset);
 	CopyGrid(Part.WaterHeight, Part.Side, MacroPage.WaterHeight, MacroPage.Side, Offset);
+	CopyGrid(Part.RiverWetMask, Part.Side, MacroPage.RiverWetMask, MacroPage.Side, Offset);
 	CopyGrid(Part.WaterKind, Part.Side, MacroPage.WaterKind, MacroPage.Side, Offset);
 	CopyGrid(Part.SurfaceStates, Part.Side, MacroPage.SurfaceStates, MacroPage.Side, Offset);
 	CopyGrid(Part.ForestCoverage, Part.Side, MacroPage.ForestCoverage, MacroPage.Side, Offset);

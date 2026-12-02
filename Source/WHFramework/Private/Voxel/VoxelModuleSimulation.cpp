@@ -3,6 +3,7 @@
 #include "Engine/World.h"
 #include "Scene/Actor/SceneActorInterface.h"
 #include "SaveGame/SaveGameModule.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Save/VoxelSceneColumnCodec.h"
@@ -581,10 +582,7 @@ AActor* UVoxelModule::FindSceneActor(const FGuid& InId) const
 
 UVoxelSceneRegion* UVoxelModule::GetSceneRegion(const FIntVector& InSection, const bool bCreate)
 {
-	const FIntVector Region(
-		VoxelGeneration::FloorDivide(InSection.X, 8),
-		VoxelGeneration::FloorDivide(InSection.Y, 8),
-		0);
+	const FIntVector Region = VoxelCoord::SceneColumnForSection(InSection);
 	if (TObjectPtr<UVoxelSceneRegion>* Existing = SceneRegions.Find(Region))
 	{
 		return *Existing;
@@ -641,7 +639,7 @@ UVoxelSceneRegion* UVoxelModule::GetSceneRegionForActor(AActor* InActor, const F
 	if (UVoxelSceneRegion* Existing = GetSceneRegion(InSection, false)) return Existing;
 	if (!ReserveSimulationStorage(SimulationSections.Num(), SceneRegions.Num() + 1)) return nullptr;
 	if (!RegionStore.IsDirectoryReady()) return nullptr;
-	const FIntVector Region(VoxelGeneration::FloorDivide(InSection.X,8),VoxelGeneration::FloorDivide(InSection.Y,8),0);
+	const FIntVector Region = VoxelCoord::SceneColumnForSection(InSection);
 	UVoxelSceneRegion* Storage = NewObject<UVoxelSceneRegion>(this,SceneRegionClass);
 	Storage->Initialize(this,Region);
 	const FString Path = FVoxelSceneColumnCodec::RelativePath(FIntPoint(Region.X,Region.Y));

@@ -73,6 +73,11 @@ struct WHFRAMEWORK_API FVoxelFeaturePlan
 		EVoxelGenerationStage InStage,
 		uint32& OutValue) const;
 
+	bool HasWritesAtStage(const EVoxelGenerationStage InStage) const
+	{
+		return uint8(InStage) < 32 && (WriteStages & (1u << uint8(InStage))) != 0;
+	}
+
 	/** 只计量化 heap backing，根对象/controller 由 Cache 单独授予。 */
 	uint64 GetAllocatedBytes() const;
 
@@ -81,6 +86,7 @@ private:
 	void ReleaseBacking();
 
 	FBox InfluenceBounds = FBox(ForceInit);
+	uint32 WriteStages = 0;
 	TMap<
 		FVoxelFeaturePlanKey,
 		FVoxelFeaturePlanWrite>

@@ -49,6 +49,7 @@ struct WHFRAMEWORK_API FVoxelPreparedChangeInvalidations
 struct WHFRAMEWORK_API FVoxelChangeHierarchy
 {
 public:
+	explicit FVoxelChangeHierarchy(bool bInRemoteCoarseVersions = false) : bRemoteCoarseVersions(bInRemoteCoarseVersions) {}
 	~FVoxelChangeHierarchy();
 	void BindResources(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
 		const FVoxelGenerationConsumerKey& InConsumer);
@@ -130,6 +131,7 @@ private:
 	TMap<int32, int32> HaloStepCounts;
 	int32 MaximumHaloStep = 1;
 	mutable FRWLock Lock;
+	const bool bRemoteCoarseVersions;
 	uint64 RevisionSerial = 0;
 	int32 NaturalHorizontalInfluence = 0;
 	int32 NaturalUpwardInfluence = 0;

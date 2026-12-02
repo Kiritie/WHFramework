@@ -315,6 +315,42 @@ float UCharacterMovementComponentBase::GetMaxAcceleration() const
 	return GetSimulationConstraint().bBlockMovement ? 0.f : Super::GetMaxAcceleration();
 }
 
+bool UCharacterMovementComponentBase::CanAttemptJump() const
+{
+	if (!IsFloating())
+	{
+		return Super::CanAttemptJump();
+	}
+
+	const FCharacterMovementConstraint Constraint = GetSimulationConstraint();
+	return IsJumpAllowed() && JumpZVelocity > 0.f && !bWantsToCrouch && !bWaitingForTerrain &&
+		Environment.Result == ECharacterWorldQueryResult::Ready && Environment.bBodyInWater && !Environment.bHeadUnderWater &&
+		!Constraint.bBlockMovement && Constraint.Traversal == ECharacterTraversalMode::None;
+}
+
+bool UCharacterMovementComponentBase::DoJump(bool bReplayingMoves, float DeltaTime)
+{
+	if (!IsFloating() || HasCustomGravity() || !CharacterOwner)
+	{
+		return Super::DoJump(bReplayingMoves, DeltaTime);
+	}
+
+	const UCapsuleComponent* Capsule = CharacterOwner->GetCapsuleComponent();
+	const double HalfHeight = Capsule->GetScaledCapsuleHalfHeight();
+	const double FeetZ = Capsule->GetComponentLocation().Z - HalfHeight;
+	const double Immersion = FMath::Clamp(double(Environment.WaterSurfaceZ) - FeetZ, 0.0, 2.0 * HalfHeight);
+	if (!Super::DoJump(bReplayingMoves, DeltaTime))
+	{
+		return false;
+	}
+
+	// 浮水时胶囊底部在水面下。补足这段起跳高度，让脚越过水面后仍能达到配置的跳高。
+	const double SurfaceJumpSpeed = FMath::Sqrt(FMath::Square(double(JumpZVelocity)) +
+		2.0 * FMath::Max(0.0, -double(GetGravityZ())) * Immersion);
+	Velocity.Z = FMath::Max(Velocity.Z, SurfaceJumpSpeed);
+	return true;
+}
+
 void UCharacterMovementComponentBase::SetBaseMovementSettings(float InWalkSpeed, float InSwimSpeed, float InFlySpeed, float InRotationSpeed, float InJumpVelocity)
 {
 	if (!FMath::IsFinite(InWalkSpeed) || !FMath::IsFinite(InSwimSpeed) || !FMath::IsFinite(InFlySpeed) ||

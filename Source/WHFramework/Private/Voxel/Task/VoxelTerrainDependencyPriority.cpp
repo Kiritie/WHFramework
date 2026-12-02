@@ -1,5 +1,6 @@
 #include "Voxel/Task/VoxelTerrainDependencyPriority.h"
 
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 
@@ -218,8 +219,7 @@ bool FVoxelTerrainDependencyPriority::SetDependencies(const FGuid& InNode,
 	{
 		if (!Candidate.Contains(Dependency))
 		{
-			Storage->Nodes.FindChecked(Dependency).Consumers.Remove(InNode);
-			Dirty(Dependency);
+			RemoveConsumer(Dependency, InNode);
 		}
 	}
 	for (const FGuid& Dependency : Candidate)
@@ -227,7 +227,7 @@ bool FVoxelTerrainDependencyPriority::SetDependencies(const FGuid& InNode,
 		if (!Node->Dependencies.Contains(Dependency))
 		{
 			Storage->Nodes.FindChecked(Dependency).Consumers.Add(InNode);
-			Dirty(Dependency);
+			ObserveConsumerPriority(Dependency, InNode, Node->Effective, false);
 		}
 	}
 	Node->Dependencies = MoveTemp(Candidate);
@@ -252,7 +252,37 @@ void FVoxelTerrainDependencyPriority::RemoveDependency(const FGuid& InNode, cons
 {
 	FNode* Node = Storage ? Storage->Nodes.Find(InNode) : nullptr;
 	if (!Node || !Node->Dependencies.Remove(InDependency)) return;
-	Storage->Nodes.FindChecked(InDependency).Consumers.Remove(InNode);
+	RemoveConsumer(InDependency, InNode);
+}
+
+void FVoxelTerrainDependencyPriority::ObserveConsumerPriority(const FGuid& InDependency, const FGuid& InParent,
+	const FVoxelTerrainServicePriority& InPriority, const bool bInWeakened)
+{
+	FNode& Child = Storage->Nodes.FindChecked(InDependency);
+	if (Child.bRescanConsumers) return;
+	if (Child.BestConsumer == InParent)
+	{
+		Child.bRescanConsumers = bInWeakened && Child.Consumers.Num() > 1;
+	}
+	else
+	{
+		if (Child.BestConsumer.IsValid() && !FVoxelTerrainWorkSelection::HigherPriority(
+			InPriority, Storage->Nodes.FindChecked(Child.BestConsumer).Effective)) return;
+		Child.BestConsumer = InParent;
+	}
+	if (Child.bRescanConsumers || FVoxelTerrainWorkSelection::Promote(Child.Own, InPriority) != Child.Effective)
+	{
+		Dirty(InDependency);
+	}
+}
+
+void FVoxelTerrainDependencyPriority::RemoveConsumer(const FGuid& InDependency, const FGuid& InParent)
+{
+	FNode& Child = Storage->Nodes.FindChecked(InDependency);
+	Child.Consumers.Remove(InParent);
+	if (Child.BestConsumer != InParent) return;
+	Child.BestConsumer.Invalidate();
+	Child.bRescanConsumers = !Child.Consumers.IsEmpty();
 	Dirty(InDependency);
 }
 
@@ -263,9 +293,7 @@ void FVoxelTerrainDependencyPriority::Remove(const FGuid& InNode)
 	UnlinkDirty(*Node);
 	for (const FGuid& Dependency : Node->Dependencies)
 	{
-		FNode& Child = Storage->Nodes.FindChecked(Dependency);
-		Child.Consumers.Remove(InNode);
-		Dirty(Dependency);
+		RemoveConsumer(Dependency, InNode);
 	}
 	for (const FGuid& Parent : Node->Consumers)
 		Storage->Nodes.FindChecked(Parent).Dependencies.Remove(InNode);
@@ -282,12 +310,33 @@ int32 FVoxelTerrainDependencyPriority::Advance(const int32 InMaximumNodes,
 		FNode& Node = Storage->Nodes.FindChecked(Key);
 		UnlinkDirty(Node);
 		++Processed;
-		FVoxelTerrainServicePriority Effective = Node.Own;
-		for (const FGuid& Parent : Node.Consumers)
-			Effective = FVoxelTerrainWorkSelection::Promote(Effective, Storage->Nodes.FindChecked(Parent).Effective);
+		if (Node.bRescanConsumers)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PriorityRebuildInheritedWinner);
+			// Only removing or demoting the strongest parent can expose a previously weaker one.
+			const FVoxelTerrainServicePriority* Best = nullptr;
+			Node.BestConsumer.Invalidate();
+			for (const FGuid& Parent : Node.Consumers)
+			{
+				const auto& Priority = Storage->Nodes.FindChecked(Parent).Effective;
+				if (!Best || FVoxelTerrainWorkSelection::HigherPriority(Priority, *Best))
+				{
+					Best = &Priority;
+					Node.BestConsumer = Parent;
+				}
+			}
+			Node.bRescanConsumers = false;
+		}
+		const FVoxelTerrainServicePriority Effective = Node.BestConsumer.IsValid()
+			? FVoxelTerrainWorkSelection::Promote(Node.Own, Storage->Nodes.FindChecked(Node.BestConsumer).Effective)
+			: Node.Own;
 		if (Node.Effective == Effective) continue;
+		const bool bWeakened = FVoxelTerrainWorkSelection::HigherPriority(Node.Effective, Effective);
 		Node.Effective = Effective;
-		for (const FGuid& Dependency : Node.Dependencies) Dirty(Dependency);
+		for (const FGuid& Dependency : Node.Dependencies)
+		{
+			ObserveConsumerPriority(Dependency, Key, Effective, bWeakened);
+		}
 		// 回调可删除或扩容图，集合遍历在回调前结束。
 		InOnChanged(Key, Effective);
 	}
@@ -328,6 +377,14 @@ bool FVoxelTerrainDependencyPriority::HasConsumers(const FGuid& InNode) const
 {
 	const FNode* Node = Storage ? Storage->Nodes.Find(InNode) : nullptr;
 	return Node && !Node->Consumers.IsEmpty();
+}
+
+void FVoxelTerrainDependencyPriority::VisitConsumers(const FGuid& InNode, TFunctionRef<void(const FGuid&)> InVisit) const
+{
+	if (const FNode* Node = Storage ? Storage->Nodes.Find(InNode) : nullptr)
+	{
+		for (const FGuid& ConsumerNode : Node->Consumers) InVisit(ConsumerNode);
+	}
 }
 
 int32 FVoxelTerrainDependencyPriority::GetDependencyCount(const FGuid& InNode) const

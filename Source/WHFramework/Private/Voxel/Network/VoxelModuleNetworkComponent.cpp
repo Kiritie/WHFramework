@@ -1,10 +1,16 @@
 ﻿#include "Voxel/Network/VoxelModuleNetworkComponent.h"
 #include "VoxelModuleNetworkOverlayState.h"
+#include "VoxelEditReconciliation.h"
+#include "Ability/Inventory/InventoryNetworkComponent.h"
+#include "Ability/Inventory/InventoryModule.h"
+#include "GameFramework/Pawn.h"
+#include "Engine/LocalPlayer.h"
 #include "VoxelServerRepresentationBuild.h"
 #include "VoxelRepresentationSubscriptionState.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerState.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Network/VoxelGeometryWire.h"
@@ -23,11 +29,20 @@
 #include "Async/Async.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 
-bool UVoxelModuleNetworkComponent::IsRepresentationInRange(
-	const FVector& InObserverCell, const EVoxelRepresentationWireType InType,
-	const FVoxelGenerationBounds& InBounds, const FVoxelViewSettings& InSettings)
+bool UVoxelModuleNetworkComponent::MayServeRepresentation(const EVoxelRepresentationWireType InType,
+	const FVoxelGenerationBounds& InBounds) const
 {
-	return IsRepresentationInRangeForView(InObserverCell, InType, InBounds, InSettings.DefaultSourceView);
+	const UVoxelModule* WorldModule = Module.Get();
+	const AActor* Observer = GetAuthorizedObserver();
+	if (!WorldModule || !Observer) return false;
+	if (IsRepresentationInRangeForView(Observer->GetActorLocation() / WorldModule->BlockSize(), InType, InBounds,
+		WorldModule->GetViewSettings().DefaultSourceView)) return true;
+	TArray<FVoxelStreamingSource> Sources;
+	WorldModule->CollectStreamingSourcesForOwner(Controller(), Sources);
+	return Sources.ContainsByPredicate([&](const FVoxelStreamingSource& Source)
+	{
+		return IsRepresentationInRangeForView(FVector(Source.Center), InType, InBounds, Source.View);
+	});
 }
 
 bool UVoxelModuleNetworkComponent::IsRepresentationInRangeForView(
@@ -95,6 +110,11 @@ void UVoxelModuleNetworkComponent::TickComponent(
 		return;
 	}
 	const double Now = FPlatformTime::Seconds();
+	if (GetWorld()->GetNetMode() != NM_Standalone && CanSubmitEdit() && Controller() && Controller()->IsLocalController() && Now >= NextEditCheck)
+	{
+		NextEditCheck = Now + 0.25;
+		AdvanceEditConfirmations(Now);
+	}
 	// 世界就绪后所有协议、传输和重试工作都由 Module 的同一个 FrameContext 推进。
 	if (VoxelModule->IsReady()) return;
 	Transfer.Tick(Now, [this](TArray<uint8>&& InFragment)
@@ -129,42 +149,160 @@ uint64 UVoxelModuleNetworkComponent::AllocateRequestId()
 	return NextOutboundId == MAX_uint64 ? 0 : NextOutboundId++;
 }
 
+bool UVoxelModuleNetworkComponent::CanSubmitEdit() const
+{
+	if (IsSessionReady()) return true;
+	const APlayerController* Player = Controller();
+	return !bRejected && Player && Player->HasAuthority() && Player->IsLocalController() && GetWorld() &&
+		GetWorld()->GetNetMode() == NM_ListenServer && Module.IsValid() && Module->IsReady();
+}
+
+void UVoxelModuleNetworkComponent::BindLocalEditReceipts()
+{
+	APlayerController* Player = Controller();
+	ULocalPlayer* Local = Player ? Player->GetLocalPlayer() : nullptr;
+	if (!Local) return;
+	if (!LocalEditReceipts.IsValid()) LocalEditReceipts = Local->GetSubsystem<UVoxelEditReconciliation>();
+	if (!LocalEditInventory.IsValid()) LocalEditInventory = Player->FindComponentByClass<UInventoryNetworkComponent>();
+}
+
+void UVoxelModuleNetworkComponent::ReceiveEditReply(const FVoxelEditReply& InReply)
+{
+	if (UVoxelEditReconciliation* Receipts = LocalEditReceipts.Get())
+	{
+		const bool bMatched = Receipts->Receive(InReply, EditConnectionId, FPlatformTime::Seconds());
+		if (!bMatched && InReply.Code == EVoxelEditCode::ConfirmationPending) return;
+	}
+	OnIntentReply.Broadcast(InReply);
+}
+
+void UVoxelModuleNetworkComponent::AdvanceEditConfirmations(const double InNow)
+{
+	if (!LocalEditReceipts.IsValid() || !LocalEditInventory.IsValid()) BindLocalEditReceipts();
+	if (!LocalEditReceipts.IsValid() || !LocalEditReceipts->HasPending() || !LocalEditInventory.IsValid() || !Controller()->GetPawn()) return;
+	auto* Entry = LocalEditReceipts->FindDue(LocalEditInventory->GetWorldId(), LocalEditInventory->GetOwnerInventoryId(), EditConnectionId, InNow);
+	if (!Entry) return;
+	FVoxelEditIntent Query = Entry->Intent;
+	Query.RequestId = Entry->Session == EditConnectionId ? Entry->LastRequest : AllocateRequestId();
+	Query.bConfirmOnly = true;
+	TArray<uint8> Payload;
+	if (!FVoxelNetworkCodec::EncodeIntent(Query, Payload)) return;
+	const bool bLocalAuthority = GetOwner()->HasAuthority();
+	FVoxelEditIntent Decoded;
+	if (bLocalAuthority)
+	{
+		if (!FVoxelNetworkCodec::DecodeIntent(Payload, Decoded)) return;
+	}
+	else if (!Send(EVoxelMessage::Edit, Payload, EVoxelTransferPriority::Critical)) return;
+	Entry->Session = EditConnectionId;
+	Entry->LastRequest = Query.RequestId;
+	Entry->Delay = FMath::Min(30.0, Entry->Delay * 2.0);
+	Entry->NextCheck = InNow + Entry->Delay;
+	if (bLocalAuthority) ReceiveEditReply(ExecuteAuthorizedIntent(Decoded, Payload));
+}
+
 bool UVoxelModuleNetworkComponent::SubmitIntent(const FVoxelEditIntent& InIntent)
 {
-	if (!IsSessionReady() || InIntent.RequestId == 0)
+	if (!CanSubmitEdit() || InIntent.RequestId == 0 || InIntent.bConfirmOnly)
 	{
 		return false;
 	}
+	TArray<uint8> Payload;
+	if (!FVoxelNetworkCodec::EncodeIntent(InIntent, Payload)) return false;
+	const bool bTrack = InIntent.Action == EVoxelEditAction::Place || InIntent.Action == EVoxelEditAction::Use || InIntent.Action == EVoxelEditAction::BreakPulse;
+	FGuid Inventory;
+	FGuid WorldId;
+	if (bTrack)
+	{
+		BindLocalEditReceipts();
+		if (!LocalEditReceipts.IsValid() || !LocalEditInventory.IsValid()) return false;
+		Inventory = LocalEditInventory->GetOwnerInventoryId();
+		WorldId = LocalEditInventory->GetWorldId();
+		bool bAlreadySent = false;
+		if (!LocalEditReceipts->CanSubmit(InIntent, WorldId, Inventory, bAlreadySent)) return false;
+		if (bAlreadySent) return true;
+	}
 	if (GetOwner() && GetOwner()->HasAuthority())
 	{
-		UVoxelModule* VoxelModule = Module.Get();
-		if (!VoxelModule)
-		{
-			return false;
-		}
-		const FVoxelEditReply Reply = VoxelModule->ExecuteIntent(
-			Controller(),
-			GetAuthorizedObserver(),
-			InIntent,
-			false);
-		OnIntentReply.Broadcast(Reply);
+		FVoxelEditIntent Intent;
+		if (!FVoxelNetworkCodec::DecodeIntent(Payload, Intent)) return false;
+		if (bTrack) LocalEditReceipts->Submitted(InIntent, WorldId, Inventory, EditConnectionId);
+		ReceiveEditReply(ExecuteAuthorizedIntent(Intent, Payload));
 		return true;
 	}
-	TArray<uint8> Payload;
-	return FVoxelNetworkCodec::EncodeIntent(InIntent, Payload) &&
-		Send(EVoxelMessage::Edit, Payload, EVoxelTransferPriority::Critical);
+	if (!Send(EVoxelMessage::Edit, Payload, EVoxelTransferPriority::Critical)) return false;
+	if (bTrack) LocalEditReceipts->Submitted(InIntent, WorldId, Inventory, EditConnectionId);
+	return true;
+}
+
+FVoxelEditReply UVoxelModuleNetworkComponent::ExecuteAuthorizedIntent(const FVoxelEditIntent& InIntent, TConstArrayView<uint8> InWire)
+{
+	FVoxelEditReply Reply;
+	Reply.RequestId = InIntent.RequestId;
+	Reply.OperationId = InIntent.OperationId;
+	APlayerController* Player = Controller();
+	AActor* Observer = AuthorizedObserver.Get();
+	const APlayerState* State = Player ? Player->GetPlayerState<APlayerState>() : nullptr;
+	if (!Module.IsValid() || !bObserverCanBuild || !Player || !Observer || Player->GetPawn() != Observer ||
+		(State && State->IsSpectator()) || InWire.Num() <= int32(sizeof(uint64) + 1))
+	{
+		if (InIntent.bConfirmOnly) Reply.Code = EVoxelEditCode::ConfirmationPending;
+		Reply.Reason = TEXT("Voxel.ObserverCannotEdit");
+		return Reply;
+	}
+	// RequestId and the confirmation bit belong to transport. The rest of this validated packet is the operation.
+	const FBlake3Hash Fingerprint = FBlake3::HashBuffer(InWire.GetData() + sizeof(uint64), InWire.Num() - sizeof(uint64) - 1);
+	FEditReceipt* Existing = EditReceipts.FindByPredicate([&](const FEditReceipt& Receipt)
+	{
+		return Receipt.Reply.RequestId == InIntent.RequestId || Receipt.Reply.OperationId == InIntent.OperationId;
+	});
+	if (Existing && Existing->Fingerprint != Fingerprint)
+	{
+		Reply.Reason = TEXT("Voxel.OperationIdentityMismatch");
+		return Reply;
+	}
+	const UInventoryModule* Store = UInventoryModule::GetPtr(GetWorld());
+	if (!Store || !Store->IsReady() || Store->IsArchiveFrozen() || InIntent.InventoryStoreId != Store->GetStoreId())
+	{
+		// A recovered or forked store can certify an old operation only from its own committed records.
+		return Module->ExecuteIntent(Player, Observer, InIntent, false, Existing || InIntent.bConfirmOnly || InIntent.RequestId <= RetiredEditId);
+	}
+	if (Existing && Existing->Reply.Code != EVoxelEditCode::ConfirmationPending)
+	{
+		Reply = Existing->Reply;
+		Reply.RequestId = InIntent.RequestId;
+		return Reply;
+	}
+	const bool bConfirmOnly = InIntent.bConfirmOnly || Existing != nullptr || InIntent.RequestId <= RetiredEditId;
+	Reply = Module->ExecuteIntent(Player, Observer, InIntent, false, bConfirmOnly);
+	// If a clean lookup overtakes the original envelope, its negative receipt also fences that late write.
+	if (!bConfirmOnly || Existing || (InIntent.bConfirmOnly && Reply.Code == EVoxelEditCode::Stale))
+	{
+		constexpr int32 MaxReceipts = 64;
+		if (!Existing && EditReceipts.Num() == MaxReceipts)
+		{
+			Existing = &EditReceipts[NextEditReceipt];
+			RetiredEditId = FMath::Max(RetiredEditId, Existing->Reply.RequestId);
+			NextEditReceipt = (NextEditReceipt + 1) % MaxReceipts;
+		}
+		FEditReceipt& Receipt = Existing ? *Existing : EditReceipts.AddDefaulted_GetRef();
+		Receipt.Fingerprint = Fingerprint;
+		Receipt.Reply = Reply;
+	}
+	return Reply;
 }
 
 bool UVoxelModuleNetworkComponent::RequestRepresentation(
 	const EVoxelRepresentationWireType InType,
 	const FVoxelRepresentationWireKey& InKey,
-	const uint64 InKnownRevision)
+	const uint64 InKnownRevision, const uint32 InPart, const FVoxelTerrainGeometry* InExpected)
 {
 	const auto* VoxelModule = Module.Get();
 	if (!VoxelModule || !OverlayNetwork) return false;
 	const FVoxelTerrainSpatialKey SpatialKey{static_cast<EVoxelTerrainRepresentation>(static_cast<uint8>(InType) + 1), InKey.Coordinate, InKey.Level};
-	const auto* Geometry = VoxelModule->GetCurrentInterest().Geometry.Find(SpatialKey);
-	if (!Geometry) return false;
+	const auto Interest = VoxelModule->GetRemoteRepresentationInterest(SpatialKey, InExpected);
+	if (!Interest) return false;
+	const auto* Geometry = Interest->Geometry.Find(SpatialKey);
 
 	if (!IsSessionReady() || !GetOwner() || GetOwner()->HasAuthority() ||
 		PendingRepresentationRequests.Num() >= FMath::Min(NetworkSettings.MaxRepresentationRequests, RepresentationTableCapacity))
@@ -182,6 +320,7 @@ bool UVoxelModuleNetworkComponent::RequestRepresentation(
 	Request.Type = InType;
 	Request.Key = InKey;
 	Request.KnownRevision = InKnownRevision;
+	Request.Part = InPart;
 	Request.Geometry = *Geometry;
 	Request.Serial = AllocateRequestId();
 	TArray<uint8> Payload;
@@ -207,6 +346,13 @@ void UVoxelModuleNetworkComponent::SetAuthorizedObserver(
 	AActor* InObserver,
 	const bool bInAllowBuild)
 {
+	if (AuthorizedObserver.Get() != InObserver || bObserverCanBuild != bInAllowBuild)
+	{
+		for (const FEditReceipt& Receipt : EditReceipts)
+			RetiredEditId = FMath::Max(RetiredEditId, Receipt.Reply.RequestId);
+		EditReceipts.Reset();
+		NextEditReceipt = 0;
+	}
 	AuthorizedObserver = InObserver;
 	bObserverCanBuild = bInAllowBuild;
 }
@@ -288,7 +434,11 @@ void UVoxelModuleNetworkComponent::ResetProtocol()
 	bPendingReady = false;
 	bPendingReadyServer = false;
 	bPendingReadyWaitingCapacity = false;
-	LastInboundEditId = 0;
+	RetiredEditId = 0;
+	EditReceipts.Reset();
+	NextEditReceipt = 0;
+	EditConnectionId = FGuid::NewGuid();
+	NextEditCheck = 0.0;
 	LastHello = -10.0;
 	LastInterest = -10.0;
 	bReady = false;
@@ -1229,23 +1379,12 @@ void UVoxelModuleNetworkComponent::Handle(
 	if (bInServer && InMessage.Kind == EVoxelMessage::Edit)
 	{
 		FVoxelEditIntent Intent;
-		if (!FVoxelNetworkCodec::DecodeIntent(InMessage.Payload, Intent) ||
-			Intent.RequestId <= LastInboundEditId)
+		if (!FVoxelNetworkCodec::DecodeIntent(InMessage.Payload, Intent))
 		{
-			Fail(TEXT("Invalid or replayed voxel edit request"));
+			Fail(TEXT("Invalid voxel edit request"));
 			return;
 		}
-		LastInboundEditId = Intent.RequestId;
-		FVoxelEditReply Reply;
-		if (bObserverCanBuild && GetAuthorizedObserver())
-		{
-			Reply = VoxelModule->ExecuteIntent(Controller(), GetAuthorizedObserver(), Intent, false);
-		}
-		else
-		{
-			Reply.RequestId = Intent.RequestId;
-			Reply.Reason = TEXT("Voxel edits are not authorized for this observer");
-		}
+		const FVoxelEditReply Reply = ExecuteAuthorizedIntent(Intent, InMessage.Payload);
 		TArray<uint8> Payload;
 		if (FVoxelNetworkCodec::EncodeReply(Reply, Payload))
 		{
@@ -1258,7 +1397,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		FVoxelEditReply Reply;
 		if (FVoxelNetworkCodec::DecodeReply(InMessage.Payload, Reply))
 		{
-			OnIntentReply.Broadcast(Reply);
+			ReceiveEditReply(Reply);
 		}
 		return;
 	}
@@ -1274,7 +1413,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		}
 		auto* Pending = PendingRepresentationRequests.Find(Reply.Serial);
 		if (!Pending && Reply.Serial > 0 && Reply.Serial < NextOutboundId) return; // 已退休请求的重复/晚到回复。
-		if (!Pending || Pending->Request.Type != Reply.Type || !(Pending->Request.Key == Reply.Key))
+		if (!Pending || Pending->Request.Type != Reply.Type || !(Pending->Request.Key == Reply.Key) || Reply.Part != Pending->Request.Part)
 		{
 			Fail(TEXT("Voxel representation reply does not match an active request"));
 			return;
@@ -1297,7 +1436,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		Fail(TEXT("InvalidResource: representation invalidation requires its original decoded envelope slot"));
 		return;
 	}
-	if (bInServer && InMessage.Kind == EVoxelMessage::RepresentationRequest)
+if (bInServer && InMessage.Kind == EVoxelMessage::RepresentationRequest)
 	{
 		FVoxelRepresentationRequest Request;
 		if (!FVoxelNetworkCodec::DecodeRepresentationRequest(InMessage.Payload, Request))
@@ -1308,7 +1447,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		if (!OverlayNetwork || !ReserveRepresentationTables())
 		{
 			FVoxelRepresentationReply Retry;
-			Retry.Type = Request.Type; Retry.Key = Request.Key; Retry.Serial = Request.Serial;
+			Retry.Type = Request.Type; Retry.Key = Request.Key; Retry.Serial = Request.Serial; Retry.Part = Request.Part;
 			Retry.Kind = EVoxelRepresentationReplyKind::Retry;
 			TArray<uint8> Payload; FString Error;
 			if (FVoxelNetworkCodec::EncodeRepresentationReply(Retry, Payload, Error))
@@ -1332,12 +1471,12 @@ void UVoxelModuleNetworkComponent::Handle(
 		{ Fail(TEXT("Voxel representation geometry identity is invalid")); return; }
 		const FVoxelGenerationBounds Bounds{GeometryMin, GeometryMax};
 		const FVector ObserverCell = Observer->GetActorLocation() / VoxelModule->BlockSize();
-		if (!IsRepresentationInRange(ObserverCell, Request.Type, Bounds, VoxelModule->GetViewSettings()))
+		if (!MayServeRepresentation(Request.Type, Bounds))
 		{
 			FVoxelRepresentationReply Retry;
 			Retry.Type = Request.Type;
 			Retry.Key = Request.Key;
-			Retry.Serial = Request.Serial;
+			Retry.Serial = Request.Serial; Retry.Part = Request.Part;
 			Retry.Kind = EVoxelRepresentationReplyKind::Retry;
 			TArray<uint8> Payload;
 			FString Error;
@@ -1363,7 +1502,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		if (!RepresentationSubscriptions || !RepresentationSubscriptions->Index.Upsert(Subscription, GeometryError))
 		{
 			FVoxelRepresentationReply Retry;
-			Retry.Type = Request.Type; Retry.Key = Request.Key; Retry.Serial = Request.Serial;
+			Retry.Type = Request.Type; Retry.Key = Request.Key; Retry.Serial = Request.Serial; Retry.Part = Request.Part;
 			Retry.Kind = EVoxelRepresentationReplyKind::Retry;
 			TArray<uint8> Payload;
 			if (FVoxelNetworkCodec::EncodeRepresentationReply(Retry, Payload, GeometryError))
@@ -1376,16 +1515,15 @@ void UVoxelModuleNetworkComponent::Handle(
 		Reply.Type = Request.Type;
 		Reply.Key = Request.Key;
 		Reply.Serial = Request.Serial;
+		Reply.Part = Request.Part;
 		Reply.Revision = CurrentRevision;
 		FString Error;
-		if (CurrentRevision == 0)
+		if (Request.Part && Request.KnownRevision != CurrentRevision)
 		{
-			Reply.Kind = EVoxelRepresentationReplyKind::Unchanged;
+			Reply.Kind = EVoxelRepresentationReplyKind::Retry;
 			TArray<uint8> Payload;
 			if (FVoxelNetworkCodec::EncodeRepresentationReply(Reply, Payload, Error))
-			{
-				Send(EVoxelMessage::RepresentationReply, Payload, EVoxelTransferPriority::Bulk);
-			}
+				Send(EVoxelMessage::RepresentationReply, Payload, EVoxelTransferPriority::Normal);
 			return;
 		}
 
@@ -1411,11 +1549,18 @@ void UVoxelModuleNetworkComponent::Handle(
 			}
 			return;
 		}
+		if (Request.Part == 0 && BuildInput.OverlayCapture.Reads.IsEmpty() && BuildInput.OverlayCapture.Resident.Num() == 0)
+		{
+			Reply.Kind = EVoxelRepresentationReplyKind::Unchanged;
+			TArray<uint8> Payload;
+			if (FVoxelNetworkCodec::EncodeRepresentationReply(Reply, Payload, Error))
+				Send(EVoxelMessage::RepresentationReply, Payload, EVoxelTransferPriority::Normal);
+			return;
+		}
 
 		const auto Resources = VoxelModule->GetTerrainResources();
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
-		const uint64 MetadataBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelServerRepresentationBuild>() +
-			2 * VoxelBoundedAllocation::ArrayBytes<FVoxelTerrainBuildShard>(4096);
+		const uint64 MetadataBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelServerRepresentationBuild>();
 		if (!Resources || !Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Input, MetadataBytes, MetadataLease))
 		{
 			Reply.Kind = EVoxelRepresentationReplyKind::Retry; TArray<uint8> Payload;
@@ -1464,7 +1609,7 @@ void UVoxelModuleNetworkComponent::Handle(
 		auto Execute = [PageBuild](const TAtomic<bool>& InCancel) { return PageBuild->Advance(InCancel); };
 		const TWeakObjectPtr<UVoxelModuleNetworkComponent> WeakThis(this);
 		const FGuid RequestSession = Session;
-		auto Apply = [WeakThis, RequestSession, Reply, PageBuild](FVoxelTaskResult&& InResult) mutable
+		auto Apply = [WeakThis, RequestSession, Reply, PageBuild, Bounds](FVoxelTaskResult&& InResult) mutable
 		{
 			UVoxelModuleNetworkComponent* Component = WeakThis.Get();
 			if (!Component || Component->Session != RequestSession || !Component->bReady ||
@@ -1474,7 +1619,8 @@ void UVoxelModuleNetworkComponent::Handle(
 			}
 			const UVoxelModule* CurrentModule = Component->Module.Get();
 			const bool bCurrent = CurrentModule && CurrentModule->GetRuntime() && CurrentModule->GetWorldEpoch() == InResult.Stamp.WorldEpoch &&
-				CurrentModule->IsOverlayReadCurrent(PageBuild->Page.GetOverlayReadResult()) &&
+				Component->MayServeRepresentation(Reply.Type, Bounds) &&
+				CurrentModule->IsOverlayReadCurrent(PageBuild->Page.GetOverlayReadResult(), false) &&
 				CurrentModule->GetRuntime()->GetChangeHierarchy().CaptureVersionSnapshot().GetGeometryRevision(InResult.Stamp.GeometryIdentity) == Reply.Revision;
 			if (InResult.bSuccess && !InResult.bCanceled && bCurrent && InResult.CustomPayload)
 			{

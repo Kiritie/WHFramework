@@ -8,6 +8,7 @@
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
+#include "Voxel/Geometry/VoxelShapeRegistry.h"
 #include "Voxel/Save/VoxelDeltaCodec.h"
 #include "Voxel/Save/VoxelRegionStore.h"
 #include "Voxel/Rendering/VoxelTerrainFrameContext.h"
@@ -268,6 +269,8 @@ struct FVoxelExactBaseGenerationWork
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> BaseLease;
 	TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator;
 	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
+	TSharedPtr<const FVoxelShapeRegistry, ESPMode::ThreadSafe> Shapes;
+	uint64 GeneratorIdentity = 0;
 	TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> Retention;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> FactResources;
 	FVoxelGenerationConsumerKey Consumer;
@@ -307,7 +310,9 @@ struct FVoxelExactBaseGenerationWork
 		{
 			uint64 CustomRegionMask = 0;
 			bool bHasStatefulBlocks = false;
-			for (int32 Index = 0; Index < Result.BaseBlocks.Num(); ++Index)
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ExactNaturalSectionSummary);
+			FVoxelNaturalSectionSummary Summary;
+			for (int32 Index = 0; Index < Result.BaseBlocks.Num();)
 			{
 				if ((Index & 1023) == 0 && InCancel.Load())
 				{
@@ -316,18 +321,30 @@ struct FVoxelExactBaseGenerationWork
 					return Result;
 				}
 				const FVoxelBlockState State = Result.BaseBlocks[Index];
+				const int32 Limit = FMath::Min(Result.BaseBlocks.Num(), (Index / 1024 + 1) * 1024);
+				int32 End = Index + 1;
+				while (End < Limit && Result.BaseBlocks[End] == State) ++End;
 				if (!Registry->IsValid(State))
 				{
 					Result.bSuccess = false;
 					Result.Error = TEXT("Voxel natural base contains an invalid block state");
 					return Result;
 				}
-				if (State.IsAir()) continue;
-				const auto* Definition = Registry->Find(State.TypeId);
-				bHasStatefulBlocks |= Definition->EntityKind != 0;
-				if (Definition->Shape == EVoxelShapeKind::Custom)
-					CustomRegionMask |= VoxelCustomRegions::Bit(VoxelCoord::Unlinear(uint16(Index)));
+				const auto* Definition = State.IsAir() ? nullptr : Registry->Find(State.TypeId);
+				Summary.IncludeRun(Index, End - 1, State.IsAir(), FVoxelNaturalSectionSummary::IsOpaqueSolid(Definition, *Shapes, State.State));
+				if (Definition)
+				{
+					bHasStatefulBlocks |= Definition->EntityKind != 0;
+					if (Definition->Shape == EVoxelShapeKind::Custom)
+						for (int32 Cell = Index; Cell < End; ++Cell)
+							CustomRegionMask |= VoxelCustomRegions::Bit(VoxelCoord::Unlinear(uint16(Cell)));
+				}
+				Index = End;
 			}
+			Summary.GeneratorIdentity = GeneratorIdentity;
+			Summary.RegistryRevision = Registry->Hash;
+			Summary.ShapeRevision = Shapes->GetContentHash();
+			Result.NaturalSummary = Summary;
 			if (!bHasStatefulBlocks) Result.PlainNaturalCustomRegionMask = CustomRegionMask;
 		}
 		if (!Result.bSuccess && !Result.bCanceled && Result.Error.StartsWith(TEXT("CapacityBlocked")))
@@ -1083,7 +1100,7 @@ bool FVoxelEmergeManager::OnTask(FVoxelTaskResult&& InResult)
 		return true;
 	}
 	if (!Runtime.PublishBase(Key, ExpectedStamp, MoveTemp(InResult.BaseBlocks), Error, InResult.OutputResourceLease,
-		InResult.PlainNaturalCustomRegionMask))
+		InResult.PlainNaturalCustomRegionMask, InResult.NaturalSummary))
 	{
 		if (Error.StartsWith(TEXT("CapacityBlocked:")))
 		{
@@ -2088,12 +2105,14 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 	if (!Consumer->Dependencies.Lease)
 	{
 		FString Error;
-		if (!PlanCoordinator->GatherForBounds(InBounds, InConsumer, Consumer->Dependencies, Error))
+		FVoxelGenerationBoundsPlanRanges Ranges;
+		if (!PlanCoordinator->GatherForBounds(InBounds, InConsumer, Consumer->Dependencies, Error, &Ranges))
 		{
 			Consumer->bWaitingCapacity = Error.StartsWith(TEXT("CapacityBlocked"));
 			Consumer->CapacityVersion = Version;
 			return {false, !Consumer->bWaitingCapacity, MoveTemp(Error)};
 		}
+		Consumer->NaturalPlanRanges = Ranges;
 	}
 	if (!Consumer->Retention)
 	{
@@ -2108,6 +2127,59 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 		}
 	}
 	const EVoxelWorkClass WorkClass = InPriority.Band <= EVoxelTerrainServiceBand::P1 ? EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
+	const auto CheckNatural = [&]()
+	{
+		const uint64 ChangeBeforeCheck = Consumer->NaturalChangeSerial;
+		const auto Before = PlanCoordinator->GetRetainedBoundsReadiness(InConsumer, Consumer->Dependencies,
+			Consumer->Retention.Get(), WorkClass, InPriority);
+		const bool bUnchangedWait = Consumer->bRetainedNaturalReady && Consumer->NaturalWaitPriority.IsSet() &&
+			Consumer->NaturalWaitPriority.GetValue() == InPriority && Consumer->NaturalWaitWakeSerial == ChangeBeforeCheck;
+		if (Before.bEligible && (bUnchangedWait || !Before.SubscriptionNode.IsValid()))
+		{
+			if (bUnchangedWait && Before == Consumer->NaturalReadyProof)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerationFactsRetainedReadyReuse);
+				return FVoxelGenerationDependencyStatus{true, false, {}};
+			}
+			if (Consumer->NaturalPlanRanges && PlanCoordinator->HasVerifiedBounds(Consumer->NaturalPlanRanges.GetValue(),
+				Consumer->NaturalReadyProof, Before))
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerationFactsSharedBoundsReadyReuse);
+				Consumer->NaturalReadyProof = Before;
+				Consumer->bRetainedNaturalReady = true;
+				Consumer->NaturalWaitPriority = InPriority;
+				Consumer->NaturalWaitWakeSerial = ChangeBeforeCheck;
+				return FVoxelGenerationDependencyStatus{true, false, {}};
+			}
+		}
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_GenerationFactsRetainedReadyRecheck, Consumer->NaturalReadyProof.bEligible);
+		Consumer->NaturalReadyProof = {};
+		Consumer->NaturalWaitPriority.Reset();
+		const auto Status = PlanCoordinator->Ensure(Consumer->Dependencies.Values, WorkClass, InPriority,
+			InConsumer, Consumer->Retention.Get(), true);
+		Consumer = ExternalFactConsumers.Find(InConsumer);
+		if (!Consumer) return FVoxelGenerationDependencyStatus{};
+		if (!Status.bFailed && !Status.bNeedsAdvance && Status.Error.IsEmpty() &&
+			Consumer->NaturalChangeSerial == ChangeBeforeCheck)
+		{
+			Consumer->NaturalWaitPriority = InPriority;
+			Consumer->NaturalWaitWakeSerial = ChangeBeforeCheck;
+			Consumer->bRetainedNaturalReady = Status.bReady;
+			if (Status.bReady && Before.AvailabilityRevision)
+			{
+				const auto After = PlanCoordinator->GetRetainedBoundsReadiness(InConsumer, Consumer->Dependencies,
+					Consumer->Retention.Get(), WorkClass, InPriority);
+				if (After.bEligible && Before.HasSamePlanVersions(After) && Before.CaptureSerial == After.CaptureSerial &&
+					Before.RetentionSerial == After.RetentionSerial)
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerationFactsRetainedReadyVerified);
+					Consumer->NaturalReadyProof = After;
+					if (Consumer->NaturalPlanRanges) PlanCoordinator->RememberVerifiedBounds(Consumer->NaturalPlanRanges.GetValue(), After);
+				}
+			}
+		}
+		return Status;
+	};
 	const auto PrepareOverlay = [&]()
 	{
 		const double Started = FPlatformTime::Seconds();
@@ -2135,30 +2207,24 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 		Consumer->ContinuationPriority.Reset();
 		if (Overlay.bFailed) return {false, true, Overlay.Error};
 		if (Overlay.bRetryOnExternalCapacityRelease) return {false, false, Overlay.Error};
-		const bool bReady = bNaturalReady && Overlay.bReady;
-		return {bReady, false, {}, !bReady && (bNaturalNeedsAdvance || bPriorityChanged || Consumer->WakeSerial != NaturalWakeSerial)};
+		if (bNaturalReady && Overlay.bReady) return CheckNatural();
+		return {false, false, {}, bNaturalNeedsAdvance || bPriorityChanged || Consumer->WakeSerial != NaturalWakeSerial};
 	}
 	const uint64 NaturalWakeSerial = Consumer->WakeSerial;
 	const uint64 NaturalChange = Consumer->NaturalChangeSerial;
 	FVoxelGenerationDependencyStatus Natural;
-	if (Consumer->NaturalWaitPriority.IsSet() && Consumer->NaturalWaitPriority.GetValue() == InPriority &&
-		Consumer->NaturalWaitWakeSerial == NaturalChange)
+	const bool bReuseNatural = Consumer->NaturalWaitPriority.IsSet() && Consumer->NaturalWaitPriority.GetValue() == InPriority &&
+		Consumer->NaturalWaitWakeSerial == NaturalChange;
+	if (bReuseNatural)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_GenerationFactsUnchangedWait);
+		Natural.bReady = Consumer->bRetainedNaturalReady;
 	}
 	else
 	{
-		Consumer->NaturalWaitPriority.Reset();
-		Natural = PlanCoordinator->Ensure(Consumer->Dependencies.Values, WorkClass, InPriority,
-			InConsumer, Consumer->Retention.Get(), true);
+		Natural = CheckNatural();
 		if (Natural.bFailed) return Natural;
-		Consumer = ExternalFactConsumers.Find(InConsumer);
 		if (!Consumer) return {};
-		if (!Natural.bReady && !Natural.bNeedsAdvance && Natural.Error.IsEmpty())
-		{
-			Consumer->NaturalWaitPriority = InPriority;
-			Consumer->NaturalWaitWakeSerial = NaturalChange;
-		}
 	}
 	if (bInAllowContinuation)
 	{
@@ -2178,9 +2244,11 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::EnsureGenerationFacts(
 	const auto Overlay = PrepareOverlay();
 	if (Overlay.bFailed) return {false, true, Overlay.Error};
 	if (Overlay.bRetryOnExternalCapacityRelease) return {false, false, Overlay.Error};
-	const bool bReady = Natural.bReady && Overlay.bReady;
 	Consumer = ExternalFactConsumers.Find(InConsumer);
 	if (!Consumer) return {};
+	const bool bReady = Natural.bReady && Overlay.bReady;
+	// Overlay 可同步推进或使事实失效，最终移交使用当前证明；过期才重新验证完整依赖闭包。
+	if (bReady) return CheckNatural();
 	const bool bNeedsAdvance = bInAllowContinuation && !bReady &&
 		(Natural.bNeedsAdvance || Consumer->WakeSerial != NaturalWakeSerial);
 	return {bReady, false, {}, bNeedsAdvance};
@@ -2926,6 +2994,8 @@ bool FVoxelEmergeManager::SubmitExactRequest(FVoxelSection& InSection, const FIn
 			InWaiting.BaseWork->MetadataLease = MoveTemp(Lease);
 			InWaiting.BaseWork->Generator = Generator;
 			InWaiting.BaseWork->Registry = Registry;
+			InWaiting.BaseWork->Shapes = Runtime.GetShapeRegistry();
+			InWaiting.BaseWork->GeneratorIdentity = Manifest.BaseSampleHash;
 			InWaiting.BaseWork->Retention = InWaiting.Retention;
 			InWaiting.BaseWork->FactResources = Scheduler.GetRuntimeResources();
 			InWaiting.BaseWork->Consumer = InWaiting.Consumer;
@@ -3117,7 +3187,8 @@ bool FVoxelEmergeManager::RequestBase(
 	{
 		const FIntVector Min = InKey * VoxelBlock::Size;
 		FString Error;
-		if (!PlanCoordinator->GatherForBounds({ Min, Min + FIntVector(VoxelBlock::Size) }, Waiting->Consumer, Waiting->Dependencies, Error))
+		if (!PlanCoordinator->GatherForBounds({ Min, Min + FIntVector(VoxelBlock::Size) },
+			Waiting->Consumer, Waiting->Dependencies, Error, &Waiting->NaturalPlanRanges))
 		{
 			if (Error.StartsWith(TEXT("CapacityBlocked")))
 			{
@@ -3137,7 +3208,7 @@ bool FVoxelEmergeManager::RequestBase(
 	{
 		const FIntVector Min = InKey * VoxelBlock::Size;
 		FString Error;
-		if (!PlanCoordinator->RetainDependencies(Waiting->Dependencies.Values, FIntPoint(Min.X + 8, Min.Y + 8),
+		if (!PlanCoordinator->RetainDependencies(Waiting->Dependencies.Values, FIntPoint(Min.X, Min.Y) + FIntPoint(VoxelBlock::Size / 2),
 			Waiting->Consumer, Waiting->Retention, Error))
 		{
 			if (Error.StartsWith(TEXT("CapacityBlocked")))
@@ -3157,9 +3228,62 @@ bool FVoxelEmergeManager::RequestBase(
 	{
 		return false;
 	}
-	const FVoxelGenerationDependencyStatus PlanStatus = PlanCoordinator->Ensure(
-		Waiting->Dependencies.Values,
-		ResolveWorkClass(Demand), Demand.ServicePriority, Waiting->Consumer, Waiting->Retention.Get(), true);
+	const auto ConsumerKey = Waiting->Consumer;
+	const auto WorkClass = ResolveWorkClass(Demand);
+	const bool bReuseNatural = Waiting->bPlanReady;
+	const auto RefreshSection = [&]()
+	{
+		Waiting = WaitingPlanSections.Find(InKey);
+		CurrentSection = Runtime.FindSection(InKey);
+		return Waiting && Waiting->Consumer == ConsumerKey && CurrentSection && CurrentSection->Stamp == Waiting->Stamp;
+	};
+	const auto CheckNatural = [&]()
+	{
+		const auto ReadProof = [&]()
+		{
+			return PlanCoordinator->GetRetainedBoundsReadiness(ConsumerKey, Waiting->Dependencies, Waiting->Retention.Get(),
+				WorkClass, Demand.ServicePriority);
+		};
+		const auto Before = ReadProof();
+		if (Before.bEligible && ((Waiting->bPlanReady && Waiting->NaturalReadyProof == Before) ||
+			PlanCoordinator->HasVerifiedBounds(Waiting->NaturalPlanRanges, Waiting->NaturalReadyProof, Before)))
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ExactSharedBoundsReadyReuse);
+			Waiting->NaturalReadyProof = Before;
+			return FVoxelGenerationDependencyStatus{true, false, {}};
+		}
+		Waiting->NaturalReadyProof = {};
+		const auto Status = PlanCoordinator->Ensure(Waiting->Dependencies.Values, WorkClass, Demand.ServicePriority,
+			ConsumerKey, Waiting->Retention.Get(), true);
+		if (Status.bReady && !Status.bFailed && !Status.bNeedsAdvance && Status.Error.IsEmpty() &&
+			Before.AvailabilityRevision && RefreshSection())
+		{
+			const auto After = ReadProof();
+			if (After.bEligible && After.HasSamePlanVersions(Before) && After.CaptureSerial == Before.CaptureSerial &&
+				After.RetentionSerial == Before.RetentionSerial)
+			{
+				Waiting->NaturalReadyProof = After;
+				PlanCoordinator->RememberVerifiedBounds(Waiting->NaturalPlanRanges, After);
+			}
+		}
+		return Status;
+	};
+	FVoxelGenerationDependencyStatus PlanStatus{bReuseNatural, false, {}};
+	if (!bReuseNatural) PlanStatus = CheckNatural();
+	if (!RefreshSection()) return false;
+	FVoxelOverlayPreflightStatus OverlayStatus;
+	if (!PlanStatus.bFailed)
+	{
+		const FIntVector Min = InKey * VoxelBlock::Size;
+		OverlayStatus = Generator->EnsureOverlayConsumerReady(ConsumerKey, {Min, Min + FIntVector(VoxelBlock::Size)},
+			WorkClass, Demand.ServicePriority);
+		if (!RefreshSection()) return false;
+		if (bReuseNatural && (OverlayStatus.bReady || !Waiting->bPlanReady))
+		{
+			PlanStatus = CheckNatural();
+			if (!RefreshSection()) return false;
+		}
+	}
 	if (PlanStatus.bFailed)
 	{
 		CurrentSection->Status = EVoxelSectionStatus::Failed;
@@ -3171,9 +3295,6 @@ bool FVoxelEmergeManager::RequestBase(
 			*InKey.ToString(), *CurrentSection->Error);
 		return false;
 	}
-	const FVoxelOverlayPreflightStatus OverlayStatus =
-		Generator->EnsureOverlayConsumerReady(Waiting->Consumer, {InKey * VoxelBlock::Size, InKey * VoxelBlock::Size + FIntVector(VoxelBlock::Size)},
-			ResolveWorkClass(Demand), Demand.ServicePriority);
 	if (OverlayStatus.bFailed)
 	{
 		CurrentSection->Status = EVoxelSectionStatus::Failed;
@@ -3338,6 +3459,11 @@ void FVoxelEmergeManager::OnGenerationFactsReady(const FVoxelGenerationConsumerK
 	FWaitingPlanSection* Waiting = WaitingPlanSections.Find(InConsumer.Min);
 	if (Waiting && Waiting->Consumer == InConsumer && Runtime.IsCurrentStamp(InConsumer.Min, Waiting->Stamp))
 	{
+		if (bNaturalChanged)
+		{
+			Waiting->bPlanReady = false;
+			Waiting->NaturalReadyProof = {};
+		}
 		Waiting->RetryAfterSeconds = 0.0;
 		WakeDemandedSection(InConsumer.Min);
 	}

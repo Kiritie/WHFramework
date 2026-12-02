@@ -147,9 +147,10 @@ bool FVoxelGenerationBinding::Freeze(const FVoxelGenerationRuntimeConfig& InSour
 	}
 	uint64 RecipeBytes = 0;
 	uint64 ConfigBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelGenerationRuntimeConfig>();
+	const uint64 SamplerBytes = FVoxelGenerationSamplers::AllocationBytes();
 	uint64 RequiredBytes = InRequiredInputBytes;
 	const int32 ExistingLeaseCount = OutConfig ? OutConfig->GetRequiredInputLeaseCount(InResources.Get()) : 0;
-	if (!CountFrozenGenerationRecipe(*InSource.Recipe, RecipeBytes) ||
+	if (!CountFrozenGenerationRecipe(*InSource.Recipe, RecipeBytes) || !AddFrozenGenerationBytes(ConfigBytes, SamplerBytes) ||
 		!AddFrozenGenerationBytes(ConfigBytes, FrozenGenerationArrayBytes(InSource.SymbolToRuntime)) ||
 		!AddFrozenGenerationBytes(ConfigBytes, FrozenGenerationArrayBytes(InSource.RuntimeToSymbol)) ||
 		!AddFrozenGenerationBytes(RequiredBytes, OutConfig ? OutConfig->GetRequiredInputBytes(InResources.Get()) : 0) ||
@@ -177,6 +178,9 @@ bool FVoxelGenerationBinding::Freeze(const FVoxelGenerationRuntimeConfig& InSour
 	Config->InputLease = Lease;
 	Config->RecipeInputLease = RecipeLease;
 	Config->Recipe = MoveTemp(Recipe);
+	FVoxelGenerationSamplers::FLeases SamplerLeases;
+	for (auto& SamplerLease : SamplerLeases) SamplerLease = Lease;
+	Config->Samplers.Initialize(Config->Recipe.ToSharedRef(), SamplerLeases);
 	Config->TerrainType = InSource.TerrainType;
 	Config->RegistryHash = InSource.RegistryHash;
 	CopyFrozenGenerationArray(InSource.SymbolToRuntime, Config->SymbolToRuntime);
@@ -192,7 +196,7 @@ bool FVoxelGenerationBinding::Freeze(const FVoxelGenerationRuntimeConfig& InSour
 	Config->Bedrock = InSource.Bedrock;
 	Config->Road = InSource.Road;
 	uint64 ActualRecipeBytes = 0;
-	const uint64 ActualConfigBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelGenerationRuntimeConfig>() +
+	const uint64 ActualConfigBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelGenerationRuntimeConfig>() + SamplerBytes +
 		VoxelGenerationAllocation::AllocatedBytes(Config->SymbolToRuntime) + VoxelGenerationAllocation::AllocatedBytes(Config->RuntimeToSymbol);
 	const bool bMeasured = CountFrozenGenerationRecipe(*Config->Recipe, ActualRecipeBytes, false);
 	check(bMeasured && ActualRecipeBytes <= RecipeBytes && ActualConfigBytes <= ConfigBytes);

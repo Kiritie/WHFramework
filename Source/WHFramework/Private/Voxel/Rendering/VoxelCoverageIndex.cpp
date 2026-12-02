@@ -774,37 +774,50 @@ bool FVoxelCoverageIndex::IsRangeCurrent(const FVoxelCoverageIndex& InFrozen, co
 	return true;
 }
 
-bool FVoxelCoverageIndex::AnyNodeRecord(FNodePtr InNode, const FVoxelCoverageIndexKey InKey, const FQuery& InQuery,
-	TFunctionRef<bool(const FVoxelCoverageRecord&)> InPredicate)
+template<typename PredicateType>
+bool FVoxelCoverageIndex::AnyNodeRecord(const FNode* InNode, const FVoxelCoverageIndexKey InKey, const FQuery& InQuery, PredicateType& InPredicate)
 {
 	if (!InNode) return false;
 	const int64 Side = int64(16) << InKey.Level;
 	const int64 X = int64(InKey.Coordinate.X) * Side, Y = int64(InKey.Coordinate.Y) * Side, Z = int64(InKey.Coordinate.Z) * Side;
 	if (X >= InQuery.MaxX || X + Side <= InQuery.MinX || Y >= InQuery.MaxY || Y + Side <= InQuery.MinY ||
 		(!InKey.bColumn && (Z >= InQuery.MaxZ || Z + Side <= InQuery.MinZ))) return false;
-	for (const auto& Record : InNode->Records)
+	for (int32 Slot = 0; Slot < UE_ARRAY_COUNT(InNode->Records); ++Slot)
 	{
+		const auto& Record = InNode->Records[Slot];
 		if (!Record) continue;
 		bool bIntersects = true;
 		for (int32 Axis = 0; Axis < 3; ++Axis)
 			bIntersects &= Record->Min[Axis] < InQuery.ExactMax[Axis] && Record->Max[Axis] > InQuery.ExactMin[Axis];
-		if (bIntersects && InPredicate(*Record)) return true;
+		if (bIntersects && InPredicate(*Record, InNode->RecordVersions[Slot][0])) return true;
 	}
 	if (InKey.Level == 0) return false;
 	for (int32 Child = 0; Child < (InKey.bColumn ? 4 : 8); ++Child)
-		if (AnyNodeRecord(InNode->Children[Child], ChildKey(InKey, Child), InQuery, InPredicate)) return true;
+		if (AnyNodeRecord(InNode->Children[Child].Get(), ChildKey(InKey, Child), InQuery, InPredicate)) return true;
+	return false;
+}
+
+template<typename PredicateType>
+bool FVoxelCoverageIndex::AnyRecordImpl(const FIntVector& InMin, const FIntVector& InMax, PredicateType InPredicate) const
+{
+	if (!Root || InMin.X >= InMax.X || InMin.Y >= InMax.Y || InMin.Z >= InMax.Z) return false;
+	const auto Frozen = Root;
+	const auto Bounds = Query(InMin, InMax);
+	for (int32 Slot = 0; Slot < 12; ++Slot)
+		if (AnyNodeRecord(Frozen->Nodes[Slot].Get(), RootKey(Slot), Bounds, InPredicate)) return true;
 	return false;
 }
 
 bool FVoxelCoverageIndex::AnyRecord(const FIntVector& InMin, const FIntVector& InMax,
 	TFunctionRef<bool(const FVoxelCoverageRecord&)> InPredicate) const
 {
-	if (!Root || InMin.X >= InMax.X || InMin.Y >= InMax.Y || InMin.Z >= InMax.Z) return false;
-	const auto Frozen = Root;
-	const auto Bounds = Query(InMin, InMax);
-	for (int32 Slot = 0; Slot < 12; ++Slot)
-		if (AnyNodeRecord(Frozen->Nodes[Slot], RootKey(Slot), Bounds, InPredicate)) return true;
-	return false;
+	return AnyRecordImpl(InMin, InMax, [&](const FVoxelCoverageRecord& Record, uint64) { return InPredicate(Record); });
+}
+
+bool FVoxelCoverageIndex::AnyRecordInputVersion(const FIntVector& InMin, const FIntVector& InMax,
+	TFunctionRef<bool(uint64)> InPredicate) const
+{
+	return AnyRecordImpl(InMin, InMax, [&](const FVoxelCoverageRecord&, uint64 Version) { return InPredicate(Version); });
 }
 
 void FVoxelCoverageIndex::PruneEmptyNodes(const int32 InOutstandingSnapshots)

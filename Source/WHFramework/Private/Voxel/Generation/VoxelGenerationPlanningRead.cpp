@@ -89,6 +89,13 @@ void FVoxelGenerationPlanningReadScope::Prefetch(const EVoxelGenerationPlanKind 
 	}
 }
 
+const TAtomic<bool>* FVoxelGenerationPlanningReadScope::GetCancellation()
+{
+	for (auto* Scope = ActiveScopeSlot(); Scope; Scope = Scope->Previous)
+		if (Scope->Cancel) return Scope->Cancel;
+	return nullptr;
+}
+
 bool FVoxelGenerationPlanningReadScope::CanPublish()
 {
 	for (auto* Scope = ActiveScopeSlot(); Scope; Scope = Scope->Previous)

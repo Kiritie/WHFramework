@@ -4,6 +4,7 @@
 #include "Misc/Crc.h"
 #include "Misc/Paths.h"
 #include "SaveGame/SaveGameStorage.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "String/LexFromString.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
@@ -33,24 +34,21 @@ namespace
 
 	FIntVector RegionOf(const FIntVector& InSection)
 	{
-		return FIntVector(
-			VoxelGeneration::FloorDivide(InSection.X, 8),
-			VoxelGeneration::FloorDivide(InSection.Y, 8),
-			VoxelGeneration::FloorDivide(InSection.Z, 8));
+		return VoxelCoord::RegionForSection(InSection);
 	}
 
 	int32 RegionPositiveMod(const int32 InValue)
 	{
-		const int32 Value = InValue % 8;
-		return Value < 0 ? Value + 8 : Value;
+		const int32 Value = InValue % VoxelCoord::RegionSectionsPerSide;
+		return Value < 0 ? Value + VoxelCoord::RegionSectionsPerSide : Value;
 	}
 
 	uint16 LocalOf(const FIntVector& InSection)
 	{
 		return static_cast<uint16>(
 			RegionPositiveMod(InSection.X) +
-			RegionPositiveMod(InSection.Y) * 8 +
-			RegionPositiveMod(InSection.Z) * 64);
+			RegionPositiveMod(InSection.Y) * VoxelCoord::RegionSectionsPerSide +
+			RegionPositiveMod(InSection.Z) * VoxelCoord::RegionSectionsPerSide * VoxelCoord::RegionSectionsPerSide);
 	}
 
 	FString RegionPath(const FString& InDirectory, const FIntVector& InRegion)

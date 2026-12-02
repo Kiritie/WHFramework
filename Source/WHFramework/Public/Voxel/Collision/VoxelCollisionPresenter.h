@@ -120,10 +120,15 @@ private:
 		bool bGroupInvalidated = false;
 	};
 	FBodyRecord* FindBody(const FIntVector& InSection) const;
+	const FVoxelExactDemand* FindCollisionDemand(const FIntVector& InSection,
+		const TMap<FIntVector, FVoxelExactDemand>& InPlanned) const;
+	bool HasCollisionGroupDemand(const FIntVector& InAnchor, const TMap<FIntVector, FVoxelExactDemand>& InPlanned) const;
+	const FVoxelSection* FindSectionForCollision(const FIntVector& InSection, bool bAllowMovementAllocation);
 	void QueueReadySection(const FIntVector& InSection);
 	FBodyRecord* FindOrAddBody(const FVoxelGenerationConsumerKey& InConsumer);
 	void RemoveBody(FBodyRecord& InBody);
-	void RequestCollision(const FIntVector& InSection, uint64 InRevision, const FVoxelExactDemand& InDemand);
+	void RequestCollision(const FIntVector& InSection, uint64 InRevision, const FVoxelExactDemand& InDemand,
+		const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe>& InReadyGeometry = nullptr);
 	bool TryPrepareGroup(const FIntVector& InSection,
 		const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe>& InGeometry,
 		const FVoxelExactDemand& InDemand);
@@ -153,6 +158,8 @@ private:
 	uint64 CoverageSerial = 0;
 	int32 DemandCursor = 0;
 	int32 CriticalDemandCursor = 0;
+	TOptional<uint64> StandaloneDemandRevision;
+	int32 StandaloneDiscoveryRemaining = 0;
 	TSharedPtr<FControlState, ESPMode::ThreadSafe> Control;
 	TSharedPtr<const FVoxelCollisionCoverageSnapshot, ESPMode::ThreadSafe> Coverage;
 	FVoxelTerrainWorkSelection Selection;

@@ -113,6 +113,7 @@ private:
 		FIntVector PredictionAnchor = FIntVector(MAX_int32);
 		TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> Exact;
 		FVoxelFineResidency FineResidency;
+		FVoxelFineMovementReceipt MovementReceipt;
 		bool bHasFineResidency = false;
 		bool bRequiresTravelBarrier = false;
 	};

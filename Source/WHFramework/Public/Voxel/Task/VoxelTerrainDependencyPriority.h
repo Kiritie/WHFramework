@@ -21,6 +21,8 @@ public:
 	const FVoxelTerrainServicePriority* Find(const FGuid& InNode) const;
 	const FVoxelTerrainServicePriority* FindOwn(const FGuid& InNode) const;
 	bool HasConsumers(const FGuid& InNode) const;
+	// The visitor may inspect the owners of these nodes but must not change this graph.
+	void VisitConsumers(const FGuid& InNode, TFunctionRef<void(const FGuid&)> InVisit) const;
 	int32 GetDependencyCount(const FGuid& InNode) const;
 	bool HasDependency(const FGuid& InNode, const FGuid& InDependency) const;
 	bool IsPending() const;
@@ -40,11 +42,13 @@ private:
 		TSet<FGuid> Dependencies;
 		TSet<FGuid> Consumers;
 		int32 ConsumersCapacity = 0;
+		FGuid BestConsumer;
 		FGuid PreviousDirty;
 		FGuid NextDirty;
 		FGuid SearchNext;
 		uint64 SearchVisited = 0;
 		bool bDirty = false;
+		bool bRescanConsumers = false;
 	};
 	struct FStorage
 	{
@@ -61,6 +65,9 @@ private:
 	};
 	bool PrepareNodes(int32 InRequired, FString& OutError);
 	bool Reaches(const FGuid& InStart, const FGuid& InTarget, bool& bOutReaches, FString& OutError);
+	void ObserveConsumerPriority(const FGuid& InDependency, const FGuid& InParent,
+		const FVoxelTerrainServicePriority& InPriority, bool bInWeakened);
+	void RemoveConsumer(const FGuid& InDependency, const FGuid& InParent);
 	void Dirty(const FGuid& InNode);
 	void UnlinkDirty(FNode& InNodeState);
 

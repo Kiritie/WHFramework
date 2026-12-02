@@ -27,6 +27,13 @@ struct WHFRAMEWORK_API FVoxelFineExternalModel
 		double InBlockSizeCm, TConstArrayView<FVoxelGenerationBounds> InWindows, FVoxelFineExternalModel& OutModel);
 };
 
+enum class EVoxelFineEmptyProof : uint8
+{
+	None,
+	Air,
+	Enclosed
+};
+
 struct WHFRAMEWORK_API FVoxelFineShardSamples
 {
 	FVoxelFineBuildAttempt Attempt;
@@ -34,6 +41,7 @@ struct WHFRAMEWORK_API FVoxelFineShardSamples
 	TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> OverlayVersion;
 	FVoxelSectionSnapshot Snapshot;
+	EVoxelFineEmptyProof EmptyProof = EVoxelFineEmptyProof::None;
 	// 发布归入窗口内的原子，模型坐标与碰撞归属仍取窗口外的 Owner。
 	TArray<FVoxelFineExternalModel> ExternalModels;
 	uint64 AllocatedBytes() const;
@@ -51,6 +59,14 @@ enum class EVoxelFineBuildProgress : uint8
 	ResultTaken
 };
 
+// 单区段分片只在复制当前窗口时临时借用邻区的不可变自然基底。
+struct WHFRAMEWORK_API FVoxelFineNeighborBases
+{
+	TWeakPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe> Faces[6];
+	uint8 NaturalAirFaces = 0;
+	bool CopyWindow(const FIntVector& InOffset, const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks) const;
+};
+
 // GenerateSection 只作为世界事实采样入口；不分配 FVoxelSection，不构建子 Section Mesh。
 class WHFRAMEWORK_API FVoxelFineShardSampler
 {
@@ -62,6 +78,7 @@ public:
 		TSharedPtr<const void, ESPMode::ThreadSafe> InRegistrationLease = nullptr,
 		TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> InOverlayVersion = nullptr);
 	void SetCenterBases(TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> InBases);
+	void SetNeighborBases(const FVoxelFineNeighborBases& InBases, bool bInRequireExistingBases);
 	void SetExternalModelQuery(const FVoxelRegistrySnapshot& InRegistry, double InBlockSizeCm,
 		TConstArrayView<FVoxelGenerationBounds> InWindows, const FVoxelGenerationBounds& InOwnerBounds);
 	bool Initialize(const FVoxelFineBuildAttempt& InAttempt, uint64 InRecipeHash, int32 InWorldMinZ, int32 InWorldMaxZ, FString& OutError);
@@ -89,6 +106,8 @@ private:
 	TArray<FIntVector> RequiredSections;
 	FVoxelGenerationColumnScratch ColumnScratch;
 	TConstArrayView<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>> CenterBases;
+	const FVoxelFineNeighborBases* NeighborBases = nullptr;
+	bool bRequireExistingBases = false;
 	const FVoxelRegistrySnapshot* ExternalRegistry = nullptr;
 	double ExternalBlockSizeCm = 0;
 	TConstArrayView<FVoxelGenerationBounds> ExternalWindows;
@@ -98,6 +117,7 @@ private:
 	int32 WorldMaxZ = 0;
 #if !UE_BUILD_SHIPPING
 	uint64 ReusedNaturalCells = 0;
+	uint64 ReusedHaloCells = 0;
 #endif
 	bool bComplete = false;
 	bool bInitialized = false;
@@ -146,6 +166,7 @@ struct WHFRAMEWORK_API FVoxelFineShardEvidence : public FVoxelTaskCustomPayload
 struct WHFRAMEWORK_API FVoxelFineShardGeometry final : public FVoxelFineShardEvidence
 {
 	TArray<FVoxelFineMeshPiece> Pieces;
+	EVoxelFineEmptyProof EmptyProof = EVoxelFineEmptyProof::None;
 	TSharedPtr<const FVoxelSectionCollisionResult, ESPMode::ThreadSafe> BlockingGeometry[8];
 	const FVoxelSectionCollisionResult* FindBlockingGeometry(const FIntVector& InSection) const;
 	uint64 PeakTemporaryBytes = 0;

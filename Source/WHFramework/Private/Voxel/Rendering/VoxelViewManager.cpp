@@ -31,7 +31,6 @@
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageMesh.h"
 #include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
-#include "Voxel/Rendering/VoxelRemotePageBuild.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
@@ -81,8 +80,14 @@ namespace
 		void operator()() const { Apply->Consume(MoveTemp(*Result)); }
 	};
 
-struct FRepresentationOverlayRead
+struct FRepresentationOverlayRead : IVoxelOverlaySource
 {
+	TSharedPtr<const FVoxelRemoteCoarseInput, ESPMode::ThreadSafe> Remote;
+	TSharedPtr<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe> Registry;
+	FVoxelGenerationBounds RemoteBounds;
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FragmentLease;
+	TArray<TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe>> Decoded;
+	TOptional<FIntVector> LastRemoteSection;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> FactResources;
 	FVoxelGenerationConsumerKey FactConsumer;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
@@ -91,6 +96,40 @@ struct FRepresentationOverlayRead
 	uint64 BeforeFactBuild = 0;
 	FVoxelFineOverlayRead Reader;
 	TSharedPtr<FVoxelFineOverlayReadResult, ESPMode::ThreadSafe> Result;
+
+	virtual bool VisitModifiedOverlays(const FVoxelGenerationBounds& Bounds,
+		TFunctionRef<bool(const FIntVector&, const FVoxelOverlaySnapshot&)> Visit,
+		FString& Error, const TAtomic<bool>* Cancel) const override
+	{
+		if (!Remote) return Result && Result->Snapshot->VisitModifiedOverlays(Bounds, Visit, Error, Cancel);
+		if (Cancel && Cancel->Load()) { Error = TEXT("Canceled"); return false; }
+		for (const auto& Part : Decoded)
+			if (!Part->VisitModifiedOverlays(Bounds, Visit, Error, Cancel)) return false;
+		Error.Reset();
+		return true;
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	virtual bool EnumerateModifiedSections(const FVoxelGenerationBounds& Bounds, TArray<FIntVector>& Keys,
+		const TAtomic<bool>* Cancel) const override
+	{
+		Keys.Reset();
+		FString Error;
+		return VisitModifiedOverlays(Bounds, [&Keys](const FIntVector& Key, const FVoxelOverlaySnapshot&)
+		{
+			Keys.Add(Key);
+			return true;
+		}, Error, Cancel);
+	}
+
+	virtual bool ReadOverlay(const FIntVector& Key, FVoxelOverlaySnapshot& Out) const override
+	{
+		if (!Remote) return Result && Result->Snapshot->ReadOverlay(Key, Out);
+		for (const auto& Part : Decoded)
+			if (Part->ReadOverlay(Key, Out)) return true;
+		return false;
+	}
+#endif
 
 	void Begin()
 	{
@@ -118,6 +157,67 @@ struct FRepresentationOverlayRead
 	bool Advance(FVoxelTaskResult& OutTask, const TAtomic<bool>& InCancel)
 	{
 		bWaitingFacts.Store(false);
+		if (Remote)
+		{
+			if (Decoded.Num() == Remote->Fragments.Num()) return true;
+			const FVoxelGenerationRequiredSourceScope Sources(FactResources.Get(), this,
+				[](const void* Context, FVoxelGenerationRequiredSourceScope::FVisit Visit)
+				{
+					const auto& Read = *static_cast<const FRepresentationOverlayRead*>(Context);
+					FVoxelGenerationRequiredSourceScope::VisitLease(Read.MetadataLease.Get(), Visit);
+					FVoxelGenerationRequiredSourceScope::VisitLease(Read.FragmentLease.Get(), Visit);
+					FVoxelGenerationRequiredSourceScope::VisitLease(Read.Remote->MetadataLease.Get(), Visit);
+					for (const auto& Part : Read.Remote->Fragments) FVoxelGenerationRequiredSourceScope::VisitLease(Part.Data->Lease.Get(), Visit);
+					for (const auto& Part : Read.Decoded) FVoxelGenerationRequiredSourceScope::VisitLease(Part->ResourceLease.Get(), Visit);
+				}, &InCancel);
+			if (!FragmentLease)
+			{
+				const uint64 Bytes = VoxelBoundedAllocation::ArrayBytes<TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe>>(Remote->Fragments.Num());
+				FVoxelGenerationRequiredCapacity Required;
+				if (!FVoxelGenerationRequiredSourceScope::Collect(*FactResources, nullptr, Required, OutTask.Error))
+				{ OutTask.bCanceled = InCancel.Load(); return false; }
+				const auto Admission = FactResources->TryAcquire(FactConsumer, EVoxelTerrainResourcePool::Input, Bytes, FragmentLease, 0,
+					Required.Bytes[int32(EVoxelTerrainResourcePool::Input)], Required.LeaseCount);
+				if (Admission != EVoxelTerrainResourceAdmission::Granted)
+				{
+					OutTask.Error = Admission == EVoxelTerrainResourceAdmission::CapacityBlocked ?
+						TEXT("CapacityBlocked: remote overlay fragment table") : TEXT("Oversized: remote overlay fragment table");
+					DeferFacts(OutTask);
+					return false;
+				}
+				Decoded.Reserve(Remote->Fragments.Num());
+			}
+			const int32 Index = Decoded.Num();
+			const auto& Part = Remote->Fragments[Index];
+			TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe> Snapshot;
+			if (!FVoxelRepresentationSync::DecodeSparsePart(Part.Data->Bytes, { Remote->Geometry, Part.RequestId, Remote->Revision },
+				uint32(Index), RemoteBounds, *Registry, Snapshot, OutTask.Error, FactResources.ToSharedRef(), FactConsumer))
+			{
+				DeferFacts(OutTask);
+				return false;
+			}
+			const auto Less = [](const FIntVector& A, const FIntVector& B)
+			{
+				if (A.X != B.X) return A.X < B.X;
+				if (A.Y != B.Y) return A.Y < B.Y;
+				return A.Z < B.Z;
+			};
+			if ((Index + 1 < Remote->Fragments.Num() && Snapshot->Num() != FVoxelRepresentationSync::SectionsPerPart) ||
+				(Index && !Snapshot->Num()))
+			{ OutTask.Error = TEXT("Incomplete sparse overlay partition"); return false; }
+			TOptional<FIntVector> Largest;
+			for (const auto& Entry : Snapshot->Sections)
+			{
+				if (LastRemoteSection && !Less(*LastRemoteSection, Entry.Key))
+				{ OutTask.Error = TEXT("Sparse overlay fragments overlap"); return false; }
+				if (!Largest || Less(*Largest, Entry.Key)) Largest = Entry.Key;
+			}
+			LastRemoteSection = Largest;
+			Decoded.Add(MoveTemp(Snapshot));
+			if (Decoded.Num() == Remote->Fragments.Num()) return true;
+			OutTask.bSuccess = OutTask.bContinue = OutTask.bContinueImmediately = true;
+			return false;
+		}
 		if (!Result)
 		{
 			bool bComplete = false;
@@ -533,13 +633,17 @@ void FVoxelViewManager::Tick(
 					{
 						// 已完成 Fine 页的转账、Atom 创建和上传共享本帧额度，随配置上限扩展。
 						// 单次呈现微步仍受内部 0.25ms 量子约束，避免大页独占整个阶段。
+						const bool bInitial = GetInputRoot().bInitialLayout;
 						const double SliceMilliseconds = FMath::Max(0.25,
-							double(Module.GetViewSettings().Budget.TerrainPublishMilliseconds) * 0.125);
+							double(Module.GetViewSettings().Budget.TerrainPublishMilliseconds) * (bInitial ? 0.25 : 0.125));
 						const double Deadline = TerrainDeadline(SliceMilliseconds);
+						FFinePresentationBatches Batches;
 						for (int32 Step = 0; Step < 32 && FPlatformTime::Seconds() < Deadline; ++Step)
 						{
-							PrepareFineShardPresentations(Deadline);
+							if (!PrepareFineShardPresentations(Deadline, &Batches)) break;
 						}
+						for (auto& Band : Batches.Lanes)
+							for (auto& Batch : Band) FlushFinePresentations(Batch);
 					});
 					break;
 				case 1:
@@ -594,10 +698,11 @@ void FVoxelViewManager::Tick(
 			AdmissionPriorities.Num(), AdmissionPriorities.IsEmpty() ? -1 : AdmissionPriorities[0],
 			Accepted.AdmissionLanes[0].Num(), Accepted.AdmissionLanes[1].Num(), Accepted.AdmissionLanes[2].Num(), Accepted.AdmissionLanes[3].Num(),
 			Module.GetViewSettings().Budget.AdmissionMilliseconds);
-		UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission scan: cursor=%d total=%d scanned=%llu attempts=%llu continuationAttempts=%llu continuation=%d"),
-			FineShardAdmissionCursor, Accepted.PublicationInputs ? Accepted.PublicationInputs->FineShards.Num() : 0,
-			FineShardAdmissionScans, FineShardAdmissionAttempts, FineShardAdmissionContinuationAttempts,
-			FineShardAdmissionContinuation.IsSet());
+		UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission scan: cursor=%d total=%d scanned=%llu attempts=%llu eventAttempts=%llu readyQueue=%d capacityQueue=%d discovered=%d/%d pendingNew=%d/%d"),
+			BackgroundFineShardAdmissions.RefreshCursor, Accepted.PublicationInputs ? Accepted.PublicationInputs->FineShards.Num() : 0,
+			FineShardAdmissionScans, FineShardAdmissionAttempts, FineShardReadyAttempts, FineShardReadyCount, FineShardWorkQueues[0].Slots.Num(),
+			CriticalFineShardAdmissions.DiscoveryCursor, BackgroundFineShardAdmissions.DiscoveryCursor,
+			CriticalFineShardAdmissions.Pending.Num(), BackgroundFineShardAdmissions.Pending.Num());
 	}
 #endif
 	FrameTimings.PublishPrepareMilliseconds = TerrainFrameBudget.GetTiming(EVoxelPublishPhase::Prepare).Milliseconds;
@@ -1203,6 +1308,11 @@ bool FVoxelViewManager::IsPreparedDataCurrent(const FVoxelTaskKey& InKey) const
 
 void FVoxelViewManager::PrunePreparedData()
 {
+	for (auto It = RemoteCoarseInputs.CreateIterator(); It; ++It)
+	{
+		const auto* Geometry = GetViewInterest().Geometry.Find(It.Key());
+		if (!Geometry || *Geometry != It.Value()->Geometry) It.RemoveCurrent();
+	}
 	for (auto It = PreparedEnvironmentRetentions.CreateIterator(); It; ++It)
 		if (!IsPreparedDataCurrent(It.Key()))
 		{
@@ -1447,6 +1557,7 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 {
 	const auto& Latest = Module.GetCurrentInterest();
 	const FVoxelTerrainServicePriority* Priority = nullptr;
+	FBox FineCells(ForceInit);
 	FVoxelTerrainSpatialKey Spatial;
 	switch (InKind)
 	{
@@ -1454,6 +1565,9 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 		if (InStamp.bHasGeometryIdentity)
 		{
 			const auto& Geometry = InStamp.GeometryIdentity;
+			const int32 Side = int32(Geometry.Key.SideCells());
+			const FVector Minimum = FVector(Geometry.Key.Coordinate) * Side;
+			FineCells = FBox(Minimum, Minimum + FVector(Side));
 			if (Geometry.Key.Level == 0)
 			{
 				if (const auto* Demand = Latest.Exact.Find(Geometry.Key.Coordinate); Demand && Demand->bFineRender)
@@ -1462,10 +1576,9 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 					InOutWorkClass = FVoxelTerrainWorkSelection::IsNear(Priority->Band) ? EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
 				}
 			}
-			else
+			if (!Priority)
 			{
-				const int32 Side = int32(Geometry.Key.SideCells());
-				if (const auto* Demand = Latest.FineShardDemands.Find({Geometry.Key.Coordinate * Side, Side}))
+				if (const auto* Demand = FindFineDemand(Latest, {Geometry.Key.Coordinate * Side, Side}))
 				{
 					Priority = &Demand->ServicePriority;
 					InOutWorkClass = FVoxelTerrainWorkSelection::IsNear(Priority->Band) ? EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
@@ -1482,6 +1595,8 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 		}
 		else if (const auto* Demand = Latest.Exact.Find(InStamp.Section))
 		{
+			const FVector Minimum = FVector(InStamp.Section) * VoxelBlock::Size;
+			FineCells = FBox(Minimum, Minimum + FVector(VoxelBlock::Size));
 			Priority = &Demand->ServicePriority;
 			InOutWorkClass = FVoxelTerrainWorkSelection::IsNear(Priority->Band) ? EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
 		}
@@ -1505,7 +1620,7 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 	{
 		return false;
 	}
-	OutPriority = *Priority;
+	OutPriority = FineCells.IsValid ? Module.GetFineMovementPriority(FineCells, *Priority) : *Priority;
 	if (FVoxelTerrainWorkSelection::IsNear(OutPriority.Band))
 	{
 		InOutWorkClass = EVoxelWorkClass::Critical;
@@ -2378,115 +2493,111 @@ bool FVoxelViewManager::OnTask(FVoxelTaskResult&& InResult)
 	}
 }
 
-bool FVoxelViewManager::ApplyRemoteRepresentation(const FVoxelRepresentationReply& InReply, FString& OutError)
+TSharedPtr<const FVoxelRemoteCoarseInput, ESPMode::ThreadSafe> FVoxelViewManager::GetRemoteCoarseInput(
+	const FVoxelTerrainGeometry& InGeometry, const uint64 InRequiredRevision)
 {
-	if (InReply.SharedData && (!InReply.SharedData->Lease || InReply.SharedData->Lease->Bytes() <
-		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRepresentationReplyData>() + InReply.SharedData->Bytes.GetAllocatedSize()))
+	const auto* Found = RemoteCoarseInputs.Find(InGeometry.Key);
+	const bool bCurrent = Found && (*Found)->Geometry == InGeometry && (*Found)->Revision >= InRequiredRevision;
+	if (bCurrent && (*Found)->bComplete) return *Found;
+	const auto Type = InGeometry.Key.Representation == EVoxelTerrainRepresentation::Surface ?
+		EVoxelRepresentationWireType::SurfaceProxy : EVoxelRepresentationWireType::MacroTerrain;
+	Module.RequestRemoteRepresentation(Type, {InGeometry.Key.Coordinate, InGeometry.Key.Level},
+		bCurrent ? (*Found)->Revision : InRequiredRevision, bCurrent ? uint32((*Found)->Fragments.Num()) : 0, &InGeometry);
+	return nullptr;
+}
+
+bool FVoxelViewManager::ApplyRemoteRepresentation(const FVoxelRepresentationReply& InReply, const FVoxelTerrainGeometry& InExpected, FString& OutError)
+{
+	const auto Type = InReply.Type == EVoxelRepresentationWireType::SurfaceProxy ?
+		EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
+	const FVoxelTerrainSpatialKey Key{Type, InReply.Key.Coordinate, InReply.Key.Level};
+	const auto* Geometry = GetViewInterest().Geometry.Find(Key);
+	if (!Geometry || *Geometry != InExpected) { OutError.Reset(); return true; }
+	auto Input = RemoteCoarseInputs.FindRef(Key);
+	if (InReply.Kind == EVoxelRepresentationReplyKind::Retry)
 	{
-		OutError = TEXT("Remote terrain body has no valid reservation");
-		return false;
-	}
-	if (InReply.Kind == EVoxelRepresentationReplyKind::Retry || InReply.Kind == EVoxelRepresentationReplyKind::Unchanged)
-	{
+		if (Input && Input->Revision < InReply.Revision) RemoteCoarseInputs.Remove(Key);
 		OutError.Reset();
 		return true;
-	}
-	const FVoxelTerrainGeometry* Desired = nullptr;
-	FVoxelTaskRequest Request;
-	Request.Stamp.WorldEpoch = WorldEpoch;
-	Request.Stamp.Revision = InReply.Revision;
-	Request.WorkClass = EVoxelWorkClass::Visible;
-	if (InReply.Type == EVoxelRepresentationWireType::SurfaceProxy)
-	{
-		Request.Kind = EVoxelTaskKind::BuildSurface;
-		Request.Stamp.SurfaceKey = {FIntPoint(InReply.Key.Coordinate.X, InReply.Key.Coordinate.Y), InReply.Key.Level};
-		Desired = GetViewInterest().FindGeometry(Request.Stamp.SurfaceKey);
-	}
-	else if (InReply.Type == EVoxelRepresentationWireType::MacroTerrain)
-	{
-		Request.Kind = EVoxelTaskKind::BuildMacro;
-		Request.Stamp.MacroKey = {FIntPoint(InReply.Key.Coordinate.X, InReply.Key.Coordinate.Y), InReply.Key.Level};
-		Desired = GetViewInterest().FindGeometry(Request.Stamp.MacroKey);
 	}
 	if (InReply.Kind == EVoxelRepresentationReplyKind::Rejected)
 	{
-		if (!Desired)
-		{
-			OutError = TEXT("Rejected remote geometry is obsolete");
-			return false;
-		}
-		Request.Stamp = MakeRepresentationStamp(*Desired, InReply.Revision);
-		Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::TerminalFailure);
+		const auto Kind = Type == EVoxelTerrainRepresentation::Surface ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
+		Scheduler.ObserveDemand(Kind, MakeRepresentationStamp(*Geometry, InReply.Revision), EVoxelTaskBlockReason::TerminalFailure);
 		OutError.Reset();
 		return true;
 	}
-	Request.Kind = InReply.Type == EVoxelRepresentationWireType::SurfaceProxy ? EVoxelTaskKind::GenerateSurface : EVoxelTaskKind::GenerateMacro;
-	if (!Desired)
+	if (Input && Input->Geometry == *Geometry && Input->Revision > InReply.Revision) { OutError.Reset(); return true; }
+	if (!Input || Input->Geometry != *Geometry || Input->Revision != InReply.Revision)
 	{
-		OutError = TEXT("Remote geometry is obsolete");
-		return false;
+		if (InReply.Part != 0) { RemoteCoarseInputs.Remove(Key); OutError.Reset(); return true; }
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+		if (!Scheduler.GetTerrainResources()->Acquire(Scheduler.GetControlConsumer(), EVoxelTerrainResourcePool::Input,
+			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRemoteCoarseInput>(), Lease))
+		{ OutError = TEXT("Remote terrain input capacity deferred"); return false; }
+		Input = VoxelBoundedAllocation::MakeWorkerShared<FVoxelRemoteCoarseInput>(Lease);
+		Input->MetadataLease = Lease;
+		Input->Geometry = *Geometry;
+		Input->Revision = InReply.Revision;
+		RemoteCoarseInputs.Add(Key, Input);
 	}
-	const auto Registry = Module.GetRegistry();
-	const auto Config = Module.GetGenerationConfig();
-	if (!Registry || !Config)
+	if (Input->bComplete || InReply.Part < uint32(Input->Fragments.Num())) { OutError.Reset(); return true; }
+	if (InReply.Part != uint32(Input->Fragments.Num())) { OutError = TEXT("Sparse overlay part has a gap"); return false; }
+	if (InReply.bLastPart)
 	{
-		OutError = TEXT("Remote terrain dependencies unavailable");
-		return false;
-	}
-	Request.Stamp = MakeRepresentationStamp(*Desired, InReply.Revision);
-	Request.bResumable = true;
-	const uint64 RawBytes = FVoxelRemotePageBuild::RawCapacity(*Desired);
-	if (!RawBytes)
-	{
-		Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
-		OutError = TEXT("Oversized: remote sampling cannot fit the wire format");
-		return false;
-	}
-	const auto Storage = CreateCoarseBuildStorage(Scheduler, Request, *Desired,
-		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRemotePageBuild>() +
-		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() +
-		(InReply.SharedData ? 0 : VoxelBoundedAllocation::ArrayBytes<uint8>(InReply.Data.Num())), 1, 1);
-	if (!Storage)
-	{
-		OutError = TEXT("Remote terrain input capacity deferred");
-		return false;
-	}
-	Storage->GeometryCapacityBytes = RawBytes;
-	if (!AdmitCoarseCompletion(Scheduler, Request, Storage))
-	{
-		OutError = TEXT("Remote terrain completion capacity deferred");
-		return false;
-	}
-	const auto Page = VoxelBoundedAllocation::MakeWorkerShared<FVoxelRemotePageBuild>(Storage->MetadataLease);
-	Page->Storage = Storage;
-	Page->Expected = {*Desired, InReply.Serial, InReply.Revision};
-	Page->MeshPieceLimit = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
-	Page->GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
-	Page->SharedBytes = InReply.SharedData;
-	if (!Page->SharedBytes)
-	{
-		Page->Bytes.Reserve(InReply.Data.Num());
-		Page->Bytes.Append(InReply.Data);
-	}
-	{
-		FString CallbackBindingError;
-		if (!Request.BindExecute(Scheduler.GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : Scheduler.GetControlConsumer()),
-			[Page, Registry, Config, TextureStretch = Module.GetViewSettings().MaximumTextureStretchCells](const TAtomic<bool>& Cancel)
-	{
-		return Page->Advance(*Registry, *Config, TextureStretch, Cancel);
-	}, CallbackBindingError))
+		auto& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
+		const FIntPoint Column(Key.Coordinate.X, Key.Coordinate.Y);
+		const bool bSurface = Type == EVoxelTerrainRepresentation::Surface;
+		const uint64 Current = bSurface ? Hierarchy.GetSurfaceRevision({Column, Key.Level}) : Hierarchy.GetMacroRevision({Column, Key.Level});
+		if (Current > InReply.Revision) { RemoteCoarseInputs.Remove(Key); OutError.Reset(); return true; }
+		if (Current < InReply.Revision && !(bSurface ? Hierarchy.SetSurfaceRevision({Column, Key.Level}, InReply.Revision, OutError) :
+			Hierarchy.SetMacroRevision({Column, Key.Level}, InReply.Revision, OutError)))
 		{
-			Scheduler.ObserveDemand(Request.Kind, Request.Stamp,
-				CallbackBindingError.StartsWith(TEXT("Oversized")) || CallbackBindingError.StartsWith(TEXT("CapacityUnachievable"))
-					? EVoxelTaskBlockReason::Oversized : EVoxelTaskBlockReason::InputMemory);
+			if (Hierarchy.GetLastResourceAdmission() == EVoxelTerrainResourceAdmission::CapacityBlocked)
+				OutError = TEXT("Remote terrain input capacity deferred");
 			return false;
 		}
 	}
-	if (!EnqueuePreparedData(MoveTemp(Request), Storage->GeometryCapacityBytes))
+	if (InReply.Kind == EVoxelRepresentationReplyKind::Unchanged)
 	{
-		OutError = TEXT("Remote terrain admission deferred");
-		return false;
+		if (InReply.Part || !InReply.bLastPart || !InReply.DataView().IsEmpty())
+		{ OutError = TEXT("Invalid empty sparse overlay proof"); return false; }
 	}
+	else if (InReply.Kind == EVoxelRepresentationReplyKind::Data)
+	{
+		auto Body = InReply.SharedData;
+		if (InReply.DataView().IsEmpty()) { OutError = TEXT("Missing sparse overlay body"); return false; }
+		if (!Body)
+		{
+			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> BodyLease;
+			const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRepresentationReplyData>() +
+				VoxelBoundedAllocation::ArrayBytes<uint8>(InReply.Data.Num());
+			if (!Scheduler.GetTerrainResources()->Acquire(Scheduler.GetControlConsumer(), EVoxelTerrainResourcePool::Input, Bytes, BodyLease))
+			{ OutError = TEXT("Remote terrain input capacity deferred"); return false; }
+			auto Copy = VoxelBoundedAllocation::MakeWorkerShared<FVoxelRepresentationReplyData>(BodyLease);
+			Copy->Lease = BodyLease;
+			Copy->Bytes.Reserve(InReply.Data.Num());
+			Copy->Bytes.Append(InReply.Data);
+			Body = MoveTemp(Copy);
+		}
+		if (!Body->Lease || Body->Lease->Bytes() < VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRepresentationReplyData>() + Body->Bytes.GetAllocatedSize())
+		{ OutError = TEXT("Sparse overlay body is missing its reservation"); return false; }
+		if (Input->Fragments.Num() == Input->Fragments.Max())
+		{
+			const int32 Count = FMath::Max(4, Input->Fragments.Num() * 2);
+			const uint64 Fixed = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelRemoteCoarseInput>();
+			const uint64 Capacity = VoxelBoundedAllocation::ArrayBytes<FVoxelRemoteCoarseFragment>(Count);
+			if (!Input->MetadataLease->Resize(Fixed + Input->Fragments.GetAllocatedSize() + Capacity))
+			{ OutError = TEXT("Remote terrain input capacity deferred"); return false; }
+			Input->Fragments.Reserve(Count);
+			verify(Input->MetadataLease->Resize(Fixed + Input->Fragments.GetAllocatedSize()));
+		}
+		Input->Fragments.Add({InReply.Serial, MoveTemp(Body)});
+	}
+	else { OutError = TEXT("Unknown sparse overlay response"); return false; }
+	Input->bComplete = InReply.bLastPart;
+	bTerrainBuildStageDirty = true;
+	Scheduler.SetObservedTerrainStage(0);
 	OutError.Reset();
 	return true;
 }
@@ -2578,6 +2689,7 @@ void FVoxelViewManager::InvalidateSection(const FIntVector& InKey)
 	InvalidateNeighbors(InKey);
 	InvalidateFinePresentation(InKey);
 	Scheduler.CancelSection(InKey);
+	if (!Module.IsAuthority()) return;
 	Module.GetRuntime()->GetChangeHierarchy().VisitAffectedKeys(InKey,
 		[this](const FVoxelTerrainSpatialKey& Key) { InvalidateRepresentationKey(Key); });
 }
@@ -2592,6 +2704,7 @@ void FVoxelViewManager::InvalidateRepresentationKeys(const FVoxelAffectedReprese
 
 void FVoxelViewManager::InvalidateRepresentationKey(const FVoxelTerrainSpatialKey& InKey)
 {
+	RemoteCoarseInputs.Remove(InKey);
 	const FVoxelCoverageRect Bounds = InKey.Representation == EVoxelTerrainRepresentation::Surface ?
 		SurfaceCoverageRect({FIntPoint(InKey.Coordinate.X, InKey.Coordinate.Y), InKey.Level}) :
 		MacroCoverageRect({FIntPoint(InKey.Coordinate.X, InKey.Coordinate.Y), InKey.Level});
@@ -2636,6 +2749,7 @@ void FVoxelViewManager::InvalidateNeighbors(const FIntVector& InKey)
 			}});
 		return;
 	}
+	WakeFineShardNaturalProofs(InKey);
 	bTerrainBuildStageDirty = true;
 	Scheduler.SetObservedTerrainStage(0);
 	TSet<FIntVector> Neighbors;
@@ -2691,16 +2805,22 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		}
 		FineShardPresentationSelection.Reset();
 		for (auto& Queue : FinePresentationQueues) Queue.Empty();
+		for (auto& Queue : FineShardWorkQueues) { Queue.Slots.Empty(); Queue.Cursor = 0; }
 		FineShardBackingLease.Reset();
 		FineShardBackingCapacity = FineShardBackingRejectedCount = 0;
 		FineShardBackingReleaseVersion = 0;
 		FineShardBackingAdmission = EVoxelTerrainResourceAdmission::Granted;
-		FineShardAdmissionCursor = 0;
-		CriticalFineShardAdmissionCursor = 0;
-		FineShardAdmissionContinuation.Reset();
+		FineShardAdmissionInputs.Reset();
+		CriticalFineShardAdmissions = {};
+		BackgroundFineShardAdmissions = {};
+		check(FineShardReadyCount == 0);
+		NextFineAdmissionBand = 1;
+		FineShardScanSerial = 0;
 		FineShardAdmissionScans = 0;
 		FineShardAdmissionAttempts = 0;
-		FineShardAdmissionContinuationAttempts = 0;
+		FineAirProofAccepted = 0;
+		FineEnclosedProofAccepted = 0;
+		FineShardReadyAttempts = 0;
 		FineShardPresentationCursor = 0;
 		check(TaskOwnerIncarnation != MAX_uint64);
 		++TaskOwnerIncarnation;
@@ -2754,6 +2874,7 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 				Publisher->Forget(Pair.Value);
 		}
 		PreparedData.Reset();
+		RemoteCoarseInputs.Reset();
 		for (const auto& Entry : PreparedEnvironmentRetentions)
 			Module.ReleaseGenerationFacts(MakeCoarseGenerationConsumer(Entry.Key.Stamp.GeometryIdentity, Entry.Key.Stamp));
 		PreparedEnvironmentRetentions.Reset();
@@ -2992,6 +3113,8 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 			}
 			bool bFinalPartition = false;
 			Target.bNativeGeometryReady = Target.bPresented && Publisher->GetPresentedTriangles(SourceId, Target.NativeTriangles, bFinalPartition);
+			if (!Target.bNativeGeometryReady)
+				Publisher->GetPresentedTriangles(SourceId, Target.RetainedCoarseTriangles, bFinalPartition, false);
 			Target.bNativeKnownEmpty = Target.bNativeGeometryReady && bFinalPartition && GetInputRoot().bInitialLayout && Target.NativeTriangles == 0;
 			Target.bKnownEmpty |= Target.bMeshReady && Target.bNativeKnownEmpty;
 		}
@@ -3196,31 +3319,11 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 	FString GeometryError;
 	if (!Geometry.Validate(GeometryError) ||
 		Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Surface, FIntVector(InKey.Coordinate.X, InKey.Coordinate.Y, 0), InKey.Level}) return false;
+	TSharedPtr<const FVoxelRemoteCoarseInput, ESPMode::ThreadSafe> RemoteInput;
 	if (!Module.IsAuthority())
 	{
-		const int32 Side = VoxelViewLod::SurfaceSide(Module.GetViewSettings().Lod, InKey.Level);
-
-		const FIntPoint Min = InKey.Coordinate * Side;
-
-		const FVoxelGenerationSettings& Settings = Module.GetManifest().Settings;
-
-		const bool bModified = Module.GetRuntime()->GetChangeIndex().Count(
-			{FIntVector(Min.X, Min.Y, Settings.MinZ), FIntVector(Min.X + Side, Min.Y + Side, Settings.MaxZ)}) > 0;
-
-		FVoxelTaskStamp RemoteDataStamp;
-		RemoteDataStamp.WorldEpoch = WorldEpoch;
-		RemoteDataStamp.SurfaceKey = InKey;
-		RemoteDataStamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetSurfaceRevision(InKey);
-		RemoteDataStamp = MakeRepresentationStamp(Geometry, RemoteDataStamp.Revision);
-		if (bModified && !PreparedData.Contains({EVoxelTaskKind::GenerateSurface, RemoteDataStamp}))
-		{
-			if (bDataOnly)
-				return false;
-			const uint64* Revision = SurfaceRevisions.Find(InKey);
-
-			return Module.RequestRemoteRepresentation(
-				EVoxelRepresentationWireType::SurfaceProxy, {FIntVector(InKey.Coordinate.X, InKey.Coordinate.Y, 0), InKey.Level}, Revision ? *Revision : 0);
-		}
+		RemoteInput = GetRemoteCoarseInput(Geometry, Module.GetRuntime()->GetChangeHierarchy().GetSurfaceRevision(InKey));
+		if (!RemoteInput) return false;
 	}
 
 	const TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator = Module.GetGenerator();
@@ -3252,7 +3355,7 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 
 	Request.Stamp.SurfaceKey = InKey;
 
-	Request.Stamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetSurfaceRevision(InKey);
+	Request.Stamp.Revision = RemoteInput ? RemoteInput->Revision : Module.GetRuntime()->GetChangeHierarchy().GetSurfaceRevision(InKey);
 
 	Request.Stamp = MakeRepresentationStamp(Geometry, Request.Stamp.Revision);
 	Request.GenerationConsumer = MakeCoarseGenerationConsumer(Geometry, Request.Stamp);
@@ -3353,7 +3456,7 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 	if (bDataOnly && !CheckCoarsePreflight(Generator->EnsureCoarseOverlayBoundsReady(OverlayBounds, Request.WorkClass, InPriority, Request.DistanceScore, Request.ForwardScore), Request, TEXT("ProjectOverlay")))
 		return false;
 	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("OverlayCapture"));
-	if (bDataOnly && !Module.CaptureFineOverlays(OverlayBounds, OverlayCapture, OverlayError, &Request.GenerationConsumer))
+	if (bDataOnly && !RemoteInput && !Module.CaptureFineOverlays(OverlayBounds, OverlayCapture, OverlayError, &Request.GenerationConsumer))
 		return false;
 	Request.InputBytes = Prepared ? Prepared->ResultBytes() : OverlayCapture.AllocatedBytes();
 
@@ -3400,10 +3503,10 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 				return false;
 			}
         }
-		if (!OverlayRead->Reader.Initialize(MoveTemp(OverlayCapture), Error))
-		{
-			return false;
-		}
+		OverlayRead->Remote = RemoteInput;
+		OverlayRead->Registry = Registry;
+		OverlayRead->RemoteBounds = OverlayBounds;
+		if (!RemoteInput && !OverlayRead->Reader.Initialize(MoveTemp(OverlayCapture), Error)) return false;
 		Request.bResumable = true;
 		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
 		Request.ReservedBytes = 1;
@@ -3522,7 +3625,7 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 			}
 			Result.Surface = BuildStorage->MakeResult<FVoxelSurfaceTileData>();
 
-			const FVoxelSurfaceProxyBuilder Builder(Generator.ToSharedRef(), Config.ToSharedRef(), Settings, *OverlayRead->Result->Snapshot, Registry.ToSharedRef(), Lod);
+			const FVoxelSurfaceProxyBuilder Builder(Generator.ToSharedRef(), Config.ToSharedRef(), Settings, *OverlayRead, Registry.ToSharedRef(), Lod);
 
 			bool bComplete = false;
 			Result.bSuccess = PageBuild->Advance(Builder, *Result.Surface, bComplete, Result.Error, &InCancel);
@@ -3613,31 +3716,11 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 	FString GeometryError;
 	if (!Geometry.Validate(GeometryError) ||
 		Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Macro, FIntVector(InKey.Coordinate.X, InKey.Coordinate.Y, 0), InKey.Level}) return false;
+	TSharedPtr<const FVoxelRemoteCoarseInput, ESPMode::ThreadSafe> RemoteInput;
 	if (!Module.IsAuthority())
 	{
-		const int32 Side = VoxelViewLod::MacroSide(Module.GetViewSettings().Lod, InKey.Level);
-
-		const FIntPoint Min = InKey.Coordinate * Side;
-
-		const FVoxelGenerationSettings& Settings = Module.GetManifest().Settings;
-
-		const bool bModified = Module.GetRuntime()->GetChangeIndex().Count(
-			{FIntVector(Min.X, Min.Y, Settings.MinZ), FIntVector(Min.X + Side, Min.Y + Side, Settings.MaxZ)}) > 0;
-
-		FVoxelTaskStamp RemoteDataStamp;
-		RemoteDataStamp.WorldEpoch = WorldEpoch;
-		RemoteDataStamp.MacroKey = InKey;
-		RemoteDataStamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetMacroRevision(InKey);
-		RemoteDataStamp = MakeRepresentationStamp(Geometry, RemoteDataStamp.Revision);
-		if (bModified && !PreparedData.Contains({EVoxelTaskKind::GenerateMacro, RemoteDataStamp}))
-		{
-			if (bDataOnly)
-				return false;
-			const uint64* Revision = MacroRevisions.Find(InKey);
-
-			return Module.RequestRemoteRepresentation(
-				EVoxelRepresentationWireType::MacroTerrain, {FIntVector(InKey.Coordinate.X, InKey.Coordinate.Y, 0), InKey.Level}, Revision ? *Revision : 0);
-		}
+		RemoteInput = GetRemoteCoarseInput(Geometry, Module.GetRuntime()->GetChangeHierarchy().GetMacroRevision(InKey));
+		if (!RemoteInput) return false;
 	}
 
 	const TSharedPtr<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> Generator = Module.GetGenerator();
@@ -3669,7 +3752,7 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 
 	Request.Stamp.MacroKey = InKey;
 
-	Request.Stamp.Revision = Module.GetRuntime()->GetChangeHierarchy().GetMacroRevision(InKey);
+	Request.Stamp.Revision = RemoteInput ? RemoteInput->Revision : Module.GetRuntime()->GetChangeHierarchy().GetMacroRevision(InKey);
 
 	Request.Stamp = MakeRepresentationStamp(Geometry, Request.Stamp.Revision);
 	Request.GenerationConsumer = MakeCoarseGenerationConsumer(Geometry, Request.Stamp);
@@ -3763,7 +3846,7 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 	if (bDataOnly && !CheckCoarsePreflight(Generator->EnsureCoarseOverlayBoundsReady(Bounds, Request.WorkClass, InPriority, Request.DistanceScore, Request.ForwardScore), Request, TEXT("ProjectOverlay")))
 		return false;
 	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("OverlayCapture"));
-	if (bDataOnly && !Module.CaptureFineOverlays(Bounds, OverlayCapture, OverlayError, &Request.GenerationConsumer))
+	if (bDataOnly && !RemoteInput && !Module.CaptureFineOverlays(Bounds, OverlayCapture, OverlayError, &Request.GenerationConsumer))
 	{
 		return false;
 	}
@@ -3810,10 +3893,10 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 				return false;
 			}
         }
-		if (!OverlayRead->Reader.Initialize(MoveTemp(OverlayCapture), Error))
-		{
-			return false;
-		}
+		OverlayRead->Remote = RemoteInput;
+		OverlayRead->Registry = Registry;
+		OverlayRead->RemoteBounds = Bounds;
+		if (!RemoteInput && !OverlayRead->Reader.Initialize(MoveTemp(OverlayCapture), Error)) return false;
 		Request.bResumable = true;
 		BuildStorage->GeometryCapacityBytes = PageBuild->MaximumRetainedBytes() + 4 * VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionMeshResult>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelWaterSurfaceTileData>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelMacroTileData>();
 		Request.ReservedBytes = 1;
@@ -3923,7 +4006,7 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 			}
 			Result.Macro = BuildStorage->MakeResult<FVoxelMacroTileData>();
 
-			const FVoxelMacroTerrainBuilder Builder(Generator.ToSharedRef(), Config.ToSharedRef(), Settings, *OverlayRead->Result->Snapshot, Registry.ToSharedRef(), Lod);
+			const FVoxelMacroTerrainBuilder Builder(Generator.ToSharedRef(), Config.ToSharedRef(), Settings, *OverlayRead, Registry.ToSharedRef(), Lod);
 
 			bool bComplete = false;
 			Result.bSuccess = PageBuild->Advance(Builder, *Result.Macro, bComplete, Result.Error, &InCancel);

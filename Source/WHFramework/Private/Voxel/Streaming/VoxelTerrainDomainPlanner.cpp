@@ -1,5 +1,6 @@
 #include "Voxel/Streaming/VoxelTerrainDomainPlanner.h"
 
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Voxel/Rendering/VoxelCoverageIndex.h"
 #include "Voxel/Rendering/VoxelCoveragePartition.h"
 #include "Voxel/Rendering/VoxelTerrainStagePlanner.h"
@@ -74,7 +75,7 @@ bool FVoxelTerrainDomainPlanner::ApplySourceDelta(const EVoxelTerrainRepresentat
 bool FVoxelTerrainDomainPlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentation InRepresentation, const uint8 InMaximumLevel,
 	const int32 InMaximumSamples, const int32 InMinZ, const int32 InMaxZ, const double InTargetPixels,
 	const uint64 InGenerator, const uint64 InMaterial, FVoxelTerrainStagePlan& OutPlan, FString& OutError,
-	const FVoxelCoverageIndex* InPredecessor, const FVoxelTerrainPageCostLimits& InLimits)
+	const FVoxelCoverageIndex* InPredecessor, const FVoxelTerrainPageCostLimits& InLimits, const bool bExportPages)
 {
 	const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(InRepresentation);
 	if (Stage < 0 || Stage >= VoxelStreamingGeometry::CoarseStageCount || !Sources[Stage]) { OutError = TEXT("Missing frozen coarse source delta"); return false; }
@@ -85,9 +86,10 @@ bool FVoxelTerrainDomainPlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresenta
 	{ OutError = TEXT("CapacityUnachievable: coarse stage frozen root union"); return false; }
 	Stages[Stage].bExternalCoverageFloor = true;
 	ON_SCOPE_EXIT { Stages[Stage].bExternalCoverageFloor = false; };
+	const EVoxelTerrainStageExport Export = !bExportPages ? EVoxelTerrainStageExport::CacheOnly :
+		(PrefixAppliedVersions[Stage] != Stages[Stage].GetOutputVersion() ? EVoxelTerrainStageExport::Always : EVoxelTerrainStageExport::WhenChanged);
 	return FVoxelTerrainStagePlanner::AdvanceDirtyRoots(InRepresentation, InMaximumLevel, InMaximumSamples,
-		InMinZ, InMaxZ, InTargetPixels, InGenerator, InMaterial, OutPlan, OutError, InPredecessor, InLimits, Stages[Stage], 64,
-		PrefixAppliedVersions[Stage] != Stages[Stage].GetOutputVersion());
+		InMinZ, InMaxZ, InTargetPixels, InGenerator, InMaterial, OutPlan, OutError, InPredecessor, InLimits, Stages[Stage], 64, Export);
 }
 
 void FVoxelTerrainDomainPlanner::Reset()
@@ -146,6 +148,21 @@ bool FVoxelTerrainDomainPlanner::AccumulateRetainedInput(const FVoxelTerrainReso
 
 namespace
 {
+	VoxelCoarseFootprint::EOwnership GetSurfaceDiskOwnership(const FVoxelTerrainSpatialKey& InKey,
+		TConstArrayView<FVoxelTerrainStageSource> InSources)
+	{
+		return VoxelCoarseFootprint::Classify(InKey, InSources, [](const FVoxelTerrainStageSource& Stage)
+		{
+			return VoxelCoarseFootprint::FDisk{{Stage.Source.Center.X, Stage.Source.Center.Y}, Stage.OuterRadiusCells};
+		});
+	}
+
+	FVoxelTerrainSpatialKey CoarseParent(const FVoxelTerrainSpatialKey& InKey)
+	{
+		return {InKey.Representation, FIntVector(int32(VoxelStreamingGeometry::FloorDivide(InKey.Coordinate.X, 2)),
+			int32(VoxelStreamingGeometry::FloorDivide(InKey.Coordinate.Y, 2)), 0), uint8(InKey.Level + 1)};
+	}
+
 	struct FDomainSourceSideUpdate
 	{
 		FGuid Source;
@@ -185,19 +202,6 @@ namespace
 			(InGeometry.Key.IsColumn() || (Max.Z > int64(Center.Z) - InSource.VerticalHalfExtentCells && Min.Z <= int64(Center.Z) + InSource.VerticalHalfExtentCells));
 	}
 
-	int32 ResolveActualFirstSideCells(const FVoxelTerrainStageSource& InSource, const TMap<FVoxelTerrainSpatialKey, FVoxelTerrainGeometry>& InPages)
-	{
-		int32 Result = MAX_int32;
-		for (const auto& Pair : InPages)
-		{
-			if (IntersectsSource(Pair.Value, InSource))
-			{
-				Result = FMath::Min(Result, static_cast<int32>(Pair.Key.SideCells()));
-			}
-		}
-
-		return Result == MAX_int32 ? 16 : Result;
-	}
 }
 
 bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> InSources, const FVoxelWorldManifest& InManifest,
@@ -280,55 +284,31 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 	TSet<FVoxelTerrainSpatialKey> ResolutionFloor;
 	TSet<FVoxelSurfaceTileKey> Surface;
 	TSet<FVoxelMacroTileKey> Macro;
-	int32 FailedRootCount = 0;
 	const auto ReserveOutput = [&](const int64 InGeometryRows, const int64 InFloorRows,
-		const int64 InSurfaceRows, const int64 InMacroRows,
-		const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& TransientLease = nullptr)
+		const int64 InSurfaceRows, const int64 InMacroRows)
 	{
 		if (InGeometryRows > MAX_int32 || InFloorRows > MAX_int32 ||
 			InSurfaceRows > MAX_int32 || InMacroRows > MAX_int32)
 		{ OutError = TEXT("Oversized: coarse composed output rows"); return false; }
-		const uint64 OldParts[] = {VoxelGenerationAllocation::AllocatedBytes(Geometry), VoxelGenerationAllocation::AllocatedBytes(ResolutionFloor),
-			VoxelGenerationAllocation::AllocatedBytes(Surface), VoxelGenerationAllocation::AllocatedBytes(Macro)};
 		const uint64 NewParts[] = {
 			VoxelGenerationAllocation::Private::SetReserveBytes<TPair<FVoxelTerrainSpatialKey, FVoxelTerrainGeometry>>(Geometry, int32(InGeometryRows)),
 			VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelTerrainSpatialKey>(ResolutionFloor, int32(InFloorRows)),
 			VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelSurfaceTileKey>(Surface, int32(InSurfaceRows)),
 			VoxelGenerationAllocation::Private::SetReserveBytes<FVoxelMacroTileKey>(Macro, int32(InMacroRows))};
-		const bool Growing[] = {
-			!VoxelGenerationAllocation::Private::SetCanReserve<TPair<FVoxelTerrainSpatialKey, FVoxelTerrainGeometry>>(Geometry, int32(InGeometryRows)),
-			!VoxelGenerationAllocation::Private::SetCanReserve<FVoxelTerrainSpatialKey>(ResolutionFloor, int32(InFloorRows)),
-			!VoxelGenerationAllocation::Private::SetCanReserve<FVoxelSurfaceTileKey>(Surface, int32(InSurfaceRows)),
-			!VoxelGenerationAllocation::Private::SetCanReserve<FVoxelMacroTileKey>(Macro, int32(InMacroRows))};
-		uint64 NewBytes = 0, Current = 0;
-		bool bGrowth = false;
-		for (int32 Index = 0; Index < UE_ARRAY_COUNT(OldParts); ++Index)
+		uint64 NewBytes = 0;
+		for (const uint64 Part : NewParts)
 		{
-			if (NewParts[Index] == MAX_uint64 || NewParts[Index] > MAX_uint64 - NewBytes || OldParts[Index] > MAX_uint64 - Current)
+			if (Part == MAX_uint64 || Part > MAX_uint64 - NewBytes)
 			{ OutError = TEXT("CapacityUnachievable: coarse composed allocator capacity"); return false; }
-			NewBytes += NewParts[Index];
-			Current += OldParts[Index];
-			bGrowth |= Growing[Index];
+			NewBytes += Part;
 		}
-		if (!bGrowth) return true;
-		uint64 PeakBytes = Current;
-		for (int32 Index = 0; Index < UE_ARRAY_COUNT(OldParts); ++Index)
-		{
-			if (!Growing[Index]) continue;
-			if (NewParts[Index] > MAX_uint64 - Current)
-			{ OutError = TEXT("CapacityUnachievable: coarse composed allocator peak"); return false; }
-			PeakBytes = FMath::Max(PeakBytes, Current + NewParts[Index]);
-			Current = Current - OldParts[Index] + NewParts[Index];
-		}
-		PeakBytes = FMath::Max<uint64>(1, PeakBytes);
+		if (NewBytes == 0) return true;
 		if (Resources)
 		{
 			FDomainCompositionFloor Floor = InterestFloor;
-			bool bValidFloor = Floor.Add(SourceScratch, *Resources) && Floor.Add(TransientLease, *Resources);
-			bValidFloor &= BindGraphFloor(Floor);
-			if (!bValidFloor) { OutError = TEXT("CapacityUnachievable: coarse composition retained input"); return false; }
-			const auto Admission = CompositionLease ? CompositionLease->TryResize(PeakBytes, Floor.Bytes, Floor.LeaseCount) :
-				Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input, PeakBytes, CompositionLease, 0, Floor.Bytes, Floor.LeaseCount);
+			if (!Floor.Add(SourceScratch, *Resources) || !BindGraphFloor(Floor))
+			{ OutError = TEXT("CapacityUnachievable: coarse composition retained input"); return false; }
+			const auto Admission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input, NewBytes, CompositionLease, 0, Floor.Bytes, Floor.LeaseCount);
 			if (Admission != EVoxelTerrainResourceAdmission::Granted)
 			{
 				OutError = Admission == EVoxelTerrainResourceAdmission::CapacityBlocked ? TEXT("CapacityBlocked: coarse composed allocation peak") :
@@ -348,31 +328,18 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 		}
 		return true;
 	};
-	const auto ComposeFine = [&]()
-	{
-		if (!ReserveOutput(InOutInterest.FinePagePlan->Pages.Num(), 0, 0, 0)) return false;
-		for (const FVoxelFinePageKey& Page : InOutInterest.FinePagePlan->Pages)
-		{
-			const FVoxelTerrainSpatialKey Key{EVoxelTerrainRepresentation::Fine, Page.Coordinate, Page.Level};
-			Geometry.Add(Key, {Key, 1, InManifest.Settings.MinZ, InManifest.Settings.MaxZ, InManifest.BaseSampleHash, InManifest.RegistryHash});
-		}
-
-		return true;
-	};
-	if (!InPersistent && !ComposeFine()) return false;
-
 	const FVoxelCoverageIndex OldFinePredecessor = CandidatePlanner.FinePredecessor;
 	if (Resources)
 	{
 		CandidatePlanner.FinePredecessor.BindResources(Resources.ToSharedRef(), Consumer);
 		for (auto& Prefix : CandidatePlanner.Predecessors) Prefix.BindResources(Resources.ToSharedRef(), Consumer);
 	}
-	const auto PrepareCoverageFloor = [&](FVoxelCoverageIndex& Index, const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& Extra = nullptr)
+	const auto PrepareCoverageFloor = [&](FVoxelCoverageIndex& Index)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_TerrainDomainCoverageFloor);
 		if (!Resources) return true;
 		FDomainCompositionFloor Floor = InterestFloor;
-		if (!Floor.Add(SourceScratch, *Resources) || !Floor.Add(CompositionLease, *Resources) || !Floor.Add(Extra, *Resources) || !BindGraphFloor(Floor))
+		if (!Floor.Add(SourceScratch, *Resources) || !BindGraphFloor(Floor))
 		{ OutError = TEXT("CapacityUnachievable: coarse predecessor external retained floor"); return false; }
 		uint64 OwnBytes = 0; int32 OwnCount = 0;
 		if (!Index.AccumulateRetainedInput(*Resources, nullptr, {}, OwnBytes, OwnCount) || OwnBytes > Floor.Bytes || OwnCount > Floor.LeaseCount)
@@ -424,7 +391,8 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 		CandidatePlanner.Predecessors[Stage].SetAdditionalRequiredInput(0, 0);
 		if (!Ready) return false;
 	}
-	const auto AddCoverage = [&](const EVoxelTerrainRepresentation Representation, const FVoxelTerrainStagePlan& Plan)
+	const auto AddCoverage = [&](const EVoxelTerrainRepresentation Representation, const FVoxelTerrainStageCache& StageCache,
+		TConstArrayView<FVoxelTerrainStageSource> StageSources)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_TerrainDomainAddCoverage);
 		const int32 FirstStage = VoxelStreamingGeometry::CoarseStageIndex(Representation) + 1;
@@ -435,54 +403,42 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 			bool Ready = true;
 			Old.AnyRecord(FIntVector(MIN_int32), FIntVector(MAX_int32), [&](const FVoxelCoverageRecord& Record)
 			{
-				if (Record.Geometry.Key.Representation != Representation || Plan.Pages.Contains(Record.Geometry.Key)) return false;
-				Ready = PrepareCoverageFloor(Prefix, Plan.ResourceLease) && Prefix.Remove(Record.Geometry.Key, OutError); return !Ready;
+				const auto& Key = Record.Geometry.Key;
+				if (Key.Representation != Representation) return false;
+				const FVoxelTerrainGeometry* Page = StageCache.FindPageAt(Representation, Record.Min);
+				if (Page && Page->Key.Level >= Key.Level && GetSurfaceDiskOwnership(Key, StageSources) == VoxelCoarseFootprint::EOwnership::Full &&
+					(Page->Key == Key || GetSurfaceDiskOwnership(CoarseParent(Key), StageSources) != VoxelCoarseFootprint::EOwnership::Full)) return false;
+				Ready = PrepareCoverageFloor(Prefix) && Prefix.Remove(Key, OutError);
+				return !Ready;
 			});
 			if (!Ready) return false;
-			for (const auto& Pair : Plan.Pages)
+			if (!StageCache.VisitPages([&](const FVoxelTerrainGeometry& Page, bool)
 			{
-				FVoxelCoverageRecord Record; Record.Geometry = Pair.Value;
-				if (!Pair.Key.TryBounds(Pair.Value.WorldMinZ, Pair.Value.WorldMaxZ, Record.Min, Record.Max)) return false;
-				if (Prefix.HasMatchingRecord(Record)) continue;
-				if (!PrepareCoverageFloor(Prefix, Plan.ResourceLease) || !Prefix.Upsert(Record, OutError)) return false;
-			}
+				// A page is the mesh/build unit. Only its owned XY footprint can exclude the next stage.
+				const auto AddOwned = [&](auto&& Self, const FVoxelTerrainSpatialKey& Key) -> bool
+				{
+					const auto Ownership = GetSurfaceDiskOwnership(Key, StageSources);
+					if (Ownership == VoxelCoarseFootprint::EOwnership::Outside) return true;
+					if (Ownership == VoxelCoarseFootprint::EOwnership::Partial)
+					{
+						check(Key.Level > 0);
+						for (int32 Child = 0; Child < 4; ++Child)
+						{
+							if (!Self(Self, VoxelCoarseFootprint::Child(Key, Child))) return false;
+						}
+						return true;
+					}
+					FVoxelCoverageRecord Record;
+					Record.Geometry = Page;
+					Record.Geometry.Key = Key;
+					Record.Geometry.SampleStepCells = FMath::Min(Record.Geometry.SampleStepCells, int32(Key.SideCells()));
+					if (!Key.TryBounds(Record.Geometry.WorldMinZ, Record.Geometry.WorldMaxZ, Record.Min, Record.Max)) return false;
+					return Prefix.HasMatchingRecord(Record) ||
+						(PrepareCoverageFloor(Prefix) && Prefix.Upsert(Record, OutError));
+				};
+				return AddOwned(AddOwned, Page.Key);
+			})) return false;
 			Prefix.SetAdditionalRequiredInput(0, 0);
-		}
-		return true;
-	};
-
-	const auto ComposeStage = [&](const EVoxelTerrainRepresentation Representation, const FVoxelTerrainStagePlan& Plan,
-		TConstArrayView<FVoxelTerrainStageSource> StageSources)
-	{
-		for (const FVoxelTerrainStageSource& StageSource : StageSources)
-		{
-			if (!InOutInterest.Sources.Contains(StageSource.Source.Id))
-			{
-				OutError = TEXT("Missing accepted coarse Source input");
-				return false;
-			}
-			SourceSideUpdates.Add({StageSource.Source.Id, VoxelStreamingGeometry::CoarseStageIndex(Representation),
-				ResolveActualFirstSideCells(StageSource, Plan.Pages)});
-		}
-		const int64 NewRows = Plan.Pages.Num();
-		if (!ReserveOutput(int64(Geometry.Num()) + NewRows, int64(ResolutionFloor.Num()) + Plan.ResolutionFloorPages.Num(),
-			int64(Surface.Num()) + (Representation == EVoxelTerrainRepresentation::Surface ? NewRows : 0),
-			int64(Macro.Num()) + (Representation == EVoxelTerrainRepresentation::Macro ? NewRows : 0), Plan.ResourceLease)) return false;
-		Geometry.Append(Plan.Pages);
-		FailedRootCount += Plan.FailedRootCount;
-		ResolutionFloor.Append(Plan.ResolutionFloorPages);
-
-		for (const auto& Pair : Plan.Pages)
-		{
-			const FVoxelTerrainSpatialKey& Key = Pair.Key;
-			if (Representation == EVoxelTerrainRepresentation::Surface)
-			{
-				Surface.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
-			}
-			else
-			{
-				Macro.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
-			}
 		}
 		return true;
 	};
@@ -502,10 +458,7 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 
 			FVoxelStreamingSource Source = InputSource;
 			const auto* Accepted = InOutInterest.Sources.Find(Source.Id);
-			if (Accepted && Accepted->bHasStageCenters)
-			{
-				Source.Center = Accepted->StageCenters[StageIndex];
-			}
+			Source.Center = Accepted && Accepted->bHasStageCenters ? Accepted->StageCenters[StageIndex] : Source.GetLayoutCenter();
 
 			const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
 			const int32 PreviousOuter = Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface : Ranges.Fine;
@@ -516,7 +469,8 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 			const int32 SamplingFloor = bSurface
 				? (Source.Has(EVoxelStreamingCapability::FineVisual) ? Ranges.Fine : 0)
 				: PreviousOuter;
-			Sources.Add({Source, Outer, MAX_int32 / 2, Inner, FMath::Min(Outer, SamplingFloor)});
+			// Predecessor ownership supplies the inner cutout. Stage centers can move independently.
+			Sources.Add({Source, Outer, MAX_int32 / 2, 0, FMath::Min(Outer, SamplingFloor)});
 		}
 
 		const uint8 Maximum = bSurface ? InSettings.Lod.MaximumSurfaceSpatialLevel : InSettings.Lod.MaximumMacroSpatialLevel;
@@ -528,46 +482,66 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 		if (InPersistent)
 		{
 			FDomainCompositionFloor Floor = InterestFloor;
-			if (Resources && (!Floor.Add(SourceScratch, *Resources) || !Floor.Add(CompositionLease, *Resources)))
+			if (Resources && !Floor.Add(SourceScratch, *Resources))
 			{ OutError = TEXT("CapacityUnachievable: coarse caller floor"); return false; }
 			CandidatePlanner.AdditionalRequiredInput = Floor.Bytes; CandidatePlanner.AdditionalRequiredWorking = Floor.WorkingBytes;
 			CandidatePlanner.AdditionalRequiredCount = Floor.LeaseCount;
-			if (!CandidatePlanner.ApplySourceDelta(Representation, Sources, OutError) ||
-				!CandidatePlanner.AdvanceDirtyRoots(Representation, Maximum, MaximumSamplesPerAxis, InManifest.Settings.MinZ, InManifest.Settings.MaxZ,
-					InSettings.Lod.TargetScreenErrorPixels, InManifest.BaseSampleHash, InManifest.RegistryHash, Plan, OutError, &CandidatePlanner.Predecessors[VoxelStreamingGeometry::CoarseStageIndex(Representation)], Limits)) return false;
 		}
-		else if (!FVoxelTerrainStagePlanner::Build(Representation, Sources, Maximum, MaximumSamplesPerAxis, InManifest.Settings.MinZ, InManifest.Settings.MaxZ,
-				InSettings.Lod.TargetScreenErrorPixels, InManifest.BaseSampleHash, InManifest.RegistryHash, Plan, OutError, &CandidatePlanner.Predecessors[VoxelStreamingGeometry::CoarseStageIndex(Representation)],
-				Limits))
+		if (!CandidatePlanner.ApplySourceDelta(Representation, Sources, OutError)) return false;
+		while (!CandidatePlanner.AdvanceDirtyRoots(Representation, Maximum, MaximumSamplesPerAxis, InManifest.Settings.MinZ, InManifest.Settings.MaxZ,
+			InSettings.Lod.TargetScreenErrorPixels, InManifest.BaseSampleHash, InManifest.RegistryHash, Plan, OutError, &CandidatePlanner.Predecessors[StageIndex],
+			Limits, false))
 		{
-			return false;
+			if (InPersistent || !OutError.StartsWith(TEXT("PlanningPending"))) return false;
 		}
 
-		if (!InPersistent || CandidatePlanner.PrefixAppliedVersions[StageIndex] != CandidatePlanner.Stages[StageIndex].GetOutputVersion())
+		const auto& Cache = CandidatePlanner.Stages[StageIndex];
+		if (CandidatePlanner.PrefixAppliedVersions[StageIndex] != Cache.GetOutputVersion())
 		{
-			if (!AddCoverage(Representation, Plan)) return false;
-			if (InPersistent) CandidatePlanner.PrefixAppliedVersions[StageIndex] = CandidatePlanner.Stages[StageIndex].GetOutputVersion();
+			if (!AddCoverage(Representation, Cache, Sources)) return false;
+			CandidatePlanner.PrefixAppliedVersions[StageIndex] = Cache.GetOutputVersion();
 		}
-		if (!InPersistent && !ComposeStage(Representation, Plan, Sources)) return false;
-
 	}
 
-	if (InPersistent)
+	const auto SurfaceCounts = CandidatePlanner.Stages[VoxelStreamingGeometry::CoarseStageIndex(EVoxelTerrainRepresentation::Surface)].GetOutputCounts();
+	const auto MacroCounts = CandidatePlanner.Stages[VoxelStreamingGeometry::CoarseStageIndex(EVoxelTerrainRepresentation::Macro)].GetOutputCounts();
+	if (!ReserveOutput(InOutInterest.FinePagePlan->Pages.Num() + SurfaceCounts.Pages + MacroCounts.Pages,
+		SurfaceCounts.ResolutionFloorPages + MacroCounts.ResolutionFloorPages, SurfaceCounts.Pages, MacroCounts.Pages)) return false;
+	for (const FVoxelFinePageKey& Page : InOutInterest.FinePagePlan->Pages)
 	{
-		if (!ComposeFine()) return false;
-		for (const EVoxelTerrainRepresentation Representation :
-			{EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
+		const FVoxelTerrainSpatialKey Key{EVoxelTerrainRepresentation::Fine, Page.Coordinate, Page.Level};
+		Geometry.Add(Key, {Key, 1, InManifest.Settings.MinZ, InManifest.Settings.MaxZ, InManifest.BaseSampleHash, InManifest.RegistryHash});
+	}
+	for (const EVoxelTerrainRepresentation Representation : {EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
+	{
+		const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(Representation);
+		const auto& StageSources = CandidatePlanner.Sources[Stage]->Values;
+		const int32 FirstUpdate = SourceSideUpdates.Num();
+		for (const FVoxelTerrainStageSource& StageSource : StageSources)
 		{
-			const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(Representation);
-			FVoxelTerrainStagePlan Plan;
-			Plan.Resources = Resources; Plan.Consumer = Consumer;
-			FDomainCompositionFloor Floor = InterestFloor;
-			if (Resources && (!Floor.Add(SourceScratch, *Resources) || !Floor.Add(CompositionLease, *Resources) || !BindGraphFloor(Floor)))
-			{ OutError = TEXT("CapacityUnachievable: coarse final export retained input"); return false; }
-			Plan.RetainedInputBytes = Floor.Bytes; Plan.RetainedWorkingBytes = Floor.WorkingBytes; Plan.RetainedLeaseCount = Floor.LeaseCount;
-			if (!FVoxelTerrainStagePlanner::ExportCurrentPlan(CandidatePlanner.Stages[Stage], Plan, OutError, true) ||
-				!ComposeStage(Representation, Plan, CandidatePlanner.Sources[Stage]->Values)) return false;
+			if (!InOutInterest.Sources.Contains(StageSource.Source.Id))
+			{
+				OutError = TEXT("Missing accepted coarse Source input");
+				return false;
+			}
+			SourceSideUpdates.Add({StageSource.Source.Id, Stage, MAX_int32});
 		}
+		CandidatePlanner.Stages[Stage].VisitPages([&](const FVoxelTerrainGeometry& Page, const bool bFloor)
+		{
+			const auto& Key = Page.Key;
+			Geometry.Add(Key, Page);
+			if (bFloor) ResolutionFloor.Add(Key);
+			if (Representation == EVoxelTerrainRepresentation::Surface)
+				Surface.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
+			else Macro.Add({FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level});
+			const int32 Side = int32(Key.SideCells());
+			for (int32 I = 0; I < StageSources.Num(); ++I)
+			{
+				int32& Minimum = SourceSideUpdates[FirstUpdate + I].SideCells;
+				if (Side < Minimum && IntersectsSource(Page, StageSources[I])) Minimum = Side;
+			}
+			return true;
+		});
 	}
 
 	// 旧正文全部退场以后，才允许释放其独立组合租约。
@@ -576,10 +550,11 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 	InOutInterest.Macro = MoveTemp(Macro);
 	InOutInterest.Geometry = MoveTemp(Geometry);
 	InOutInterest.ResolutionFloorPages = MoveTemp(ResolutionFloor);
-	InOutInterest.CoarseFailedRootCount = FailedRootCount;
+	InOutInterest.CoarseFailedRootCount = SurfaceCounts.FailedRoots + MacroCounts.FailedRoots;
 	InOutInterest.CoarseCompositionLease = MoveTemp(CompositionLease);
 	for (const auto& Update : SourceSideUpdates)
-		InOutInterest.Sources.FindChecked(Update.Source).FirstSideCells[Update.Stage] = Update.SideCells;
+		InOutInterest.Sources.FindChecked(Update.Source).FirstSideCells[Update.Stage] =
+			Update.SideCells == MAX_int32 ? VoxelStreamingGeometry::SpatialBaseSideCells : Update.SideCells;
 	if (InPersistent)
 	{
 		CandidatePlanner.bCapacityBlocked = false;

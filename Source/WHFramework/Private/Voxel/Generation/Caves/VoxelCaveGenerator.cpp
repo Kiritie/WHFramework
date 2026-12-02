@@ -98,16 +98,77 @@ namespace
 
 	bool CaveSegmentBounds(const FVoxelCaveSegment& InSegment, FVoxelGenerationBounds& OutBounds)
 	{
+		const bool bPassage = InSegment.PassageHeight > 0;
+		const int64 Chamber = FMath::Max(FMath::Abs(int64(InSegment.ChamberWidths.X)), FMath::Abs(int64(InSegment.ChamberWidths.Y)));
+		const int64 Side = bPassage ? int64(InSegment.PassageHalfWidth) + Chamber + FMath::Max(
+			FMath::Max(InSegment.StartWallShape.X, InSegment.EndWallShape.X),
+			FMath::Max(InSegment.StartWallShape.Y, InSegment.EndWallShape.Y)) : InSegment.Radius;
+		const int64 Top = bPassage ? int64(InSegment.PassageHeight) + Chamber + FMath::Max(InSegment.StartWallShape.Z, InSegment.EndWallShape.Z) : InSegment.Radius;
 		return InSegment.IsValid() && VoxelGeneration::ClipWorldBounds(
 			FInt64Vector(
-				FMath::Min<int64>(InSegment.Start.X, InSegment.End.X) - InSegment.Radius,
-				FMath::Min<int64>(InSegment.Start.Y, InSegment.End.Y) - InSegment.Radius,
-				FMath::Min<int64>(InSegment.Start.Z, InSegment.End.Z) - InSegment.Radius),
+				FMath::Min<int64>(InSegment.Start.X, InSegment.End.X) - Side,
+				FMath::Min<int64>(InSegment.Start.Y, InSegment.End.Y) - Side,
+				FMath::Min<int64>(InSegment.Start.Z, InSegment.End.Z) - (bPassage ? 1 : InSegment.Radius)),
 			FInt64Vector(
-				FMath::Max<int64>(InSegment.Start.X, InSegment.End.X) + InSegment.Radius + 1,
-				FMath::Max<int64>(InSegment.Start.Y, InSegment.End.Y) + InSegment.Radius + 1,
-				FMath::Max<int64>(InSegment.Start.Z, InSegment.End.Z) + InSegment.Radius + 1),
+				FMath::Max<int64>(InSegment.Start.X, InSegment.End.X) + Side + 1,
+				FMath::Max<int64>(InSegment.Start.Y, InSegment.End.Y) + Side + 1,
+				FMath::Max<int64>(InSegment.Start.Z, InSegment.End.Z) + Top + 1),
 			OutBounds);
+	}
+
+	int64 MaximumPassageRise(const FIntVector& InStart, const FIntVector& InEnd)
+	{
+		const double DX = FMath::Abs(double(InEnd.X) - InStart.X);
+		const double DY = FMath::Abs(double(InEnd.Y) - InStart.Y);
+		// Bound the projected height difference between any pair of adjacent columns, including a diagonal step.
+		return DX + DY > 0.0 ? FMath::FloorToInt64((DX * DX + DY * DY) / (DX + DY)) : 0;
+	}
+
+	void SamplePassage(const FVoxelCaveSegment& Segment, const FIntVector& Cell, FVoxelCaveCellSample& Result)
+	{
+		const double DX = double(Segment.End.X) - Segment.Start.X;
+		const double DY = double(Segment.End.Y) - Segment.Start.Y;
+		const double X = double(Cell.X) - Segment.Start.X;
+		const double Y = double(Cell.Y) - Segment.Start.Y;
+		const double LengthSquared = DX * DX + DY * DY;
+		const double T = LengthSquared > 0.0 ? FMath::Clamp((X * DX + Y * DY) / LengthSquared, 0.0, 1.0) : 0.0;
+		const double DistanceSquared = FMath::Square(X - DX * T) + FMath::Square(Y - DY * T);
+		const bool bLeft = DX * Y - DY * X >= 0.0;
+		const int32 Side = bLeft ? 0 : 1;
+		const double ShapeT = T * T * (3.0 - 2.0 * T);
+		const double StartChamber = bLeft ? double(Segment.ChamberWidths.X) : -double(Segment.ChamberWidths.X);
+		const double EndChamber = bLeft ? double(Segment.ChamberWidths.Y) : -double(Segment.ChamberWidths.Y);
+		const double Chamber = FMath::Lerp(FMath::Max(0.0, StartChamber), FMath::Max(0.0, EndChamber), ShapeT);
+		const double CoreWidth = Segment.PassageHalfWidth + Chamber;
+		const double Wall = FMath::Lerp(double(Segment.StartWallShape[Side]), double(Segment.EndWallShape[Side]), ShapeT);
+		const double CoreSquared = FMath::Square(CoreWidth);
+		const double OuterSquared = FMath::Square(CoreWidth + Wall);
+		if (DistanceSquared > OuterSquared) return;
+
+		const int64 Floor = int64(Segment.Start.Z) + FMath::RoundToInt64((double(Segment.End.Z) - Segment.Start.Z) * T);
+		const int64 AboveFloor = int64(Cell.Z) - Floor;
+		if (DistanceSquared <= CoreSquared && AboveFloor >= -1 && AboveFloor < Segment.PassageHeight)
+		{
+			// Overlapping end caps share the closest centreline's tread, including at turns and across owner tiles.
+			const EVoxelCaveCell Kind = AboveFloor == -1 ? EVoxelCaveCell::PassageFloor : EVoxelCaveCell::Passage;
+			if (DistanceSquared < Result.PassageDistanceSquared ||
+				(DistanceSquared == Result.PassageDistanceSquared && Kind == EVoxelCaveCell::Passage))
+			{
+				Result.Kind = Kind;
+				Result.PassageDistanceSquared = DistanceSquared;
+			}
+			return;
+		}
+		if (Result.Kind != EVoxelCaveCell::Unchanged || AboveFloor < 0) return;
+
+		// Separate smooth side walls and a vaulted roof add space outside the guaranteed walking section.
+		const double Shoulder = DistanceSquared > CoreSquared ? (DistanceSquared - CoreSquared) / (OuterSquared - CoreSquared) : 0.0;
+		const double Crown = FMath::Lerp(double(Segment.StartWallShape.Z) + FMath::Abs(StartChamber),
+			double(Segment.EndWallShape.Z) + FMath::Abs(EndChamber), ShapeT);
+		const double Arch = 1.0 - DistanceSquared / OuterSquared;
+		const double Low = Segment.PassageHeight * 0.20 * Shoulder * Shoulder;
+		const double High = Segment.PassageHeight * (1.0 - 0.35 * Shoulder * Shoulder) + Crown * Arch;
+		if (AboveFloor >= FMath::RoundToInt64(Low) && AboveFloor < FMath::RoundToInt64(High)) Result.Kind = EVoxelCaveCell::NaturalCavity;
 	}
 }
 
@@ -268,74 +329,57 @@ void FVoxelCavePlan::ReleaseBacking()
 	InfluenceBounds.Init();
 }
 
-bool FVoxelCavePlan::Carves(
-	const FIntVector& InCell) const
+void FVoxelCavePlan::SampleCell(const FIntVector& InCell, FVoxelCaveCellSample& InOutSample) const
 {
 	if (!VoxelGeneration::IsWorldCell(InCell.X) || !VoxelGeneration::IsWorldCell(InCell.Y) ||
 		!VoxelGeneration::IsWorldCell(InCell.Z))
 	{
-		return false;
+		return;
 	}
-	const FIntVector Section(
-		VoxelGeneration::FloorDivide(
-			InCell.X,
-			16),
-		VoxelGeneration::FloorDivide(
-			InCell.Y,
-			16),
-		VoxelGeneration::FloorDivide(
-			InCell.Z,
-			16));
+	const FIntVector Section(VoxelGeneration::FloorDivide(InCell.X, 16), VoxelGeneration::FloorDivide(InCell.Y, 16),
+		VoxelGeneration::FloorDivide(InCell.Z, 16));
 	if (const TArray<int32>* Volumes = ClearVolumeIndicesBySection.Find(Section))
 	{
 		for (const int32 Index : *Volumes)
 		{
-			if (ClearVolumes.IsValidIndex(Index) && ClearVolumes[Index].Contains(InCell))
+			if (ClearVolumes[Index].Contains(InCell))
 			{
-				return true;
+				InOutSample.Kind = EVoxelCaveCell::Passage;
+				InOutSample.PassageDistanceSquared = 0.0;
+				return;
 			}
 		}
 	}
-
-	const TArray<int32>* SegmentIndices =
-		SegmentIndicesBySection.Find(
-			Section);
-
-	if (!SegmentIndices)
+	if (const TArray<int32>* Indices = SegmentIndicesBySection.Find(Section))
 	{
-		return false;
-	}
-
-	for (const int32 SegmentIndex :
-		*SegmentIndices)
-	{
-		if (!Segments.IsValidIndex(
-			SegmentIndex))
+		for (const int32 Index : *Indices)
 		{
-			continue;
-		}
-
-		const FVoxelCaveSegment& Segment =
-			Segments[SegmentIndex];
-
-		if (VoxelGeneration::IsInsideCapsule(
-			InCell,
-			Segment.Start,
-			Segment.End,
-			Segment.Radius))
-		{
-			return true;
+			const FVoxelCaveSegment& Segment = Segments[Index];
+			if (Segment.PassageHeight > 0)
+			{
+				SamplePassage(Segment, InCell, InOutSample);
+			}
+			else if (InOutSample.Kind == EVoxelCaveCell::Unchanged &&
+				VoxelGeneration::IsInsideCapsule(InCell, Segment.Start, Segment.End, Segment.Radius))
+			{
+				InOutSample.Kind = EVoxelCaveCell::NaturalCavity;
+			}
 		}
 	}
-
-	return false;
 }
 
-bool FVoxelCavePlan::ProtectsFloor(
-	const FIntVector& InCell) const
+bool FVoxelCavePlan::Carves(const FIntVector& InCell) const
 {
-	(void)InCell;
-	return false;
+	FVoxelCaveCellSample Sample;
+	SampleCell(InCell, Sample);
+	return Sample.IsCarved();
+}
+
+bool FVoxelCavePlan::ProtectsFloor(const FIntVector& InCell) const
+{
+	FVoxelCaveCellSample Sample;
+	SampleCell(InCell, Sample);
+	return Sample.Kind == EVoxelCaveCell::PassageFloor;
 }
 
 uint64 FVoxelCavePlan::GetAllocatedBytes() const
@@ -367,6 +411,33 @@ FVoxelCaveGenerator::FVoxelCaveGenerator(
 	TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> InRecipe)
 	: Recipe(InRecipe)
 {
+}
+
+FIntVector FVoxelCaveGenerator::GetWallShape(const FIntVector& InNode) const
+{
+	// One shape per shared node, independent of the stream that selects branches and rooms.
+	const uint64 Shape = VoxelGeneration::MakeSeed(Recipe->Settings.Seed, InNode, 0x4341564557414C4Cull);
+	return FIntVector(int32(Shape % (MaximumWallExtension + 1)), int32((Shape >> 16) % (MaximumWallExtension + 1)),
+		1 + int32((Shape >> 32) % MaximumWallExtension));
+}
+
+FIntPoint FVoxelCaveGenerator::GetPassageDimensions() const
+{
+	const FVoxelGenerationSettings& Settings = Recipe->Settings;
+	const int64 HalfWidth = FMath::Max<int64>(Settings.CaveMainRadius, (int64(Settings.CaveEntranceMinWidth) + 1) / 2);
+	const int64 Height = FMath::Max<int64>(Settings.CaveEntranceMinHeight, int64(Settings.CaveMainRadius) * 2);
+	return FIntPoint(int32(HalfWidth), int32(FMath::Min<int64>(MAX_int32, Height)));
+}
+
+FVoxelCaveSegment FVoxelCaveGenerator::MakePassage(const FIntVector& InStart, const FIntVector& InEnd, const int32 InRadius) const
+{
+	const FIntPoint Size = GetPassageDimensions();
+	FVoxelCaveSegment Segment{InStart, InEnd, InRadius};
+	Segment.PassageHalfWidth = Size.X;
+	Segment.PassageHeight = Size.Y;
+	Segment.StartWallShape = GetWallShape(InStart);
+	Segment.EndWallShape = GetWallShape(InEnd);
+	return Segment;
 }
 
 bool FVoxelCaveGenerator::BuildPlan(
@@ -675,6 +746,7 @@ bool FVoxelCaveGenerator::TryBuildSystem(
 			MinimumSegments,
 			MaximumSegments);
 
+	int32 PreviousChamberWidth = 0;
 	for (int32 SegmentIndex = 0;
 		SegmentIndex < SegmentCount;
 		++SegmentIndex)
@@ -697,66 +769,30 @@ bool FVoxelCaveGenerator::TryBuildSystem(
 			FMath::Sin(Pitch));
 
 		FIntVector End;
-		if (!VoxelGeneration::TryRoundedWorldCell(FVector(Current) + Direction * Length, End) ||
-			!ClampBelowSurface(End, InColumnSampler, End))
+		if (!VoxelGeneration::TryRoundedWorldCell(FVector(Current) + Direction * Length, End))
 		{
 			break;
 		}
 
-		FVoxelCaveSegment Segment;
-
-		Segment.Start =
-			Current;
-
-		Segment.End =
-			End;
-
-		Segment.Radius =
-			FMath::Max(
-				1,
-				Recipe->Settings.
-					CaveMainRadius +
-				Stream.RandRange(
-					-1,
-					0));
-
-		if (!RetainCaveAppend(OutSegments, 1, OutError))
+		const int64 Run = MaximumPassageRise(Current, End);
+		End.Z = int32(FMath::Clamp<int64>(End.Z, int64(Current.Z) - Run, int64(Current.Z) + Run));
+		if (Run == 0 || !ClampBelowSurface(End, InColumnSampler, End) || int64(Current.Z) - End.Z > Run)
 		{
-			return false;
+			break;
 		}
-		OutSegments.Add(
-			Segment);
-
+		const int32 Radius = FMath::Max(1, Recipe->Settings.CaveMainRadius + Stream.RandRange(-1, 0));
+		FVoxelCaveSegment Segment = MakePassage(Current, End, Radius);
+		Segment.ChamberWidths.X = PreviousChamberWidth;
 		const bool bInterior = IsDeepEnoughForInterior(End, InColumnSampler);
-
-		if (bInterior &&
-			Stream.RandRange(
-				0,
-				999) <
-			Recipe->Settings.CaveRoomChancePermille)
+		if (bInterior && Stream.RandRange(0, 999) < Recipe->Settings.CaveRoomChancePermille)
 		{
-			FVoxelCaveSegment Room;
-
-			Room.Start =
-				End;
-
-			Room.End =
-				End;
-
-			Room.Radius =
-				Stream.RandRange(
-					FMath::Max(
-						Segment.Radius + 1,
-						2),
-					MaximumRoomRadius);
-
-			if (!RetainCaveAppend(OutSegments, 1, OutError))
-			{
-				return false;
-			}
-			OutSegments.Add(
-				Room);
+			const int32 Width = Stream.RandRange(FMath::Max(Radius + 1, 2), MaximumRoomRadius);
+			const uint64 Side = VoxelGeneration::MakeSeed(Recipe->Settings.Seed, End, 0x43415645524F4F4Dull);
+			Segment.ChamberWidths.Y = (Side & 1u) ? Width : -Width;
 		}
+		PreviousChamberWidth = Segment.ChamberWidths.Y;
+		if (!RetainCaveAppend(OutSegments, 1, OutError)) return false;
+		OutSegments.Add(Segment);
 
 		if (bInterior &&
 			Stream.RandRange(
@@ -937,15 +973,9 @@ bool FVoxelCaveGenerator::BuildEntranceCorridor(
 	const FVoxelGenerationSettings& Settings = Recipe->Settings;
 	const int32 TotalLength = FMath::Max(4, Settings.CaveEntranceLength);
 	const int32 Radius = FMath::Max(2, Settings.CaveMainRadius);
-	const int64 HalfWidthWide = FMath::Max<int64>(Radius, (int64(Settings.CaveEntranceMinWidth) + 1) / 2);
-	const int64 HeightWide = FMath::Max<int64>(Settings.CaveEntranceMinHeight, int64(Radius) * 2);
-	if (HalfWidthWide > MAX_int32 || HeightWide > MAX_int32)
-	{
-		OutError.Reset();
-		return false;
-	}
-	const int32 HalfWidth = int32(HalfWidthWide);
-	const int32 Height = int32(HeightWide);
+	const FIntPoint Size = GetPassageDimensions();
+	const int32 HalfWidth = Size.X;
+	const int32 Height = Size.Y;
 	constexpr int32 HorizontalStep = 4;
 	const int32 Steps = int32((int64(TotalLength) + HorizontalStep - 1) / HorizontalStep);
 	const int32 RequiredDrop = int32((int64(Radius) + Steps) / Steps);
@@ -1044,10 +1074,11 @@ bool FVoxelCaveGenerator::BuildEntranceCorridor(
 			OutError.Reset();
 			return false;
 		}
-		const int64 DesiredZ = int64(Current.Z) - DropPerStep;
+		const int64 Run = MaximumPassageRise(Current, NextXY);
+		const int64 DesiredZ = int64(Current.Z) - FMath::Min<int64>(DropPerStep, Run);
 		const int64 NextZ = FMath::Min(DesiredZ, int64(Column.SurfaceZ) + 1);
 		FIntVector Next;
-		if (int64(Current.Z) - NextZ > DropPerStep + 1 ||
+		if (Run == 0 || int64(Current.Z) - NextZ > FMath::Min<int64>(DropPerStep + 1, Run) ||
 			!VoxelGeneration::TryWorldCell(FInt64Vector(NextXY.X, NextXY.Y, NextZ), Next))
 		{
 			OutError.Reset();
@@ -1057,15 +1088,7 @@ bool FVoxelCaveGenerator::BuildEntranceCorridor(
 		{
 			return false;
 		}
-		LocalSegments.Add({ Current, Next, Radius });
-		if (!AppendRequiredClearance(
-			FInt64Vector(int64(FMath::Min(Current.X, Next.X)) - HalfWidth,
-				int64(FMath::Min(Current.Y, Next.Y)) - HalfWidth, FMath::Min(Current.Z, Next.Z)),
-			FInt64Vector(int64(FMath::Max(Current.X, Next.X)) + HalfWidth + 1,
-				int64(FMath::Max(Current.Y, Next.Y)) + HalfWidth + 1, int64(FMath::Max(Current.Z, Next.Z)) + Height)))
-		{
-			return false;
-		}
+		LocalSegments.Add(MakePassage(Current, Next, Radius));
 		Current = Next;
 		Travelled += Step;
 	}

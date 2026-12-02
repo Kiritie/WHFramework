@@ -9,6 +9,8 @@
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionVertexColor.h"
+#include "Materials/MaterialExpressionVertexInterpolator.h"
+#include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionDepthFade.h"
@@ -18,9 +20,18 @@
 #include "Materials/MaterialExpressionCameraPositionWS.h"
 namespace
 {
+    // Store the fractional position within the owning cell, so even distant grid indices fit in one interpolator.
+    // A positive normal owns the cell immediately below its integer plane; a negative normal owns the one above it.
+    const TCHAR* VoxelFaceFractionCode = TEXT(
+        "float3 axis=step(0.99999,abs(FaceNormal)); "
+        "float plane=dot(P/25.0,axis); "
+        "float delta=plane-round(plane); "
+        "float tolerance=min(0.25,max(0.0009765625,abs(plane)*0.00000024)); "
+        "return abs(delta)<=tolerance ? delta+step(0.0,dot(FaceNormal,axis)) : frac(plane);");
     const TCHAR* VoxelPaletteShadingCode = TEXT(
         "float3 cellPosition=P/25.0; "
-        "float3 cell=floor(cellPosition); "
+        "float3 axis=step(0.99999,abs(FaceNormal)); "
+        "float3 cell=lerp(floor(cellPosition),round(cellPosition-FaceFraction),axis); "
         "float variation=frac(sin(dot(cell,float3(17.13,43.71,11.97)))*43758.5453); "
         "float footprint=max(length(ddx(cellPosition)),length(ddy(cellPosition))); "
         "float detailWeight=1.0-smoothstep(0.2,1.0,footprint); "
@@ -33,6 +44,21 @@ namespace
     {return CastChecked<T>(UMaterialEditingLibrary::CreateMaterialExpression(M,T::StaticClass(),X,Y));}
     void AddInput(UMaterialExpressionCustom* C,const TCHAR* Name,UMaterialExpression* E,int32 Output=0)
     {FCustomInput I;I.InputName=Name;I.Input.Connect(Output,E);C->Inputs.Add(I);}
+    void ConnectPaletteFace(UMaterial* Material, UMaterialExpressionCustom* Palette, UMaterialExpression* Position)
+    {
+        auto* Normal = Node<UMaterialExpressionVertexNormalWS>(Material, -1300, -460);
+        auto* Fraction = Node<UMaterialExpressionCustom>(Material, -1030, -440);
+        Fraction->OutputType = CMOT_Float1;
+        Fraction->Description = TEXT("Owning voxel face coordinate at the mesh vertex");
+        Fraction->Code = VoxelFaceFractionCode;
+        Fraction->Inputs.Reset();
+        AddInput(Fraction, TEXT("P"), Position);
+        AddInput(Fraction, TEXT("FaceNormal"), Normal);
+        auto* Interpolator = Node<UMaterialExpressionVertexInterpolator>(Material, -650, -360);
+        Interpolator->Input.Connect(0, Fraction);
+        AddInput(Palette, TEXT("FaceNormal"), Normal);
+        AddInput(Palette, TEXT("FaceFraction"), Interpolator);
+    }
 	UMaterialExpressionScalarParameter* Scalar(UMaterial* M, const TCHAR* Name, float Value, int32 Y)
 	{
 		auto* Parameter = Node<UMaterialExpressionScalarParameter>(M, -1400, Y);
@@ -112,6 +138,7 @@ UMaterial* FVoxelMaterialBuilder::BuildMaster(const FString& Path,EVoxelRenderGr
         AddInput(Stylized,TEXT("Tex"),Sample);
         AddInput(Stylized,TEXT("Tint"),Color);
         AddInput(Stylized,TEXT("P"),Pos);
+        ConnectPaletteFace(M, Stylized, Pos);
         BaseColor=Stylized;
     }
 	if (Group == EVoxelRenderGroup::Foliage)
@@ -214,7 +241,20 @@ bool FVoxelMaterialBuilder::UpdatePaletteShading(UMaterial* InMaterial, const bo
             return false;
         }
     }
-    if (Palette->Code == VoxelPaletteShadingCode) return true;
+    const auto FindInput = [Palette](FName Name)
+    {
+        return Palette->Inputs.FindByPredicate([Name](const FCustomInput& Input) { return Input.InputName == Name; });
+    };
+    const auto* FaceNormal = FindInput(TEXT("FaceNormal"));
+    const auto* FaceFraction = FindInput(TEXT("FaceFraction"));
+    const auto* Interpolator = FaceFraction ? Cast<UMaterialExpressionVertexInterpolator>(FaceFraction->Input.Expression) : nullptr;
+    auto* Fraction = Interpolator ? Cast<UMaterialExpressionCustom>(Interpolator->Input.Expression) : nullptr;
+    if ((FaceNormal || FaceFraction) && (!FaceNormal || !Cast<UMaterialExpressionVertexNormalWS>(FaceNormal->Input.Expression) || !Fraction))
+    {
+        OutError = TEXT("Opaque palette face coordinate has an incomplete vertex input: ") + InMaterial->GetPathName();
+        return false;
+    }
+    if (Palette->Code == VoxelPaletteShadingCode && Fraction && Fraction->Code == VoxelFaceFractionCode) return true;
     if (!bWrite)
     {
         OutError = TEXT("Palette shading asset has not been updated: ") + InMaterial->GetPathName();
@@ -223,6 +263,15 @@ bool FVoxelMaterialBuilder::UpdatePaletteShading(UMaterial* InMaterial, const bo
     InMaterial->Modify();
     Palette->Modify();
     InMaterial->PreEditChange(nullptr);
+    if (Fraction)
+    {
+        Fraction->Modify();
+        Fraction->Code = VoxelFaceFractionCode;
+    }
+    else
+    {
+        ConnectPaletteFace(InMaterial, Palette, FindInput(TEXT("P"))->Input.Expression);
+    }
     Palette->Code = VoxelPaletteShadingCode;
     InMaterial->PostEditChange();
     UMaterialEditingLibrary::RecompileMaterial(InMaterial);

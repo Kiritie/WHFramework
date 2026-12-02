@@ -36,6 +36,7 @@ struct WHFRAMEWORK_API FVoxelMacroTileData
 	int32 Step = 0;
 	TArray<int32> Height;
 	TArray<int32> WaterHeight;
+	TArray<uint64> RiverWetMask;
 	TArray<uint8> WaterKind;
 	TArray<FVoxelBlockState> SurfaceStates;
 	TArray<uint8> ForestCoverage;

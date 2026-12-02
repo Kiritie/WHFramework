@@ -46,7 +46,8 @@ FVoxelFineSectionCoverage FVoxelFineFeedbackCapture::BuildSectionCoverage(const 
 
 FVoxelFineSectionCoverage FVoxelFineFeedbackCapture::ReadSection(const FIntVector& InSection) const
 {
-	return Interest->Exact.Contains(InSection) ? BuildSectionCoverage(InSection) : FVoxelFineSectionCoverage();
+	// 刚移出需求的尾部仍可能有有效的视觉和物理回执。只读本次快照中的实际所有者与版本。
+	return BuildSectionCoverage(InSection);
 }
 
 FVoxelFineShardReadiness FVoxelFineFeedbackCapture::ReadShard(const FVoxelFineShardKey& InShard) const

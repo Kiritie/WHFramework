@@ -38,6 +38,22 @@ bool FVoxelHydrologyMacroInput::IsRegion(const FVoxelHydrologyRegionKey& InKey,
         StartY + InSettings.HydrologyRegionSide > Minimum;
 }
 
+bool FVoxelHydrologyMacroInput::GetRegionInputRange(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings,
+    FIntPoint& OutFirst, FIntPoint& OutLast)
+{
+    if (!IsRegion(InKey, InSettings) || InSettings.HydrologyHaloCells < 0 || InSettings.HydrologyHaloCells > InSettings.HydrologyRegionSide)
+        return false;
+    const int32 Side = InSettings.HydrologyRegionSide;
+    const int32 Halo = InSettings.HydrologyHaloCells;
+    const int64 Minimum = VoxelGeneration::FloorDivideWide(VoxelGeneration::WorldCellMin, InSettings.HydrologyCellSize);
+    const int64 Maximum = VoxelGeneration::FloorDivideWide(VoxelGeneration::WorldCellMaxExclusive - 1, InSettings.HydrologyCellSize);
+    const auto First = [&](int32 Region) { return int32(VoxelGeneration::FloorDivideWide(FMath::Max(Minimum, int64(Region) * Side - Halo), Side)); };
+    const auto Last = [&](int32 Region) { return int32(VoxelGeneration::FloorDivideWide(FMath::Min(Maximum, (int64(Region) + 1) * Side - 1 + Halo), Side)); };
+    OutFirst = FIntPoint(First(InKey.Coordinate.X), First(InKey.Coordinate.Y));
+    OutLast = FIntPoint(Last(InKey.Coordinate.X), Last(InKey.Coordinate.Y));
+    return true;
+}
+
 EVoxelHydrologyClosureRead FVoxelHydrologyMacroInput::Read(const FVoxelGenerationSettings& Settings,
     const FIntPoint& InCell, FTileLookup InLookup, FRequestTile InRequestTile,
     FVoxelHydrologyRegionSample& OutSample, FIntPoint& OutWorldPosition, FString& OutError)
@@ -58,10 +74,31 @@ EVoxelHydrologyClosureRead FVoxelHydrologyMacroInput::Read(const FVoxelGeneratio
     const FVoxelHydrologyRegionKey Owner{FIntPoint(
         VoxelGeneration::FloorDivide(InCell.X, Settings.HydrologyRegionSide),
         VoxelGeneration::FloorDivide(InCell.Y, Settings.HydrologyRegionSide))};
+    const int64 Side = Settings.HydrologyRegionSide;
+    const int64 Halo = Settings.HydrologyHaloCells;
+    const int64 MinimumOwner = VoxelGeneration::FloorDivideWide(MinimumCell, Side);
+    const int64 MaximumOwner = VoxelGeneration::FloorDivideWide(MaximumCell, Side);
+    // 只有 halo 覆盖当前格的区域才可能提供湖泊。按原有 Y、X 顺序遍历精确范围。
+    const int64 FirstX = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) - Halo, Side));
+    const int64 LastX = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) + Halo, Side));
+    const int64 FirstY = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) - Halo, Side));
+    const int64 LastY = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) + Halo, Side));
     const FVoxelHydrologyPlan* Tile = InLookup(Owner);
     if (!Tile)
     {
-        return InRequestTile(Owner, OutError) ? EVoxelHydrologyClosureRead::Pending : EVoxelHydrologyClosureRead::Failed;
+        // 相邻湖泊覆盖范围只依赖格坐标，主块未就绪时也能登记本次读取需要的全部输入。
+        for (int64 Y = FirstY; Y <= LastY; ++Y)
+        {
+            for (int64 X = FirstX; X <= LastX; ++X)
+            {
+                const FVoxelHydrologyRegionKey Key{FIntPoint(int32(X), int32(Y))};
+                if ((Key == Owner || !InLookup(Key)) && !InRequestTile(Key, OutError))
+                {
+                    return EVoxelHydrologyClosureRead::Failed;
+                }
+            }
+        }
+        return EVoxelHydrologyClosureRead::Pending;
     }
     const int64 LocalX = int64(InCell.X) - Tile->Grid.WorldMinCell.X;
     const int64 LocalY = int64(InCell.Y) - Tile->Grid.WorldMinCell.Y;
@@ -95,15 +132,6 @@ EVoxelHydrologyClosureRead FVoxelHydrologyMacroInput::Read(const FVoxelGeneratio
             FIntVector(0, 0, Settings.SeaLevel), 0x4F4345414E524543ull, 0);
     }
 
-    const int64 Side = Settings.HydrologyRegionSide;
-    const int64 Halo = Settings.HydrologyHaloCells;
-    const int64 MinimumOwner = VoxelGeneration::FloorDivideWide(MinimumCell, Side);
-    const int64 MaximumOwner = VoxelGeneration::FloorDivideWide(MaximumCell, Side);
-    // 只有 halo 覆盖当前格的区域才可能提供湖泊。按原有 Y、X 顺序遍历精确范围。
-    const int64 FirstX = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) - Halo, Side));
-    const int64 LastX = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.X) + Halo, Side));
-    const int64 FirstY = FMath::Max(MinimumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) - Halo, Side));
-    const int64 LastY = FMath::Min(MaximumOwner, VoxelGeneration::FloorDivideWide(int64(InCell.Y) + Halo, Side));
     bool bMissing = false;
     bool bHasLakeReceiver = false;
     for (int64 LakeOwnerY = FirstY; LakeOwnerY <= LastY; ++LakeOwnerY)

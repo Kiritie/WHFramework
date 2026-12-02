@@ -49,6 +49,7 @@ struct WHFRAMEWORK_API FVoxelSurfaceTileData
 	uint64 Revision = 0;
 	TArray<int32> GroundZ;
 	TArray<int32> WaterZ;
+	TArray<uint64> RiverWetMask;
 	TArray<FVoxelBlockState> SurfaceStates;
 	TArray<uint16> Biome;
 	TArray<uint8> Flags;
@@ -95,6 +96,9 @@ public:
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>* OutColumnsLease = nullptr) const;
 
 private:
+	bool BuildRiverWetMasks(FVoxelSurfaceTileData& InOutData, const TMap<FIntVector, FVoxelBlockState>& InEdits,
+		FString& OutError, const TAtomic<bool>* InCancel) const;
+
 	bool CaptureModifiedBlocks(
 		const FVoxelSurfaceTileData& InData,
 		TMap<FIntVector, FVoxelBlockState>& OutBlocks,

@@ -10,6 +10,7 @@
 #include "Voxel/Interaction/VoxelInventoryDomainBridge.h"
 #include "Voxel/Save/InventoryVoxelEntityCodec.h"
 #include "Misc/SecureHash.h"
+#include "Misc/ScopeLock.h"
 #include "Voxel/Rendering/VoxelStreamingGeometry.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 
@@ -24,6 +25,8 @@
 #include "Ability/Item/AbilityItemDataBase.h"
 #include "Asset/AssetModuleStatics.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/Character.h"
+#include "Components/CapsuleComponent.h"
 #include "GameFramework/Pawn.h"
 #include "Main/MainModule.h"
 #include "Misc/FileHelper.h"
@@ -88,10 +91,17 @@ namespace
 			InError.StartsWith(TEXT("TerminalFailure")) || InError.StartsWith(TEXT("InvalidConsumer")) || InError.StartsWith(TEXT("InvalidRequest"));
 	}
 
-	struct FVoxelInterestTaskPayload : FVoxelTaskCustomPayload, FVoxelResidencyDemandEvents
+	struct FCommittedSectionDemandEvents final : FVoxelResidencyDemandEvents
+	{
+		FVoxelInterestDelta Delta;
+		virtual const FVoxelInterestDelta& GetResidencyDelta() const override { return Delta; }
+	};
+
+	struct FVoxelInterestTaskPayload : FVoxelTaskCustomPayload
 	{
 		TSharedPtr<FVoxelInterestSet, ESPMode::ThreadSafe> Interest;
 		TSharedPtr<FVoxelInterestRuntime, ESPMode::ThreadSafe> CandidateRuntime;
+		TSharedPtr<FCommittedSectionDemandEvents, ESPMode::ThreadSafe> SectionEvents;
 		FVoxelInterestDelta Delta;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ErrorLease;
@@ -100,9 +110,30 @@ namespace
 		TAtomic<uint64> CapacityVersion{0};
 		bool bChanged = false;
 		bool bHasSnapshot = false;
-		virtual const FVoxelInterestDelta& GetResidencyDelta() const override
+#if !UE_BUILD_SHIPPING
+		double FirstPlanningStart = 0.;
+		double PlanningSeconds = 0.;
+		int32 PlanningPasses = 0;
+		int32 CapacityDeferrals = 0;
+		int32 CoarseDeferrals = 0;
+#endif
+		void ExtractSectionEvents()
 		{
-			return Delta;
+			if (Delta.AddedExact.IsEmpty() && Delta.RemovedExact.IsEmpty() &&
+				Delta.AddedSimulation.IsEmpty() && Delta.RemovedSimulation.IsEmpty()) return;
+			SectionEvents = VoxelBoundedAllocation::MakeWorkerShared<FCommittedSectionDemandEvents>(MetadataLease);
+			auto& Events = SectionEvents->Delta;
+			Events.AddedExact = MoveTemp(Delta.AddedExact);
+			Events.RemovedExact = MoveTemp(Delta.RemovedExact);
+			Events.AddedSimulation = MoveTemp(Delta.AddedSimulation);
+			Events.RemovedSimulation = MoveTemp(Delta.RemovedSimulation);
+			const uint64 Bytes = Events.GetAllocatedBytes();
+			if (Bytes)
+			{
+				// The worker reserved this split before allocating the delta. Each queue owns only its changed keys.
+				Events.ResourceLease = Delta.ResourceLease->Split(Bytes);
+				check(Events.ResourceLease);
+			}
 		}
 
 		virtual uint64 GetAllocatedBytes() const override
@@ -111,12 +142,14 @@ namespace
 				VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestRuntime>() +
 				VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestSet>() +
 				(Interest && Interest->SafetyVersions ? VoxelBoundedAllocation::WorkerSharedBytes<FVoxelChangeHierarchySnapshot>() : 0) +
-				(Interest ? Interest->GetOwnedAllocatedBytes() : 0) + Delta.GetAllocatedBytes() + ErrorBuffer.GetAllocatedSize();
+				(Interest ? Interest->GetOwnedAllocatedBytes() : 0) + Delta.GetAllocatedBytes() + ErrorBuffer.GetAllocatedSize() +
+				(SectionEvents ? VoxelBoundedAllocation::WorkerSharedBytes<FCommittedSectionDemandEvents>() + SectionEvents->Delta.GetAllocatedBytes() : 0);
 		}
 		virtual uint64 GetResourceAccountedBytes() const override
 		{
 			return (MetadataLease ? MetadataLease->Bytes() : 0) + (Interest ? Interest->GetResourceAccountedBytes() : 0) +
-				(Delta.ResourceLease ? Delta.ResourceLease->Bytes() : 0) + (ErrorLease ? ErrorLease->Bytes() : 0);
+				(Delta.ResourceLease ? Delta.ResourceLease->Bytes() : 0) + (ErrorLease ? ErrorLease->Bytes() : 0) +
+				(SectionEvents && SectionEvents->Delta.ResourceLease ? SectionEvents->Delta.ResourceLease->Bytes() : 0);
 		}
 		virtual void LogResourceAccounting(const FVoxelTaskStamp& InStamp) const override
 		{
@@ -141,14 +174,79 @@ namespace
 #endif
 		}
 	};
-	struct FVoxelInterestSourceCapture
+	bool IsLiveMovementObserver(const FVoxelStreamingSource& Source)
 	{
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
-		TArray<FVoxelStreamingSource> Values;
-	};
+		return Source.bLocalView && Source.Purpose == EVoxelStreamingSourcePurpose::Observer &&
+			!Source.InitialLayoutCenter && Source.Has(EVoxelStreamingCapability::FineVisual) &&
+			Source.Has(EVoxelStreamingCapability::Collision);
+	}
 
-
+	FVector MovementLookAhead(const FVoxelStreamingSource& Source, double PreparationSeconds)
+	{
+		const double Horizon = FMath::Max(double(Source.View.FinePredictionSeconds), PreparationSeconds);
+		const double Range = FMath::Min(double(Source.View.FineRadiusCells), 4. * VoxelBlock::Size);
+		return (Source.VelocityCellsPerSecond * Horizon).GetClampedToMaxSize(Range);
+	}
 }
+
+struct FVoxelInterestSourceCapture
+{
+	struct FMotion
+	{
+		int32 Index;
+		FIntVector Center;
+		FVector Velocity;
+		FVector Direction;
+	};
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+	TArray<FVoxelStreamingSource> Values;
+	TArray<FVoxelStreamingSource> WorkerValues;
+	TArray<FMotion> Motions;
+	FCriticalSection MotionLock;
+
+	void TrackMovement(int32 InCount)
+	{
+		if (InCount == 0) return;
+		WorkerValues = Values;
+		Motions.Reserve(InCount);
+		for (int32 Index = 0; Index < Values.Num(); ++Index)
+		{
+			const auto& Source = Values[Index];
+			if (IsLiveMovementObserver(Source))
+				Motions.Add({Index, Source.Center, Source.VelocityCellsPerSecond, Source.Direction});
+		}
+	}
+
+	void UpdateMovement(const FVoxelStreamingSource& Source)
+	{
+		FScopeLock Lock(&MotionLock);
+		for (auto& Motion : Motions)
+		{
+			const auto& Original = Values[Motion.Index];
+			if (Original.Id == Source.Id && Original.RegistrationOrder == Source.RegistrationOrder)
+			{
+				Motion.Center = Source.Center;
+				Motion.Velocity = Source.VelocityCellsPerSecond;
+				Motion.Direction = Source.Direction;
+				return;
+			}
+		}
+	}
+
+	TConstArrayView<FVoxelStreamingSource> ReadForPlanning()
+	{
+		if (Motions.IsEmpty()) return Values;
+		FScopeLock Lock(&MotionLock);
+		for (const auto& Motion : Motions)
+		{
+			auto& Source = WorkerValues[Motion.Index];
+			Source.Center = Motion.Center;
+			Source.VelocityCellsPerSecond = Motion.Velocity;
+			Source.Direction = Motion.Direction;
+		}
+		return WorkerValues;
+	}
+};
 
 IMPLEMENTATION_MODULE(UVoxelModule)
 
@@ -420,6 +518,7 @@ void UVoxelModule::OnRefresh(
 		TerrainFrameContext.End(FPlatformTime::Seconds());
 		return;
 	}
+	RefreshMovementSectionDemands();
 	Scheduler->Tick(
 		[this](
 			FVoxelTaskResult&& InResult)
@@ -750,7 +849,7 @@ void UVoxelModule::OnTermination(const EPhase InPhase)
 		if (Scheduler) Scheduler->StopAndJoin();
 		FString Error;
 		// 瞬态世界没有持久化目标，宿主终止时应丢弃其日志并释放运行资源。
-		if (!StopWorld(!bPersistenceEnabledForCurrentWorld, Error))
+		if (!StopWorld(CanDiscardOnHostTermination(), Error))
 		{
 			RecordRetirementFailure(Error);
 			UE_LOG(LogTemp, Error, TEXT("Voxel world could not be retired during host termination: %s"), *Error);
@@ -811,7 +910,12 @@ bool UVoxelModule::StopWorld(const bool bDiscardDirty, FString& OutError)
 	return StopWorldInternal(bDiscardDirty, OutError);
 }
 
-bool UVoxelModule::CanStopWorld(FString& OutError) const
+bool UVoxelModule::CanDiscardOnHostTermination() const
+{
+	return !IsPersistenceEnabled();
+}
+
+bool UVoxelModule::CanStopWorld(FString& OutError, const bool bDiscardDirty) const
 {
 	if (bSceneTransitionActive || TerrainFrameContext.IsActive() || IsWorldSaveSuspended() ||
 		bWorldStartInProgress || bPartialWorldRetirementInProgress)
@@ -822,8 +926,7 @@ bool UVoxelModule::CanStopWorld(FString& OutError) const
 	if (!Runtime) { OutError.Reset(); return true; }
 	if (!CanRetireWorld(OutError)) return false;
 	if (!bWorldRetirementStarted && (SaveAdapter.IsBusy() || SceneSaveBuilder.IsSet() ||
-		(Runtime->IsServer() && (Runtime->HasUnpersistedChanges() || HasUnpersistedSceneState() ||
-			(!bPersistenceEnabledForCurrentWorld && SceneRegionHead)))))
+		(!bDiscardDirty && HasUnpersistedRetirementState())))
 	{
 		OutError = TEXT("Voxel world still owns unsaved or in-flight state");
 		return false;
@@ -1054,6 +1157,9 @@ bool UVoxelModule::StopWorldInternal(const bool bDiscardDirty, FString& OutError
 	PendingTerrainFactControl = {};
 	TerrainFrameContext.Reset();
 	Sources.Reset();
+	MovementSectionDemands.Reset();
+	MovementDemandSequence = 0;
+	ActiveInterestMotion.Reset();
 	CurrentInterest = MakeShared<FVoxelInterestSet, ESPMode::ThreadSafe>();
 	DesiredInterest = CurrentInterest;
 	InterestRevision = 0;
@@ -1120,6 +1226,8 @@ bool UVoxelModule::CaptureCollisionReceipt(const FIntVector& InSection, FVoxelPh
 void UVoxelModule::NotifyCollisionChanged(const FIntVector& InSection)
 {
 	check(IsInGameThread());
+	if (GetWorld() && GetWorld()->GetNetMode() != NM_Standalone && IsCollisionReady(InSection))
+		Runtime->ReleaseMaterializedBase(InSection);
 	if (ViewManager) ViewManager->OnCollisionChanged(InSection);
 	if (NavigationPresenter) NavigationPresenter->InvalidateSection(InSection);
 	WakeSimulationSection(InSection);
@@ -1127,7 +1235,7 @@ void UVoxelModule::NotifyCollisionChanged(const FIntVector& InSection)
 
 void UVoxelModule::ReleaseFineVoxelBase(const FIntVector& InSection)
 {
-	if (!Runtime || !ViewManager || !GetWorld() || GetWorld()->GetNetMode() != NM_Standalone) return;
+	if (!Runtime || !ViewManager || !GetWorld()) return;
 	bool bExpected = false;
 	if (IsCollisionReady(InSection) || ViewManager->IsFineGeometryPrepared(InSection) ||
 		ViewManager->FindFineCollisionGeometry(InSection, bExpected))
@@ -1137,7 +1245,7 @@ void UVoxelModule::ReleaseFineVoxelBase(const FIntVector& InSection)
 void UVoxelModule::NotifyFineCollisionGeometryReady(const FVoxelFineShardKey& InKey)
 {
 	check(IsInGameThread());
-	if (GetWorld() && GetWorld()->GetNetMode() == NM_Standalone)
+	if (ViewManager && GetWorld())
 	{
 		const int32 Side = InKey.SideCells / VoxelBlock::Size;
 		const FIntVector Base = InKey.Min / VoxelBlock::Size;
@@ -1295,7 +1403,7 @@ const FVoxelWorldRuntime* UVoxelModule::GetRuntime() const
 }
 
 bool UVoxelModule::CaptureFineOverlays(const FVoxelGenerationBounds& InBounds,
-	FVoxelFineOverlayCapture& OutCapture, FString& OutError, const FVoxelGenerationConsumerKey* InConsumer) const
+	FVoxelFineOverlayCapture& OutCapture, FString& OutError, const FVoxelGenerationConsumerKey* InConsumer, FVoxelOverlaySectionPage* InOutPage) const
 {
 	check(IsInGameThread());
 	if (!Runtime || !GetRegistry() || !InBounds.IsValid())
@@ -1305,6 +1413,7 @@ bool UVoxelModule::CaptureFineOverlays(const FVoxelGenerationBounds& InBounds,
 	}
 	if (!IsAuthority())
 	{
+		if (InOutPage) { OutError = TEXT("Sparse page selection requires world authority"); return false; }
 		if (OverlayReplica && OverlayReplica->Capture(InBounds, Manifest, GetRegistry(), OutCapture, OutError)) return true;
 		if (OutError.IsEmpty()) OutError = TEXT("WaitingOverlay: 客户端完整目录或一致切点尚未准入");
 		return false;
@@ -1332,15 +1441,18 @@ bool UVoxelModule::CaptureFineOverlays(const FVoxelGenerationBounds& InBounds,
 		return Left.Z < Right.Z;
 	});
 	int32 PinnedCount = 0;
-	for (const auto& Key : Modified) PinnedCount += Runtime->FindCommittedOverlay(Key).IsValid() ? 1 : 0;
-	const int32 ReadCount = Modified.Num() - PinnedCount;
+	TConstArrayView<FIntVector> Selected(Modified);
+	if (InOutPage && !InOutPage->Select(Selected))
+	{ OutError = TEXT("Invalid authoritative sparse directory page"); return false; }
+	for (const auto& Key : Selected) PinnedCount += Runtime->FindCommittedOverlay(Key).IsValid() ? 1 : 0;
+	const int32 ReadCount = Selected.Num() - PinnedCount;
 	const uint64 PathBytes = VoxelBoundedAllocation::ArrayBytes<TCHAR>(RegionStore.GetSourceDirectory().Len() + 1) * ReadCount;
 	const uint64 MetadataBytes = VoxelBoundedAllocation::SharedBytes<FVoxelOverlaySnapshotSet>() +
 		VoxelBoundedAllocation::MapBytes<FIntVector, TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe>>(PinnedCount) +
 		VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelOverlaySnapshot>(ReadCount) +
-		VoxelBoundedAllocation::MapBytes<FIntVector, uint64>(Modified.Num()) +
+		VoxelBoundedAllocation::MapBytes<FIntVector, uint64>(Selected.Num()) +
 		VoxelBoundedAllocation::ArrayBytes<FVoxelRegionReadView>(ReadCount) + PathBytes +
-		FVoxelRegionStore::OverlayReadLeaseBytes(PinnedCount, ReadCount, PathBytes, Modified.Num());
+		FVoxelRegionStore::OverlayReadLeaseBytes(PinnedCount, ReadCount, PathBytes, Selected.Num());
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CaptureLease;
 	const auto CaptureAdmission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input,
 		MetadataBytes, CaptureLease, 0, EnumerationWorkspace.GetRequiredInputBytes(), EnumerationWorkspace.GetRequiredLeaseCount());
@@ -1361,9 +1473,9 @@ bool UVoxelModule::CaptureFineOverlays(const FVoxelGenerationBounds& InBounds,
 	Capture.Consumer = Consumer;
 	Capture.Resident.ResourceLease = MoveTemp(CaptureLease);
 	Capture.Resident.PinnedSections.Reserve(PinnedCount);
-	Capture.ContentRevisions.Reserve(Modified.Num());
+	Capture.ContentRevisions.Reserve(Selected.Num());
 	Capture.Reads.Reserve(ReadCount);
-	for (const auto& Key : Modified)
+	for (const auto& Key : Selected)
 	{
 		Capture.ContentRevisions.Add(Key, Runtime->GetChangeHierarchy().GetSectionRevision(Key));
 		if (const auto Journal = Runtime->FindCommittedOverlay(Key)) Capture.Resident.PinnedSections.Add(Key, Journal);
@@ -1403,7 +1515,7 @@ void UVoxelModule::ReleaseGenerationFacts(const FVoxelGenerationConsumerKey& InC
 	if (EmergeManager) EmergeManager->ReleaseGenerationFacts(InConsumer);
 }
 
-bool UVoxelModule::IsOverlayReadCurrent(const FVoxelFineOverlayReadResult& InResult) const
+bool UVoxelModule::IsOverlayReadCurrent(const FVoxelFineOverlayReadResult& InResult, const bool bCheckEntireBounds) const
 {
 	check(IsInGameThread());
 	if (!Runtime || InResult.WorldEpoch != Epoch || !InResult.Snapshot || !InResult.ReadLeaseSet ||
@@ -1421,8 +1533,11 @@ bool UVoxelModule::IsOverlayReadCurrent(const FVoxelFineOverlayReadResult& InRes
 		if (!CapturedRevision || *CapturedRevision != Runtime->GetChangeHierarchy().GetSectionRevision(Key) ||
 			!InResult.Snapshot->Find(Key)) bCurrent = false;
 	};
-	if (!Runtime->GetChangeIndex().Visit(InResult.Bounds, CheckSection)) return false;
-	Runtime->VisitCommittedOverlaySections(InResult.Bounds, CheckSection);
+	if (bCheckEntireBounds)
+	{
+		if (!Runtime->GetChangeIndex().Visit(InResult.Bounds, CheckSection)) return false;
+		Runtime->VisitCommittedOverlaySections(InResult.Bounds, CheckSection);
+	}
 	if (!bCurrent) return false;
 	for (const auto& Pair : InResult.ContentRevisions)
 	{
@@ -1579,7 +1694,7 @@ bool UVoxelModule::TryCountPublishedTerrainMeshes(int32& OutCount, uint64& OutSe
 TMap<FName, FVoxelPlanDiagnostics> UVoxelModule::GetPlanDiagnostics() const
 {
 	TMap<FName, FVoxelPlanDiagnostics> Result;
-	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology"), TEXT("HydrologyTopology"), TEXT("HydrologyPath")};
+	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology"), TEXT("HydrologyTopology"), TEXT("HydrologyPath"), TEXT("HydrologyWaterProfile")};
 	static_assert(UE_ARRAY_COUNT(Names) == static_cast<uint8>(EVoxelGenerationPlanKind::Count));
 	for (uint8 Index = 0; Index < UE_ARRAY_COUNT(Names); ++Index)
 	{
@@ -1894,6 +2009,10 @@ bool UVoxelModule::UpdateSource(const FGuid& InId, const FVoxelStreamingSource& 
 	{
 		check(SourceRevision < MAX_uint64);
 		++SourceRevision;
+		if (IsLiveMovementObserver(Updated))
+		{
+			if (const auto Capture = ActiveInterestMotion.Pin()) Capture->UpdateMovement(Updated);
+		}
 	}
 	Source->Value = MoveTemp(Updated);
 	return true;
@@ -1945,6 +2064,161 @@ void UVoxelModule::CollectStreamingSourcesForOwner(const AActor* InOwner, TArray
 			OutSources.Add(Pair.Value.Value);
 		}
 	}
+}
+
+const FVoxelStreamingSource& UVoxelModule::GetSchedulingSource(const FVoxelStreamingSource& InAccepted) const
+{
+	const auto* Registered = Sources.Find(InAccepted.Id);
+	return Registered && Registered->Owner.IsValid() && Registered->Value.RegistrationOrder == InAccepted.RegistrationOrder &&
+		IsLiveMovementObserver(Registered->Value) && InAccepted.Has(EVoxelStreamingCapability::FineVisual) ? Registered->Value : InAccepted;
+}
+
+FVoxelTerrainServicePriority UVoxelModule::GetFineMovementPriority(const FBox& InCellBounds, FVoxelTerrainServicePriority InPlanned) const
+{
+	if (!InCellBounds.IsValid || !CurrentInterest) return InPlanned;
+	FVoxelTerrainServicePriority BestGuard;
+	for (const auto& Pair : CurrentInterest->Sources)
+	{
+		const auto& Accepted = Pair.Value.Source;
+		const auto& Source = GetSchedulingSource(Accepted);
+		if (&Source == &Accepted) continue;
+		const FVector Start(Source.Center);
+		const FVector Delta = InCellBounds.GetClosestPointTo(Start) - Start;
+		const double Distance = Delta.Size();
+		const double Forward = Distance > UE_DOUBLE_SMALL_NUMBER ? FVector::DotProduct(Source.Direction.GetSafeNormal(), Delta / Distance) : 1.;
+		if (Source.Id == InPlanned.SourceStableKey)
+		{
+			InPlanned.DistanceCells = Distance;
+			InPlanned.ForwardScore = Forward;
+		}
+		const FBox Guard = InCellBounds.ExpandBy(double(Source.View.CollisionGuardRadiusCells));
+		const FVector Travel = MovementLookAhead(Source, ViewSettings.Fine.MaximumPreparationSeconds);
+		if (!Guard.IsInsideOrOn(Start) && (Travel.IsNearlyZero() || !FMath::LineBoxIntersection(Guard, Start, Start + Travel, Travel))) continue;
+		FVoxelTerrainServicePriority Candidate;
+		Candidate.Band = Distance <= Source.View.FineLevel0RadiusCells ? EVoxelTerrainServiceBand::P0 : EVoxelTerrainServiceBand::P1;
+		Candidate.DistanceCells = Distance;
+		Candidate.ForwardScore = Forward;
+		Candidate.SourcePriority = Accepted.GetSchedulingPriority();
+		Candidate.SourceStableKey = Source.Id;
+		BestGuard = FVoxelTerrainWorkSelection::Promote(BestGuard, Candidate);
+	}
+	return BestGuard.SourceStableKey.IsValid() ? FVoxelTerrainWorkSelection::Promote(InPlanned, BestGuard) : InPlanned;
+}
+
+FVoxelTerrainServicePriority UVoxelModule::GetSectionMovementPriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const
+{
+	const FVector Min = FVector(InSection) * VoxelBlock::Size;
+	return GetFineMovementPriority(FBox(Min, Min + FVector(VoxelBlock::Size)), InPlanned);
+}
+
+void UVoxelModule::VisitMovementSections(TFunctionRef<void(const FIntVector&)> InVisit) const
+{
+	if (GetWorld() && GetWorld()->GetNetMode() == NM_Standalone)
+	{
+		for (const auto& Pair : MovementSectionDemands) InVisit(Pair.Key);
+		return;
+	}
+	VisitMovementCorridor(InVisit);
+}
+
+void UVoxelModule::VisitMovementCorridor(TFunctionRef<void(const FIntVector&)> InVisit) const
+{
+	for (const auto& Pair : Sources)
+	{
+		const auto& Source = Pair.Value.Value;
+		if (!IsLiveMovementObserver(Source) || !CurrentInterest->Sources.Contains(Pair.Key)) continue;
+		const UObject* Owner = Pair.Value.Owner.Get();
+		const ACharacter* Character = Cast<ACharacter>(Owner);
+		if (!Character && Owner) Character = Owner->GetTypedOuter<ACharacter>();
+		if (!Character || !Character->GetCapsuleComponent()) continue;
+		const UCapsuleComponent& Capsule = *Character->GetCapsuleComponent();
+		const double SectionSize = BlockSize() * VoxelBlock::Size;
+		const FVector Start = Capsule.GetComponentLocation() / SectionSize;
+		const FVector Up = Capsule.GetUpVector().GetAbs();
+		const double Radius = Capsule.GetScaledCapsuleRadius();
+		const FVector Extent = (FVector(Radius + 1.) + Up * (Capsule.GetScaledCapsuleHalfHeight() - Radius)) / SectionSize;
+		const FVector Travel = MovementLookAhead(Source, ViewSettings.Fine.MaximumPreparationSeconds) / VoxelBlock::Size;
+		const double Length = Travel.GetAbsMax();
+		// 最多前瞻四个区段；较大的胶囊和速度仍由完整保护范围继续调度。
+		const int32 Steps = FMath::Clamp(FMath::CeilToInt(Length), 1, 4);
+		const FVector Step = Travel / Steps;
+		FVector Previous = Start;
+		TArray<FIntVector, TInlineAllocator<64>> Visited;
+		for (int32 Index = 1; Index <= Steps; ++Index)
+		{
+			const FVector Next = Start + Step * Index;
+			const FVector Min = Previous.ComponentMin(Next) - Extent;
+			const FVector Max = Previous.ComponentMax(Next) + Extent;
+			Previous = Next;
+			if (Min.GetMin() < MIN_int32 / VoxelBlock::Size || Max.GetMax() >= MAX_int32 / VoxelBlock::Size ||
+				(Max - Min).GetMax() > 3.) continue;
+			for (int32 Z = FMath::FloorToInt(Min.Z); Z <= FMath::FloorToInt(Max.Z); ++Z)
+				for (int32 Y = FMath::FloorToInt(Min.Y); Y <= FMath::FloorToInt(Max.Y); ++Y)
+					for (int32 X = FMath::FloorToInt(Min.X); X <= FMath::FloorToInt(Max.X); ++X)
+					{
+						const FIntVector Key(X, Y, Z);
+						if (Visited.Contains(Key)) continue;
+						if (Visited.Num() == 64) break;
+						Visited.Add(Key);
+						InVisit(Key);
+					}
+		}
+	}
+}
+
+void UVoxelModule::RefreshMovementSectionDemands()
+{
+	if (!GetWorld() || GetWorld()->GetNetMode() != NM_Standalone) return;
+	const double Now = FPlatformTime::Seconds();
+	VisitMovementCorridor([&](const FIntVector& Section)
+	{
+		const int64 Bottom = int64(Section.Z) * VoxelBlock::Size;
+		if (Bottom >= Manifest.Settings.MaxZ || Bottom + VoxelBlock::Size <= Manifest.Settings.MinZ) return;
+		const auto Priority = GetSectionMovementPriority(Section, {});
+		if (!Priority.SourceStableKey.IsValid()) return;
+		auto& Demand = MovementSectionDemands.FindOrAdd(Section);
+		if (!Demand.Fine.SourceReferences)
+		{
+			Demand.Fine.SourceReferences = 1;
+			Demand.Fine.QueueSequence = ++MovementDemandSequence;
+			Demand.Fine.FirstQueuedSeconds = Now;
+			Demand.Fine.bCriticalDependency = true;
+			Demand.Collision.bCollision = Demand.Collision.bFineRender = true;
+			Demand.Collision.bMovementCriticalCollision = Demand.Collision.bMovementCriticalFine = true;
+		}
+		Demand.Frame = GFrameCounter;
+		Demand.Fine.ServicePriority = Demand.Collision.ServicePriority = Priority;
+		Demand.Collision.Priority = Priority.SourcePriority;
+		Demand.Collision.DistanceCells = Priority.DistanceCells;
+		Demand.Collision.ForwardScore = Priority.ForwardScore;
+	});
+	for (auto It = MovementSectionDemands.CreateIterator(); It; ++It)
+	{
+		if (It.Value().Frame == GFrameCounter) continue;
+		if (ResidencyManager && !CurrentInterest->Exact.Contains(It.Key())) ResidencyManager->RequestRetirement(It.Key());
+		It.RemoveCurrent();
+	}
+}
+
+void UVoxelModule::VisitMovementSectionDemands(TFunctionRef<bool(const FIntVector&, const FVoxelFineShardDemand&)> InVisit) const
+{
+	for (const auto& Pair : MovementSectionDemands)
+	{
+		if (!InVisit(Pair.Key, Pair.Value.Fine)) break;
+	}
+}
+
+const FVoxelExactDemand* UVoxelModule::FindMovementCollisionDemand(const FIntVector& InSection) const
+{
+	const auto* Demand = MovementSectionDemands.Find(InSection);
+	return Demand ? &Demand->Collision : nullptr;
+}
+
+const FVoxelFineShardDemand* UVoxelModule::FindMovementFineDemand(const FVoxelFineShardKey& InKey) const
+{
+	if (InKey.SideCells != VoxelBlock::Size) return nullptr;
+	const auto* Demand = MovementSectionDemands.Find(InKey.Min / VoxelBlock::Size);
+	return Demand ? &Demand->Fine : nullptr;
 }
 
 FVoxelStreamingReadiness UVoxelModule::QueryStreamingReadiness(const FGuid& InId) const
@@ -2079,6 +2353,7 @@ bool UVoxelModule::SetRemoteChangeState(
 
 bool UVoxelModule::ApplyRemoteRepresentation(
 	const FVoxelRepresentationReply& InReply,
+	const FVoxelTerrainGeometry& InExpected,
 	FString& OutError)
 {
 	if (!ViewManager)
@@ -2086,7 +2361,7 @@ bool UVoxelModule::ApplyRemoteRepresentation(
 		OutError = TEXT("Voxel view manager is unavailable");
 		return false;
 	}
-	return ViewManager->ApplyRemoteRepresentation(InReply, OutError);
+	return ViewManager->ApplyRemoteRepresentation(InReply, InExpected, OutError);
 }
 
 bool UVoxelModule::InvalidateRemoteRepresentations(const FVoxelRepresentationInvalidate& InInvalidate,
@@ -2100,10 +2375,21 @@ bool UVoxelModule::InvalidateRemoteRepresentations(const FVoxelRepresentationInv
 	return ViewManager->InvalidateRemoteRepresentations(InInvalidate, InOutCursor, OutError, InMaximumEntries);
 }
 
+TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> UVoxelModule::GetRemoteRepresentationInterest(
+	const FVoxelTerrainSpatialKey& InKey, const FVoxelTerrainGeometry* InExpected) const
+{
+	for (const auto& Interest : {DesiredInterest, CurrentInterest})
+	{
+		const auto* Geometry = Interest ? Interest->Geometry.Find(InKey) : nullptr;
+		if (Geometry && (!InExpected || *Geometry == *InExpected)) return Interest;
+	}
+	return nullptr;
+}
+
 bool UVoxelModule::RequestRemoteRepresentation(
 	const EVoxelRepresentationWireType InType,
 	const FVoxelRepresentationWireKey& InKey,
-	const uint64 InKnownRevision)
+	const uint64 InKnownRevision, const uint32 InPart, const FVoxelTerrainGeometry* InExpected)
 {
 	UWorld* World = GetWorld();
 	if (IsAuthority() || !World || World->bIsTearingDown || !FMath::IsFinite(BlockSize()) || BlockSize() <= 0.0 ||
@@ -2112,7 +2398,9 @@ bool UVoxelModule::RequestRemoteRepresentation(
 		return false;
 	}
 	const FVoxelTerrainSpatialKey SpatialKey{static_cast<EVoxelTerrainRepresentation>(uint8(InType) + 1), InKey.Coordinate, InKey.Level};
-	const FVoxelInterestSet& Interest = GetCurrentInterest();
+	const auto Snapshot = GetRemoteRepresentationInterest(SpatialKey, InExpected);
+	if (!Snapshot) return false;
+	const FVoxelInterestSet& Interest = *Snapshot;
 	const FVoxelTerrainGeometry* Geometry = Interest.Geometry.Find(SpatialKey);
 	FIntVector Minimum;
 	FIntVector Maximum;
@@ -2172,7 +2460,7 @@ bool UVoxelModule::RequestRemoteRepresentation(
 	});
 	for (const FCandidate& Candidate : Candidates)
 	{
-		if (UVoxelModuleNetworkComponent* Network = Candidate.Network.Get(); Network && Network->RequestRepresentation(InType, InKey, InKnownRevision)) return true;
+		if (UVoxelModuleNetworkComponent* Network = Candidate.Network.Get(); Network && Network->RequestRepresentation(InType, InKey, InKnownRevision, InPart, Geometry)) return true;
 	}
 	return false;
 }
@@ -2363,8 +2651,19 @@ void UVoxelModule::RefreshInterest(
 	};
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> SourcesLease;
 	const auto SourcesConsumer = FVoxelGenerationConsumerKey::Section(Epoch, TerrainPlanningOwnerId, 1, {}, AttemptStamp.Token);
+	int32 MovementSources = 0;
+	bool bMovingGuard = false;
+	for (const auto& Pair : Sources)
+	{
+		const auto& Live = Pair.Value.Value;
+		if (!IsLiveMovementObserver(Live)) continue;
+		++MovementSources;
+		const auto* Accepted = CurrentInterest->Sources.Find(Pair.Key);
+		bMovingGuard |= Accepted && (Live.Center != Accepted->Source.Center || !Live.VelocityCellsPerSecond.IsNearlyZero());
+	}
 	const uint64 SourcesBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestSourceCapture>() +
-		VoxelBoundedAllocation::ArrayBytes<FVoxelStreamingSource>(Sources.Num());
+		VoxelBoundedAllocation::ArrayBytes<FVoxelStreamingSource>(Sources.Num()) * (MovementSources > 0 ? 2 : 1) +
+		VoxelBoundedAllocation::ArrayBytes<FVoxelInterestSourceCapture::FMotion>(MovementSources);
 	if (!AcceptAllocation(PlanningResources->TryAcquire(SourcesConsumer, EVoxelTerrainResourcePool::Input, SourcesBytes, SourcesLease),
 		TEXT("Source capture"), SourcesBytes, 0)) return;
 	const auto SourcesCapture = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestSourceCapture>(SourcesLease);
@@ -2385,6 +2684,7 @@ void UVoxelModule::RefreshInterest(
 		FVoxelStreamingSource& Source = ActiveSources[Index];
 		Source.SchedulingPriority = INDEX_NONE;
 	}
+	SourcesCapture->TrackMovement(MovementSources);
 
 	// 一个观察者快照最多有一个规划任务；移动期间合并后续请求，旧分区保留到新结果提交。
 	if (bInterestBuildPending || DesiredInterest != CurrentInterest)
@@ -2393,8 +2693,9 @@ void UVoxelModule::RefreshInterest(
 	}
 	FVoxelTaskRequest Request;
 	Request.Kind = EVoxelTaskKind::BuildInterest;
-	Request.WorkClass = EVoxelWorkClass::Interactive;
-	Request.ServiceBand = EVoxelTerrainServiceBand::P1;
+	Request.WorkClass = bMovingGuard ? EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
+	Request.ServiceBand = bMovingGuard ? EVoxelTerrainServiceBand::P0 : EVoxelTerrainServiceBand::P1;
+	if (bMovingGuard) Request.DistanceScore = 0.;
 	Request.Stamp = AttemptStamp;
 	const auto RenderRoot = ViewManager ? ViewManager->CapturePresentedSnapshot() : nullptr;
 	const auto PhysicsRoot = CollisionPresenter ? CollisionPresenter->CaptureSnapshot() : nullptr;
@@ -2414,6 +2715,7 @@ void UVoxelModule::RefreshInterest(
 		Feedback.ToSharedRef());
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> WorkLease;
 	const uint64 WorkBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestTaskPayload>() +
+		VoxelBoundedAllocation::WorkerSharedBytes<FCommittedSectionDemandEvents>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestRuntime>() + VoxelBoundedAllocation::WorkerSharedBytes<FVoxelInterestSet>() +
 		VoxelBoundedAllocation::WorkerSharedBytes<FVoxelChangeHierarchySnapshot>();
 	const uint64 CapturedInputBytes = SourcesCapture->Lease->Bytes() + Feedback->ResourceLease->Bytes();
@@ -2480,21 +2782,24 @@ void UVoxelModule::RefreshInterest(
 		};
 		const FVoxelFineSectionLookup SectionLookup(ReadSection);
 		const FVoxelFineShardLookup ShardLookup(ReadShard);
-		Payload->bChanged = Payload->CandidateRuntime->UpdateSnapshot(SourcesCapture->Values, WorldManifest, Settings,
+#if !UE_BUILD_SHIPPING
+		const double PlanningStart = FPlatformTime::Seconds();
+		if (Payload->PlanningPasses++ == 0) Payload->FirstPlanningStart = PlanningStart;
+#endif
+		Payload->bChanged = Payload->CandidateRuntime->UpdateSnapshot(SourcesCapture->ReadForPlanning(), WorldManifest, Settings,
 			Payload->Interest, Payload->Delta, Payload->bHasSnapshot, &Capture->GetFeedback().Get(), &SectionLookup, &ShardLookup);
-		if (!Payload->Interest) Payload->Interest = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestSet>(Payload->MetadataLease);
-		Payload->Interest->SafetyContentRevision = Capture->GetFeedback()->ContentRevision;
-		Payload->Interest->SafetyWorldEpoch = PlanningStamp.WorldEpoch;
-		Payload->Interest->SafetyShapeRevision = ShapeRevision;
-		Payload->Interest->SafetyRegistryRevision = WorldManifest.RegistryHash;
-		if (Payload->bHasSnapshot)
-			Payload->Interest->SafetyVersions = VoxelBoundedAllocation::MakeWorkerShared<FVoxelChangeHierarchySnapshot>(Payload->MetadataLease, Capture->GetVersions());
-		Payload->Interest->RenderCoverageSerial = Capture->GetRenderSerial();
-		Payload->Interest->PhysicsCoverageSerial = Capture->GetPhysicsSerial();
+#if !UE_BUILD_SHIPPING
+		Payload->PlanningSeconds += FPlatformTime::Seconds() - PlanningStart;
+#endif
 		Result.bSuccess = !Cancel.Load();
 		const FString& PlanningError = Payload->CandidateRuntime->GetPlanningError();
 		if (PlanningError.StartsWith(TEXT("CapacityBlocked")))
 		{
+#if !UE_BUILD_SHIPPING
+			++Payload->CapacityDeferrals;
+			if (Payload->CapacityDeferrals == 1 && FParse::Param(FCommandLine::Get(), TEXT("TerrainStartupStageDetails")))
+				UE_LOG(LogTemp, Display, TEXT("Voxel interest first capacity wait: token=%llu reason=%s"), PlanningStamp.Token, *PlanningError);
+#endif
 			// 同一个规划 continuation 保留根、Token 和首次排队年龄；只在真正释放容量后重试。
 			Payload->CapacityVersion.Store(Resources->Snapshot().ReleaseVersion);
 			Payload->bCapacityWaiting.Store(true);
@@ -2504,8 +2809,12 @@ void UVoxelModule::RefreshInterest(
 		Result.bSuccess &= PlanningError.IsEmpty();
 		if (Result.bSuccess && !Payload->bHasSnapshot && Payload->CandidateRuntime->GetCoarsePlanningPending())
 		{
-			// 有界粗域推进尚未形成完整快照；原任务保留候选根、游标、Token 与排队年龄继续执行。
+#if !UE_BUILD_SHIPPING
+			++Payload->CoarseDeferrals;
+#endif
+			// 粗域游标可立即推进时，在现有后台时间片内续算。实际容量等待仍由调度器唤醒。
 			Result.bContinue = true;
+			Result.bContinueImmediately = Payload->CandidateRuntime->HasPlanningRetry();
 			return Result;
 		}
 		if (!PlanningError.IsEmpty())
@@ -2530,8 +2839,20 @@ void UVoxelModule::RefreshInterest(
 			Payload->ErrorBuffer.Empty();
 			Payload->ErrorLease.Reset();
 		}
-		// Failed planning only needs its error and lease. The unfinished snapshot and delta are not publication results.
-		if (Result.bSuccess) Result.CustomPayload = Payload;
+		if (Result.bSuccess)
+		{
+			if (Payload->bHasSnapshot) Payload->ExtractSectionEvents();
+			if (!Payload->Interest) Payload->Interest = VoxelBoundedAllocation::MakeWorkerShared<FVoxelInterestSet>(Payload->MetadataLease);
+			Payload->Interest->SafetyContentRevision = Capture->GetFeedback()->ContentRevision;
+			Payload->Interest->SafetyWorldEpoch = PlanningStamp.WorldEpoch;
+			Payload->Interest->SafetyShapeRevision = ShapeRevision;
+			Payload->Interest->SafetyRegistryRevision = WorldManifest.RegistryHash;
+			if (Payload->bHasSnapshot)
+				Payload->Interest->SafetyVersions = VoxelBoundedAllocation::MakeWorkerShared<FVoxelChangeHierarchySnapshot>(Payload->MetadataLease, Capture->GetVersions());
+			Payload->Interest->RenderCoverageSerial = Capture->GetRenderSerial();
+			Payload->Interest->PhysicsCoverageSerial = Capture->GetPhysicsSerial();
+			Result.CustomPayload = Payload;
+		}
 		return Result;
 	}, CallbackBindingError))
 		{
@@ -2542,13 +2863,14 @@ void UVoxelModule::RefreshInterest(
 	{
 		FString CallbackBindingError;
 		if (!Request.BindApply((*Scheduler).GetTerrainResources(), (Request.GenerationConsumer.IsValid() ? Request.GenerationConsumer : (*Scheduler).GetControlConsumer()),
-			[this, CapturedSourceRevision](FVoxelTaskResult&& Result)
+			[this, CapturedSourceRevision, InNow, MovementSources](FVoxelTaskResult&& Result)
 	{
 		if (Result.Stamp.WorldEpoch != Epoch)
 		{
 			return;
 		}
 		bInterestBuildPending = false;
+		ActiveInterestMotion.Reset();
 		bool bOwnersValid = true;
 		for (const auto& Pair : Sources)
 		{
@@ -2574,6 +2896,22 @@ void UVoxelModule::RefreshInterest(
 			bInterestDirty = true;
 			return;
 		}
+#if !UE_BUILD_SHIPPING
+		const double Elapsed = FPlatformTime::Seconds() - InNow;
+		if (MovementSources > 0 && Elapsed >= 0.5 && Payload->Interest && FParse::Param(FCommandLine::Get(), TEXT("TerrainStartupStageDetails")))
+		{
+			for (const auto& Pair : Payload->Interest->Sources)
+			{
+				const auto& Planned = Pair.Value.Source;
+				if (!IsLiveMovementObserver(Planned)) continue;
+				const auto& Live = GetSchedulingSource(Planned);
+				UE_LOG(LogTemp, Display, TEXT("Voxel movement plan timing: token=%llu planned=%s live=%s elapsedMs=%.1f firstQueueMs=%.1f computeMs=%.1f passes=%d capacityDeferrals=%d coarseDeferrals=%d"),
+					Result.Stamp.Token, *Planned.Center.ToString(), *Live.Center.ToString(), Elapsed * 1000.,
+					(Payload->FirstPlanningStart - InNow) * 1000., Payload->PlanningSeconds * 1000.,
+					Payload->PlanningPasses, Payload->CapacityDeferrals, Payload->CoarseDeferrals);
+			}
+		}
+#endif
 		InterestBuildError.Reset();
 		FailedInterestSourceRevision = MAX_uint64;
 		FailedInterestEpoch = 0;
@@ -2627,6 +2965,7 @@ void UVoxelModule::RefreshInterest(
 	// 未接纳的容量重试复用原尝试身份，避免诊断等待表随重试无界增长。
 	InterestAttemptSerial = AttemptStamp.Token;
 	bInterestBuildPending = true;
+	ActiveInterestMotion = SourcesCapture;
 	LastInterestRefresh = InNow;
 	bInterestDirty = false;
 	if (GenerationCache)
@@ -2933,6 +3272,9 @@ bool UVoxelModule::CanCommitTerrainInterest(const FVoxelInterestSet& InSnapshot)
 		if (!Source || !Source->Owner.IsValid()) return false;
 		if (Pair.Value.Source.Has(EVoxelStreamingCapability::FineVisual) &&
 			(!Pair.Value.FineBounds.IsValid() || !Runtime->GetChangeHierarchy().IsVersionSnapshotCurrent(*InSnapshot.SafetyVersions, Pair.Value.FineBounds))) return false;
+		const auto& Movement = Pair.Value.MovementReceipt;
+		if (Movement.bValid && !FVoxelFineSpatial::ContainsBounds(Pair.Value.FineBounds, Movement.ProofBounds) &&
+			!Runtime->GetChangeHierarchy().IsVersionSnapshotCurrent(*InSnapshot.SafetyVersions, Movement.ProofBounds)) return false;
 	}
 	return true;
 }
@@ -2958,15 +3300,37 @@ void UVoxelModule::CommitTerrainInterest(TSharedPtr<const FVoxelInterestSet, ESP
 				++Pair.Value.ContractRevision;
 			}
 			Pair.Value.PlannedValue = Accepted->Source;
-			if (!Accepted->bRequiresTravelBarrier) Pair.Value.LastAcceptedPosition = Accepted->Source.Center;
+			const auto& Movement = Accepted->MovementReceipt;
+			if (Movement.bValid)
+			{
+				if (Pair.Value.LastAcceptedPosition == Movement.From)
+					Pair.Value.LastAcceptedPosition = Movement.Confirmed;
+				if ((!Previous && Movement.FirstBlock.Stage != EVoxelFineSafetyStage::None) ||
+					(Previous && Previous->MovementReceipt.FirstBlock != Movement.FirstBlock))
+				{
+					UE_LOG(LogTemp, Display, TEXT("Fine movement coverage changed: source=%s stage=%s section=%s missing=%s confirmed=%s"),
+						*Pair.Key.ToString(), Movement.FirstBlock.GetStageName(), *Movement.FirstBlock.Section.ToString(),
+						*Movement.FirstBlock.DescribeMissing(), *Pair.Value.LastAcceptedPosition.ToString());
+				}
+			}
+			else if (!Accepted->bRequiresTravelBarrier)
+			{
+				Pair.Value.LastAcceptedPosition = Accepted->Source.Center;
+			}
 		}
 	}
 	if (DesiredInterestTaskPayload)
 	{
 		const auto Payload = StaticCastSharedPtr<const FVoxelInterestTaskPayload>(DesiredInterestTaskPayload);
 		check(Payload->Interest == CurrentInterest);
-		QueueSimulationDemandEvents(Payload);
-		if (ResidencyManager) ResidencyManager->QueueDemandEvents(Payload);
+		if (Payload->SectionEvents)
+		{
+			const auto& Events = Payload->SectionEvents->Delta;
+			if (!Events.AddedSimulation.IsEmpty() || !Events.RemovedSimulation.IsEmpty())
+				QueueSimulationDemandEvents(Payload->SectionEvents);
+			if (ResidencyManager && (!Events.AddedExact.IsEmpty() || !Events.RemovedExact.IsEmpty()))
+				ResidencyManager->QueueDemandEvents(Payload->SectionEvents);
+		}
 		DesiredInterestTaskPayload.Reset();
 	}
 }

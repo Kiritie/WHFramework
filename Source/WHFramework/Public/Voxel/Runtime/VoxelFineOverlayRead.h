@@ -11,6 +11,25 @@
 
 struct FVoxelFineOverlayCapture;
 
+struct WHFRAMEWORK_API FVoxelOverlaySectionPage
+{
+	uint32 Index = 0;
+	int32 MaximumSections = 0;
+	bool bLast = true;
+
+	bool Select(TConstArrayView<FIntVector>& InOutSections)
+	{
+		if (MaximumSections <= 0) return false;
+		const uint64 First = uint64(Index) * uint64(MaximumSections);
+		if (Index && First >= uint64(InOutSections.Num())) return false;
+		const int32 Count = FMath::Min(MaximumSections, InOutSections.Num() - int32(First));
+		bLast = First + Count == uint64(InOutSections.Num());
+		if (Count) InOutSections = InOutSections.Slice(int32(First), Count);
+		else InOutSections = {};
+		return true;
+	}
+};
+
 // 几何只保留区域版本凭据；采样正文和文件读取租约可以在网格完成后释放。
 struct WHFRAMEWORK_API FVoxelFineOverlayVersionProof
 {

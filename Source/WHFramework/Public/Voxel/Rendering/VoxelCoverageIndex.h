@@ -148,6 +148,9 @@ public:
 		bool bInIncludePresentation = false) const;
 	bool AnyRecord(const FIntVector& InMin, const FIntVector& InMax,
 		TFunctionRef<bool(const FVoxelCoverageRecord&)> InPredicate) const;
+	// 稳定的空间顺序；每个版本唯一标识这一条记录的规划输入，忽略单纯的显示状态变动。
+	bool AnyRecordInputVersion(const FIntVector& InMin, const FIntVector& InMax,
+		TFunctionRef<bool(uint64)> InPredicate) const;
 	// 共享子树直接跳过；访问变化前后的记录，不创建临时 snapshot 数组。
 	void VisitChangedRecords(const FVoxelCoverageIndex& InPrevious,
 		TFunctionRef<void(const FVoxelCoverageRecord*, const FVoxelCoverageRecord*)> InVisitor) const;
@@ -225,8 +228,10 @@ private:
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InGrant);
 	static void CaptureNode(FNodePtr InNode, FVoxelCoverageIndexKey InKey, const FQuery& InQuery,
 		FVoxelCoverageLocalSnapshot& OutSnapshot, uint64 InGapVersion, bool bInCollect = false);
-	static bool AnyNodeRecord(FNodePtr InNode, FVoxelCoverageIndexKey InKey, const FQuery& InQuery,
-		TFunctionRef<bool(const FVoxelCoverageRecord&)> InPredicate);
+	template<typename PredicateType>
+	bool AnyRecordImpl(const FIntVector& InMin, const FIntVector& InMax, PredicateType InPredicate) const;
+	template<typename PredicateType>
+	static bool AnyNodeRecord(const FNode* InNode, FVoxelCoverageIndexKey InKey, const FQuery& InQuery, PredicateType& InPredicate);
 	static bool CompareNodeRange(FNodePtr InCurrent, FNodePtr InFrozen, FVoxelCoverageIndexKey InKey,
 		const FQuery& InQuery, int32 InVersionKind, uint64 InCurrentGap, uint64 InFrozenGap);
 	static FVoxelGameThreadContinuation CaptureNodeSteps(FNodePtr InNode, FVoxelCoverageIndexKey InKey,

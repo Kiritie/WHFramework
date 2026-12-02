@@ -464,6 +464,17 @@ bool UVoxelModule::StartWorld(
 		IsAuthority(),
 		Registry.GetSnapshot().ToSharedRef(),
 		Generator.ToSharedRef(), Scheduler->GetRuntimeResources(), Shapes.ToSharedRef());
+	if (GetWorld()->GetNetMode() != NM_Standalone)
+	{
+		Runtime->SetNetworkBaseRetention([this](const FIntVector& Key)
+		{
+			const auto* Demand = GetCurrentInterest().Exact.Find(Key);
+			const bool bCollision = FindMovementCollisionDemand(Key) ||
+				(Demand && (Demand->bCollision || Demand->bWarmupCollision || Demand->bMovementCriticalCollision));
+			const bool bVisual = ViewManager && Demand && (Demand->bFineRender || Demand->bMovementCriticalFine);
+			return (bCollision && !IsCollisionReady(Key)) || (bVisual && !ViewManager->IsFineGeometryPrepared(Key));
+		});
+	}
 	GenerationConfig->InputLease->MarkPublished();
 	GenerationConfig->RecipeInputLease->MarkPublished();
 	GenerationCache->MarkPublished();
@@ -539,7 +550,7 @@ bool UVoxelModule::StartWorld(
 		},
 		[this](const FIntVector& InSection)
 		{
-			return ViewManager && ViewManager->RequiresSectionData(InSection);
+			return FindMovementCollisionDemand(InSection) || (ViewManager && ViewManager->RequiresSectionData(InSection));
 		},
 		[this](const FIntVector& InSection, const FVoxelSectionStamp& InStamp, const EVoxelRuntimeSectionEvent InEvent)
 		{
@@ -566,6 +577,7 @@ bool UVoxelModule::StartWorld(
 	}
 	SessionId = IsAuthority() ? FGuid::NewGuid() : FGuid();
 	Sources.Reset();
+	ActiveInterestMotion.Reset();
 	CurrentInterest = MakeShared<FVoxelInterestSet, ESPMode::ThreadSafe>();
 	DesiredInterest = CurrentInterest;
 	InterestRevision = 0;

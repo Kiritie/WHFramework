@@ -271,6 +271,7 @@ bool FVoxelViewPublisher::CaptureCoverageSource(const FVoxelViewSourceId InSourc
 		OutSource.TerrainStage = Entry->TerrainStage;
 	}
 	OutSource.PreviousExclusions = Projected ? Projected->Exclusions : Entry->Exclusions;
+	OutSource.bFinalPartition = Projected ? Projected->bFinalPartition : Entry->bPresentedFinalPartition;
 	OutSource.bSourceDirty = !bInRetainPresented && Entry->bDirty;
 	return OutSource.Source.IsValid() && OutSource.Scale > 0.0;
 }
@@ -305,6 +306,7 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 	const FEntry* Entry = Entries.Find(SourceKey);
 	if (!Group || Group->bCommitted || !Entry || Entry->GroupKey != Group->Key) co_return;
 	const FVoxelPublishGroupKey GroupKey = Group->Key;
+	InSource.bFinalPartition = Group->bInitialLayout;
 	const bool bMatchesPresentedSource = InSource.Source == Entry->PresentedSource;
 	// 先拥有不可变比较快照，再让协程跨预算边界；Entry 的待替换位姿不能改写保留源。
 	FUpdate Previous;
@@ -318,8 +320,18 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 	if (!Entry) co_return;
 	OwnerSources.FindOrAdd(GroupKey).Add(SourceKey);
 	FEntry& Current = Entries.FindChecked(SourceKey);
-	Current.DesiredWorldExclusions = WorldExclusions;
+	// 移动阶段继承粗层之间的裁切；初始的近景掩码只属于初始分区。
+	Current.DesiredWorldExclusions = InSource.bFinalPartition ? InWorldCellBoxes : WorldExclusions;
 	Current.bHasDesiredExclusions = true;
+	const bool bPreviousFinal = bHasProjected ? Previous.bFinalPartition : Current.bPresentedFinalPartition;
+	bool bPartitionChanged = bPreviousFinal != InSource.bFinalPartition;
+	if (bPartitionChanged && !InSource.bFinalPartition && TerrainRenderer)
+	{
+		FIntVector Min, Max;
+		const auto& Geometry = InSource.NativeStamp.GeometryIdentity;
+		if (Geometry.Key.TryBounds(Geometry.WorldMinZ, Geometry.WorldMaxZ, Min, Max))
+			bPartitionChanged = TerrainRenderer->HasPresentedFineCoverage(FBox(FVector(Min), FVector(Max)));
+	}
 	auto EqualBoxes = [](TConstArrayView<FBox> Left, TConstArrayView<FBox> Right, bool& OutEqual) -> FVoxelGameThreadContinuation
 	{
 		OutEqual = Left.Num() == Right.Num();
@@ -336,7 +348,7 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 			co_await EqualBoxes(*Previous.CommonBoxes, *InCommonBoxes, bSameCommon);
 		bool bSameLocal = false;
 		co_await EqualBoxes(Previous.LocalWorldBoxes, InWorldCellBoxes, bSameLocal);
-		if (Previous.Source == InSource.Source && Previous.NativeStamp == InSource.NativeStamp &&
+		if (!bPartitionChanged && Previous.Source == InSource.Source && Previous.NativeStamp == InSource.NativeStamp &&
 			Previous.Location == InSource.Location && Previous.Scale == InSource.Scale && bSameLocal && bSameCommon)
 		{
 			OutSuccess = true;
@@ -357,7 +369,7 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 		co_await VoxelMeshClipper::NormalizeBoxesSteps(Desired);
 		bool bSame = false;
 		co_await EqualBoxes(Desired, InSource.PreviousExclusions, bSame);
-		if (bSame) { OutSuccess = true; co_return; }
+		if (bSame && !bPartitionChanged) { OutSuccess = true; co_return; }
 	}
 	if (!Entries.Contains(SourceKey)) co_return;
 	const int32* Existing = PendingUpdateIndices.Find(SourceKey);
@@ -640,9 +652,11 @@ FVoxelViewPublisher::FGroupPriority FVoxelViewPublisher::BoundsPriority(const TC
 	{
 		if (!WorldBounds.IsValid) continue;
 		const FBox Bounds(WorldBounds.Min / CellSize, WorldBounds.Max / CellSize);
+		FGroupPriority BestForBounds;
+		BestForBounds.TerrainStage = InStage;
 		for (const auto& Pair : Module.GetCurrentInterest().Sources)
 		{
-			const auto& Source = Pair.Value.Source;
+			const auto& Source = Module.GetSchedulingSource(Pair.Value.Source);
 			if (!Source.Has(EVoxelStreamingCapability::FineVisual) ||
 				(InStage > 0 && !Source.Has(EVoxelStreamingCapability::WorldVisual) &&
 				 !Source.Has(EVoxelStreamingCapability::LocalRefinement))) continue;
@@ -670,8 +684,18 @@ FVoxelViewPublisher::FGroupPriority FVoxelViewPublisher::BoundsPriority(const TC
 			Candidate.SourcePriority = Candidate.Service.SourcePriority;
 			Candidate.DistanceScore = Candidate.Service.DistanceCells;
 			Candidate.ObserverDistance = FMath::Square(Candidate.DistanceScore * CellSize);
-			MergePriority(Result, Candidate);
+			MergePriority(BestForBounds, Candidate);
 		}
+		if (InStage == 0 && BestForBounds.Service.SourceStableKey.IsValid())
+		{
+			BestForBounds.Service = Module.GetFineMovementPriority(Bounds, BestForBounds.Service);
+			BestForBounds.SourcePriority = BestForBounds.Service.SourcePriority;
+			BestForBounds.DistanceScore = BestForBounds.Service.DistanceCells;
+			BestForBounds.ObserverDistance = FMath::Square(BestForBounds.DistanceScore * CellSize);
+			BestForBounds.WorkClass = FVoxelTerrainWorkSelection::IsNear(BestForBounds.Service.Band) ?
+				EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
+		}
+		MergePriority(Result, BestForBounds);
 	}
 	return Result;
 }
@@ -1935,6 +1959,7 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::PrepareCoverageSteps(FPublicat
 			{
 				Previous.Source = Entry->PresentedSource;
 				Previous.NativeStamp = Entry->PresentedNativeStamp;
+				Previous.bFinalPartition = Entry->bPresentedFinalPartition;
 				Previous.Exclusions = Entry->Exclusions;
 				Previous.Location = Entry->NativeMesh ? Entry->NativeMesh->WorldCellOrigin * Module.BlockSize() : Entry->Location;
 				Previous.Scale = Entry->NativeMesh ? Entry->NativeMesh->CellScale * Module.BlockSize() : Entry->Scale;
@@ -1960,7 +1985,7 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::PrepareCoverageSteps(FPublicat
 			Previous.Location != Update.Location || Previous.Scale != Update.Scale;
 		Update.PreviousExclusions = MoveTemp(Previous.Exclusions);
 		co_await FindCoverageChangesSteps(Update.PreviousExclusions, Update.Exclusions, Update.Bounds, Update.ChangedBounds);
-		Update.bUnchanged = !Update.bSourceDirty && Update.ChangedBounds.IsEmpty();
+		Update.bUnchanged = !Update.bSourceDirty && Update.ChangedBounds.IsEmpty() && Previous.bFinalPartition == Update.bFinalPartition;
 		if (!Update.bSourceDirty && !Update.NativeMesh) Update.NativeMesh = Previous.NativeMesh;
 		for (FBox& Box : Update.ChangedBounds)
 		{
@@ -2170,6 +2195,7 @@ bool FVoxelViewPublisher::CommitReadyGroup(const FPublicationRef& Publication, F
 			{
 				return !Change.bRemove && Change.Item && Change.Item->SourceId == Update.SourceId.Value;
 			}) : GetNativeUpdateWork(Publication.Get(), Update) == ENativeUpdateWork::Upload;
+		if (bUploaded) Entry->bPresentedFinalPartition = Update.bFinalPartition;
 			if (!bUploaded || bRetainedGeometry)
 			{
 				Entry->Exclusions = MoveTemp(Update.Exclusions);
@@ -3476,9 +3502,11 @@ bool FVoxelViewPublisher::GetPresentedSourceMeshCost(FVoxelViewSourceId InSource
 	return true;
 }
 
-bool FVoxelViewPublisher::GetPresentedTriangles(FVoxelViewSourceId InSourceId, uint64& OutTriangles, bool& bOutFinalPartition) const
+bool FVoxelViewPublisher::GetPresentedTriangles(FVoxelViewSourceId InSourceId, uint64& OutTriangles, bool& bOutFinalPartition,
+	const bool bRequireLatestSource) const
 {
 	const FEntry* Entry = Entries.Find(InSourceId);
-	return Entry && IsCommitted(InSourceId) && !Entry->bHidden && Entry->Source == Entry->PresentedSource &&
+	return Entry && Entry->bPresented && !Entry->bHidden &&
+		(!bRequireLatestSource || (!Entry->bDirty && Entry->Source == Entry->PresentedSource)) &&
 		TerrainRenderer->GetPresentedCoarseTriangles(Entry->PresentedNativeStamp, InSourceId.Value, OutTriangles, bOutFinalPartition);
 }

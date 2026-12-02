@@ -16,11 +16,35 @@ struct WHFRAMEWORK_API FVoxelCaveSegment
 	FIntVector Start = FIntVector::ZeroValue;
 	FIntVector End = FIntVector::ZeroValue;
 	int32 Radius = 2;
+	// Walkable segments use Start/End as floor elevations. Wall shape is (left, right, crown) in cells.
+	int32 PassageHalfWidth = 0;
+	int32 PassageHeight = 0;
+	FIntVector StartWallShape = FIntVector::ZeroValue;
+	FIntVector EndWallShape = FIntVector::ZeroValue;
+	// Signed extra walkable width at Start/End. Positive opens a chamber to the left of travel.
+	FIntPoint ChamberWidths = FIntPoint::ZeroValue;
 
 	bool IsValid() const
 	{
 		return Radius > 0;
 	}
+};
+
+enum class EVoxelCaveCell : uint8
+{
+	Unchanged,
+	NaturalCavity,
+	PassageFloor,
+	Passage
+};
+
+struct FVoxelCaveCellSample
+{
+	EVoxelCaveCell Kind = EVoxelCaveCell::Unchanged;
+	double PassageDistanceSquared = TNumericLimits<double>::Max();
+
+	bool IsCarved() const { return Kind == EVoxelCaveCell::Passage || Kind == EVoxelCaveCell::NaturalCavity; }
+	bool IsProtected() const { return Kind == EVoxelCaveCell::Passage || Kind == EVoxelCaveCell::PassageFloor; }
 };
 
 struct WHFRAMEWORK_API FVoxelCaveEntrance
@@ -57,6 +81,7 @@ struct WHFRAMEWORK_API FVoxelCavePlan
 #endif
 	bool Carves(const FIntVector& InCell) const;
 	bool ProtectsFloor(const FIntVector& InCell) const;
+	void SampleCell(const FIntVector& InCell, FVoxelCaveCellSample& InOutSample) const;
 	/** 包含所有嵌套 section backing，不重复计根对象/controller。 */
 	uint64 GetAllocatedBytes() const;
 
@@ -87,12 +112,18 @@ public:
 
 	static int32 GetMaximumReach(const FVoxelGenerationSettings& InSettings)
 	{
-		return int32(FMath::Min<int64>(MAX_int32, int64(MaximumSegments) * MaximumSegmentLength + MaximumRoomRadius +
-			FMath::Max(InSettings.CaveMainRadius, InSettings.CaveBranchRadius) +
-			int64(InSettings.CaveEntranceLength) + InSettings.CaveEntranceClearance + 8));
+		const int64 ChamberReach = FMath::Max<int64>(MaximumRoomRadius, int64(InSettings.CaveMainRadius) + 1);
+		const int64 PassageReach = FMath::Max<int64>(InSettings.CaveMainRadius, (int64(InSettings.CaveEntranceMinWidth) + 1) / 2) + MaximumWallExtension + ChamberReach + 1;
+		const int64 NaturalReach = int64(FMath::Max(InSettings.CaveMainRadius, InSettings.CaveBranchRadius)) + MaximumRoomRadius + 8;
+		return int32(FMath::Min<int64>(MAX_int32, int64(MaximumSegments) * MaximumSegmentLength +
+			int64(InSettings.CaveEntranceLength) + InSettings.CaveEntranceClearance + FMath::Max(PassageReach, NaturalReach)));
 	}
 
 private:
+	FIntPoint GetPassageDimensions() const;
+	FVoxelCaveSegment MakePassage(const FIntVector& InStart, const FIntVector& InEnd, int32 InRadius) const;
+	FIntVector GetWallShape(const FIntVector& InNode) const;
+
 	bool TryBuildSystem(
 		const FIntPoint& InAnchorGrid,
 		const FVoxelGenerationBounds& InOwnerBounds,
@@ -141,6 +172,7 @@ private:
 	static constexpr int32 MinimumSegmentLength = 3;
 	static constexpr int32 MaximumSegmentLength = 6;
 	static constexpr int32 MaximumRoomRadius = 4;
+	static constexpr int32 MaximumWallExtension = 4;
 
 	TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> Recipe;
 };

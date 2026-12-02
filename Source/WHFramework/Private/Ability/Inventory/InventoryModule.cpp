@@ -8,6 +8,7 @@
 #include "Ability/Inventory/InventoryCommitCoordinator.h"
 #include "Ability/Inventory/InventoryItemAssetCatalog.h"
 #include "Ability/Inventory/InventorySnapshotCodec.h"
+#include "Ability/Inventory/InventorySlotCommitReceipts.h"
 #include "Ability/Inventory/InventoryTransactionService.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
@@ -142,6 +143,7 @@ bool UInventoryModule::Configure(TConstArrayView<FInventoryItemDefinition> InIte
         }
         NewProfiles.Add(Profile.ProfileId, Profile);
     }
+    if (!InventorySlotCommitReceipts::Register(*this, OutError)) return false;
     Registry = MoveTemp(NewRegistry);
     Profiles = MoveTemp(NewProfiles);
     Rules = MoveTemp(InRules);

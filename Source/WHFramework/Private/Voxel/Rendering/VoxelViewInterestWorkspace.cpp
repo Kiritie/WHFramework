@@ -4,7 +4,9 @@
 #include "Async/ParallelFor.h"
 #include "HAL/PlatformTLS.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Voxel/Rendering/VoxelMeshClipper.h"
+#include "Voxel/Rendering/VoxelTerrainRenderer.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
@@ -13,11 +15,6 @@
 
 namespace
 {
-	struct FInitialLayoutDisk
-	{
-		FIntPoint Center;
-		int32 Radius;
-	};
 	constexpr int64 InitialPartitionSide = VoxelStreamingGeometry::SpatialBaseSideCells;
 
 	template <typename VisitorType>
@@ -36,25 +33,8 @@ namespace
 		TMap<FVoxelTerrainSpatialKey, TArray<FBox>>& OutExclusions, const TAtomic<bool>& InCanceled)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanInitialTerrainPartition);
-		TArray<FInitialLayoutDisk> Disks[2];
-		for (auto& Stage : Disks) Stage.Reserve(InInterest.Sources.Num());
-		for (const auto& Pair : InInterest.Sources)
-		{
-			const auto& Interest = Pair.Value;
-			const auto& Source = Interest.Source;
-			if (!Source.Has(EVoxelStreamingCapability::WorldVisual)) continue;
-			const FVoxelResolvedViewRanges Ranges = VoxelViewLod::ResolveViewRanges(Source);
-			const int32 PreviousOuter = Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface : Ranges.Fine;
-			const int32 Radii[] = {
-				Source.View.SurfaceRadiusCells > 0 ? Ranges.Surface : 0,
-				Source.View.MacroRadiusCells > 0 && Ranges.Macro > PreviousOuter ? Ranges.Macro : 0};
-			for (int32 Stage = 0; Stage < 2; ++Stage)
-			{
-				if (Radii[Stage] <= 0) continue;
-				const FIntVector Center = Interest.bHasStageCenters ? Interest.StageCenters[Stage] : Source.GetLayoutCenter();
-				Disks[Stage].Add({FIntPoint(Center.X, Center.Y), Radii[Stage]});
-			}
-		}
+		VoxelCoarseFootprint::FDisks Disks[2];
+		VoxelCoarseFootprint::Gather(InInterest, Disks);
 
 		struct FEdge
 		{
@@ -66,6 +46,8 @@ namespace
 		Edges.Reserve(2 * (Disks[0].Num() + Disks[1].Num()));
 		constexpr int64 Side = InitialPartitionSide;
 		const auto GridMin = [](int64 Cell) { return VoxelStreamingGeometry::FloorDivide(Cell, Side) * Side; };
+		uint8 MaximumSurfaceLevel = 0;
+		for (const auto& Page : InInterest.Surface) MaximumSurfaceLevel = FMath::Max(MaximumSurfaceLevel, Page.Level);
 		OutExclusions.Reserve(InInterest.PublicationInputs->Surface.Num() + InInterest.PublicationInputs->Macro.Num());
 		VisitInitialCoarseBounds(*InInterest.PublicationInputs, [&](const auto& Key, const FIntVector& Min, const FIntVector& Max)
 		{
@@ -77,19 +59,38 @@ namespace
 			{
 				if (InCanceled.Load()) return;
 				Edges.Reset();
-				const auto AddDiskEdges = [&](const TArray<FInitialLayoutDisk>& InDisks, const bool bInner)
+				const auto AddDiskEdges = [&](const VoxelCoarseFootprint::FDisks& InDisks, const bool bInner)
 				{
 					for (const auto& Disk : InDisks)
 					{
-						const double Dy = double(Y + Side / 2) - Disk.Center.Y;
-						const double Remaining = FMath::Square(double(Disk.Radius)) - FMath::Square(Dy);
-						if (Remaining < 0.0) continue;
-						const double Reach = FMath::Sqrt(Remaining);
-						const int64 First = FMath::CeilToInt64((Disk.Center.X - Reach - Side / 2) / Side) * Side;
-						const int64 PastLast = (FMath::FloorToInt64((Disk.Center.X + Reach - Side / 2) / Side) + 1) * Side;
+						int64 First, PastLast;
+						if (!VoxelStreamingGeometry::TryGetCoarseDiskRow(Disk.Center, Disk.Radius, Y, First, PastLast)) continue;
 						const int64 Left = FMath::Max<int64>(First, Min.X);
 						const int64 Right = FMath::Min<int64>(PastLast, Max.X);
 						if (Left >= Right) continue;
+						if (bInner && InInterest.CoarseFailedRootCount > 0)
+						{
+							// A failed middle-stage root leaves a real vacancy even inside its requested disk.
+							int64 X = Left, Begin = Left;
+							while (X < Right)
+							{
+								int64 CoveredTo = X;
+								for (uint8 Level = 0; Level <= MaximumSurfaceLevel; ++Level)
+								{
+									const int64 PageSide = Side << Level;
+									const int64 PageX = VoxelStreamingGeometry::FloorDivide(X, PageSide);
+									const int64 PageY = VoxelStreamingGeometry::FloorDivide(Y, PageSide);
+									if (InInterest.Surface.Contains({FIntPoint(int32(PageX), int32(PageY)), Level}))
+									{ CoveredTo = FMath::Min(Right, (PageX + 1) * PageSide); break; }
+								}
+								if (CoveredTo > X) { X = CoveredTo; continue; }
+								if (Begin < X) { Edges.Add({int32(Begin), 0, 1}); Edges.Add({int32(X), 0, -1}); }
+								X += Side;
+								Begin = X;
+							}
+							if (Begin < Right) { Edges.Add({int32(Begin), 0, 1}); Edges.Add({int32(Right), 0, -1}); }
+							continue;
+						}
 						Edges.Add({int32(Left), bInner ? 0 : 1, bInner ? 1 : 0});
 						Edges.Add({int32(Right), bInner ? 0 : -1, bInner ? -1 : 0});
 					}
@@ -126,6 +127,17 @@ namespace
 		{
 			const auto& Source = Pair.Value.Source;
 			if (Source.bLocalView && Source.InitialLayoutCenter) return true;
+		}
+		return false;
+	}
+
+	bool HasNewVisualShard(const FVoxelInterestSet& InInterest, const FVoxelInterestSet& InOther)
+	{
+		for (const auto& Pair : InInterest.FineShardDemands)
+		{
+			if (Pair.Value.bCollisionOnly) continue;
+			const auto* Other = InOther.FineShardDemands.Find(Pair.Key);
+			if (!Other || Other->bCollisionOnly) return true;
 		}
 		return false;
 	}
@@ -196,13 +208,22 @@ void FVoxelViewManager::FInterestPreparationTask::operator()() const
 	auto& Root = *Work.Root;
 	Root.ResourceLease = Work.MetadataLease;
 	Root.bInitialLayout = bInitialLayout;
-	if (bInitialLayout)
+	if (Root.bInitialLayout && Previous && !Previous->Geometry.IsEmpty() && !HasInitialLayoutSource(*Work.Snapshot) &&
+		(HasNewVisualShard(*Work.Snapshot, *Previous) || HasNewVisualShard(*Previous, *Work.Snapshot)))
+		Root.bInitialLayout = false;
+	if (Root.bInitialLayout)
 	{
-		Root.InitialFineExclusions.Reserve(Inputs.Fine.Num());
+		Root.InitialFineExclusions.Reserve(Inputs.Fine.Num() + Work.Snapshot->FineShardDemands.Num());
 		for (const auto& Section : Inputs.Fine)
 		{
 			const FVector Min = FVector(Section) * VoxelBlock::Size;
 			Root.InitialFineExclusions.Emplace(Min, Min + FVector(VoxelBlock::Size));
+		}
+		for (const auto& Pair : Work.Snapshot->FineShardDemands)
+		{
+			if (Pair.Value.bCollisionOnly) continue;
+			const FVoxelGenerationBounds Bounds = Pair.Key.Bounds();
+			Root.InitialFineExclusions.Emplace(FVector(Bounds.Min), FVector(Bounds.Max));
 		}
 		VoxelMeshClipper::NormalizeBoxes(Root.InitialFineExclusions);
 		Root.InitialFineExclusions.Shrink();
@@ -234,13 +255,20 @@ void FVoxelViewManager::FInterestPreparationTask::operator()() const
 	Work.RetiredShards.Reserve(ShardCapacity);
 	Work.ChangedShardOwners.Reserve(ShardCapacity);
 
-	const auto BuildWanted = [&](FChangeSlice& Slice, auto& Wanted, const auto& Desired, const auto* Old, auto&& Group)
+	VoxelCoarseFootprint::FDisks OldDisks[2], NewDisks[2];
+	if (Previous)
+	{
+		VoxelCoarseFootprint::Gather(*Previous, OldDisks);
+		VoxelCoarseFootprint::Gather(*Work.Snapshot, NewDisks);
+	}
+	const bool ChangedDisks[] = {OldDisks[0] != NewDisks[0], OldDisks[1] != NewDisks[1]};
+	const auto BuildWanted = [&](FChangeSlice& Slice, auto& Wanted, const auto& Desired, const auto* Old, auto&& Group, auto&& MaskChanged)
 	{
 		Wanted.Reserve(Desired.Num());
 		for (const auto& Key : Desired)
 		{
 			Wanted.Add(Key);
-			if (!Old || !Old->Contains(Key))
+			if (!Old || !Old->Contains(Key) || MaskChanged(Key))
 				Work.ChangedCoverage[Slice.AddedOffset + Slice.AddedCount++] = Group(Key);
 		}
 		if (Old)
@@ -268,15 +296,20 @@ void FVoxelViewManager::FInterestPreparationTask::operator()() const
 		{
 		case Fine:
 			BuildWanted(Slice, Root.FineWanted, Inputs.Fine, PreviousFine,
-				[](const FIntVector& Key) { return FVoxelPublishGroupKey{4, Key, 0}; });
+				[](const FIntVector& Key) { return FVoxelPublishGroupKey{4, Key, 0}; },
+				[](const FIntVector&) { return false; });
 			break;
 		case Surface:
 			BuildWanted(Slice, Root.SurfaceWanted, Inputs.Surface, Previous ? &Previous->Surface : nullptr,
-				[](const FVoxelSurfaceTileKey& Key) { return FVoxelPublishGroupKey{2, Key.Coordinate, Key.Level}; });
+				[](const FVoxelSurfaceTileKey& Key) { return FVoxelPublishGroupKey{2, Key.Coordinate, Key.Level}; },
+				[&](const FVoxelSurfaceTileKey& Key) { return ChangedDisks[0] && !VoxelCoarseFootprint::SameMask(
+					{EVoxelTerrainRepresentation::Surface, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, OldDisks[0], NewDisks[0]); });
 			break;
 		case Macro:
 			BuildWanted(Slice, Root.MacroWanted, Inputs.Macro, Previous ? &Previous->Macro : nullptr,
-				[](const FVoxelMacroTileKey& Key) { return FVoxelPublishGroupKey{3, Key.Coordinate, Key.Level}; });
+				[](const FVoxelMacroTileKey& Key) { return FVoxelPublishGroupKey{3, Key.Coordinate, Key.Level}; },
+				[&](const FVoxelMacroTileKey& Key) { return ChangedDisks[1] && !VoxelCoarseFootprint::SameMask(
+					{EVoxelTerrainRepresentation::Macro, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, OldDisks[1], NewDisks[1]); });
 			break;
 		case Layout:
 			Work.LayoutChanges.Reserve(Inputs.FinePages.Num());
@@ -335,8 +368,9 @@ void FVoxelViewManager::FInterestPreparationTask::operator()() const
 		{
 			TArray<uint32, TInlineAllocator<GroupCount>> Threads;
 			for (const uint32 Thread : GroupThreads) Threads.AddUnique(Thread);
-			UE_LOG(LogTemp, Display, TEXT("Voxel publication inputs prepared: revision=%llu entries=%lld threads=%d prepareMs=%.3f"),
-				Work.Snapshot->PublicationRevision, WorkSize, Threads.Num(), (FPlatformTime::Seconds() - Started) * 1000.0);
+			UE_LOG(LogTemp, Display, TEXT("Voxel publication inputs prepared: revision=%llu entries=%lld threads=%d prepareMs=%.3f fineSections=%d fineShards=%d initialFineClipBoxes=%d"),
+				Work.Snapshot->PublicationRevision, WorkSize, Threads.Num(), (FPlatformTime::Seconds() - Started) * 1000.0,
+				Inputs.Fine.Num(), Inputs.FineShards.Num(), Root.InitialFineExclusions.Num());
 		}
 	}
 #endif
@@ -372,18 +406,22 @@ bool FVoxelViewManager::BeginInterestWorkspace(TSharedPtr<const FVoxelInterestSe
 	if (bInitialLayout)
 	{
 		const int64 SourceCount = InSnapshot->Sources.Num();
-		InitialPartitionBytes = VoxelBoundedAllocation::ArrayBytes<FBox>(Inputs.Fine.Num()) +
+		const int64 FineBoxCount = int64(Inputs.Fine.Num()) + InSnapshot->FineShardDemands.Num();
+		if (FineBoxCount > MAX_int32) return false;
+		InitialPartitionBytes = VoxelBoundedAllocation::ArrayBytes<FBox>(int32(FineBoxCount)) +
 			VoxelBoundedAllocation::MapBytes<FVoxelTerrainSpatialKey, TArray<FBox>>(Inputs.Surface.Num() + Inputs.Macro.Num()) +
-			2 * VoxelBoundedAllocation::ArrayBytes<FInitialLayoutDisk>(InSnapshot->Sources.Num()) +
 			VoxelBoundedAllocation::ArrayBytes<FIntVector>(int32(FMath::Min<int64>(MAX_int32, 4 * SourceCount)));
 		VisitInitialCoarseBounds(Inputs, [&](const auto&, const FIntVector& Min, const FIntVector& Max)
 		{
 			const int64 Rows = (int64(Max.Y) - Min.Y + InitialPartitionSide - 1) / InitialPartitionSide + 1;
-			const int64 MaximumBoxes = Rows * (4 * SourceCount + 1);
+			const int64 SpansPerDisk = InSnapshot->CoarseFailedRootCount > 0 ? FMath::Min<int64>(int64(Inputs.Surface.Num()) + 1, Rows + 1) : 1;
+			const int64 MaximumBoxes = Rows * (2 * SourceCount * (1 + SpansPerDisk) + 1);
 			InitialPartitionBytes += 2 * VoxelBoundedAllocation::ArrayBytes<FBox>(int32(FMath::Min<int64>(MAX_int32, MaximumBoxes)));
 		});
 	}
 	const uint64 Bytes = InitialPartitionBytes + VoxelBoundedAllocation::SharedBytes<FInterestWorkspace>() +
+		2 * VoxelBoundedAllocation::ArrayBytes<VoxelCoarseFootprint::FDisk>(InSnapshot->Sources.Num()) +
+		2 * VoxelBoundedAllocation::ArrayBytes<VoxelCoarseFootprint::FDisk>(AppliedInterestSnapshot ? AppliedInterestSnapshot->Sources.Num() : 0) +
 		VoxelBoundedAllocation::SharedBytes<FInterestInputRoot>() +
 		VoxelBoundedAllocation::TaskBytes<TVoxelInterestReclaimTask<FInterestWorkspace>>() +
 		VoxelBoundedAllocation::TaskBytes<TVoxelInterestReclaimTask<FInterestInputRoot>>() +
@@ -521,6 +559,7 @@ bool FVoxelViewManager::TryCommitInterestRoot()
 	// 同一次GT步骤交换全部Wanted、根索引、布局与查询快照。
 	auto Previous = MoveTemp(AppliedInputRoot);
 	AppliedInputRoot = MoveTemp(InterestWorkspace->Root);
+	Publisher->GetTerrainRenderer().SetDynamicFineCoverage(!AppliedInputRoot->bInitialLayout);
 	AppliedInterestSnapshot = Latest;
 	AppliedInterestRevision = Latest->PublicationRevision;
 	Admissions = Latest->Admissions;
@@ -588,7 +627,10 @@ void FVoxelViewManager::AdvanceCommittedInterestEvents(const double InDeadline)
 			Visit(Events.LayoutChanges, [this](const FVoxelFinePageKey& Key) { InvalidateFinePageLayout(Key); });
 			break;
 		case 3:
-			Visit(Events.RetiredShards, [this](const FVoxelFineShardKey& Key) { RetireFineShard(Key); });
+			Visit(Events.RetiredShards, [this](const FVoxelFineShardKey& Key)
+			{
+				if (!IsFineShardWantedByAnyWindow(Key)) RetireFineShard(Key);
+			});
 			break;
 		case 4:
 			Visit(Events.ChangedShardOwners, [this](const FVoxelFineShardKey& Key)

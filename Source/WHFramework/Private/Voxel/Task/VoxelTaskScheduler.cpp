@@ -1,4 +1,7 @@
 #include "Voxel/Task/VoxelTaskScheduler.h"
+#include "Voxel/Task/VoxelWorkerCpuBenchmark.h"
+#include "Voxel/Task/VoxelTerrainParallel.h"
+#include "Async/AsyncWork.h"
 
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
@@ -18,19 +21,69 @@
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
 #include "Voxel/Rendering/VoxelTerrainFrameContext.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
+#include <atomic>
+
+namespace
+{
+	thread_local FQueuedThreadPool* CurrentTerrainPool = nullptr;
+	// 专用池中的外层任务和已预留的行批共用名额，避免多个区段同时向同一批空闲线程投递。
+	std::atomic<int32> TerrainOccupiedLanes{0};
+
+	struct FTerrainRangeTask : FNonAbandonableTask
+	{
+		TFunctionRef<void(int32, int32)> Body;
+		int32 Begin, End;
+		FTerrainRangeTask(TFunctionRef<void(int32, int32)> InBody, int32 InBegin, int32 InEnd)
+			: Body(InBody), Begin(InBegin), End(InEnd) {}
+		void DoWork() { Body(Begin, End); }
+		TStatId GetStatId() const { RETURN_QUICK_DECLARE_CYCLE_STAT(FTerrainRangeTask, STATGROUP_ThreadPoolAsyncTasks); }
+	};
+}
+
+void VoxelTerrainParallel::ForRanges(int32 Count, int32 MinimumBatch, TFunctionRef<void(int32, int32)> Body)
+{
+	constexpr int32 MaxLanes = 16;
+	check(Count >= 0 && MinimumBatch > 0);
+	const int32 PoolSize = CurrentTerrainPool ? CurrentTerrainPool->GetNumThreads() : 0;
+	const int32 DesiredHelpers = FMath::Min3(Count / MinimumBatch, MaxLanes, PoolSize) - 1;
+	if (DesiredHelpers <= 0) { Body(0, Count); return; }
+	int32 Occupied = TerrainOccupiedLanes.load(std::memory_order_relaxed);
+	int32 HelperCount;
+	do
+	{
+		HelperCount = FMath::Min(DesiredHelpers, PoolSize - Occupied);
+		if (HelperCount <= 0) { Body(0, Count); return; }
+	} while (!TerrainOccupiedLanes.compare_exchange_weak(Occupied, Occupied + HelperCount, std::memory_order_relaxed));
+	const int32 Lanes = 1 + HelperCount;
+	TOptional<FAsyncTask<FTerrainRangeTask>> Helpers[MaxLanes - 1];
+	for (int32 Lane = 1; Lane < Lanes; ++Lane)
+	{
+		auto& Work = Helpers[Lane - 1].Emplace(Body, int32(int64(Count) * Lane / Lanes), int32(int64(Count) * (Lane + 1) / Lanes));
+		Work.StartBackgroundTask(CurrentTerrainPool, EQueuedWorkPriority::Low);
+	}
+	Body(0, Count / Lanes);
+	// Full pools still make progress: the producer executes any helper that has not started.
+	for (int32 Index = 0; Index < Lanes - 1; ++Index) Helpers[Index]->EnsureCompletion(true);
+	TerrainOccupiedLanes.fetch_sub(HelperCount, std::memory_order_relaxed);
+}
 
 struct FVoxelTaskExecutionReservation
 {
 	struct FQueuedTerrainWork final : IQueuedWork
 	{
-		explicit FQueuedTerrainWork(FVoxelTaskScheduler::FTaskBody InBody)
-			: Body(MoveTemp(InBody)), Completion(TEXT("Voxel terrain worker completion"))
+		FQueuedTerrainWork(FVoxelTaskScheduler::FTaskBody InBody, FQueuedThreadPool* InPool)
+			: Pool(InPool), Body(MoveTemp(InBody)), Completion(TEXT("Voxel terrain worker completion"))
 		{
 		}
 
 		virtual void DoThreadedWork() override
 		{
-			Body();
+			{
+				TGuardValue<FQueuedThreadPool*> WorkerScope(CurrentTerrainPool, Pool);
+				TerrainOccupiedLanes.fetch_add(1, std::memory_order_relaxed);
+				Body();
+				TerrainOccupiedLanes.fetch_sub(1, std::memory_order_relaxed);
+			}
 			UE::Tasks::FTaskEvent Done = MoveTemp(Completion);
 			// 先释放后台捕获，再通知主线程退休原生任务与授额。
 			delete this;
@@ -43,6 +96,7 @@ struct FVoxelTaskExecutionReservation
 			DoThreadedWork();
 		}
 
+		FQueuedThreadPool* Pool;
 		FVoxelTaskScheduler::FTaskBody Body;
 		UE::Tasks::FTaskEvent Completion;
 	};
@@ -96,6 +150,12 @@ namespace
 		UE_LOG(LogTemp, Display, TEXT("Voxel terrain worker pool ready: threads=%d"), Pool->GetNumThreads());
 		return Pool;
 	}
+
+#if WITH_EDITOR
+	FAutoConsoleCommand BenchmarkWorkerCpuCommand(TEXT("voxel.BenchmarkWorkerCPU"),
+		TEXT("Compare the editor terrain pool with Voxel Independent Worker using identical CPU work."),
+		FConsoleCommandDelegate::CreateLambda([] { FVoxelWorkerCpuBenchmark::Schedule(AcquireTerrainWorkerPool()); }));
+#endif
 
 	bool IsDedicatedTerrainWork(const FVoxelTaskRequest& InRequest)
 	{
@@ -375,7 +435,7 @@ void FVoxelTaskScheduler::FTaskBody::operator()() const
 	const double End = FPlatformTime::Seconds();
 	Slot->Result.Stamp = Stamp;
 	Slot->Result.Kind = Request.Kind;
-	Slot->Result.bCanceled = Slot->Cancel.Load();
+	Slot->Result.bCanceled |= Slot->Cancel.Load();
 	Slot->Result.QueueMilliseconds = FMath::Max(0.0, (Start - Request.QueuedAt) * 1000.0);
 	Slot->Result.ExecuteMilliseconds = FMath::Max(0.0, (End - Start) * 1000.0) + Request.AccumulatedExecuteMilliseconds;
 	Slot->ExecuteMicroseconds = FMath::Max(0.0, (End - Start) * 1000000.0);
@@ -432,17 +492,18 @@ uint64 FVoxelTaskResult::ResultBytes() const
 	{
 		Bytes += sizeof(FVoxelSurfaceTileData) + Surface->GroundZ.GetAllocatedSize() +
 			Surface->WaterZ.GetAllocatedSize() + Surface->SurfaceStates.GetAllocatedSize() +
-			Surface->Biome.GetAllocatedSize() + Surface->Flags.GetAllocatedSize() + Surface->DistantCells.GetAllocatedSize();
+			Surface->Biome.GetAllocatedSize() + Surface->Flags.GetAllocatedSize() + Surface->DistantCells.GetAllocatedSize() + Surface->RiverWetMask.GetAllocatedSize();
 	}
 	if (Water)
 	{
 		Bytes += sizeof(FVoxelWaterSurfaceTileData) + Water->GroundZ.GetAllocatedSize() +
-			Water->WaterZ.GetAllocatedSize() + Water->WaterKind.GetAllocatedSize();
+			Water->WaterZ.GetAllocatedSize() + Water->WaterKind.GetAllocatedSize() + Water->RiverWetMask.GetAllocatedSize();
 	}
 	if (Macro)
 	{
 		Bytes += sizeof(FVoxelMacroTileData) + Macro->Height.GetAllocatedSize() + Macro->WaterHeight.GetAllocatedSize() +
 			Macro->WaterKind.GetAllocatedSize() +
+			Macro->RiverWetMask.GetAllocatedSize() +
 			Macro->SurfaceStates.GetAllocatedSize() + Macro->ForestCoverage.GetAllocatedSize() +
 			Macro->LargeStructures.GetAllocatedSize() + Macro->DistantCells.GetAllocatedSize();
 	}
@@ -1245,7 +1306,7 @@ bool FVoxelTaskScheduler::Enqueue(FVoxelTaskRequest&& InRequest)
 				UE_LOG(LogTemp, Display, TEXT("Voxel displacement priority: incoming=%d token=%llu sequence=%llu class=%d band=%d distance=%.3f forward=%.3f source=%s queuedAge=%.3f runnableAge=%.3f blocked=%u resumable=%d executeMs=%.3f running=%d awaitingApply=%d"),
 					Request == &InRequest, Request->Stamp.Token, Request->Sequence, int32(Request->WorkClass), int32(Priority.Band),
 					Priority.DistanceCells, Priority.ForwardScore, *Priority.SourceStableKey.ToString(),
-					AdmissionNow - Request->QueuedAt, AdmissionNow - Request->FirstRunnableSeconds, uint32(Request->Blocked),
+					AdmissionNow - Request->QueuedAt, Request->FirstRunnableSeconds < 0.0 ? -1.0 : AdmissionNow - Request->FirstRunnableSeconds, uint32(Request->Blocked),
 					Request->bResumable, Request->AccumulatedExecuteMilliseconds, Running.Num(), AwaitingApply.Num());
 			}
 		}
@@ -1503,13 +1564,13 @@ void FVoxelTaskScheduler::Tick(
 	int32 MacroApplied = 0;
 
 	auto CanApplyTerrainKind =
-		[this, &FineApplied, &SurfaceApplied, &MacroApplied](const EVoxelTaskKind Kind) -> bool
+		[this, &FineApplied, &SurfaceApplied, &MacroApplied](const EVoxelTaskKind Kind, const bool bHeavy) -> bool
 		{
 			switch (Kind)
 			{
 			case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
-				return FineApplied < Budget.MaxFineApplyPerFrame;
+				return !bHeavy || FineApplied < Budget.MaxFineApplyPerFrame;
 			case EVoxelTaskKind::BuildSurface:
 				return SurfaceApplied < Budget.MaxSurfaceApplyPerFrame;
 			case EVoxelTaskKind::BuildMacro:
@@ -1533,8 +1594,8 @@ void FVoxelTaskScheduler::Tick(
 			{
 				const FRunning& Task = AwaitingApply[CandidateIndex];
 				const FVoxelTaskResult& CandidateResult = Task.Slot->Result;
-				if (!CanApplyTerrainKind(Task.Kind) ||
-					(HeavyApplied >= HeavyLimit && CandidateResult.HasHeavyApply()))
+				const bool bHeavy = CandidateResult.HasHeavyApply();
+				if (!CanApplyTerrainKind(Task.Kind, bHeavy) || (HeavyApplied >= HeavyLimit && bHeavy))
 				{
 					continue;
 				}
@@ -1592,7 +1653,7 @@ void FVoxelTaskScheduler::Tick(
 			{
 			case EVoxelTaskKind::BuildFineShard:
 		case EVoxelTaskKind::BuildFineMesh:
-				++FineApplied;
+				FineApplied += bHeavy ? 1 : 0;
 				break;
 			case EVoxelTaskKind::BuildSurface:
 				++SurfaceApplied;
@@ -2738,7 +2799,7 @@ void FVoxelTaskScheduler::Pump()
 		{
 			const auto& Pool = GetSchedulerAllocation(*this).TerrainWorkers;
 			check(Pool);
-			auto* Work = new FVoxelTaskExecutionReservation::FQueuedTerrainWork(MoveTemp(Body));
+			auto* Work = new FVoxelTaskExecutionReservation::FQueuedTerrainWork(MoveTemp(Body), Pool.Get());
 			static_cast<UE::Tasks::FTask&>(RunningTask.Task) = Work->Completion;
 			Pool->AddQueuedWork(Work);
 		}

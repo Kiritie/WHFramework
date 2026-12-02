@@ -222,7 +222,7 @@ bool FVoxelChangeHierarchy::RegisterGeometry(const FVoxelTerrainGeometry& InGeom
 	FVoxelCoverageIndex Candidate = GeometryIndex;
 	if (!PrepareCoverageRequirements(Candidate, OutError)) return false;
 	if (!Candidate.Upsert(Record, OutError)) return Storage.Fail(Candidate.GetLastResourceAdmission(), OutError);
-	const uint64 Revision = CaptureGeometryRevision(InGeometry, RetainedStep);
+	const uint64 Revision = bRemoteCoarseVersions ? 0 : CaptureGeometryRevision(InGeometry, RetainedStep);
 	GeometryIndex = MoveTemp(Candidate);
 	GeometryIndex.MarkPublishedInputs();
 	if (OldStep != RetainedStep)
@@ -509,6 +509,8 @@ bool FVoxelChangeHierarchy::CommitInvalidations(FVoxelPreparedChangeInvalidation
 		check(bHasBounds);
 		VisitFineAffected(FineShardIndex, Edit, NaturalHorizontalInfluence, NaturalUpwardInfluence,
 			[&](const FVoxelFineShardKey& Key) { FineShardRevisions.FindChecked(Key) = Revision; });
+		// Section/fine invalidations use a local serial. Remote coarse subscriptions have their own authority revisions.
+		if (bRemoteCoarseVersions) continue;
 		VisitGeometryAffected(GeometryIndex, Edit, NaturalHorizontalInfluence, NaturalUpwardInfluence, MaximumHaloStep,
 			[&](const FVoxelTerrainSpatialKey& Key)
 			{

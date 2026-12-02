@@ -66,6 +66,46 @@ struct WHFRAMEWORK_API FVoxelGenerationDependencyStatus
 	bool bNeedsAdvance = false;
 };
 
+struct FVoxelGenerationBoundsPlanRanges
+{
+	FIntPoint TileMin, TileMax, EcologyMin, EcologyMax, WaterMin, WaterMax;
+	bool operator==(const FVoxelGenerationBoundsPlanRanges&) const = default;
+	friend uint32 GetTypeHash(const FVoxelGenerationBoundsPlanRanges& Ranges)
+	{
+		uint32 Hash = HashCombineFast(GetTypeHash(Ranges.TileMin), GetTypeHash(Ranges.TileMax));
+		Hash = HashCombineFast(Hash, HashCombineFast(GetTypeHash(Ranges.EcologyMin), GetTypeHash(Ranges.EcologyMax)));
+		return HashCombineFast(Hash, HashCombineFast(GetTypeHash(Ranges.WaterMin), GetTypeHash(Ranges.WaterMax)));
+	}
+};
+
+struct FVoxelRetainedBoundsReadiness
+{
+	uint64 WorldEpoch = 0;
+	uint64 CoordinatorIncarnation = 0;
+	uint64 CacheGeneration = 0;
+	uint64 AvailabilityRevision = 0;
+	uint64 TopologyRevision = 0;
+	uint64 CaptureSerial = 0;
+	uint64 RetentionSerial = 0;
+	uint64 SubscriptionRevision = 0;
+	FGuid SubscriptionNode;
+	bool bEligible = false;
+
+	bool HasSamePlanVersions(const FVoxelRetainedBoundsReadiness& Other) const
+	{
+		return AvailabilityRevision && AvailabilityRevision == Other.AvailabilityRevision && WorldEpoch == Other.WorldEpoch &&
+			CacheGeneration == Other.CacheGeneration && TopologyRevision == Other.TopologyRevision &&
+			CoordinatorIncarnation == Other.CoordinatorIncarnation;
+	}
+	bool operator==(const FVoxelRetainedBoundsReadiness&) const = default;
+	bool HasSameBinding(const FVoxelRetainedBoundsReadiness& Other) const
+	{
+		return bEligible && Other.bEligible && WorldEpoch == Other.WorldEpoch && CoordinatorIncarnation == Other.CoordinatorIncarnation &&
+			CacheGeneration == Other.CacheGeneration && CaptureSerial == Other.CaptureSerial && RetentionSerial == Other.RetentionSerial &&
+			SubscriptionNode == Other.SubscriptionNode && SubscriptionRevision == Other.SubscriptionRevision;
+	}
+};
+
 class WHFRAMEWORK_API FVoxelGenerationPlanCoordinator
 {
 public:
@@ -80,7 +120,7 @@ public:
 		const FVoxelGenerationBounds& InBounds,
 		const FVoxelGenerationConsumerKey& InConsumer,
 		FVoxelGenerationPlanDependencyCapture& OutDependencies,
-		FString& OutError) const;
+		FString& OutError, FVoxelGenerationBoundsPlanRanges* OutRanges = nullptr) const;
 	bool GatherEnvironmentGeometry(const FVoxelGenerationBounds& InBounds, const FIntPoint& InOrigin,
 		int32 InWidth, int32 InHeight, int32 InStep, bool bIncludeTreeCandidates,
 		const FVoxelGenerationConsumerKey& InConsumer, FVoxelGenerationPlanDependencyCapture& OutDependencies,
@@ -130,6 +170,13 @@ public:
 	void Reset();
 
 private:
+	friend class FVoxelEmergeManager;
+	FVoxelRetainedBoundsReadiness GetRetainedBoundsReadiness(const FVoxelGenerationConsumerKey& InConsumer,
+		const FVoxelGenerationPlanDependencyCapture& InCapture, const FVoxelGenerationCacheRetentionLease* InRetention,
+		EVoxelWorkClass InWorkClass, const FVoxelTerrainServicePriority& InPriority) const;
+	bool HasVerifiedBounds(const FVoxelGenerationBoundsPlanRanges& InRanges, const FVoxelRetainedBoundsReadiness& Previous,
+		const FVoxelRetainedBoundsReadiness& Current) const;
+	void RememberVerifiedBounds(const FVoxelGenerationBoundsPlanRanges& InRanges, const FVoxelRetainedBoundsReadiness& Proof);
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FVoxelLocalPlanClosureTest;
 	friend class FVoxelEnvironmentAttemptIsolationTest;
@@ -161,6 +208,7 @@ private:
 		FVoxelTaskRequest& GetValue() { check(Record); return Record->Request; }
 		const FVoxelTaskRequest& GetValue() const { check(Record); return Record->Request; }
 	};
+	struct FCoverageBatch;
 	struct FState
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> PrerequisitesLease;
@@ -170,6 +218,8 @@ private:
 		FGuid NextDesired;
 		FGuid PreviousAdmission;
 		FGuid NextAdmission;
+		FGuid WaitingPrerequisite;
+		uint64 RegisteredClosureRevision = 0;
 		TArray<FVoxelGenerationPlanDependency> Prerequisites;
 		TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> PrerequisiteRetention;
 		// 在原状态槽持有实际捕获与部分绑定，拒收不能重新创建任务正文。
@@ -186,6 +236,7 @@ private:
 		// 原捐赠表内胜出项的订阅身份；自身优先级仍只保存在原图节点。
 		uint64 BestDonationId = 0;
 		uint64 AttemptId = 0;
+		FCoverageBatch* CoverageBatch = nullptr;
 		double AttemptFirstRunnableSeconds = -1.0;
 		uint64 CapacityVersion = 0;
 		uint64 TaskCapacityVersion = 0;
@@ -204,6 +255,7 @@ private:
 		bool bInFlight = false;
 		bool bRegistering = false;
 		bool bRegistrationPending = false;
+		bool bHasObservedPrerequisites = false;
 		bool bDesired = false;
 		int32 PrerequisitesCapacity = 0;
 		int32 DonationsCapacity = 0;
@@ -230,6 +282,7 @@ private:
 		int32 Capacity = 0;
 		int32 MissingHydrology = 0;
 		uint64 HydrologyRetirementRevision = 0;
+		uint64 SubscriptionRevision = 0;
 		bool bHydrologyReadinessTracked = false;
 		bool bWakeQueued = false;
 		FVoxelGenerationConsumerKey PreviousRetiring;
@@ -239,7 +292,14 @@ private:
 	};
 	struct FStorage
 	{
+		struct FVerifiedBounds
+		{
+			FVoxelGenerationBoundsPlanRanges Ranges{};
+			FVoxelRetainedBoundsReadiness Proof;
+		};
+		FVerifiedBounds VerifiedBounds[32];
 		FVoxelGenerationPlanCoordinator* Owner = nullptr;
+		TSharedPtr<FCoverageBatch, ESPMode::ThreadSafe> CoverageBatches;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> StatesLease;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ConsumersLease;
@@ -325,7 +385,15 @@ private:
 	bool IsCached(const FVoxelGenerationPlanDependency& InDependency) const;
 	FVoxelTaskStamp MakeTaskStamp(const FVoxelGenerationPlanDependency& InDependency, uint64 InAttempt) const;
 	bool Queue(const FVoxelGenerationPlanDependency& InDependency, FState& InOutState);
+	int32 TryQueueCoverageBatch(const FVoxelGenerationPlanDependency& InFirst, FState& InState,
+		int32 InMaximumAdditional, double InDeadline);
+	void FinishCoverageBatch(FCoverageBatch& InBatch, FVoxelTaskResult* InResult);
+	bool CancelCoverageMember(const FState& InState, FVoxelTaskStamp* OutEmptyBatch = nullptr);
+	void GetCoverageBatchPriority(const FVoxelTaskStamp& InStamp, EVoxelWorkClass& OutClass,
+		FVoxelTerrainServicePriority& OutPriority) const;
+	static constexpr uint32 CoverageBatchRevision = MAX_uint8;
 	void LinkPendingAdmission(FState& InState);
+	void WakePrerequisiteWaiters(const FGuid& InPrerequisite);
 	void UnlinkPendingAdmission(FState& InState);
 	void ClearPendingRequest(FState& InState);
 	bool PreparePendingRequest(const FVoxelGenerationPlanDependency& InDependency, FState& InState);
@@ -342,7 +410,7 @@ private:
 	void AdvancePriorityDonations();
 	void LogStorageDiagnostics(double InNow);
 	void ForgetFact(const FVoxelGenerationPlanDependency& InDependency, bool bReleasePrerequisites = true);
-	bool ArePrerequisitesReady(const FState& InState) const;
+	const FVoxelGenerationPlanDependency* FindMissingPrerequisite(const FState& InState) const;
 
 	FVoxelTaskScheduler& Scheduler;
 	TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config;
@@ -358,6 +426,7 @@ private:
 	FGuid EnvironmentOwnerId = FGuid::NewGuid();
 	uint64 EnvironmentOwnerIncarnation = 1;
 	uint64 NextSubscriptionId = 0;
+	uint64 TopologyRevision = 1;
 	uint64 NextAttemptId = 0;
 	double NextStorageDiagnosticSeconds = 0.0;
 	bool bDependencyStorageLogged = false;

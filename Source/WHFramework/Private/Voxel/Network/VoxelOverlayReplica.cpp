@@ -1,6 +1,7 @@
 #include "Voxel/Network/VoxelOverlayReplica.h"
 
 #include "Async/Async.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelManifestCodec.h"
 #include "Voxel/Network/VoxelNetworkCodec.h"
@@ -23,6 +24,42 @@ namespace
 	{
 		const TMap<KeyType, ValueType> Empty;
 		return VoxelGenerationAllocation::Private::SetReserveBytes<TPair<KeyType, ValueType>>(Empty, Count);
+	}
+
+	template<typename Visitor>
+	bool ReadSparseBlocks(FVoxelByteReader& Reader, const uint16 Count, Visitor&& Visit)
+	{
+		const uint16 Runs = Reader.U16();
+		if (Count > VoxelBlock::Volume || Runs > Count) return false;
+		const int32 Entries = Runs ? Runs : Count;
+		if (int64(Entries) * (Runs ? 8 : 6) > Reader.Remaining()) return false;
+		int32 PreviousEnd = 0;
+		int32 Decoded = 0;
+		for (int32 Index = 0; Index < Entries; ++Index)
+		{
+			const int32 First = Reader.U16();
+			const int32 Length = Runs ? Reader.U16() : 1;
+			const FVoxelBlockState State = FVoxelBlockState::Unpack(Reader.U32());
+			if (Length <= 0 || First < PreviousEnd || First + Length > VoxelBlock::Volume ||
+				Decoded + Length > Count || (State.IsAir() && State.State != 0)) return false;
+			Visit(First, Length, State);
+			PreviousEnd = First + Length;
+			Decoded += Length;
+		}
+		return Reader.IsValid() && Decoded == Count;
+	}
+
+	template<typename Visitor>
+	void VisitBlockRuns(const TArray<FVoxelSectionCellEdit>& Blocks, Visitor&& Visit)
+	{
+		for (int32 First = 0; First < Blocks.Num();)
+		{
+			int32 End = First + 1;
+			while (End < Blocks.Num() && Blocks[End].CellIndex == Blocks[End - 1].CellIndex + 1 &&
+				Blocks[End].State == Blocks[First].State) ++End;
+			Visit(Blocks[First], End - First);
+			First = End;
+		}
 	}
 
 	bool LessKey(const FIntVector& A, const FIntVector& B)
@@ -126,6 +163,12 @@ bool FVoxelOverlayHash::operator==(const FVoxelOverlayHash& InOther) const
 	return FMemory::Memcmp(Bytes, InOther.Bytes, 32) == 0;
 }
 
+bool FVoxelOverlaySnapshotWindow::IsValid() const
+{
+	return IsSet() ? First < End && End <= Total && Total <= 512 &&
+		End - First <= FVoxelOverlayRegionCodec::MaximumPageEntries : First == 0 && End == 0;
+}
+
 bool FVoxelOverlayHash::operator!=(const FVoxelOverlayHash& InOther) const
 {
 	return !(*this == InOther);
@@ -155,18 +198,16 @@ uint64 FVoxelOverlayRegionMessage::AllocatedBytes() const
 
 FIntVector FVoxelOverlayRegionCodec::RegionOf(const FIntVector& InSection)
 {
-	return FIntVector(VoxelGeneration::FloorDivide(InSection.X, 8),
-		VoxelGeneration::FloorDivide(InSection.Y, 8), VoxelGeneration::FloorDivide(InSection.Z, 8));
+	return VoxelCoord::RegionForSection(InSection);
 }
 
 bool FVoxelOverlayRegionCodec::GatherRegions(const FVoxelGenerationBounds& InBounds, TArray<FIntVector>& OutRegions)
 {
 	OutRegions.Reset();
-	if (!InBounds.IsValid()) return false;
-	const FIntVector Min(VoxelGeneration::FloorDivide(InBounds.Min.X, 128),
-		VoxelGeneration::FloorDivide(InBounds.Min.Y, 128), VoxelGeneration::FloorDivide(InBounds.Min.Z, 128));
-	const FIntVector Max(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, 128),
-		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, 128), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, 128));
+	if (!InBounds.IsValid() || !VoxelCoord::IsValid(InBounds.Min) ||
+		!VoxelCoord::IsValid(InBounds.Max - FIntVector(1))) return false;
+	const FIntVector Min = VoxelCoord::RegionForCell(InBounds.Min);
+	const FIntVector Max = VoxelCoord::RegionForCell(InBounds.Max - FIntVector(1));
 	const FIntVector Size = Max - Min + FIntVector(1);
 	if (Size.GetMin() <= 0 || Size.GetMax() > MaximumRegions || int64(Size.X) * Size.Y * Size.Z > MaximumRegions) return false;
 	for (int32 X = Min.X; X <= Max.X; ++X)
@@ -195,7 +236,9 @@ bool FVoxelOverlayRegionCodec::Encode(const EVoxelMessage InKind, const FVoxelOv
 	FVoxelNetworkCodec::WriteVector(Writer, M.Region); FVoxelNetworkCodec::WriteVector(Writer, M.Section);
 	Writer.U64(M.AuthorityCut); Writer.U64(M.DirectoryRevision); Writer.U64(M.BaseSequence);
 	Writer.U64(M.TargetSequence); Writer.U64(M.OverlayRevision);
+	Writer.U64(M.SnapshotOrder);
 	Writer.U32(M.Index); Writer.U32(M.Count); Writer.U32(M.EntryCount); Writer.U32(M.TotalBytes);
+	Writer.U16(M.Window.First); Writer.U16(M.Window.End); Writer.U16(M.Window.Total);
 	WriteHash(Writer, M.DirectoryHash); WriteHash(Writer, M.ContentHash);
 	Writer.U16(M.Heads.Num());
 	for (const auto& Head : M.Heads)
@@ -222,8 +265,8 @@ bool FVoxelOverlayRegionCodec::EncodedByteCount(const FVoxelOverlayRegionMessage
 	const int32 HeadCount = InPlannedHeadCount == INDEX_NONE ? M.Heads.Num() : InPlannedHeadCount;
 	if (M.WorldEpoch == 0 || M.ManifestIdentity.IsZero() || !M.SubscriptionId.IsValid() ||
 		!M.CoverageTicket.IsValid() || HeadCount < 0 || HeadCount > MaximumRegions || M.Entries.Num() > MaximumPageEntries ||
-		M.Payload.Num() > MaximumPartBytes || M.TotalBytes > MaximumSnapshotBytes) return false;
-	const int32 Bytes = 304 + HeadCount * 92 + M.Entries.Num() * 97 + M.Payload.Num();
+		M.Payload.Num() > MaximumPartBytes || M.TotalBytes > MaximumSnapshotBytes || !M.Window.IsValid()) return false;
+	const int32 Bytes = 318 + HeadCount * 92 + M.Entries.Num() * 97 + M.Payload.Num();
 	if (Bytes > MaximumMessageBytes) return false;
 	OutBytes = Bytes;
 	return true;
@@ -254,7 +297,12 @@ bool DecodeRegionMessage(const EVoxelMessage InKind, TConstArrayView<uint8> InBy
 	M.Region = FVoxelNetworkCodec::ReadVector(Reader); M.Section = FVoxelNetworkCodec::ReadVector(Reader);
 	M.AuthorityCut = Reader.U64(); M.DirectoryRevision = Reader.U64(); M.BaseSequence = Reader.U64();
 	M.TargetSequence = Reader.U64(); M.OverlayRevision = Reader.U64();
+	M.SnapshotOrder = Reader.U64();
 	M.Index = Reader.U32(); M.Count = Reader.U32(); M.EntryCount = Reader.U32(); M.TotalBytes = Reader.U32();
+	M.Window.First = Reader.U16(); M.Window.End = Reader.U16(); M.Window.Total = Reader.U16();
+	if (!M.Window.IsValid() || (M.Window.IsSet() && InKind != EVoxelMessage::SnapshotBegin &&
+		InKind != EVoxelMessage::SnapshotEnd && InKind != EVoxelMessage::DirectoryPage &&
+		InKind != EVoxelMessage::OverlayPayload && InKind != EVoxelMessage::RegionAck)) return false;
 	M.DirectoryHash = ReadHash(Reader); M.ContentHash = ReadHash(Reader);
 	const uint16 HeadCount = Reader.U16();
 	if (HeadCount > FVoxelOverlayRegionCodec::MaximumRegions || M.TotalBytes > FVoxelOverlayRegionCodec::MaximumSnapshotBytes) return false;
@@ -324,16 +372,16 @@ bool FVoxelOverlayRegionCodec::SnapshotHash(TConstArrayView<FVoxelOverlayDirecto
 
 bool FVoxelOverlayRegionCodec::EncodeOverlay(const FVoxelOverlaySnapshot& InOverlay, TArray<uint8>& OutBytes, FString& OutError)
 {
-	if (!InOverlay.Revision || InOverlay.Blocks.Num() > 4096 || InOverlay.Entities.Num() > 4096)
+	if (!InOverlay.Revision || InOverlay.Blocks.Num() > VoxelBlock::Volume || InOverlay.Entities.Num() > VoxelBlock::Volume)
 	{ OutError = TEXT("InvalidResource: Overlay Section identity or cell count"); return false; }
-	uint64 WireBytes = 24 + uint64(InOverlay.Blocks.Num()) * 7 + uint64(InOverlay.Entities.Num()) * 11;
-	for (const auto& Pair : InOverlay.Blocks) if (Pair.Key < 0 || Pair.Key >= 4096)
+	uint64 WireBytes = 26 + uint64(InOverlay.Blocks.Num()) * 6 + uint64(InOverlay.Entities.Num()) * 11;
+	for (const auto& Pair : InOverlay.Blocks) if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume)
 	{ OutError = TEXT("InvalidResource: Overlay block cell index"); return false; }
 	for (const auto& Pair : InOverlay.Entities)
 	{
 		const bool bInventory = FInventoryVoxelEntityCodec::IsInventory(Pair.Value);
 		const int32 PayloadBytes = bInventory ? FInventoryVoxelEntityCodec::GetPublicPayload().Num() : Pair.Value.Payload.Num();
-		if (Pair.Key < 0 || Pair.Key >= 4096 ||
+		if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume ||
 			(bInventory ? !FInventoryVoxelEntityCodec::Validate(Pair.Value) : PayloadBytes > 256 * 1024))
 		{ OutError = TEXT("InvalidResource: Overlay entity cell or payload limit"); return false; }
 		WireBytes += PayloadBytes;
@@ -361,13 +409,27 @@ bool FVoxelOverlayRegionCodec::EncodeOverlay(const FVoxelOverlaySnapshot& InOver
 	}
 	Snapshot.Blocks.Sort([](const auto& A, const auto& B) { return A.CellIndex < B.CellIndex; });
 	Snapshot.Entities.Sort([](const auto& A, const auto& B) { return A.CellIndex < B.CellIndex; });
+	int32 RunCount = 0;
+	VisitBlockRuns(Snapshot.Blocks, [&RunCount](const FVoxelSectionCellEdit&, int32) { ++RunCount; });
+	const bool bUseRuns = uint64(RunCount) * 8 < uint64(Snapshot.Blocks.Num()) * 6;
+	if (bUseRuns) WireBytes -= uint64(Snapshot.Blocks.Num()) * 6 - uint64(RunCount) * 8;
 	FVoxelByteWriter Writer(FVoxelNetworkCodec::MaxRepresentationBytes);
 	if (!Writer.Reserve(int32(WireBytes)))
 	{ OutError = TEXT("InvalidResource: Overlay native wire reserve"); return false; }
 	FVoxelNetworkCodec::WriteVector(Writer, Snapshot.Section);
 	Writer.U64(Snapshot.Revision);
 	Writer.U16(uint16(Snapshot.Blocks.Num()));
-	for (const auto& Edit : Snapshot.Blocks) { Writer.U16(uint16(Edit.CellIndex)); Writer.U8(0); Writer.U32(Edit.State.Pack()); }
+	Writer.U16(bUseRuns ? uint16(RunCount) : 0);
+	if (bUseRuns)
+	{
+		VisitBlockRuns(Snapshot.Blocks, [&Writer](const FVoxelSectionCellEdit& First, const int32 Length)
+		{
+			Writer.U16(uint16(First.CellIndex));
+			Writer.U16(uint16(Length));
+			Writer.U32(First.State.Pack());
+		});
+	}
+	else for (const auto& Edit : Snapshot.Blocks) { Writer.U16(uint16(Edit.CellIndex)); Writer.U32(Edit.State.Pack()); }
 	Writer.U16(uint16(Snapshot.Entities.Num()));
 	for (const auto& Edit : Snapshot.Entities)
 	{
@@ -395,12 +457,10 @@ bool FVoxelOverlayRegionCodec::DecodeOverlay(TConstArrayView<uint8> InBytes, FVo
 	Out.Section = FVoxelNetworkCodec::ReadVector(Reader); Out.Revision = Reader.U64();
 	const uint16 Blocks = Reader.U16();
 	Out.Blocks.Reserve(Blocks);
-	for (uint16 Index = 0; Index < Blocks; ++Index)
+	if (!ReadSparseBlocks(Reader, Blocks, [&Out](const int32 First, const int32 Length, const FVoxelBlockState& State)
 	{
-		const uint16 Cell = Reader.U16();
-		Reader.U8();
-		Out.Blocks.Add(Cell, FVoxelBlockState::Unpack(Reader.U32()));
-	}
+		for (int32 Index = First; Index < First + Length; ++Index) Out.Blocks.Add(Index, State);
+	})) return false;
 	const uint16 Entities = Reader.U16();
 	Out.Entities.Reserve(Entities);
 	for (uint16 Index = 0; Index < Entities; ++Index)
@@ -427,22 +487,15 @@ bool FVoxelOverlayRegionCodec::OverlayCapacity(TConstArrayView<uint8> InBytes, u
 	FVoxelNetworkCodec::ReadVector(Reader);
 	if (Reader.U64() == 0) return false;
 	const uint16 Blocks = Reader.U16();
-	if (Blocks > 4096) return false;
-	int32 Previous = INDEX_NONE;
-	for (uint16 Index = 0; Index < Blocks; ++Index)
-	{
-		const uint16 Cell = Reader.U16();
-		if (Cell >= 4096 || Cell <= Previous || Reader.U8() != 0) return false;
-		Reader.U32(); Previous = Cell;
-	}
+	if (!ReadSparseBlocks(Reader, Blocks, [](int32, int32, const FVoxelBlockState&) {})) return false;
 	const uint16 Entities = Reader.U16();
-	if (Entities > 4096) return false;
+	if (Entities > VoxelBlock::Volume) return false;
 	uint64 PayloadBytes = 0;
-	Previous = INDEX_NONE;
+	int32 Previous = INDEX_NONE;
 	for (uint16 Index = 0; Index < Entities; ++Index)
 	{
 		const uint16 Cell = Reader.U16();
-		if (Cell >= 4096 || Cell <= Previous || Reader.U8() != 0) return false;
+		if (Cell >= VoxelBlock::Volume || Cell <= Previous || Reader.U8() != 0) return false;
 		const uint16 Kind = Reader.U16();
 		const uint16 Schema = Reader.U16();
 		const auto Payload = Reader.BlobView(256 * 1024);
@@ -589,7 +642,7 @@ namespace
 				if (!Sequence || *Sequence != Region->Sequence) return false;
 				for (const auto& Pair : Region->Overlays)
 				{
-					if (!Bounds.Intersects({Pair.Key * 16, (Pair.Key + FIntVector(1)) * 16})) continue;
+					if (!Bounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size})) continue;
 					const auto* Overlay = Capture.Resident.Find(Pair.Key);
 					const uint64* Revision = Capture.ContentRevisions.Find(Pair.Key);
 					if (!Overlay || !Revision || *Revision != Pair.Value->Revision || Overlay->Revision != *Revision ||
@@ -675,6 +728,7 @@ namespace
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> PreparationLease;
 		uint64 StoredBytes = 0;
 		FVoxelOverlayRegionMessage Begin;
+		uint32 ReceivedWindowBytes = 0;
 		FVoxelOverlayRegionMessage End;
 		TMap<uint32, FVoxelOverlayRegionMessage> Pages;
 		TMap<FIntVector, FPartSet> Payloads;
@@ -684,6 +738,8 @@ namespace
 		TArray<FVoxelOverlayDirectoryEntry> PreparedEntries;
 		TArray<uint8> Assembly;
 		int32 EntryCursor = 0;
+		FIntVector LastVerifiedSection = FIntVector::ZeroValue;
+		bool bWindowVerified = false;
 		bool bDirectoryVerified = false;
 		bool bPreparationComplete = false;
 		TSharedPtr<const FVoxelOverlayRegionMessage, ESPMode::ThreadSafe> Cohort;
@@ -702,6 +758,11 @@ struct FVoxelOverlayReplicaReceiving
 		TArray<FIntVector> Regions;
 		TSharedPtr<const FVoxelOverlayRegionMessage, ESPMode::ThreadSafe> Cohort;
 		TSharedPtr<const FVoxelOverlayReplicaRoot, ESPMode::ThreadSafe> Candidate;
+		FVoxelOverlayWindowReceipt WindowReceipt;
+		FGuid PublishedSnapshot;
+		bool bReplacesSubscription = false;
+		bool bReadOnlyHandoff = false;
+		uint64 ReadableRegions[(FVoxelOverlayRegionCodec::MaximumRegions + 63) / 64] = {};
 	};
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> TicketStorageLease;
 	TMap<FGuid, FTicket> Tickets;
@@ -765,6 +826,7 @@ struct FVoxelOverlayReplicaWork final : FVoxelTaskCustomPayload
 	FGuid CoverageTicket;
 	FGuid Subscription;
 	FVoxelOverlayHash DeltaHash;
+	FVoxelOverlaySnapshotWindow Window;
 	FVoxelTaskStamp Stamp;
 	uint64 Bytes = 0;
 	uint64 CapacityVersion = 0;
@@ -896,10 +958,12 @@ namespace
 		To.BaseSequence = From.BaseSequence;
 		To.TargetSequence = From.TargetSequence;
 		To.OverlayRevision = From.OverlayRevision;
+		To.SnapshotOrder = From.SnapshotOrder;
 		To.Index = From.Index;
 		To.Count = From.Count;
 		To.EntryCount = From.EntryCount;
 		To.TotalBytes = From.TotalBytes;
+		To.Window = From.Window;
 		To.DirectoryHash = From.DirectoryHash;
 		To.ContentHash = From.ContentHash;
 		To.WireDigest = From.WireDigest;
@@ -995,20 +1059,42 @@ bool FVoxelOverlayReplica::FailRegion(const FIntVector& InRegion, FString InReas
 	return false;
 }
 
+bool FVoxelOverlayReplica::GetWindowReceipt(const FGuid& InTicket, FVoxelOverlayWindowReceipt& OutReceipt) const
+{
+	const auto* Ticket = Receiving->Tickets.Find(InTicket);
+	if (!Ticket || !Ticket->WindowReceipt.Window.IsSet()) return false;
+	OutReceipt = Ticket->WindowReceipt;
+	return true;
+}
+
+FGuid FVoxelOverlayReplica::GetReceivingSnapshotId(const FGuid& InTicket) const
+{
+	const auto* Ticket = Receiving->Tickets.Find(InTicket);
+	return Ticket && Ticket->Cohort ? Ticket->Cohort->SnapshotId : FGuid();
+}
+
+void FVoxelOverlayReplica::MarkWindowReceiptSent(const FGuid& InTicket, const FVoxelOverlayWindowReceipt& InReceipt)
+{
+	if (auto* Ticket = Receiving->Tickets.Find(InTicket); Ticket && Ticket->WindowReceipt == InReceipt)
+		Ticket->WindowReceipt = {};
+}
+
 bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegionMessage&& M, FString& OutError)
 {
 	check(IsInGameThread());
 	if (M.WorldEpoch != AuthorityEpoch || M.ManifestIdentity != ManifestIdentity || M.DirectoryEpoch != DirectoryEpoch) return true;
 	auto* Ticket = Receiving->Tickets.Find(M.CoverageTicket);
-	if (!Ticket || Ticket->Subscription != M.SubscriptionId || !Ticket->Regions.Contains(M.Region)) return true;
+	if (!Ticket || Ticket->bReadOnlyHandoff || Ticket->Subscription != M.SubscriptionId || !Ticket->Regions.Contains(M.Region)) return true;
 	if (InKind == EVoxelMessage::SnapshotBegin && M.Index == MAX_uint32)
 	{
-		if (!M.ResourceLease || !M.SnapshotId.IsValid() || M.Heads.Num() != Ticket->Regions.Num() || M.Count != uint32(M.Heads.Num()))
+		if (M.Window.IsSet() || !M.ResourceLease || !M.SnapshotId.IsValid() || M.Heads.Num() != Ticket->Regions.Num() || M.Count != uint32(M.Heads.Num()))
 			return FailRegion(M.Region, TEXT("Ticket Head 向量声明不完整"), OutError);
 		for (const auto& Head : M.Heads)
 			if (!Ticket->Regions.Contains(Head.Region)) return FailRegion(M.Region, TEXT("Ticket Head 超出订阅范围"), OutError);
 		if (Ticket->Cohort && Ticket->Cohort->SnapshotId == M.SnapshotId)
 			return Ticket->Cohort->WireDigest == M.WireDigest || FailRegion(M.Region, TEXT("重复 Ticket Head 摘要冲突"), OutError);
+		if (Ticket->Cohort && M.SnapshotOrder <= Ticket->Cohort->SnapshotOrder)
+			return M.SnapshotOrder < Ticket->Cohort->SnapshotOrder || FailRegion(M.Region, TEXT("同一快照序号出现不同身份"), OutError);
 		const uint64 PreviousBytes = Ticket->Cohort ? Ticket->Cohort->AllocatedBytes() : 0;
 		const bool bOldPreparing = Preparing && Preparing->Cohort == Ticket->Cohort && Ticket->Cohort;
 		if (Receiving->Bytes - PreviousBytes + Receiving->PreparingBytes + M.AllocatedBytes() +
@@ -1019,28 +1105,45 @@ bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegi
 		if (PendingTask.IsSet() && Preparing && Preparing->CoverageTicket == M.CoverageTicket) CancelPendingPreparation();
 		Receiving->Bytes = Receiving->Bytes - PreviousBytes + M.AllocatedBytes();
 		Ticket->Cohort = MakeShared<FVoxelOverlayRegionMessage, ESPMode::ThreadSafe>(MoveTemp(M));
+		Ticket->Candidate.Reset();
+		Ticket->WindowReceipt = {};
 		++ProgressSerial;
 		return true;
 	}
-	if (Preparing)
+	if (InKind != EVoxelMessage::RegionDelta && Ticket->Cohort &&
+		(M.SnapshotId != Ticket->Cohort->SnapshotId || M.SnapshotOrder != Ticket->Cohort->SnapshotOrder)) return true;
+	if (Preparing && (Preparing->bRegionOnly || Preparing->bDelta))
 	{
 		const auto* Snapshot = Preparing->Snapshots.Find(M.Region);
 		if ((Snapshot && *Snapshot == M.SnapshotId) || (Preparing->bDelta && Preparing->Identity == M.AuthorityTransaction))
 		{
+			if (Snapshot && M.Window.IsSet() && Preparing->Window.IsSet() && M.Window.Total == Preparing->Window.Total &&
+				M.Window.End <= Preparing->Window.First) return true;
 			const auto* Digest = Preparing->MessageDigests.Find(FVoxelOverlayReplicaWork::MessageKey(InKind, M));
 			return (Digest && *Digest == M.WireDigest) || FailRegion(M.Region, TEXT("准备中事务的重复包内容冲突"), OutError);
 		}
 	}
-	if (const auto* Prepared = Receiving->Regions.Find(M.Region); Prepared && Prepared->bPreparationComplete &&
+	if (const auto* Prepared = Receiving->Regions.Find(M.Region); Prepared && (Prepared->bPreparationComplete || Prepared->bWindowVerified) &&
 		Prepared->Begin.SnapshotId == M.SnapshotId && Prepared->PreparedProof)
 	{
-		const auto* Digest = Prepared->PreparedProof->MessageDigests.Find(FVoxelOverlayReplicaWork::MessageKey(InKind, M));
-		return (Digest && *Digest == M.WireDigest) || FailRegion(M.Region, TEXT("已准备区域的重复包内容冲突"), OutError);
+		const auto& Last = Prepared->Begin.Window;
+		if (Last.IsSet() && M.Window.IsSet() && M.Window.Total == Last.Total && M.Window.End <= Last.First) return true;
+		if (Last == M.Window)
+		{
+			const auto* Digest = Prepared->PreparedProof->MessageDigests.Find(FVoxelOverlayReplicaWork::MessageKey(InKind, M));
+			return (Digest && *Digest == M.WireDigest) || FailRegion(M.Region, TEXT("已准备区域的重复包内容冲突"), OutError);
+		}
+		if (InKind != EVoxelMessage::SnapshotBegin || !Last.IsSet() || M.Window.First != Last.End || M.Window.Total != Last.Total)
+			return FailRegion(M.Region, TEXT("快照分批未从已验收的目录位置继续"), OutError);
 	}
 	if (!M.ResourceLease)
 		return FailRegion(M.Region, TEXT("区域接收超过连接配额，必须重同步"), OutError);
 	if (InKind == EVoxelMessage::SnapshotBegin)
 	{
+		if ((!Ticket->Cohort && M.Heads.IsEmpty()) || !M.Window.IsValid() ||
+			(M.Window.IsSet() && (M.EntryCount != uint32(M.Window.End - M.Window.First) || M.Count != 1 ||
+			M.TotalBytes > FVoxelOverlayRegionCodec::MaximumWindowPayloadBytes)))
+			return FailRegion(M.Region, TEXT("区域快照窗口范围、条数或正文预算无效"), OutError);
 		const auto& Heads = M.Heads.IsEmpty() && Ticket->Cohort ? Ticket->Cohort->Heads : M.Heads;
 		if (!M.SnapshotId.IsValid() || M.Count > 16 || M.EntryCount > 512 || Heads.Num() != Ticket->Regions.Num() ||
 			(M.Heads.IsEmpty() && (Ticket->Cohort->SnapshotId != M.SnapshotId || Ticket->Cohort->AuthorityCut != M.AuthorityCut)) ||
@@ -1049,15 +1152,29 @@ bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegi
 			return FailRegion(M.Region, TEXT("目录 Begin 的范围或水位无效"), OutError);
 		for (const auto& Head : Heads)
 			if (!Ticket->Regions.Contains(Head.Region)) return FailRegion(M.Region, TEXT("Begin 超出 CoverageTicket 的完整范围"), OutError);
-		if (const auto* Old = Receiving->Regions.Find(M.Region); Old && Old->Begin.SnapshotId == M.SnapshotId)
+		const auto* Old = Receiving->Regions.Find(M.Region);
+		if (Old && Old->Begin.SnapshotId == M.SnapshotId && M.Window.IsSet() &&
+			Old->Begin.Window.Total == M.Window.Total && M.Window.End <= Old->Begin.Window.First) return true;
+		if (Old && Old->Begin.SnapshotId == M.SnapshotId && Old->Begin.Window == M.Window)
 			return (Old->Begin.ContentHash == M.ContentHash && Old->Begin.DirectoryHash == M.DirectoryHash && Old->Heads() == Heads) ||
 				FailRegion(M.Region, TEXT("重复 Begin 的切点冲突"), OutError);
 		FReceivingRegion Region;
+		if (M.Window.IsSet() && M.Window.First > 0)
+		{
+			if (!Old || !Old->bWindowVerified || !Old->Prepared || Old->Begin.SnapshotId != M.SnapshotId ||
+				Old->Begin.Window.End != M.Window.First || Old->Begin.Window.Total != M.Window.Total ||
+				Old->Begin.AuthorityCut != M.AuthorityCut || Old->Begin.BaseSequence != M.BaseSequence || Old->Begin.TargetSequence != M.TargetSequence ||
+				Old->Begin.DirectoryRevision != M.DirectoryRevision || Old->Begin.DirectoryHash != M.DirectoryHash ||
+				Old->Begin.ContentHash != M.ContentHash || Old->Prepared->Directory.Num() != M.Window.First)
+				return FailRegion(M.Region, TEXT("区域快照分批未延续同一不可变版本"), OutError);
+			Region.Prepared = Old->Prepared;
+			Region.LastVerifiedSection = Old->LastVerifiedSection;
+		}
 		if (M.Heads.IsEmpty()) Region.Cohort = Ticket->Cohort;
-		const uint64 PreviousBytes = Receiving->Regions.Contains(M.Region) ? Receiving->Regions.FindChecked(M.Region).StoredBytes : 0;
+		const uint64 PreviousBytes = Old ? Old->StoredBytes : 0;
 		if (Receiving->Bytes - PreviousBytes + Receiving->PreparingBytes + M.AllocatedBytes() > MaximumReceivingBytes)
 			return FailRegion(M.Region, TEXT("区域接收超过连接配额，必须重同步"), OutError);
-		if (const auto* Old = Receiving->Regions.Find(M.Region)) Receiving->Bytes -= Old->StoredBytes;
+		Receiving->Bytes -= PreviousBytes;
 		Region.StoredBytes = M.AllocatedBytes();
 		Receiving->Bytes += Region.StoredBytes;
 		Receiving->RequiredSequences.FindOrAdd(M.Region) = FMath::Max(Receiving->RequiredSequences.FindRef(M.Region), M.TargetSequence);
@@ -1115,10 +1232,17 @@ bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegi
 	auto* Region = Receiving->Regions.Find(M.Region);
 	if (!Region || M.SnapshotId != Region->Begin.SnapshotId || M.SubscriptionId != Region->Begin.SubscriptionId ||
 		M.CoverageTicket != Region->Begin.CoverageTicket) return true;
+	if (M.Window != Region->Begin.Window)
+	{
+		if (M.Window.IsSet() && M.Window.Total == Region->Begin.Window.Total && M.Window.End <= Region->Begin.Window.First) return true;
+		return FailRegion(M.Region, TEXT("快照正文与当前接收窗口不一致"), OutError);
+	}
 	if (InKind == EVoxelMessage::DirectoryPage)
 	{
 		if (M.Index >= Region->Begin.Count || M.Count != Region->Begin.Count)
 			return FailRegion(M.Region, TEXT("目录页号或页总数不符"), OutError);
+		if (M.Window.IsSet() && M.Entries.Num() != int32(Region->Begin.EntryCount))
+			return FailRegion(M.Region, TEXT("快照分批目录与声明格数不符"), OutError);
 		FVoxelOverlayHash Hash;
 		if (!FVoxelOverlayRegionCodec::DirectoryHash(M.Entries, Hash) || Hash != M.ContentHash)
 			return FailRegion(M.Region, TEXT("目录页的规范条目 Hash 不符"), OutError);
@@ -1140,12 +1264,26 @@ bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegi
 		if (M.Count == 0 || M.Count > 64 || M.Index >= M.Count || M.TotalBytes > FVoxelNetworkCodec::MaxRepresentationBytes ||
 			FVoxelOverlayRegionCodec::RegionOf(M.Section) != M.Region)
 			return FailRegion(M.Region, TEXT("Overlay 分片范围不合法"), OutError);
+		if (M.Window.IsSet())
+		{
+			const uint32 PartBytes = FVoxelOverlayRegionCodec::MaximumPartBytes;
+			if (M.TotalBytes == 0 || M.TotalBytes > Region->Begin.TotalBytes ||
+				M.Count != FMath::DivideAndRoundUp(M.TotalBytes, PartBytes) || M.Payload.Num() != int32(FMath::Min(PartBytes, M.TotalBytes - M.Index * PartBytes)) ||
+				(!Region->Payloads.Contains(M.Section) && Region->Payloads.Num() >= int32(Region->Begin.EntryCount)))
+				return FailRegion(M.Region, TEXT("快照分批中的区段或分片超出已声明预算"), OutError);
+		}
 		auto& Parts = Region->Payloads.FindOrAdd(M.Section);
 		if (!Parts.Count) { Parts.Count = M.Count; Parts.TotalBytes = M.TotalBytes; Parts.Hash = M.ContentHash; }
 		if (Parts.Count != M.Count || Parts.TotalBytes != M.TotalBytes || Parts.Hash != M.ContentHash)
 			return FailRegion(M.Region, TEXT("Overlay 分片跨代混合"), OutError);
 		if (const auto* Previous = Parts.Parts.Find(M.Index))
 			return Previous->Payload == M.Payload || FailRegion(M.Region, TEXT("重复 Overlay 分片内容冲突"), OutError);
+		if (M.Window.IsSet())
+		{
+			if (uint32(M.Payload.Num()) > Region->Begin.TotalBytes - Region->ReceivedWindowBytes)
+				return FailRegion(M.Region, TEXT("已接收的分片超过本批总量"), OutError);
+			Region->ReceivedWindowBytes += uint32(M.Payload.Num());
+		}
 		if (Receiving->Bytes + Receiving->PreparingBytes + M.AllocatedBytes() > MaximumReceivingBytes)
 			return FailRegion(M.Region, TEXT("Overlay 正文超过连接配额，必须重同步"), OutError);
 		Parts.StoredBytes += M.AllocatedBytes();
@@ -1158,6 +1296,9 @@ bool FVoxelOverlayReplica::Receive(const EVoxelMessage InKind, FVoxelOverlayRegi
 	{
 		if (M.BaseSequence != Region->Begin.BaseSequence || M.TargetSequence < M.BaseSequence || M.AuthorityCut != Region->Begin.AuthorityCut)
 			return FailRegion(M.Region, TEXT("SnapshotEnd 与 Begin 切点不符"), OutError);
+		if (M.Window.IsSet() && (M.DirectoryHash != Region->Begin.DirectoryHash || M.ContentHash != Region->Begin.ContentHash ||
+			M.DirectoryRevision != Region->Begin.DirectoryRevision || M.TargetSequence != Region->Begin.TargetSequence))
+			return FailRegion(M.Region, TEXT("快照分批结束标志与固定目录不一致"), OutError);
 		if (Region->bEnded)
 			return Region->End.WireDigest == M.WireDigest || FailRegion(M.Region, TEXT("重复 SnapshotEnd 的内容冲突"), OutError);
 		if (Receiving->Bytes + Receiving->PreparingBytes + M.AllocatedBytes() > MaximumReceivingBytes)
@@ -1192,13 +1333,31 @@ bool FVoxelOverlayReplica::QueuePreparation(const FGuid& InIdentity, const bool 
 		if (!Header) return true;
 		if (Header->Heads.IsEmpty()) return true;
 		const auto* Ticket = Receiving->Tickets.Find(Header->CoverageTicket);
-		if (!Ticket) return true;
+		if (!Ticket || Ticket->bReadOnlyHandoff) return true;
 		bCandidate = Ticket->Candidate.IsValid();
 		if (bCandidate) Basis = Ticket->Candidate;
+		else if (Ticket->Cohort && Ticket->PublishedSnapshot != Ticket->Cohort->SnapshotId)
+			return true;
+		bool bAlreadyCovered = true;
 		for (const auto& Head : Header->Heads)
 		{
 			const auto Region = RegionAt(Basis, Head.Region);
-			if (!Region || Region->Sequence < Head.PreviousSequence) { MarkGap(Head.Region); return true; }
+			if (!Region || Region->InitialCoverageTicket != Header->CoverageTicket) return true;
+			if (Region->Sequence < Head.Sequence || Region->AuthorityCut < Header->AuthorityCut) bAlreadyCovered = false;
+			if (Region->Sequence == Head.Sequence && Region->DirectoryHash != Head.Hash)
+				return FailRegion(Head.Region, TEXT("已确认的权威水位与迟到事务摘要不符"), OutError);
+		}
+		if (bAlreadyCovered)
+		{
+			Receiving->Bytes -= Parts->StoredBytes;
+			Receiving->Transactions.Remove(InIdentity);
+			Receiving->DeltaOrder.Remove(InIdentity);
+			return true;
+		}
+		for (const auto& Head : Header->Heads)
+		{
+			const auto Region = RegionAt(Basis, Head.Region);
+			if (Region->Sequence < Head.PreviousSequence) { MarkGap(Head.Region); return true; }
 			if (Region->Sequence != Head.PreviousSequence || Region->DirectoryHash != Head.BeforeHash)
 				return FailRegion(Head.Region, TEXT("增量前置区域版本冲突"), OutError);
 			Keys.Add(Head.Region);
@@ -1207,14 +1366,17 @@ bool FVoxelOverlayReplica::QueuePreparation(const FGuid& InIdentity, const bool 
 	else
 	{
 		const auto* Ticket = Receiving->Tickets.Find(InIdentity);
-		if (!Ticket) return true;
+		if (!Ticket || Ticket->bReadOnlyHandoff) return true;
 		bool bAllPrepared = true;
 		for (const auto& Key : Ticket->Regions)
 		{
 			const auto* Region = Receiving->Regions.Find(Key);
-			if (!Region || Region->Begin.CoverageTicket != InIdentity) { bAllPrepared = false; continue; }
+			if (!Region || Region->Begin.CoverageTicket != InIdentity ||
+				(Ticket->Cohort && (Region->Begin.SnapshotId != Ticket->Cohort->SnapshotId || Region->Begin.SnapshotOrder != Ticket->Cohort->SnapshotOrder)))
+			{ bAllPrepared = false; continue; }
 			if (Region->bPreparationComplete) continue;
 			bAllPrepared = false;
+			if (Region->bWindowVerified) continue;
 			if (!Region->bEnded || Region->Pages.Num() != int32(Region->Begin.Count)) continue;
 			if (Region->Payloads.Num() > Region->ExpectedPayloadSections.Num())
 				return FailRegion(Key, TEXT("目录外的 Overlay 正文不能进入快照"), OutError);
@@ -1392,6 +1554,7 @@ bool FVoxelOverlayReplica::QueuePreparation(const FGuid& InIdentity, const bool 
 	Work->Identity = InIdentity;
 	Work->CoverageTicket = Header->CoverageTicket;
 	Work->Subscription = Header->SubscriptionId;
+	Work->Window = Header->Window;
 	Work->bDelta = bInDelta;
 	Work->bRegionOnly = bRegionOnly;
 	Work->bCandidate = bCandidate;
@@ -1400,6 +1563,11 @@ bool FVoxelOverlayReplica::QueuePreparation(const FGuid& InIdentity, const bool 
 	Work->MessageDigests.Reserve(MessageCount);
 	Work->Worker = VoxelBoundedAllocation::MakeWorkerShared<FVoxelOverlayReplica>(Work->InputLease, LocalEpoch, Resources);
 	Work->Worker->bDetachedWorker = true;
+	// 生产端只在整个观察者订阅的原子切换处丢弃旧窗口；单独的并行订阅仍须保留。
+	Work->Worker->bReplaceCoverageRoot = !bInDelta && !bRegionOnly && Expected->bReplacesSubscription;
+	if (Work->Worker->bReplaceCoverageRoot)
+		for (const auto& Pair : Receiving->Tickets)
+			if (Pair.Value.Subscription != Expected->Subscription) { Work->Worker->bReplaceCoverageRoot = false; break; }
 	Work->Worker->BodyConsumer = Consumer;
 	Work->Worker->AuthorityEpoch = AuthorityEpoch;
 	Work->Worker->ManifestIdentity = ManifestIdentity;
@@ -1614,7 +1782,7 @@ void FVoxelOverlayReplica::ApplyPreparation(TSharedPtr<FVoxelOverlayReplicaWork,
 	check(IsInGameThread());
 	if (Preparing != Work || Result.Stamp != Work->Stamp || Work->Stamp.OwnerIncarnation != OwnerIncarnation) return;
 	auto* Ticket = Receiving->Tickets.Find(Work->CoverageTicket);
-	const bool bTicketAlive = Ticket && Ticket->Subscription == Work->Subscription &&
+	const bool bTicketAlive = Ticket && !Ticket->bReadOnlyHandoff && Ticket->Subscription == Work->Subscription &&
 		(!Work->Cohort || (Ticket->Cohort && Ticket->Cohort->SnapshotId == Work->Cohort->SnapshotId));
 	const bool bBasisCurrent = Work->bRegionOnly || (Work->bCandidate ? Ticket && Ticket->Candidate == Work->Basis : Root == Work->Basis);
 	bool bConflict = false;
@@ -1634,7 +1802,12 @@ void FVoxelOverlayReplica::ApplyPreparation(TSharedPtr<FVoxelOverlayReplicaWork,
 		Ready.Cohort = Prepared.Cohort;
 		Ready.Prepared = Prepared.Prepared;
 		Ready.PreparedProof = Work;
-		Ready.bEnded = Ready.bDirectoryVerified = Ready.bPreparationComplete = true;
+		Ready.LastVerifiedSection = Prepared.LastVerifiedSection;
+		Ready.bEnded = Ready.bDirectoryVerified = true;
+		Ready.bWindowVerified = Ready.Begin.Window.IsSet();
+		Ready.bPreparationComplete = !Ready.bWindowVerified || Ready.Begin.Window.End == Ready.Begin.Window.Total;
+		if (Ready.bWindowVerified)
+			Ticket->WindowReceipt = {Ready.Begin.SnapshotId, Ready.Begin.Region, Ready.Begin.AuthorityCut, Ready.Begin.Window};
 		Ready.StoredBytes = Ready.Begin.AllocatedBytes() + Ready.End.AllocatedBytes();
 		MarkReplicaRegionPublished(Ready.Prepared.Get());
 		Receiving->Bytes += Ready.StoredBytes;
@@ -1668,6 +1841,7 @@ void FVoxelOverlayReplica::ApplyPreparation(TSharedPtr<FVoxelOverlayReplicaWork,
 					EVoxelOverlayReplicaState::Complete : EVoxelOverlayReplicaState::Gap);
 			if (!Work->bDelta)
 			{
+				Ticket->PublishedSnapshot = Work->Cohort ? Work->Cohort->SnapshotId : FGuid();
 				Ticket->Candidate.Reset();
 				Receiving->TicketOrder.Remove(Work->CoverageTicket);
 				for (const auto& Key : Ticket->Regions)
@@ -1767,16 +1941,18 @@ bool FVoxelOverlayReplica::PrepareReceivingRegion(const FIntVector& InRegion, FS
 {
 	auto& Pending = Receiving->Regions.FindChecked(InRegion);
 	if (Pending.bPreparationComplete) return true;
+	const auto& Window = Pending.Begin.Window;
+	const uint32 RegionEntryCount = Window.IsSet() ? Window.Total : Pending.Begin.EntryCount;
 	if (!Pending.PreparationLease)
 	{
 		uint64 MaximumPayload = 0;
 		for (const auto& Payload : Pending.Payloads) MaximumPayload = FMath::Max(MaximumPayload, uint64(Payload.Value.TotalBytes));
-		const uint64 Bytes = VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelOverlayDirectoryEntry, FDefaultAllocator>(Pending.Begin.EntryCount) +
+		const uint64 Bytes = VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelOverlayDirectoryEntry, FDefaultAllocator>(RegionEntryCount) +
 			VoxelGenerationAllocation::Private::ArrayReserveBytes<uint8, FDefaultAllocator>(MaximumPayload) +
-			VoxelGenerationAllocation::Private::ArrayReserveBytes<uint8, FDefaultAllocator>(Pending.Begin.EntryCount * 89 + 4);
+			VoxelGenerationAllocation::Private::ArrayReserveBytes<uint8, FDefaultAllocator>(RegionEntryCount * 89 + 4);
 		const auto Admission = GrantBody(EVoxelTerrainResourcePool::Working, Bytes, Pending.PreparationLease, OutError);
 		if (Admission != EVoxelTerrainResourceAdmission::Granted) return Admission == EVoxelTerrainResourceAdmission::CapacityBlocked;
-		Pending.PreparedEntries.Reserve(Pending.Begin.EntryCount);
+		Pending.PreparedEntries.Reserve(RegionEntryCount);
 		Pending.Assembly.Reserve(MaximumPayload);
 	}
 	if (!Pending.bDirectoryVerified)
@@ -1795,16 +1971,31 @@ bool FVoxelOverlayReplica::PrepareReceivingRegion(const FIntVector& InRegion, FS
 		FVoxelOverlayHash DirectoryHash;
 		FVoxelOverlayHash SnapshotHash;
 		const auto* Head = Pending.Heads().FindByPredicate([&InRegion](const auto& Value) { return Value.Region == InRegion; });
-		if (!Head || Pending.PreparedEntries.Num() != int32(Pending.Begin.EntryCount) ||
-			!FVoxelOverlayRegionCodec::DirectoryHash(Pending.PreparedEntries, DirectoryHash) ||
-			DirectoryHash != Pending.Begin.DirectoryHash || DirectoryHash != Head->Hash ||
-			!FVoxelOverlayRegionCodec::SnapshotHash(Pending.PreparedEntries, SnapshotHash) || SnapshotHash != Pending.Begin.ContentHash)
+		if (!Head || Pending.Begin.DirectoryHash != Head->Hash || Pending.PreparedEntries.Num() != int32(Pending.Begin.EntryCount))
 			return FailRegion(InRegion, TEXT("全目录条数、排序或完整性不符"), OutError);
+		if (Window.IsSet())
+		{
+			uint64 WindowBytes = 0;
+			for (int32 Index = 0; Index < Pending.PreparedEntries.Num(); ++Index)
+			{
+				const auto& Entry = Pending.PreparedEntries[Index];
+				if ((Index > 0 || Window.First > 0) && !LessKey(Pending.LastVerifiedSection, Entry.Section))
+					return FailRegion(InRegion, TEXT("快照目录区间没有严格递增"), OutError);
+				Pending.LastVerifiedSection = Entry.Section;
+				WindowBytes += Entry.PayloadBytes;
+			}
+			if (WindowBytes != Pending.Begin.TotalBytes || WindowBytes > FVoxelOverlayRegionCodec::MaximumWindowPayloadBytes)
+				return FailRegion(InRegion, TEXT("快照分批正文长度与目录不符"), OutError);
+		}
+		else if (!FVoxelOverlayRegionCodec::DirectoryHash(Pending.PreparedEntries, DirectoryHash) ||
+			DirectoryHash != Head->Hash || !FVoxelOverlayRegionCodec::SnapshotHash(Pending.PreparedEntries, SnapshotHash) ||
+			SnapshotHash != Pending.Begin.ContentHash)
+			return FailRegion(InRegion, TEXT("区域目录摘要与固定切点不符"), OutError);
 		Pending.bDirectoryVerified = true;
 	}
 	if (!Pending.Prepared)
 	{
-		const int32 Count = Pending.PreparedEntries.Num();
+		const int32 Count = int32(RegionEntryCount);
 		const uint64 Bytes = VoxelBoundedAllocation::SharedBytes<FVoxelOverlayRegionSnapshot>() +
 			ReplicaNativeMapBytes<FIntVector, FVoxelOverlayDirectoryEntry>(Count) +
 			ReplicaNativeMapBytes<FIntVector, TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe>>(Count);
@@ -1834,22 +2025,47 @@ bool FVoxelOverlayReplica::PrepareReceivingRegion(const FIntVector& InRegion, FS
 				return FailRegion(InRegion, TEXT("Overlay 正文不属于目录声明版本"), OutError);
 			Pending.Assembly.Reset();
 			if (!Parts->Assemble(Pending.Assembly, OutError)) return false;
-			uint64 Capacity = 0;
-			if (!FVoxelOverlayRegionCodec::OverlayCapacity(Pending.Assembly, Capacity))
-				return FailRegion(InRegion, TEXT("Overlay 正文规范容量或编码无效"), OutError);
-			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
-			const auto Admission = GrantBody(EVoxelTerrainResourcePool::Resident, Capacity, Lease, OutError);
-			if (Admission != EVoxelTerrainResourceAdmission::Granted) return Admission == EVoxelTerrainResourceAdmission::CapacityBlocked;
-			auto Overlay = MakeShared<FVoxelOverlaySnapshot, ESPMode::ThreadSafe>();
-			if (!FVoxelOverlayRegionCodec::DecodeOverlay(Pending.Assembly, *Overlay, OutError) ||
-				Overlay->Section != Entry.Section || Overlay->Revision != Entry.Revision)
-				return FailRegion(InRegion, TEXT("Overlay 正文 Section 或版本不符"), OutError);
-			Overlay->ResourceLease = MoveTemp(Lease);
-			Pending.Prepared->Overlays.Add(Entry.Section, MoveTemp(Overlay));
+			const auto* Existing = FindRegion(InRegion);
+			const auto* PriorEntry = Existing && Existing->DirectoryEpoch == DirectoryEpoch ? Existing->Directory.Find(Entry.Section) : nullptr;
+			const auto Prior = PriorEntry ? Existing->Overlays.FindRef(Entry.Section) : nullptr;
+			if (Prior && !PriorEntry->bTombstone && Prior->Section == Entry.Section && Prior->Revision == Entry.Revision &&
+				PriorEntry->Revision == Entry.Revision && PriorEntry->PayloadBytes == Entry.PayloadBytes && PriorEntry->PayloadHash == Entry.PayloadHash)
+			{
+				// 新订阅的线包已独立重算哈希。相同不可变正文可以继续使用原来的常驻租约。
+				Pending.Prepared->Overlays.Add(Entry.Section, Prior);
+			}
+			else
+			{
+				uint64 Capacity = 0;
+				if (!FVoxelOverlayRegionCodec::OverlayCapacity(Pending.Assembly, Capacity))
+					return FailRegion(InRegion, TEXT("Overlay 正文规范容量或编码无效"), OutError);
+				TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+				const auto Admission = GrantBody(EVoxelTerrainResourcePool::Resident, Capacity, Lease, OutError);
+				if (Admission != EVoxelTerrainResourceAdmission::Granted) return Admission == EVoxelTerrainResourceAdmission::CapacityBlocked;
+				auto Overlay = MakeShared<FVoxelOverlaySnapshot, ESPMode::ThreadSafe>();
+				if (!FVoxelOverlayRegionCodec::DecodeOverlay(Pending.Assembly, *Overlay, OutError) ||
+					Overlay->Section != Entry.Section || Overlay->Revision != Entry.Revision)
+					return FailRegion(InRegion, TEXT("Overlay 正文 Section 或版本不符"), OutError);
+				Overlay->ResourceLease = MoveTemp(Lease);
+				Pending.Prepared->Overlays.Add(Entry.Section, MoveTemp(Overlay));
+			}
 		}
 		Pending.Prepared->Directory.Add(Entry.Section, Entry);
 		++Pending.EntryCursor;
 		return true;
+	}
+	if (Window.IsSet() && Window.End == Window.Total)
+	{
+		// 前面的区间只写私有候选。所有区间齐备后重新校验同一权威切点的完整目录和正文身份。
+		if (Pending.Prepared->Directory.Num() != Window.Total)
+			return FailRegion(InRegion, TEXT("最终快照缺少已声明的区段"), OutError);
+		Pending.PreparedEntries.Reset();
+		for (const auto& Pair : Pending.Prepared->Directory) Pending.PreparedEntries.Add(Pair.Value);
+		Pending.PreparedEntries.Sort([](const auto& A, const auto& B) { return LessKey(A.Section, B.Section); });
+		FVoxelOverlayHash DirectoryHash, SnapshotHash;
+		if (!FVoxelOverlayRegionCodec::DirectoryHash(Pending.PreparedEntries, DirectoryHash) || DirectoryHash != Pending.Begin.DirectoryHash ||
+			!FVoxelOverlayRegionCodec::SnapshotHash(Pending.PreparedEntries, SnapshotHash) || SnapshotHash != Pending.Begin.ContentHash)
+			return FailRegion(InRegion, TEXT("最终快照的完整目录或正文摘要不匹配"), OutError);
 	}
 	Pending.bPreparationComplete = true;
 	Pending.PreparedEntries.Empty();
@@ -1882,7 +2098,7 @@ bool FVoxelOverlayReplica::TryCommitTicket(const FGuid& InTicket, FString& OutEr
 	const auto PathAdmission = GrantBody(EVoxelTerrainResourcePool::Resident, 33 * Heads.Num() * RootNodeBytes(),
 		PathLease, OutError, 33 * Heads.Num());
 	if (PathAdmission != EVoxelTerrainResourceAdmission::Granted) return PathAdmission == EVoxelTerrainResourceAdmission::CapacityBlocked;
-	FRootPtr NextRoot = Root;
+	FRootPtr NextRoot = bReplaceCoverageRoot ? FRootPtr() : Root;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ChangedLease;
 	struct FCommitInput
 	{
@@ -2144,7 +2360,7 @@ namespace
 }
 
 EVoxelTerrainResourceAdmission FVoxelOverlayReplica::TryExpectTicket(const FGuid& InSubscription, const FGuid& InTicket,
-	TConstArrayView<FIntVector> InRegions, const FVoxelGenerationConsumerKey& InConsumer, FString& OutError)
+	TConstArrayView<FIntVector> InRegions, const FVoxelGenerationConsumerKey& InConsumer, FString& OutError, const bool bInReplacesSubscription)
 {
 	check(IsInGameThread());
 	const auto Fail = [&](const EVoxelTerrainResourceAdmission Admission)
@@ -2159,7 +2375,8 @@ EVoxelTerrainResourceAdmission FVoxelOverlayReplica::TryExpectTicket(const FGuid
 		return Fail(EVoxelTerrainResourceAdmission::InvalidRequest);
 	if (const auto* Existing = Receiving->Tickets.Find(InTicket))
 	{
-		if (Existing->Subscription != InSubscription || Existing->Regions.Num() != InRegions.Num()) return Fail(EVoxelTerrainResourceAdmission::InvalidRequest);
+		if (Existing->Subscription != InSubscription || Existing->Regions.Num() != InRegions.Num() || Existing->bReplacesSubscription != bInReplacesSubscription)
+			return Fail(EVoxelTerrainResourceAdmission::InvalidRequest);
 		for (int32 Index = 0; Index < InRegions.Num(); ++Index) if (Existing->Regions[Index] != InRegions[Index]) return Fail(EVoxelTerrainResourceAdmission::InvalidRequest);
 		OutError.Reset();
 		return EVoxelTerrainResourceAdmission::Granted;
@@ -2235,6 +2452,7 @@ EVoxelTerrainResourceAdmission FVoxelOverlayReplica::TryExpectTicket(const FGuid
 	FVoxelOverlayReplicaReceiving::FTicket Ticket;
 	Ticket.ResourceLease = MoveTemp(RegionLease);
 	Ticket.Subscription = InSubscription;
+	Ticket.bReplacesSubscription = bInReplacesSubscription;
 	Ticket.Regions.Reserve(InRegions.Num());
 	if (VoxelGenerationAllocation::AllocatedBytes(Ticket.Regions) != RegionBytes) return Fail(EVoxelTerrainResourceAdmission::InvalidRequest);
 	Ticket.Regions.Append(InRegions.GetData(), InRegions.Num());
@@ -2254,14 +2472,71 @@ bool FVoxelOverlayReplica::ExpectTicket(const FGuid& InSubscription, const FGuid
 }
 #endif
 
+bool FVoxelOverlayReplica::FreezeTicketForHandoff(const FGuid& InTicket)
+{
+	check(IsInGameThread());
+	auto* Ticket = Receiving->Tickets.Find(InTicket);
+	if (!Ticket || Ticket->bReadOnlyHandoff) return Ticket != nullptr;
+	bool bReadable = false;
+	for (int32 Index = 0; Index < Ticket->Regions.Num(); ++Index)
+	{
+		const FIntVector& Key = Ticket->Regions[Index];
+		const auto* Region = FindRegion(Key);
+		if (!Region || Region->InitialCoverageTicket != InTicket || GetState(Key) != EVoxelOverlayReplicaState::Complete ||
+			Region->Sequence < Receiving->RequiredSequences.FindRef(Key)) continue;
+		Ticket->ReadableRegions[Index / 64] |= uint64(1) << (Index % 64);
+		bReadable = true;
+	}
+	if (!bReadable) return false;
+	Ticket->bReadOnlyHandoff = true;
+	RetireTicketTransfers(InTicket);
+	return true;
+}
+
+bool FVoxelOverlayReplica::CanReadRegion(const FVoxelOverlayRegionSnapshot* Region) const
+{
+	if (!Region) return false;
+	const auto* Ticket = Receiving->Tickets.Find(Region->InitialCoverageTicket);
+	if (!Ticket) return false;
+	if (!Ticket->bReadOnlyHandoff) return GetState(Region->Region) == EVoxelOverlayReplicaState::Complete;
+	const int32 Index = Ticket->Regions.IndexOfByKey(Region->Region);
+	return Index != INDEX_NONE && (Ticket->ReadableRegions[Index / 64] & (uint64(1) << (Index % 64))) != 0;
+}
+
 void FVoxelOverlayReplica::CancelTicket(const FGuid& InTicket)
 {
 	check(IsInGameThread());
+	if (auto* Ticket = Receiving->Tickets.Find(InTicket))
+	{
+		Ticket->bReadOnlyHandoff = true;
+		for (const auto& Key : Ticket->Regions)
+		{
+			bool bOwned = false;
+			for (const auto& Pair : Receiving->Tickets)
+				if (Pair.Key != InTicket && Pair.Value.Regions.Contains(Key)) { bOwned = true; break; }
+			if (!bOwned)
+			{
+				Receiving->RequiredSequences.Remove(Key);
+				Receiving->States.Remove(Key);
+			}
+		}
+	}
+	RetireTicketTransfers(InTicket);
+	Receiving->Tickets.Remove(InTicket);
+	if (Receiving->Tickets.IsEmpty()) Root.Reset();
+}
+
+void FVoxelOverlayReplica::RetireTicketTransfers(const FGuid& InTicket)
+{
 	if (Preparing && Preparing->CoverageTicket == InTicket && TaskCanceler) TaskCanceler(Preparing->Stamp);
 	if (PendingTask.IsSet() && Preparing && Preparing->CoverageTicket == InTicket) CancelPendingPreparation();
-	if (const auto* Ticket = Receiving->Tickets.Find(InTicket); Ticket && Ticket->Cohort)
-		Receiving->Bytes -= Ticket->Cohort->AllocatedBytes();
-	Receiving->Tickets.Remove(InTicket);
+	if (auto* Ticket = Receiving->Tickets.Find(InTicket))
+	{
+		if (Ticket->Cohort) Receiving->Bytes -= Ticket->Cohort->AllocatedBytes();
+		Ticket->Cohort.Reset();
+		Ticket->Candidate.Reset();
+		Ticket->WindowReceipt = {};
+	}
 	Receiving->CapacityBlockedTickets.Remove(InTicket);
 	Receiving->TicketOrder.Remove(InTicket);
 	for (auto Iterator = Receiving->Regions.CreateIterator(); Iterator; ++Iterator)
@@ -2270,6 +2545,18 @@ void FVoxelOverlayReplica::CancelTicket(const FGuid& InTicket)
 			Receiving->Bytes -= Iterator.Value().StoredBytes;
 			Iterator.RemoveCurrent();
 		}
+	for (auto Iterator = Receiving->Transactions.CreateIterator(); Iterator; ++Iterator)
+	{
+		const auto& Transaction = Iterator.Value();
+		const auto* Sample = Transaction.Header();
+		if (!Sample && !Transaction.Parts.IsEmpty()) Sample = &Transaction.Parts.CreateConstIterator().Value();
+		if (Sample && Sample->CoverageTicket == InTicket)
+		{
+			Receiving->Bytes -= Transaction.StoredBytes;
+			Receiving->DeltaOrder.Remove(Iterator.Key());
+			Iterator.RemoveCurrent();
+		}
+	}
 }
 
 bool FVoxelOverlayReplica::Advance(const int32 InMaximumOperations, FString& OutError)
@@ -2319,7 +2606,7 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 	for (const auto& Key : RegionKeys)
 	{
 		const auto* Region = FindRegion(Key);
-		if (!Region || GetState(Key) != EVoxelOverlayReplicaState::Complete)
+		if (!CanReadRegion(Region))
 		{
 			OutError = TEXT("WaitingOverlay: 请求范围存在未知、缺口或未完成目录");
 			return false;
@@ -2331,7 +2618,7 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 			return false;
 		}
 		for (const auto& Pair : Region->Overlays)
-			ModifiedCount += InBounds.Intersects({Pair.Key * 16, (Pair.Key + FIntVector(1)) * 16}) ? 1 : 0;
+			ModifiedCount += InBounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size}) ? 1 : 0;
 	}
 	const uint64 Peak = VoxelBoundedAllocation::SharedBytes<FRemoteReadLease>() +
 		VoxelBoundedAllocation::SharedBytes<FVoxelOverlaySnapshotSet>() + VoxelBoundedAllocation::ArrayBytes<FRegionPtr>(RegionKeys.Num()) +
@@ -2370,7 +2657,7 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 		ReadLease->Regions.Add(Node->Region);
 		Capture.ReplicaRegionSequences.Add(Key, Node->Region->Sequence);
 		for (const auto& Pair : Node->Region->Overlays)
-			if (InBounds.Intersects({Pair.Key * 16, (Pair.Key + FIntVector(1)) * 16}))
+			if (InBounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size}))
 			{
 				Capture.Resident.PinnedSections.Add(Pair.Key, Pair.Value);
 				Capture.ContentRevisions.Add(Pair.Key, Pair.Value->Revision);
@@ -2388,7 +2675,7 @@ bool FVoxelOverlayReplica::IsCurrent(const FVoxelFineOverlayReadResult& InRead) 
 	for (const auto& Pair : InRead.ReplicaRegionSequences)
 	{
 		const auto* Region = FindRegion(Pair.Key);
-		if (!Region || Region->Sequence != Pair.Value || GetState(Pair.Key) != EVoxelOverlayReplicaState::Complete) return false;
+		if (!CanReadRegion(Region) || Region->Sequence != Pair.Value) return false;
 	}
 	return true;
 }
@@ -2399,10 +2686,8 @@ bool FVoxelOverlayReplica::CaptureVersion(const FVoxelGenerationBounds& InBounds
 {
 	check(IsInGameThread());
 	if (!InBounds.IsValid()) { OutError = TEXT("InvalidRequest: Replica version bounds"); return false; }
-	const FIntVector Min(VoxelGeneration::FloorDivide(InBounds.Min.X, 128),
-		VoxelGeneration::FloorDivide(InBounds.Min.Y, 128), VoxelGeneration::FloorDivide(InBounds.Min.Z, 128));
-	const FIntVector Max(VoxelGeneration::FloorDivide(InBounds.Max.X - 1, 128),
-		VoxelGeneration::FloorDivide(InBounds.Max.Y - 1, 128), VoxelGeneration::FloorDivide(InBounds.Max.Z - 1, 128));
+	const FIntVector Min = VoxelCoord::RegionForCell(InBounds.Min);
+	const FIntVector Max = VoxelCoord::RegionForCell(InBounds.Max - FIntVector(1));
 	const FIntVector Size = Max - Min + FIntVector(1);
 	if (Size.GetMin() <= 0 || Size.GetMax() > FVoxelOverlayRegionCodec::MaximumRegions)
 	{ OutError = TEXT("CapacityUnachievable: Replica version region count"); return false; }
@@ -2414,7 +2699,7 @@ bool FVoxelOverlayReplica::CaptureVersion(const FVoxelGenerationBounds& InBounds
 	{
 		const FIntVector Key(X, Y, Z);
 		const auto* Region = FindRegion(Key);
-		if (!Region || GetState(Key) != EVoxelOverlayReplicaState::Complete ||
+		if (!CanReadRegion(Region) ||
 			(Ticket.IsValid() && Ticket != Region->InitialCoverageTicket))
 		{ OutError = TEXT("WaitingOverlay: 正文与 Halo 未形成完整连续的同一切点"); return false; }
 		Ticket = Region->InitialCoverageTicket;
@@ -2454,7 +2739,7 @@ bool FVoxelOverlayReplica::IsCurrent(const FVoxelFineOverlayVersionProof& InProo
 	for (const auto& Pair : InProof.RegionSequences)
 	{
 		const auto* Region = FindRegion(Pair.Key);
-		if (!Region || Region->Sequence != Pair.Value || GetState(Pair.Key) != EVoxelOverlayReplicaState::Complete) return false;
+		if (!CanReadRegion(Region) || Region->Sequence != Pair.Value) return false;
 	}
 	return true;
 }
@@ -2464,7 +2749,7 @@ bool FVoxelOverlayReplica::LookupSection(const FIntVector& InSection, uint64& Ou
 {
 	const FIntVector Key = FVoxelOverlayRegionCodec::RegionOf(InSection);
 	const auto* Region = FindRegion(Key);
-	if (!Region || GetState(Key) != EVoxelOverlayReplicaState::Complete) return false;
+	if (!CanReadRegion(Region)) return false;
 	const auto* Entry = Region->Directory.Find(InSection);
 	OutRevision = Entry ? Entry->Revision : 0;
 	OutOverlay = Region->Overlays.FindRef(InSection);

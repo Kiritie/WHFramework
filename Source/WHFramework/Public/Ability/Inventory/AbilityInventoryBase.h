@@ -17,6 +17,7 @@ class WHFRAMEWORK_API UAbilityInventoryBase : public UObject
 public:
     UFUNCTION(BlueprintPure)
     FGuid GetInventoryId() const;
+    FGuid GetOwnerId() const;
 
     uint64 GetRevision() const;
 

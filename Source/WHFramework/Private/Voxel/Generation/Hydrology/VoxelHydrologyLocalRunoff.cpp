@@ -31,7 +31,7 @@ FVoxelHydrologyLocalRunoffBuild::~FVoxelHydrologyLocalRunoffBuild()
 {
 }
 
-bool FVoxelHydrologyLocalRunoffBuild::Initialize(const FVoxelHydrologyRegionGraph& InGraph, FString& OutError)
+bool FVoxelHydrologyLocalRunoffBuild::Initialize(const FVoxelHydrologyRegionGraph& InGraph, FString& OutError, bool bInKeepFlowOrder)
 {
 	const int64 Count = int64(InGraph.Width) * InGraph.Height;
 	if (Stage != EStage::None || !InGraph.Fingerprint || !InGraph.Generation || InGraph.CellSize <= 0 ||
@@ -54,6 +54,7 @@ bool FVoxelHydrologyLocalRunoffBuild::Initialize(const FVoxelHydrologyRegionGrap
 	InputFingerprint = InGraph.InputFingerprint;
 	CapturedInputFingerprint = VoxelGeneration::Mix(InGraph.Generation);
 	CellCount = InGraph.Width * InGraph.Height;
+	bKeepFlowOrder = bInKeepFlowOrder;
 	Stage = EStage::Allocate;
 	OutError.Reset();
 	return true;
@@ -69,12 +70,6 @@ int32 FVoxelHydrologyLocalRunoffBuild::IndexOf(const FIntPoint& InCell) const
 	const int64 X = int64(InCell.X) - Result.Minimum.X;
 	const int64 Y = int64(InCell.Y) - Result.Minimum.Y;
 	return X >= 0 && Y >= 0 && X < Result.Width && Y < Result.Height ? int32(X + Y * Result.Width) : INDEX_NONE;
-}
-
-bool FVoxelHydrologyLocalRunoffBuild::IsBoundary(const int32 InIndex) const
-{
-	return InIndex % Result.Width == 0 || InIndex % Result.Width + 1 == Result.Width ||
-		InIndex < Result.Width || InIndex >= CellCount - Result.Width;
 }
 
 bool FVoxelHydrologyLocalRunoffBuild::EventLess(const FEvent& InFirst, const FEvent& InSecond) const
@@ -235,8 +230,10 @@ EVoxelHydrologyRegionStep FVoxelHydrologyLocalRunoffBuild::Advance(const FVoxelH
 		else if (Stage == EStage::Boundary)
 		{
 			if (Cursor == CellCount) { Cursor = 0; Stage = EStage::SpillSeeds; continue; }
+			// Boundary input and its ordered fingerprint visit the full first/last rows and two cells on each inner row.
+			if (Result.Width > 2 && Cursor >= Result.Width && Cursor < CellCount - Result.Width && Cursor % Result.Width == 1)
+				Cursor += Result.Width - 2;
 			auto& Cell = Result.Cells[Cursor];
-			if (!IsBoundary(Cursor)) { ++Cursor; continue; }
 			FBoundary Boundary;
 			Boundary.Index = Cursor;
 			uint64 IncomingRain = 0;
@@ -267,6 +264,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyLocalRunoffBuild::Advance(const FVoxelH
 			}
 			States[Cursor].Control = Boundaries.Add(Boundary);
 			Cell.Potential = Control.Potential;
+			Cell.StepsToReceiver = Control.StepsToReceiver;
 			Cell.Accumulation += IncomingRain;
 			Result.IncomingRainWeight += IncomingRain;
 			++Cursor;
@@ -454,6 +452,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyLocalRunoffBuild::Advance(const FVoxelH
 			Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ uint64(uint32(Cell.Potential.SpillZ)) ^ uint64(Cell.Potential.PlateauDistance));
 			Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ ((uint64(uint32(Cell.ParentCell.X)) << 32) | uint32(Cell.ParentCell.Y)) ^ uint64(Cell.bHasParent));
 			Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ Cell.Accumulation);
+			Result.Fingerprint = VoxelGeneration::Mix(Result.Fingerprint ^ uint64(Cell.StepsToReceiver));
 		}
 	}
 	return EVoxelHydrologyRegionStep::Yielded;
@@ -464,7 +463,7 @@ void FVoxelHydrologyLocalRunoffBuild::FreeScratch()
 	VoxelGenerationAllocation::FreeRetainedArray(States);
 	VoxelGenerationAllocation::FreeRetainedArray(Boundaries);
 	VoxelGenerationAllocation::FreeRetainedArray(Frontier);
-	VoxelGenerationAllocation::FreeRetainedArray(Queue);
+	if (!bKeepFlowOrder) VoxelGenerationAllocation::FreeRetainedArray(Queue);
 }
 
 const FVoxelHydrologyLocalRunoff& FVoxelHydrologyLocalRunoffBuild::GetResult() const
@@ -473,9 +472,16 @@ const FVoxelHydrologyLocalRunoff& FVoxelHydrologyLocalRunoffBuild::GetResult() c
 	return Result;
 }
 
-FVoxelHydrologyLocalRunoff FVoxelHydrologyLocalRunoffBuild::TakeResult()
+FVoxelHydrologyLocalRunoff FVoxelHydrologyLocalRunoffBuild::TakeResult(TArray<int32>* OutFlowOrder)
 {
 	check(Stage == EStage::Ready);
+	if (OutFlowOrder)
+	{
+		check(bKeepFlowOrder && Queue.Num() == CellCount);
+		VoxelGenerationAllocation::FreeRetainedArray(*OutFlowOrder);
+		*OutFlowOrder = MoveTemp(Queue);
+	}
+	else if (bKeepFlowOrder) VoxelGenerationAllocation::FreeRetainedArray(Queue);
 	Stage = EStage::Taken;
 	return MoveTemp(Result);
 }

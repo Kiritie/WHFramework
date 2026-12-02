@@ -18,6 +18,7 @@ struct FVoxelRepresentationSubscriptionState
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> WireLease;
 	TArray<uint8> PendingWire;
+	FVoxelTerrainGeometry PendingGeometry;
 	FIntVector RetirementPosition = FIntVector(MAX_int32);
 	int32 ChangeCursor = 0;
 	int32 LocalCursor = 0;

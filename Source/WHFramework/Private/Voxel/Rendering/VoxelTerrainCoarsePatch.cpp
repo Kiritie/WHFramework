@@ -29,6 +29,7 @@ namespace
 		FNodePtr Base;
 		FNodePtr Children[2];
 		int32 ExclusionCursor = 0;
+		bool bChangedBoundsChecked = false;
 		bool bCoverageChecked = false;
 	};
 
@@ -240,6 +241,8 @@ struct FVoxelTerrainCoarsePatchBuilder::FState
 
 	bool CompleteNode(FNodePtr Node)
 	{
+		NumLeafExclusions = 0;
+		bScanAllLeafExclusions = false;
 		Walk.Pop(EAllowShrinking::No);
 		if (Walk.IsEmpty()) Result->Roots[RootCursor++] = Node;
 		else Walk.Last().Children[Walk.Last().Phase - 1] = Node;
@@ -260,6 +263,10 @@ struct FVoxelTerrainCoarsePatchBuilder::FState
 	TSharedPtr<FVoxelSectionMeshResult, ESPMode::ThreadSafe> Building;
 	TSharedPtr<FVoxelTerrainCoarsePatchPiece, ESPMode::ThreadSafe> FirstPiece;
 	TSharedPtr<FVoxelTerrainCoarsePatchPiece, ESPMode::ThreadSafe> LastPiece;
+	// 一次只裁一个叶子。稠密叶子仍可遍历完整冻结列表，索引开销随 FState 计入租约。
+	int32 LeafExclusions[64];
+	int32 NumLeafExclusions = 0;
+	bool bScanAllLeafExclusions = false;
 	int32 RootCursor = 0;
 	int32 TriangleCursor = 0;
 	bool bComplete = false;
@@ -390,15 +397,37 @@ EVoxelTerrainCoarseMeshProgress FVoxelTerrainCoarsePatchBuilder::Advance(
 		const auto& Range = S.Geometry->Ranges[Frame.Range];
 		if (Frame.Phase == 0)
 		{
-			const bool bAffected = !S.Base || S.ChangedBounds.ContainsByPredicate([&Range](const FBox& Box)
+			if (!Frame.bChangedBoundsChecked)
 			{
-				return Range.WorldCellBounds.Intersect(Box);
-			});
-			if (!bAffected) { S.CompleteNode(Frame.Base); continue; }
+				const bool bAffected = !S.Base || S.ChangedBounds.ContainsByPredicate([&Range](const FBox& Box)
+				{
+					return Range.WorldCellBounds.Intersect(Box);
+				});
+				if (!bAffected) { S.CompleteNode(Frame.Base); continue; }
+				Frame.bChangedBoundsChecked = true;
+			}
 			if (!Frame.bCoverageChecked)
 			{
-				if (Frame.ExclusionCursor == S.Exclusions->Boxes.Num()) { S.CompleteNode(nullptr); continue; }
-				if (!Range.WorldCellBounds.Intersect(S.Exclusions->Boxes[Frame.ExclusionCursor++])) continue;
+				if (Frame.ExclusionCursor < S.Exclusions->Boxes.Num())
+				{
+					const int32 Index = Frame.ExclusionCursor++;
+					const FBox& Exclusion = S.Exclusions->Boxes[Index];
+					if (!Range.WorldCellBounds.Intersect(Exclusion)) continue;
+					if (Range.IsLeaf())
+					{
+						if (Exclusion.IsInsideOrOn(Range.WorldCellBounds.Min) && Exclusion.IsInsideOrOn(Range.WorldCellBounds.Max))
+						{
+							S.TriangleCursor = Range.TriangleCount;
+						}
+						else if (S.NumLeafExclusions < UE_ARRAY_COUNT(S.LeafExclusions))
+						{
+							S.LeafExclusions[S.NumLeafExclusions++] = Index;
+							continue;
+						}
+						else S.bScanAllLeafExclusions = true;
+					}
+				}
+				else if (!S.NumLeafExclusions) { S.CompleteNode(nullptr); continue; }
 				Frame.bCoverageChecked = true;
 			}
 		}
@@ -411,6 +440,11 @@ EVoxelTerrainCoarseMeshProgress FVoxelTerrainCoarsePatchBuilder::Advance(
 				continue;
 			}
 			if (!Frame.Children[0] && !Frame.Children[1]) { S.CompleteNode(nullptr); continue; }
+			if (Frame.Base && Frame.Children[0] == Frame.Base->Children[0] && Frame.Children[1] == Frame.Base->Children[1])
+			{
+				S.CompleteNode(Frame.Base);
+				continue;
+			}
 		}
 		else if (S.TriangleCursor < Range.TriangleCount || !S.Fragments.IsEmpty())
 		{
@@ -438,7 +472,8 @@ EVoxelTerrainCoarseMeshProgress FVoxelTerrainCoarsePatchBuilder::Advance(
 				continue;
 			}
 			const int32 NextBox = S.Fragments.Last().NextBox;
-			if (NextBox == S.Exclusions->Boxes.Num())
+			const int32 BoxCount = S.bScanAllLeafExclusions ? S.Exclusions->Boxes.Num() : S.NumLeafExclusions;
+			if (NextBox == BoxCount)
 			{
 				if (!S.Append(S.Fragments.Last().Polygon))
 				{
@@ -449,7 +484,8 @@ EVoxelTerrainCoarseMeshProgress FVoxelTerrainCoarsePatchBuilder::Advance(
 				S.Fragments.Pop(EAllowShrinking::No);
 				continue;
 			}
-			const FBox& Box = S.Exclusions->Boxes[NextBox];
+			const int32 ExclusionIndex = S.bScanAllLeafExclusions ? NextBox : S.LeafExclusions[NextBox];
+			const FBox& Box = S.Exclusions->Boxes[ExclusionIndex];
 			FBox FragmentBounds(ForceInit);
 			for (const auto& Vertex : S.Fragments.Last().Polygon) FragmentBounds += Vertex.Position;
 			if (!FragmentBounds.Intersect(Box)) { ++S.Fragments.Last().NextBox; continue; }

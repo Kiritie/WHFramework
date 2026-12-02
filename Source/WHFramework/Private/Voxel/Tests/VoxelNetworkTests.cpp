@@ -4,7 +4,8 @@
 #include "Voxel/Network/VoxelNetworkCodec.h"
 #include "Voxel/Network/VoxelRepresentationSync.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
-#include "Voxel/Rendering/VoxelRemotePageBuild.h"
+#include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Tests/VoxelTestUtilities.h"
@@ -115,63 +116,48 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FVoxelNetworkRepresentationDataCodecTest::RunTest(const FString& InParameters)
 {
-	(void)InParameters;
-	FString Error;
 	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
+	const auto Registry = VoxelTest::MakeRegistry();
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(3, FGuid::NewGuid(), 1, {}, 1);
-	FVoxelBinaryBuffer Bytes;
-
-	FVoxelSurfaceTileData Surface;
-	Surface.Key = { FIntPoint(4, -5), 1 };
-	Surface.Side = 2; Surface.Step = 32; Surface.Revision = 18;
-	Surface.RequestId = 2;
-	Surface.Geometry = {{EVoxelTerrainRepresentation::Surface, FIntVector(Surface.Key.Coordinate.X, Surface.Key.Coordinate.Y, 0), Surface.Key.Level},
-		Surface.Step, -128, 128, 17, 23};
-	Surface.GroundZ = { 1, 2, 3, 4 }; Surface.WaterZ = { 4, 3, 2, 1 };
-	Surface.SurfaceStates = { FVoxelBlockState(5, 0), FVoxelBlockState(6, 0), FVoxelBlockState(7, 0), FVoxelBlockState(8, 0) }; Surface.Biome = { 9, 10, 11, 12 };
-	Surface.Flags = { 0, 1, 2, 4 };
-	Surface.DistantCells.Add({FIntVector(128, -160, 5), FIntVector(144, -144, 21),
-		FVoxelBlockState(3, 9), {17, 23}});
-	if (!TestTrue(TEXT("Encode surface data"), FVoxelRepresentationSync::EncodeSurface(Surface, Bytes, Error, Resources, Consumer))) return false;
-	FVoxelSurfaceTileData DecodedSurface;
-	if (!TestTrue(TEXT("Decode surface data"), FVoxelRepresentationSync::DecodeSurface(Bytes.Bytes, DecodedSurface, Error, Resources, Consumer))) return false;
-	TestEqual(TEXT("Surface heights"), DecodedSurface.GroundZ, Surface.GroundZ);
-	TestEqual(TEXT("Surface flags"), DecodedSurface.Flags, Surface.Flags);
-	TestEqual(TEXT("Surface distant cell count"), DecodedSurface.DistantCells.Num(), 1);
-	if (DecodedSurface.DistantCells.Num() == 1)
+	const FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::Surface, FIntVector(-1, 0, 0), 4}, 4, -128, 128, 17, 23};
+	const FVoxelGeometryWireHeader Header{Geometry, 9, 14};
+	FVoxelGenerationBounds Bounds;
+	if (!Geometry.Key.TryBounds(-128, 128, Bounds.Min, Bounds.Max)) return false;
+	const int32 First = VoxelCoord::Section(Bounds.Min).X;
+	FVoxelOverlaySnapshotSet Source;
+	TArray<FIntVector> Ordered;
+	for (int32 Offset = 0; Offset < 5; ++Offset)
 	{
-		TestEqual(TEXT("Surface distant cell bounds"), DecodedSurface.DistantCells[0].Max, Surface.DistantCells[0].Max);
-		TestEqual(TEXT("Surface distant cell material"), DecodedSurface.DistantCells[0].State.Pack(), Surface.DistantCells[0].State.Pack());
-		TestTrue(TEXT("Surface distant tree identity"),
-			DecodedSurface.DistantCells[0].SourceTreeId == Surface.DistantCells[0].SourceTreeId);
+		const FIntVector Key(First + Offset, 0, 0);
+		Ordered.Add(Key);
+		auto& Section = Source.Sections.Add(Key);
+		Section.Section = Key;
+		Section.Revision = Offset + 1;
+		Section.Blocks.Add(4096, FVoxelBlockState{1, 0});
+		Section.Blocks.Add(VoxelBlock::Volume - 1, FVoxelBlockState{});
 	}
-
-	FVoxelMacroTileData Macro;
-	Macro.Key = { FIntPoint(-2, 8), 2 };
-	Macro.Side = 2; Macro.Step = 64; Macro.Revision = 19;
-	Macro.RequestId = 3;
-	Macro.Geometry = {{EVoxelTerrainRepresentation::Macro, FIntVector(Macro.Key.Coordinate.X, Macro.Key.Coordinate.Y, 0), Macro.Key.Level},
-		Macro.Step, -128, 128, 17, 23};
-	Macro.Height = { 11, 12, 13, 14 }; Macro.WaterHeight = { 5, 6, 7, 8 };
-	Macro.WaterKind = {uint8(EVoxelWaterKind::River), uint8(EVoxelWaterKind::Lake),
-		uint8(EVoxelWaterKind::Ocean), uint8(EVoxelWaterKind::None)};
-	Macro.SurfaceStates = { FVoxelBlockState(1, 0), FVoxelBlockState(2, 0), FVoxelBlockState(3, 0), FVoxelBlockState(4, 0) }; Macro.ForestCoverage = { 5, 6, 7, 8 };
-	Macro.LargeStructures.Add({ FIntPoint(4, 5), 6, 7, 8 });
-	Macro.DistantCells.Add({FIntVector(-128, 512, 12), FIntVector(-80, 560, 58),
-		FVoxelBlockState(3, 9), {31, 37}});
-	if (!TestTrue(TEXT("Encode macro data"), FVoxelRepresentationSync::EncodeMacro(Macro, Bytes, Error, Resources, Consumer))) return false;
-	FVoxelMacroTileData DecodedMacro;
-	if (!TestTrue(TEXT("Decode macro data"), FVoxelRepresentationSync::DecodeMacro(Bytes.Bytes, DecodedMacro, Error, Resources, Consumer))) return false;
-	TestEqual(TEXT("Macro height"), DecodedMacro.Height, Macro.Height);
-	TestEqual(TEXT("Macro water semantics"), DecodedMacro.WaterKind, Macro.WaterKind);
-	TestEqual(TEXT("Macro structures"), DecodedMacro.LargeStructures.Num(), 1);
-	TestEqual(TEXT("Macro distant cell count"), DecodedMacro.DistantCells.Num(), 1);
-	if (DecodedMacro.DistantCells.Num() == 1)
+	FString Error;
+	for (uint32 Part = 0; Part < 2; ++Part)
 	{
-		TestEqual(TEXT("Macro distant cell bounds"), DecodedMacro.DistantCells[0].Min, Macro.DistantCells[0].Min);
-		TestEqual(TEXT("Macro distant cell material"), DecodedMacro.DistantCells[0].State.Pack(), Macro.DistantCells[0].State.Pack());
-		TestTrue(TEXT("Macro distant tree identity"),
-			DecodedMacro.DistantCells[0].SourceTreeId == Macro.DistantCells[0].SourceTreeId);
+		FVoxelBinaryBuffer Bytes;
+		FVoxelOverlaySectionPage Selection{Part, FVoxelRepresentationSync::SectionsPerPart};
+		TConstArrayView<FIntVector> Selected(Ordered);
+		if (!Selection.Select(Selected)) return false;
+		FVoxelOverlaySnapshotSet Slice;
+		for (const auto& Key : Selected) Slice.Sections.Add(Key, Source.Sections.FindChecked(Key));
+		if (!TestTrue(TEXT("Encode sparse overlay"), FVoxelRepresentationSync::EncodeSparsePart(Header, Part,
+			Bounds, Slice, Bytes, Error, Resources, Consumer))) return false;
+		TestEqual(TEXT("Only the final fragment completes the cut"), Selection.bLast, Part == 1);
+		TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe> Read;
+		if (!TestTrue(TEXT("Decode sparse overlay"), FVoxelRepresentationSync::DecodeSparsePart(Bytes.Bytes, Header,
+			Part, Bounds, *Registry, Read, Error, Resources, Consumer))) return false;
+		TestEqual(TEXT("Partition actual edited sections"), Read->Num(), Part ? 1 : 4);
+		const auto* Section = Read->Find(FIntVector(First + int32(Part) * FVoxelRepresentationSync::SectionsPerPart, 0, 0));
+		if (!TestNotNull(TEXT("Negative-coordinate section is present"), Section)) return false;
+		TestEqual(TEXT("Index beyond the old 16-cube domain survives"), Section->Blocks.FindChecked(4096).TypeId, uint16(1));
+		TestTrue(TEXT("Explicit air in last cell survives"), Section->Blocks.FindChecked(VoxelBlock::Volume - 1).IsAir());
+		TestFalse(TEXT("Stale part cannot satisfy a new request"), FVoxelRepresentationSync::DecodeSparsePart(Bytes.Bytes,
+			{Geometry, 10, 14}, Part, Bounds, *Registry, Read, Error, Resources, Consumer));
 	}
 	return true;
 }
@@ -246,60 +232,38 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FVoxelNetworkFrozenPageCodecRetryTest::RunTest(const FString& InParameters)
 {
-	(void)InParameters;
 	const auto Config = VoxelTest::MakeGenerationConfig();
-	const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
-	const auto Generator = MakeShared<const FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache);
 	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(72, FGuid::NewGuid(), 1, {}, 1);
-	FVoxelTerrainResourceLimits Limits;
-	Limits.WorkingBytes = 64 * 1024;
-	if (!Resources->Configure(Limits)) return false;
+	const auto Registry = VoxelTest::MakeRegistry();
 	FVoxelRepresentationBuildInput Input;
 	Input.Request.Type = EVoxelRepresentationWireType::SurfaceProxy;
 	Input.Request.Key = {FIntVector(8, -4, 0), 1};
 	Input.Request.Serial = 37;
-	Input.Settings = Config->Recipe->Settings;
-	Input.Config = Config; Input.Cache = Cache; Input.Generator = Generator; Input.Registry = VoxelTest::MakeRegistry();
+	const auto Settings = Config->Recipe->Settings;
 	Input.Request.Geometry = {{EVoxelTerrainRepresentation::Surface, Input.Request.Key.Coordinate, 1},
-		1, Input.Settings.MinZ, Input.Settings.MaxZ, 17, 23};
+		1, Settings.MinZ, Settings.MaxZ, 17, 23};
 	Input.Revision = 19;
 	Input.OverlayCapture.WorldEpoch = 72;
-	if (!Input.Request.Geometry.Key.TryBounds(Input.Settings.MinZ, Input.Settings.MaxZ,
-		Input.OverlayCapture.Bounds.Min, Input.OverlayCapture.Bounds.Max)) return false;
-	Input.OverlayCapture.Manifest.Settings = Input.Settings;
-	Input.OverlayCapture.Registry = Input.Registry;
+	if (!Input.Request.Geometry.Key.TryBounds(Settings.MinZ, Settings.MaxZ, Input.OverlayCapture.Bounds.Min, Input.OverlayCapture.Bounds.Max)) return false;
+	Input.OverlayCapture.Manifest.Settings = Settings;
+	Input.OverlayCapture.Registry = Registry;
 	Input.OverlayCapture.ReadLeaseSet = FVoxelRegionStore::CreateOverlayReadLeaseSet(Input.OverlayCapture);
-	const FVoxelTerrainGeometry ExpectedGeometry = Input.Request.Geometry;
+	const auto Bounds = Input.OverlayCapture.Bounds;
+	const FVoxelGeometryWireHeader Header{Input.Request.Geometry, 37, 19};
 	FVoxelRepresentationPageBuild Build(Resources, Consumer);
 	FString Error;
-	if (!TestTrue(TEXT("Frozen page initializes"), Build.Initialize(MoveTemp(Input), Error))) return false;
+	if (!TestTrue(TEXT("Frozen sparse scope initializes"), Build.Initialize(MoveTemp(Input), Error))) return false;
 	FVoxelBinaryBuffer Encoded;
-	bool bComplete = false;
-	bool bBlocked = false;
-	for (int32 StepIndex = 0; StepIndex < 4096 && !bBlocked; ++StepIndex)
-	{
-		if (!Build.Advance(Encoded, bComplete, Error))
-		{
-			bBlocked = Error.StartsWith(TEXT("CapacityBlocked")) || Error.StartsWith(TEXT("CapacityUnachievable"));
-			break;
-		}
-	}
-	if (!TestTrue(TEXT("Real page generation reaches a codec capacity wait"), bBlocked)) return false;
-	TestFalse(TEXT("Capacity failure does not publish completion"), bComplete);
-	TestTrue(TEXT("No partial encoded body is accepted"), Encoded.Bytes.IsEmpty());
-	const auto OriginalSnapshot = Build.GetOverlayReadResult().Snapshot;
-	Limits.WorkingBytes = 256ull * 1024 * 1024;
-	if (!Resources->Configure(Limits)) return false;
-	if (!TestTrue(TEXT("One retry encodes the retained generated body"), Build.Advance(Encoded, bComplete, Error)) ||
-		!TestTrue(TEXT("Retry completes without rebuilding/taking page twice"), bComplete)) return false;
-	TestTrue(TEXT("Retry retains original overlay proof"), Build.GetOverlayReadResult().Snapshot == OriginalSnapshot);
-	FVoxelSurfaceTileData Decoded;
-	if (!TestTrue(TEXT("Retained encoded page decodes"), FVoxelRepresentationSync::DecodeSurface(
-		Encoded.Bytes, Decoded, Error, Resources, Consumer))) return false;
-	TestTrue(TEXT("Retry preserves complete geometry"), Decoded.Geometry == ExpectedGeometry);
-	TestEqual(TEXT("Retry preserves request serial"), Decoded.RequestId, uint64(37));
-	TestEqual(TEXT("Retry preserves content revision"), Decoded.Revision, uint64(19));
+	bool Complete = false;
+	for (int32 Step = 0; Step < 16 && !Complete; ++Step)
+		if (!TestTrue(TEXT("Pinned sparse read makes progress"), Build.Advance(Encoded, Complete, Error))) return false;
+	if (!TestTrue(TEXT("Empty scope is explicitly completed"), Complete && Build.IsLastPart())) return false;
+	TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe> Read;
+	if (!TestTrue(TEXT("Empty authority proof decodes"), FVoxelRepresentationSync::DecodeSparsePart(Encoded.Bytes,
+		Header, 0, Bounds, *Registry, Read, Error, Resources, Consumer))) return false;
+	TestEqual(TEXT("No generated column data over the network"), Read->Num(), 0);
+	TestFalse(TEXT("Frozen result cannot be consumed twice"), Build.Advance(Encoded, Complete, Error));
 	return true;
 }
 
@@ -311,18 +275,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FVoxelNetworkRemoteAdmissionCapacityTest::RunTest(const FString& InParameters)
 {
 	(void)InParameters;
-	FVoxelTerrainGeometry Geometry{{EVoxelTerrainRepresentation::Surface, {}, 1}, 2, -128, 128, 17, 23};
-	TestTrue(TEXT("Actual Proxy geometry is admitted"), FVoxelRemotePageBuild::RawCapacity(Geometry) > 0);
-	Geometry.SampleStepCells = 0;
-	TestEqual(TEXT("Zero sampling rejected before division"), FVoxelRemotePageBuild::RawCapacity(Geometry), uint64(0));
-	Geometry.SampleStepCells = 2; Geometry.Key.Level = 0;
-	TestEqual(TEXT("Proxy L0 cannot enter the remote coarse chain"), FVoxelRemotePageBuild::RawCapacity(Geometry), uint64(0));
-	Geometry.Key.Representation = EVoxelTerrainRepresentation::Fine; Geometry.SampleStepCells = 1;
-	TestEqual(TEXT("Fine is not a remote coarse representation"), FVoxelRemotePageBuild::RawCapacity(Geometry), uint64(0));
-	Geometry.Key = {EVoxelTerrainRepresentation::Surface, {}, 5}; Geometry.SampleStepCells = 2;
-	TestTrue(TEXT("Actual 256-sample column is admitted"), FVoxelRemotePageBuild::RawCapacity(Geometry) > 0);
-	Geometry.Key.Level = 6;
-	TestEqual(TEXT("512-sample column cannot overrun wire/mesh limits"), FVoxelRemotePageBuild::RawCapacity(Geometry), uint64(0));
+	TestTrue(TEXT("A full sparse fragment fits the protocol transfer"), FVoxelRepresentationSync::MaximumRawPartBytes + 1024 < FVoxelNetworkCodec::MaxRepresentationBytes);
 
 	const auto Resources = MakeShared<FVoxelTerrainResources, ESPMode::ThreadSafe>();
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(73, FGuid::NewGuid(), 1, {}, 1);

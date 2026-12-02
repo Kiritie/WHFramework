@@ -4,6 +4,7 @@
 #include "Templates/Atomic.h"
 #include "Templates/SharedPointer.h"
 #include "Voxel/Runtime/VoxelBlockState.h"
+#include "Voxel/Runtime/VoxelNaturalSectionSummary.h"
 #include "Voxel/Save/VoxelDeltaTypes.h"
 
 class FVoxelTerrainResourceLease;
@@ -158,6 +159,7 @@ struct WHFRAMEWORK_API FVoxelSection
     uint64 CustomRegionMask = 0;
     // 仅在自然基底已校验且不含方块实体时由生成任务写入。
     TOptional<uint64> PlainNaturalCustomRegionMask;
+    FVoxelNaturalSectionSummary NaturalSummary;
 
     /**
      * 只存相对 Natural Base 的差异。

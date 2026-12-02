@@ -5,7 +5,8 @@
 #include "Ability/Inventory/InventoryItemRegistry.h"
 #include "Voxel/Interaction/VoxelInventoryDomainBridge.h"
 #include "Voxel/Save/InventoryVoxelEntityCodec.h"
-#include "Misc/SecureHash.h"
+#include "Hash/Blake3.h"
+#include "Voxel/Network/VoxelNetworkCodec.h"
 #include "Voxel/Rendering/VoxelStreamingGeometry.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 
@@ -225,31 +226,123 @@ UAbilityInventoryBase* UVoxelModule::ResolveInventory(
 	return Agent ? Agent->GetInventory() : nullptr;
 }
 
+TOptional<bool> UVoxelModule::FindCommittedEdit(const FGuid& InEventId, TConstArrayView<uint8> InFingerprint) const
+{
+	return {};
+}
+
+namespace
+{
+	FGuid MakeEditEvent(const FGuid& InWorld, const FGuid& InStore, const FGuid& InOwner, const FGuid& InOperation)
+	{
+		FVoxelByteWriter Writer(64);
+		Writer.Guid(InWorld);
+		Writer.Guid(InStore);
+		Writer.Guid(InOwner);
+		Writer.Guid(InOperation);
+		TArray<uint8> Identity;
+		if (!Writer.Finish(Identity)) return {};
+		const FBlake3Hash Hash = FBlake3::HashBuffer(Identity.GetData(), Identity.Num());
+		FVoxelByteReader Reader(MakeArrayView(Hash.GetBytes()));
+		return Reader.Guid();
+	}
+
+	bool FingerprintEdit(const FVoxelEditIntent& InIntent, TArray<uint8>& Out)
+	{
+		FVoxelEditIntent Identity = InIntent;
+		Identity.RequestId = 1;
+		Identity.bConfirmOnly = false;
+		// Standalone world coordinates may exceed the 32-bit network origin. Preserve the same centimetre quantization.
+		Identity.Origin = FVector::ZeroVector;
+		TArray<uint8> Body;
+		if (!FVoxelNetworkCodec::EncodeIntent(Identity, Body) || InIntent.Origin.ContainsNaN()) return false;
+		FBlake3 Hasher;
+		Hasher.Update(Body.GetData(), Body.Num());
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			if (FMath::Abs(InIntent.Origin[Axis]) >= double(MAX_int64)) return false;
+			const int64 Centimetres = FMath::RoundToInt64(InIntent.Origin[Axis]);
+			uint8 Bytes[8];
+			for (int32 Index = 0; Index < 8; ++Index) Bytes[Index] = uint8(uint64(Centimetres) >> (8 * Index));
+			Hasher.Update(Bytes, sizeof(Bytes));
+		}
+		const FBlake3Hash Hash = Hasher.Finalize();
+		Out.Append(Hash.GetBytes(), sizeof(Hash.GetBytes()));
+		return true;
+	}
+}
+
 FVoxelEditReply UVoxelModule::ExecuteIntent(
 	APlayerController* InController,
 	AActor* InSource,
 	const FVoxelEditIntent& InIntent,
-	bool bTrustedStandaloneCreative)
+	bool bTrustedStandaloneCreative,
+	bool bConfirmOnly)
 {
 	FVoxelEditReply Reply;
 	Reply.RequestId = InIntent.RequestId;
+	Reply.OperationId = InIntent.OperationId;
 	Reply.Code = EVoxelEditCode::Rejected;
-	if (!InIntent.RequestId || !InSource || IsWorldSaveSuspended() || bMutating || !IsReady() || !IsAuthority())
+	bConfirmOnly |= InIntent.bConfirmOnly;
+	if (!InIntent.RequestId || !InIntent.OperationId.IsValid() || !InSource || !IsAuthority() ||
+		InIntent.Action == EVoxelEditAction::None || InIntent.Action > EVoxelEditAction::Use) return Reply;
+	if (IsWorldSaveSuspended() || bMutating || !IsReady())
 	{
-		Reply.Code = EVoxelEditCode::Busy;
+		Reply.Code = bConfirmOnly ? EVoxelEditCode::ConfirmationPending : EVoxelEditCode::Busy;
 		return Reply;
 	}
 	UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
 	if (!System || !System->IsReady() || System->IsArchiveFrozen())
 	{
-		Reply.Code = EVoxelEditCode::Busy;
+		Reply.Code = bConfirmOnly ? EVoxelEditCode::ConfirmationPending : EVoxelEditCode::Busy;
 		Reply.Reason = TEXT("Inventory.WorldNotReadyOrSaving");
 		return Reply;
 	}
-	if (!InIntent.InventoryStoreId.IsValid() || InIntent.InventoryStoreId != System->GetStoreId())
+	if (!InIntent.InventoryStoreId.IsValid())
 	{
 		Reply.Code = EVoxelEditCode::Stale;
 		Reply.Reason = TEXT("Inventory.StoreChanged");
+		return Reply;
+	}
+	UAbilityInventoryBase* Inventory = ResolveInventory(InController, InSource);
+	FGuid EventId;
+	TArray<uint8> Fingerprint;
+	if (InIntent.Action == EVoxelEditAction::Place || InIntent.Action == EVoxelEditAction::BreakPulse || InIntent.Action == EVoxelEditAction::Use)
+	{
+		const FGuid Owner = Inventory ? Inventory->GetOwnerId() : System->GetWorldId();
+		if ((!Inventory && !(bTrustedStandaloneCreative && GetWorld()->GetNetMode() == NM_Standalone)) || !Owner.IsValid())
+		{
+			Reply.Code = bConfirmOnly ? EVoxelEditCode::ConfirmationPending : EVoxelEditCode::Busy;
+			Reply.Reason = TEXT("Inventory.OwnerNotReady");
+			return Reply;
+		}
+		EventId = MakeEditEvent(System->GetWorldId(), InIntent.InventoryStoreId, Owner, InIntent.OperationId);
+		if (!EventId.IsValid() || !FingerprintEdit(InIntent, Fingerprint)) return Reply;
+		if (const TOptional<bool> Recorded = FindCommittedEdit(EventId, Fingerprint); Recorded.IsSet())
+		{
+			Reply.Code = Recorded.GetValue() ? EVoxelEditCode::Accepted : EVoxelEditCode::Rejected;
+			if (!Recorded.GetValue()) Reply.Reason = TEXT("Voxel.OperationIdentityMismatch");
+			return Reply;
+		}
+		if (!bConfirmOnly && GetWorld()->GetNetMode() != NM_Standalone &&
+			(!Inventory || InIntent.ExpectedInventoryId != Inventory->GetInventoryId()))
+		{
+			Reply.Code = EVoxelEditCode::Stale;
+			Reply.Reason = TEXT("Inventory.ControlledOwnerChanged");
+			return Reply;
+		}
+	}
+	// A saved descendant may contain the original receipt. A missing receipt never authorizes a write into a different branch.
+	if (InIntent.InventoryStoreId != System->GetStoreId())
+	{
+		Reply.Code = EVoxelEditCode::Stale;
+		Reply.Reason = TEXT("Inventory.StoreChanged");
+		return Reply;
+	}
+	if (bConfirmOnly)
+	{
+		Reply.Code = EVoxelEditCode::Stale;
+		Reply.Reason = TEXT("Voxel.EditNotCommitted");
 		return Reply;
 	}
 	if (InIntent.Action == EVoxelEditAction::BreakCancel)
@@ -320,7 +413,6 @@ FVoxelEditReply UVoxelModule::ExecuteIntent(
 
     const UVoxelAgentComponent* Agent = InSource->FindComponentByClass<UVoxelAgentComponent>();
     bTrustedStandaloneCreative = bTrustedStandaloneCreative && GetWorld()->GetNetMode() == NM_Standalone && Agent && Agent->bCreativeInStandalone;
-    UAbilityInventoryBase* Inventory = ResolveInventory(InController, InSource);
     if ((!Inventory && !bTrustedStandaloneCreative) || !InventoryBridge || !InventoryContribution)
     {
         Reply.Reason = TEXT("Inventory.WorldNotReady");
@@ -392,16 +484,8 @@ FVoxelEditReply UVoxelModule::ExecuteIntent(
         return Reply;
     }
     Plan.RequestId = InIntent.RequestId;
-    const FString EventText = FString::Printf(TEXT("Voxel/%s/%s/%s/%llu/%d"),
-        *System->GetWorldEpoch().ToString(EGuidFormats::Digits), *System->GetStoreId().ToString(EGuidFormats::Digits), *Snapshot.OwnerId.ToString(EGuidFormats::Digits),
-        InIntent.RequestId, static_cast<int32>(InIntent.Action));
-    const FTCHARToUTF8 EventUtf8(*EventText);
-    FMD5 EventHash;
-    EventHash.Update(reinterpret_cast<const uint8*>(EventUtf8.Get()), EventUtf8.Length());
-    uint8 EventDigest[16];
-    EventHash.Final(EventDigest);
-    FVoxelByteReader EventReader(MakeArrayView(EventDigest));
-    Plan.EventId = EventReader.Guid();
+    Plan.EventId = EventId;
+    Plan.RequestFingerprint = MoveTemp(Fingerprint);
     FInventoryBatchRequest Request;
     if(Slot && Plan.Cost > 0)
     {

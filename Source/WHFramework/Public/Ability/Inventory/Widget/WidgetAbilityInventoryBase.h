@@ -193,6 +193,8 @@ private:
     TMap<uint64, TArray<FString>> PendingSlots;
     FInventoryClientRequest SplitRequest;
     FInventoryStackSignature SplitSignature;
+    uint64 SplitSourceRevision = 0;
+    uint64 SplitTargetRevision = 0;
     FGuid SplitWorldEpoch;
     FGuid SplitSourceSessionId;
     FGuid SplitTargetSessionId;
@@ -203,6 +205,7 @@ private:
     FDelegateHandle SnapshotHandle;
     FDelegateHandle DeltaHandle;
     FDelegateHandle ResultHandle;
+    FDelegateHandle RetiredResultHandle;
     FDelegateHandle QueuedHandle;
     FDelegateHandle ClosedHandle;
 
@@ -214,6 +217,7 @@ private:
     void HandleSnapshot(const FInventorySnapshot& InSnapshot);
     void HandleDelta(const FInventoryDelta& InDelta);
     void HandleResult(const FInventoryCommandResult& InResult);
+    void HandleRetiredSlotResult(const FInventoryClientRequestReceipt& InReceipt);
     void HandleRequestQueued(const FInventoryClientRequest& InRequest);
     TArray<FString> CollectRequestSlots(const FInventoryClientRequest& InRequest) const;
     void HandleClosed(const FGuid& InInventoryId, EInventoryResultCode InReason);

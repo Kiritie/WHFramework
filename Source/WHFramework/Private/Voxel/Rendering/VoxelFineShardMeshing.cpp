@@ -53,12 +53,17 @@ namespace
 		return EVoxelMeshCollisionMode::None;
 	}
 
+	bool SupportsSharedBlockingMesh(const FVoxelRuntimeDefinition& InDefinition)
+	{
+		return InDefinition.bSolid ? InDefinition.bOccludes && InDefinition.Shape == EVoxelShapeKind::FullCube : !InDefinition.bOccludes;
+	}
+
 	bool SupportsSharedBlockingMesh(const FVoxelBlockState InBlock, const FVoxelRegistrySnapshot& InRegistry)
 	{
 		if (InBlock.IsAir()) return true;
 		const auto* Definition = InRegistry.Find(InBlock.TypeId);
 		if (!Definition) return false;
-		return Definition->bSolid ? Definition->bOccludes && Definition->Shape == EVoxelShapeKind::FullCube : !Definition->bOccludes;
+		return SupportsSharedBlockingMesh(*Definition);
 	}
 
 	int32 LowerBound(const TArray<FBatchPlan>& InPlans, const uint32 InKey)
@@ -116,22 +121,35 @@ namespace
 
 	bool PrimitiveBound(const FVoxelSectionSnapshot& InSource, const FIntVector& InOffset, const int32 InSide,
 		const FVoxelRegistrySnapshot& InRegistry, const FVoxelShapeRegistry& InShapes,
-		const TAtomic<bool>& InCancel, int32& OutBound, bool& OutKnownEmpty, bool& OutCollisionMeshCompatible)
+		const TAtomic<bool>& InCancel, int32& OutBound, int32& OutLocalModelCount, bool& OutKnownEmpty, bool& OutCollisionMeshCompatible)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineClassifyPiece);
+		const int32 GridSide = InSource.GridSide;
+		if (GridSide <= 0 || GridSide > 64 || InSide <= 0 || InSide > GridSide || InOffset.GetMin() < 0 ||
+			InOffset.GetMax() > GridSide - InSide || InSource.Blocks.Num() != GridSide * GridSide * GridSide) return false;
 		uint64 Count = 0;
 		bool bClosedCubes = true;
+		OutLocalModelCount = 0;
 		OutKnownEmpty = false;
 		OutCollisionMeshCompatible = true;
+		const bool bFullSlab = InSide == GridSide;
+		const int32 Rows = bFullSlab ? 1 : InSide;
+		const int32 RowLength = bFullSlab ? GridSide * GridSide : InSide;
 		for (int32 Z = 0; Z < InSide; ++Z)
 		{
 			if (InCancel.Load()) return false;
-			for (int32 Y = 0; Y < InSide; ++Y)
+			for (int32 Y = 0; Y < Rows; ++Y)
 			{
-				for (int32 X = 0; X < InSide; ++X)
+				const int32 First = InOffset.X + GridSide * (InOffset.Y + Y + GridSide * (InOffset.Z + Z));
+				const uint32* Cursor = InSource.Blocks.GetData() + First;
+				const uint32* End = Cursor + RowLength;
+				while (Cursor != End)
 				{
-					FVoxelBlockState Block;
-					if (!InSource.TrySample(InOffset + FIntVector(X, Y, Z), Block)) return false;
-					OutCollisionMeshCompatible &= SupportsSharedBlockingMesh(Block, InRegistry);
+					const uint32* Run = Cursor++;
+					const uint32 Packed = *Run;
+					while (Cursor != End && *Cursor == Packed) ++Cursor;
+					const int32 Length = int32(Cursor - Run);
+					const FVoxelBlockState Block = FVoxelBlockState::Unpack(Packed);
 					if (Block.IsAir())
 					{
 						bClosedCubes = false;
@@ -140,13 +158,16 @@ namespace
 					const auto* Definition = InRegistry.Find(Block.TypeId);
 					const auto* Shape = Definition ? Definition->FindShape(InShapes, Block.State) : nullptr;
 					if (!Shape) return false;
+					OutCollisionMeshCompatible &= SupportsSharedBlockingMesh(*Definition);
 					bClosedCubes &= Definition->Shape == EVoxelShapeKind::FullCube && Definition->bOccludes &&
 						(Shape->OcclusionMask & 0x3f) == 0x3f;
 					if (Definition->Shape == EVoxelShapeKind::Custom)
 					{
-						++Count;
+						if (Definition->WorldRenderMesh.IsNull()) return false;
+						OutLocalModelCount += Length;
+						Count += Length;
 					}
-					else Count += Definition->Shape == EVoxelShapeKind::FullCube ? 6 : Shape->Quads.Num();
+					else Count += uint64(Length) * (Definition->Shape == EVoxelShapeKind::FullCube ? 6 : Shape->Quads.Num());
 					if (Count > MAX_int32) return false;
 				}
 			}
@@ -166,6 +187,10 @@ namespace
 			const int32 Axis = Face / 2;
 			const int32 U = (Axis + 1) % 3;
 			const int32 V = (Axis + 2) % 3;
+			const FIntVector Direction = VoxelCoord::Direction(Face);
+			FVoxelBlockState PreviousCurrent;
+			FVoxelBlockState PreviousNeighbor;
+			bool bHaveHiddenPair = false;
 			for (int32 Y = 0; Y < InSide; ++Y)
 			{
 				for (int32 X = 0; X < InSide; ++X)
@@ -177,9 +202,13 @@ namespace
 					FVoxelBlockState Current;
 					FVoxelBlockState Neighbor;
 					if (!InSource.TrySample(Cell, Current) ||
-						!InSource.TrySample(Cell + VoxelCoord::Direction(Face), Neighbor)) return false;
+						!InSource.TrySample(Cell + Direction, Neighbor)) return false;
+					if (bHaveHiddenPair && Current == PreviousCurrent && Neighbor == PreviousNeighbor) continue;
 					OutCollisionMeshCompatible &= SupportsSharedBlockingMesh(Neighbor, InRegistry);
 					if (VoxelFaceVisibility::ShouldRender(InRegistry, InShapes, Current, Neighbor, Face, nullptr)) return true;
+					PreviousCurrent = Current;
+					PreviousNeighbor = Neighbor;
+					bHaveHiddenPair = true;
 				}
 			}
 		}
@@ -189,7 +218,7 @@ namespace
 
 	template<typename InstanceEmitterType>
 	bool VisitWorldModelInstances(const FVoxelFineShardSamples& InSamples, const FVoxelFineShardKey& InPiece,
-		const FIntVector& InOffset, const FVoxelRegistrySnapshot& InRegistry, const TAtomic<bool>& InCancel,
+		const FIntVector& InOffset, int32 InLocalModelCount, const FVoxelRegistrySnapshot& InRegistry, const TAtomic<bool>& InCancel,
 		InstanceEmitterType&& InEmitInstance)
 	{
 		const int32 InSide = InPiece.SideCells;
@@ -199,12 +228,12 @@ namespace
 			InEmitInstance(Definition, Owner, Presentation);
 			return true;
 		};
-		for (int32 Z = 0; Z < InSide; ++Z)
+		for (int32 Z = 0; Z < InSide && InLocalModelCount > 0; ++Z)
 		{
 			if (InCancel.Load()) return false;
-			for (int32 Y = 0; Y < InSide; ++Y)
+			for (int32 Y = 0; Y < InSide && InLocalModelCount > 0; ++Y)
 			{
-				for (int32 X = 0; X < InSide; ++X)
+				for (int32 X = 0; X < InSide && InLocalModelCount > 0; ++X)
 				{
 					const FIntVector Cell(X, Y, Z);
 					FVoxelBlockState Block;
@@ -212,9 +241,11 @@ namespace
 					const FVoxelRuntimeDefinition* Definition = InRegistry.Find(Block.TypeId);
 					if (!Definition || Definition->Shape != EVoxelShapeKind::Custom) continue;
 					if (!EmitModel(*Definition, Cell, Cell)) return false;
+					--InLocalModelCount;
 				}
 			}
 		}
+		if (InLocalModelCount != 0) return false;
 		const auto Bounds = InPiece.Bounds();
 		for (const FVoxelFineExternalModel& Model : InSamples.ExternalModels)
 		{
@@ -480,7 +511,10 @@ bool FVoxelFineShardMeshing::Initialize(const uint64 InMaximumPieceBytes,
 			static_cast<const FVoxelFineShardMeshing*>(InContext)->VisitResourceSources(InVisit);
 		});
 	const int32 Side = Samples->Attempt.Input.Shard.SideCells;
-	if (Samples->Snapshot.GridSide != Side || Samples->Snapshot.Blocks.Num() != Side * Side * Side)
+	const bool bProvenEmpty = Samples->EmptyProof != EVoxelFineEmptyProof::None;
+	if (Samples->Snapshot.GridSide != Side ||
+		(bProvenEmpty && (Side != VoxelBlock::Size || !Samples->ExternalModels.IsEmpty())) ||
+		Samples->Snapshot.Blocks.Num() != (bProvenEmpty ? 0 : Side * Side * Side))
 	{
 		OutError = TEXT("Fine samples have an invalid grid");
 		return false;
@@ -493,7 +527,7 @@ bool FVoxelFineShardMeshing::Initialize(const uint64 InMaximumPieceBytes,
 			return false;
 		}
 	}
-	for (int32 Face = 0; Face < 6; ++Face)
+	for (int32 Face = 0; !bProvenEmpty && Face < 6; ++Face)
 	{
 		if (!Samples->Snapshot.Known[Face] || Samples->Snapshot.Halo[Face].Num() != Side * Side)
 		{
@@ -554,6 +588,7 @@ bool FVoxelFineShardMeshing::Initialize(const uint64 InMaximumPieceBytes,
 	Geometry->RegistrationLease = Samples->RegistrationLease;
 	Geometry->OverlayVersion = Samples->OverlayVersion;
 	Geometry->bKnownEmpty = true;
+	Geometry->EmptyProof = Samples->EmptyProof;
 	if (!ReserveMetadata(Count, Count, OutError))
 	{
 		Abort();
@@ -713,9 +748,10 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	const FVoxelFineShardKey Key = Pending.Last();
 	const FIntVector Offset = Key.Min - Samples->Attempt.Input.Shard.Min;
 	int32 Bound = 0;
-	bool bKnownEmpty = false;
-	bool bCollisionMeshCompatible = false;
-	if (!PrimitiveBound(Samples->Snapshot, Offset, Key.SideCells, *Registry, *Shapes, InCancel, Bound, bKnownEmpty,
+	int32 LocalModelCount = 0;
+	bool bKnownEmpty = Samples->EmptyProof != EVoxelFineEmptyProof::None;
+	bool bCollisionMeshCompatible = bKnownEmpty;
+	if (!bKnownEmpty && !PrimitiveBound(Samples->Snapshot, Offset, Key.SideCells, *Registry, *Shapes, InCancel, Bound, LocalModelCount, bKnownEmpty,
 		bCollisionMeshCompatible))
 	{
 		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("Invalid Fine primitive input");
@@ -725,11 +761,12 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	}
 	const auto PieceBounds = Key.Bounds();
 	int64 TotalBound = Bound;
+	int64 WorldModelCount = LocalModelCount;
 	for (const FVoxelFineExternalModel& Model : Samples->ExternalModels)
 	{
 		if (!PieceBounds.Contains(Model.PresentationCell)) continue;
 		const auto* Definition = Registry->Find(Model.TypeId);
-		if (!Definition || Definition->Shape != EVoxelShapeKind::Custom)
+		if (!Definition || Definition->Shape != EVoxelShapeKind::Custom || Definition->WorldRenderMesh.IsNull())
 		{
 			OutError = TEXT("Invalid Fine external model");
 			Abort();
@@ -737,6 +774,7 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 			return State;
 		}
 		++TotalBound;
+		++WorldModelCount;
 		bKnownEmpty = false;
 		bCollisionMeshCompatible &= !Definition->bSolid && !Definition->bOccludes;
 	}
@@ -834,6 +872,7 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	}
 	FBuildPlan Plan;
 	Plan.Estimate = Minimum;
+	Plan.WorldModelCount = int32(WorldModelCount);
 	TArray<FFineFaceKey> Mask;
 	if (!Reserve(Plan.Batches, Bound, ArrayBytes<FBatchPlan>(Bound)) ||
 		!Reserve(Mask, MaskCells, Minimum.MaskBytes))
@@ -871,17 +910,6 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	if (!bKnownEmpty && !VisitPiecePrimitives(Mask, CountEmitter))
 	{
 		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: Fine count traversal");
-		Abort();
-		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
-		return State;
-	}
-	const auto CountInstance = [&](const FVoxelRuntimeDefinition&, const FIntVector&, const FIntVector&)
-	{
-		++Plan.WorldModelCount;
-	};
-	if (!bKnownEmpty && !VisitWorldModelInstances(*Samples, Key, Offset, *Registry, InCancel, CountInstance))
-	{
-		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: custom mesh count traversal");
 		Abort();
 		State = InCancel.Load() ? EVoxelFineBuildProgress::Canceled : EVoxelFineBuildProgress::Failed;
 		return State;
@@ -1021,7 +1049,7 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	{
 		Candidate->WorldModelInstances.Add({Key.Min + Owner, Definition.TypeId, GetAtomIndex(Presentation)});
 	};
-	if (!bKnownEmpty && !VisitWorldModelInstances(*Samples, Key, Offset, *Registry, InCancel, BuildInstance))
+	if (Plan.WorldModelCount > 0 && !VisitWorldModelInstances(*Samples, Key, Offset, LocalModelCount, *Registry, InCancel, BuildInstance))
 	{
 		OutError = InCancel.Load() ? TEXT("Canceled") : TEXT("EstimateMismatch: custom mesh build traversal");
 		Abort();
@@ -1077,7 +1105,7 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	static FThreadSafeCounter64 EmptyClosedPieces;
 	if (bKnownEmpty)
 	{
-		if (PrimitiveCount == 0) EmptyAirPieces.Increment();
+		if (PrimitiveCount == 0 && Samples->EmptyProof != EVoxelFineEmptyProof::Enclosed) EmptyAirPieces.Increment();
 		else EmptyClosedPieces.Increment();
 	}
 	const int64 PieceCount = CompletedPieces.Increment();

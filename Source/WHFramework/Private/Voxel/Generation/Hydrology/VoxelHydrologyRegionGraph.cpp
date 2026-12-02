@@ -2,6 +2,8 @@
 
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Task/VoxelTerrainParallel.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "HAL/PlatformTime.h"
 
 uint64 FVoxelHydrologyRegionGraph::GetAllocatedBytes() const
@@ -190,6 +192,8 @@ uint64 FVoxelHydrologyRegionGraph::GetMaxPrunedChildRainWeight(const uint32 InCe
 uint32 FVoxelHydrologyRegionGraph::GetLastBarrierDistance(const int32 InEdge, const bool bFromFirst) const
 {
 	const auto& Edge = Edges[InEdge];
+	const uint32 Distance = bFromFirst ? Edge.LastBarrierFromFirst : Edge.LastBarrierFromSecond;
+	if (Distance != MAX_uint32) return Distance;
 	const auto& Other = Nodes[bFromFirst ? Edge.Second : Edge.First];
 	if ((Other.IsReceiver() ? Other.WaterZ : Other.GroundZ) == Edge.BarrierZ)
 	{
@@ -396,22 +400,38 @@ void FVoxelHydrologyRegionGraphBuild::Sift(int32 InRoot, const int32 InEnd)
 	}
 }
 
-void FVoxelHydrologyRegionGraphBuild::SiftPruned(int32 InRoot, const int32 InEnd)
+void FVoxelHydrologyRegionGraphBuild::GroupBarrierEdges(const int32 InBegin, const int32 InEnd, const bool bWrite)
 {
-	const auto Less = [&](const int32 InFirst, const int32 InSecond)
+	const int32 RangeSize = FMath::DivideAndRoundUp(CellCount, BarrierRanges);
+	// Each range owns its counters and a contiguous interval of First indices.
+	// The prefix sum assigns disjoint output spans in (BarrierZ, First, Second) order.
+	const auto VisitRanges = [&](int32 FirstRange, int32 LastRange)
 	{
-		const uint32 FirstParent = Result.PrunedCells[InFirst].Parent;
-		const uint32 SecondParent = Result.PrunedCells[InSecond].Parent;
-		return FirstParent < SecondParent || (FirstParent == SecondParent && InFirst < InSecond);
+		for (int32 Range = FirstRange; Range < LastRange; ++Range)
+		{
+			uint32* Counts = Result.CellLocations.GetData() + Range * BarrierBins;
+			const int32 Base = Range * RangeSize;
+			const int32 Begin = Base + (InBegin + BarrierRanges - 1 - Range) / BarrierRanges;
+			const int32 End = FMath::Min(CellCount, Base + (InEnd + BarrierRanges - 1 - Range) / BarrierRanges);
+			for (int32 First = Begin; First < End; ++First)
+			{
+				const auto& A = Cells[First].Sample;
+				const auto Visit = [&](int32 Second)
+				{
+					const auto& B = Cells[Second].Sample;
+					if (A.IsReceiver() && B.IsReceiver()) return;
+					const int32 Barrier = FMath::Max(A.IsReceiver() ? A.WaterZ : A.GroundZ, B.IsReceiver() ? B.WaterZ : B.GroundZ);
+					uint32& PositionInBin = Counts[Barrier - MinimumBarrier];
+					if (bWrite) Candidates[PositionInBin] = {First, Second, Barrier, false};
+					++PositionInBin;
+				};
+				if (First % Result.Width + 1 < Result.Width) Visit(First + 1);
+				if (First + Result.Width < CellCount) Visit(First + Result.Width);
+			}
+		}
 	};
-	while (int64(InRoot) * 2 + 1 <= InEnd)
-	{
-		int32 Child = InRoot * 2 + 1;
-		if (Child < InEnd && Less(Result.PrunedByParent[Child], Result.PrunedByParent[Child + 1])) ++Child;
-		if (!Less(Result.PrunedByParent[InRoot], Result.PrunedByParent[Child])) break;
-		Swap(Result.PrunedByParent[InRoot], Result.PrunedByParent[Child]);
-		InRoot = Child;
-	}
+	if (InEnd - InBegin >= 4096) VoxelTerrainParallel::ForRanges(BarrierRanges, 1, VisitRanges);
+	else VisitRanges(0, BarrierRanges);
 }
 
 int32 FVoxelHydrologyRegionGraphBuild::FindRoot(int32 InIndex)
@@ -491,10 +511,21 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 		{
 			if (Cursor == CellCount)
 			{
-				SortRoot = Candidates.Num() / 2 - 1;
-				SortEnd = Candidates.Num() - 1;
 				Cursor = 0;
-				Stage = EStage::Sort;
+				const int64 Span = int64(MaximumBarrier) - MinimumBarrier + 1;
+				if (Candidates.Num() >= 4096 && Span > 0 && Span <= FMath::Min(CellCount, 4096))
+				{
+					BarrierBins = int32(Span);
+					BarrierRanges = FMath::Min3(16, FMath::DivideAndRoundUp(CellCount, 2048), CellCount / BarrierBins);
+					FMemory::Memzero(Result.CellLocations.GetData(), BarrierBins * BarrierRanges * sizeof(uint32));
+					Stage = EStage::CountBarrierEdges;
+				}
+				else
+				{
+					SortRoot = Candidates.Num() / 2 - 1;
+					SortEnd = Candidates.Num() - 1;
+					Stage = EStage::Sort;
+				}
 				continue;
 			}
 			FVoxelHydrologyRegionSample Sample;
@@ -527,10 +558,48 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 				if (Neighbor == INDEX_NONE) continue;
 				const auto& First = Cells[Neighbor].Sample;
 				if (First.IsReceiver() && Sample.IsReceiver()) continue;
-				Candidates.Add({Neighbor, Cursor, FMath::Max(First.IsReceiver() ? First.WaterZ : First.GroundZ,
-					Sample.IsReceiver() ? Sample.WaterZ : Sample.GroundZ), false});
+				const int32 Barrier = FMath::Max(First.IsReceiver() ? First.WaterZ : First.GroundZ,
+					Sample.IsReceiver() ? Sample.WaterZ : Sample.GroundZ);
+				Candidates.Add({Neighbor, Cursor, Barrier, false});
+				MinimumBarrier = FMath::Min(MinimumBarrier, Barrier);
+				MaximumBarrier = FMath::Max(MaximumBarrier, Barrier);
 			}
 			++Cursor;
+		}
+		else if (Stage == EStage::CountBarrierEdges || Stage == EStage::WriteBarrierEdges)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyGraphGroupEdges);
+			const int32 Visits = FMath::DivideAndRoundUp(CellCount, BarrierRanges) * BarrierRanges;
+			const int32 Count = FMath::Min(Visits - Cursor, InWorkBudget + 1);
+			const bool bWrite = Stage == EStage::WriteBarrierEdges;
+			GroupBarrierEdges(Cursor, Cursor + Count, bWrite);
+			Cursor += Count;
+			InWorkBudget -= Count - 1;
+			if (Cursor == Visits)
+			{
+				Cursor = 0;
+				if (bWrite)
+				{
+					for (int32 Index = 0; Index < BarrierRanges * BarrierBins; ++Index) Result.CellLocations[Index] = 3u << 30;
+					Stage = EStage::Forest;
+				}
+				else { GroupOffset = 0; Stage = EStage::IndexBarrierEdges; }
+			}
+		}
+		else if (Stage == EStage::IndexBarrierEdges)
+		{
+			const int32 Range = Cursor % BarrierRanges;
+			const int32 Bin = Cursor / BarrierRanges;
+			auto& Counter = Result.CellLocations[Range * BarrierBins + Bin];
+			const int32 Count = int32(Counter);
+			Counter = uint32(GroupOffset);
+			GroupOffset += Count;
+			if (++Cursor == BarrierRanges * BarrierBins)
+			{
+				check(GroupOffset == Candidates.Num());
+				Cursor = 0;
+				Stage = EStage::WriteBarrierEdges;
+			}
 		}
 		else if (Stage == EStage::Sort)
 		{
@@ -778,17 +847,26 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 		{
 			if (Cursor < Result.Edges.Num())
 			{
-				const auto& Edge = Result.Edges[Cursor];
+				auto& Edge = Result.Edges[Cursor];
 				if (!bSuffixActive)
 				{
 					SuffixCursor = Edge.ProfileOffset + Edge.ProfileCount;
+					const auto& Start = Result.Nodes[Edge.First];
 					const auto& End = Result.Nodes[Edge.Second];
 					SuffixBarrierZ = End.IsReceiver() ? End.WaterZ : End.GroundZ;
+					Edge.LastBarrierFromFirst = SuffixBarrierZ == Edge.BarrierZ ? Edge.CellSteps : 0;
+					Edge.LastBarrierFromSecond = (Start.IsReceiver() ? Start.WaterZ : Start.GroundZ) == Edge.BarrierZ ? Edge.CellSteps : 0;
 					bSuffixActive = true;
 				}
 				if (SuffixCursor > Edge.ProfileOffset)
 				{
 					auto& Profile = Result.Profiles[--SuffixCursor];
+					if (Profile.GroundZ == Edge.BarrierZ)
+					{
+						const uint32 FromFirst = uint32(SuffixCursor - Edge.ProfileOffset + 1);
+						Edge.LastBarrierFromFirst = FMath::Max(Edge.LastBarrierFromFirst, FromFirst);
+						Edge.LastBarrierFromSecond = FMath::Max(Edge.LastBarrierFromSecond, Edge.CellSteps - FromFirst);
+					}
 					SuffixBarrierZ = FMath::Max(SuffixBarrierZ, Profile.GroundZ);
 					Profile.SecondBarrierZ = SuffixBarrierZ;
 					Profile.SecondMinimumGroundZ = FMath::Min(Profile.GroundZ,
@@ -902,6 +980,7 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 				AddFingerprint(uint32(Anchor));
 				AddFingerprint(Result.ForestNeighbors[Cursor]);
 				AddFingerprint(Result.CellLocations[Cursor]);
+				Cells[Cursor].Parent = 0;
 				++Cursor;
 				continue;
 			}
@@ -910,16 +989,39 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 				OutError = TEXT("Invalid hydrology region component coverage");
 				return Failure(OutError);
 			}
-			VoxelGenerationAllocation::FreeRetainedArray(Cells);
-			SortRoot = Result.PrunedByParent.Num() / 2 - 1;
-			SortEnd = Result.PrunedByParent.Num() - 1;
-			Stage = EStage::SortPruned;
+			Cursor = 0;
+			GroupOffset = 0;
+			if (Result.PrunedCells.IsEmpty())
+			{
+				VoxelGenerationAllocation::FreeRetainedArray(Cells);
+				Stage = EStage::CheckPruned;
+			}
+			else Stage = EStage::CountPruned;
 		}
-		else if (Stage == EStage::SortPruned)
+		else if (Stage == EStage::CountPruned)
 		{
-			if (SortRoot >= 0) SiftPruned(SortRoot--, SortEnd);
-			else if (SortEnd > 0) { Swap(Result.PrunedByParent[0], Result.PrunedByParent[SortEnd]); SiftPruned(0, --SortEnd); }
-			else { Cursor = 0; Stage = EStage::CheckPruned; }
+			const uint32 Parent = Result.PrunedCells[Cursor].Parent;
+			if (Parent >= uint32(CellCount)) { OutError = TEXT("Invalid hydrology pruned parent"); return Failure(OutError); }
+			++Cells[Parent].Parent;
+			if (++Cursor == Result.PrunedCells.Num()) { Cursor = 0; Stage = EStage::IndexPruned; }
+		}
+		else if (Stage == EStage::IndexPruned)
+		{
+			const int32 Count = Cells[Cursor].Parent;
+			Cells[Cursor].Parent = GroupOffset;
+			GroupOffset += Count;
+			if (++Cursor == CellCount) { Cursor = 0; Stage = EStage::WritePruned; }
+		}
+		else if (Stage == EStage::WritePruned)
+		{
+			const uint32 Parent = Result.PrunedCells[Cursor].Parent;
+			Result.PrunedByParent[Cells[Parent].Parent++] = Cursor;
+			if (++Cursor == Result.PrunedCells.Num())
+			{
+				VoxelGenerationAllocation::FreeRetainedArray(Cells);
+				Cursor = 0;
+				Stage = EStage::CheckPruned;
+			}
 		}
 		else if (Stage == EStage::CheckPruned)
 		{

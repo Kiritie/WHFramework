@@ -90,6 +90,7 @@ public:
     bool Retire(const FGuid& InInventoryId, FString& OutError);
     bool AcquireLease(const FGuid& InInventoryId);
     void ReleaseLease(const FGuid& InInventoryId);
+    bool HasActiveLease(const FGuid& InInventoryId) const { return LeaseCounts.FindRef(InInventoryId) > 0; }
     bool SetAccessBinding(FInventoryAccessBinding InBinding);
     void RemoveAccessBinding(const FGuid& InInventoryId);
     EInventoryResultCode ValidateAccess(APlayerController* InController, const FGuid& InPlayerId,

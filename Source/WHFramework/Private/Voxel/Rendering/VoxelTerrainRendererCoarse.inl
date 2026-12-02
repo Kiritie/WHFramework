@@ -180,7 +180,7 @@ bool FVoxelTerrainRenderer::PrepareCoarseTransaction(const TConstArrayView<FVoxe
 		return false;
 	};
 	if (!EnsureState()) return Reject(GetNativeStateAdmission());
-	if (!State->bActive.Load() || InChanges.IsEmpty() || !InIsCurrent) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+	if (!State->bActive.Load() || !FReadyTransaction::IsSchedulableBand(InPriority.Band) || InChanges.IsEmpty() || !InIsCurrent) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
 	if (InChanges.Num() > 8192 || State->NextMetadataSerial == MAX_uint64 || State->NativeFrontendRevision == MAX_uint64)
 		return Reject(EVoxelTerrainResourceAdmission::CapacityUnachievable);
 	if (InConsumer.IsValid() && InConsumer.WorldEpoch != State->Epoch) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
@@ -221,14 +221,14 @@ bool FVoxelTerrainRenderer::PrepareCoarseTransaction(const TConstArrayView<FVoxe
 	if (Admission != EVoxelTerrainResourceAdmission::Granted) return Reject(Admission);
 	auto Package = VoxelBoundedAllocation::MakeWorkerShared<FAtomPublication>(Lease);
 	Package->Lease = MoveTemp(Lease);
+	Package->bDynamicFineHandoff = bDynamicFineCoverage;
 	Package->CoarseCallbackLease = MoveTemp(InCallbackLease);
 	Package->CoarseChanges.Reserve(InChanges.Num());
 	Package->CoarseChanges.Append(InChanges.GetData(), InChanges.Num());
+	for (const auto& Change : Package->CoarseChanges) Package->ChangedBounds += Change.Item->OwnershipBounds;
 	Package->Transaction = FGuid::NewGuid();
-	FReadyTransaction Ready;
+	FReadyTransaction Ready(InPriority);
 	Ready.Id = Package->Transaction;
-	Ready.Priority = InPriority;
-	if (!FMath::IsFinite(Ready.Priority.DistanceCells) || Ready.Priority.DistanceCells == MAX_dbl) Ready.Priority.DistanceCells = 0.0;
 	Ready.FirstQueuedSeconds = InFirstQueuedSeconds;
 	Ready.Sequence = ++State->NextMetadataSerial;
 	Ready.Resources = MoveTemp(Package);

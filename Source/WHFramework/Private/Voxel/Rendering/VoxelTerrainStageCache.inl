@@ -3,7 +3,7 @@ struct FVoxelTerrainStageCacheNode
 {
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	TArray<FVoxelTerrainStageSource> Sources;
-	TArray<FVoxelCoverageRecord> Predecessors;
+	TArray<uint64> PredecessorInputVersions;
 	TSharedPtr<const FVoxelTerrainStageCacheNode, ESPMode::ThreadSafe> Children[8];
 	FVoxelTerrainGeometry Geometry;
 	FVoxelTerrainPageCost Cost;
@@ -16,7 +16,7 @@ struct FVoxelTerrainStageCacheNode
 	FVoxelTerrainPageCostLimits PolicyLimits;
 	const FVoxelTerrainResources* AggregateLedger = nullptr;
 	uint64 InputBytes = 0, MinimumSerial = MAX_uint64, MaximumSerial = 0;
-	int32 LeaseCount = 0, PageCount = 0;
+	int32 LeaseCount = 0, PageCount = 0, FloorPageCount = 0;
 };
 
 struct FVoxelTerrainStageSpatialNode
@@ -31,7 +31,7 @@ struct FVoxelTerrainStageSpatialNode
 	uint8 FailedMaximumPageLevel = MAX_uint8;
 	const FVoxelTerrainResources* AggregateLedger = nullptr;
 	uint64 InputBytes = 0, MinimumSerial = MAX_uint64, MaximumSerial = 0;
-	int32 LeaseCount = 0, PageCount = 0, RetryRootCount = 0, FailedRootCount = 0;
+	int32 LeaseCount = 0, PageCount = 0, FloorPageCount = 0, RetryRootCount = 0, FailedRootCount = 0;
 };
 
 struct FVoxelTerrainStageRootRange
@@ -89,6 +89,7 @@ namespace
 		// AggregateLedger 在节点首次授额时绑定原账本。
 		Node.InputBytes = Node.Lease && Node.Lease->GetPool() == EVoxelTerrainResourcePool::Input ? Node.Lease->Bytes() : 0;
 		Node.LeaseCount = Node.Lease.IsValid(); Node.PageCount = Node.bPage;
+		Node.FloorPageCount = Node.bPage && Node.bFloor;
 		Node.MinimumSerial = Node.Lease ? Node.Lease->Serial() : MAX_uint64;
 		Node.MaximumSerial = Node.Lease ? Node.Lease->Serial() : 0;
 		for (const auto& Child : Node.Children)
@@ -96,6 +97,7 @@ namespace
 			if (!Child) continue;
 			if (Child->AggregateLedger != Node.AggregateLedger) Node.AggregateLedger = nullptr;
 			Node.InputBytes += Child->InputBytes; Node.LeaseCount += Child->LeaseCount; Node.PageCount += Child->PageCount;
+			Node.FloorPageCount += Child->FloorPageCount;
 			Node.MinimumSerial = FMath::Min(Node.MinimumSerial, Child->MinimumSerial);
 			Node.MaximumSerial = FMath::Max(Node.MaximumSerial, Child->MaximumSerial);
 		}
@@ -180,11 +182,13 @@ namespace
 			if (!Part) return;
 			if (Part->AggregateLedger != Node.AggregateLedger) Node.AggregateLedger = nullptr;
 			Node.InputBytes += Part->InputBytes; Node.LeaseCount += Part->LeaseCount; Node.PageCount += Part->PageCount;
+			Node.FloorPageCount += Part->FloorPageCount;
 			Node.MinimumSerial = FMath::Min(Node.MinimumSerial, Part->MinimumSerial); Node.MaximumSerial = FMath::Max(Node.MaximumSerial, Part->MaximumSerial);
 		};
 		SumStageCacheUnion(Node.Value.Get(), Node.FailureInputs.Get(), Resources, Node.InputBytes, Node.LeaseCount, Node.MinimumSerial, Node.MaximumSerial);
 		if ((Node.Value && Node.Value->AggregateLedger != Resources) || (Node.FailureInputs && Node.FailureInputs->AggregateLedger != Resources)) Node.AggregateLedger = nullptr;
 		Node.PageCount = Node.Value ? Node.Value->PageCount : 0;
+		Node.FloorPageCount = Node.Value ? Node.Value->FloorPageCount : 0;
 		for (const auto& Child : Node.Children)
 		{ if (Child) { Node.RetryRootCount += Child->RetryRootCount; Node.FailedRootCount += Child->FailedRootCount; } Add(Child); }
 	}
@@ -338,21 +342,13 @@ namespace
 				int64(Min.Z) <= int64(Center.Z) + Entry.VerticalHalfExtentCells));
 	}
 
-	bool StageCacheGuidBefore(const FGuid& A, const FGuid& B)
+	void GetStageInputBounds(const FIntVector& Min, const FIntVector& Max, FIntVector& QueryMin, FIntVector& QueryMax)
 	{
-		if (A.A != B.A) return A.A < B.A;
-		if (A.B != B.B) return A.B < B.B;
-		if (A.C != B.C) return A.C < B.C;
-		return A.D < B.D;
-	}
-
-	bool StageCacheGeometryBefore(const FVoxelTerrainGeometry& A, const FVoxelTerrainGeometry& B)
-	{
-		if (A.Key.Representation != B.Key.Representation) return uint8(A.Key.Representation) < uint8(B.Key.Representation);
-		if (A.Key.Coordinate.X != B.Key.Coordinate.X) return A.Key.Coordinate.X < B.Key.Coordinate.X;
-		if (A.Key.Coordinate.Y != B.Key.Coordinate.Y) return A.Key.Coordinate.Y < B.Key.Coordinate.Y;
-		if (A.Key.Coordinate.Z != B.Key.Coordinate.Z) return A.Key.Coordinate.Z < B.Key.Coordinate.Z;
-		return A.Key.Level < B.Key.Level;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			QueryMin[Axis] = int32(FMath::Max<int64>(MIN_int32, int64(Min[Axis]) - 1));
+			QueryMax[Axis] = int32(FMath::Min<int64>(MAX_int32, int64(Max[Axis]) + 1));
+		}
 	}
 
 	bool PrepareStageCacheNode(const FVoxelTerrainSpatialKey& Key, const FIntVector& Min, const FIntVector& Max,
@@ -361,17 +357,13 @@ namespace
 	{
 		int32 SourceCount = 0;
 		for (const auto& Source : Sources) SourceCount += StageInfluences(Key, Min, Max, Source);
-		FVoxelCoverageLocalSnapshot Counts;
+		int32 PredecessorCount = 0;
 		FIntVector QueryMin, QueryMax;
-		for (int32 Axis = 0; Axis < 3; ++Axis)
-		{
-			QueryMin[Axis] = int32(FMath::Max<int64>(MIN_int32, int64(Min[Axis]) - 1));
-			QueryMax[Axis] = int32(FMath::Min<int64>(MAX_int32, int64(Max[Axis]) + 1));
-		}
-		if (Predecessor) Predecessor->CountCapture(QueryMin, QueryMax, Counts);
+		GetStageInputBounds(Min, Max, QueryMin, QueryMax);
+		if (Predecessor) Predecessor->AnyRecordInputVersion(QueryMin, QueryMax, [&](uint64) { ++PredecessorCount; return false; });
 		const uint64 InputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainStageCacheNode>() +
 			VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelTerrainStageSource, FDefaultAllocator>(SourceCount) +
-			VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelCoverageRecord, FDefaultAllocator>(Counts.MatchedRecords);
+			VoxelGenerationAllocation::Private::ArrayReserveBytes<uint64, FDefaultAllocator>(PredecessorCount);
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Input;
 		if (Cache.Resources)
 		{
@@ -395,41 +387,25 @@ namespace
 		Out->Sources.Reserve(SourceCount);
 		for (const auto& Source : Sources)
 			if (StageInfluences(Key, Min, Max, Source)) Out->Sources.Add(Source);
-		Out->Sources.Sort([](const auto& A, const auto& B) { return StageCacheGuidBefore(A.Source.Id, B.Source.Id); });
 		if (Predecessor)
 		{
-			Out->Predecessors.Reserve(Counts.MatchedRecords);
-			Predecessor->AnyRecord(QueryMin, QueryMax, [&](const FVoxelCoverageRecord& Record)
-			{ Out->Predecessors.Add(Record); return false; });
-			Out->Predecessors.Sort([](const auto& Left, const auto& Right)
-			{ return StageCacheGeometryBefore(Left.Geometry, Right.Geometry); });
+			Out->PredecessorInputVersions.Reserve(PredecessorCount);
+			Predecessor->AnyRecordInputVersion(QueryMin, QueryMax, [&](uint64 Version)
+			{
+				Out->PredecessorInputVersions.Add(Version);
+				return false;
+			});
 		}
 		const uint64 Actual = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainStageCacheNode>() +
-			VoxelGenerationAllocation::AllocatedBytes(Out->Sources) + VoxelGenerationAllocation::AllocatedBytes(Out->Predecessors);
+			VoxelGenerationAllocation::AllocatedBytes(Out->Sources) + VoxelGenerationAllocation::AllocatedBytes(Out->PredecessorInputVersions);
 		check(Actual <= InputBytes);
 		if (Out->Lease) verify(Out->Lease->Resize(Actual));
 		RefreshStageCacheAggregate(*Out);
 		return true;
 	}
 
-	bool SameStageCacheInputs(const FVoxelTerrainStageCacheNode& A, const FVoxelTerrainStageCacheNode& B)
-	{
-		if (A.PolicyMaximumLevel != B.PolicyMaximumLevel || A.MaximumSamples != B.MaximumSamples || A.TargetPixels != B.TargetPixels ||
-			A.PolicyLimits.Triangles != B.PolicyLimits.Triangles || A.PolicyLimits.MeshBytes != B.PolicyLimits.MeshBytes ||
-			A.PolicyLimits.BuildMilliseconds != B.PolicyLimits.BuildMilliseconds ||
-			A.Geometry.WorldMinZ != B.Geometry.WorldMinZ || A.Geometry.WorldMaxZ != B.Geometry.WorldMaxZ ||
-			A.Geometry.GeneratorIdentity != B.Geometry.GeneratorIdentity || A.Geometry.MaterialRevision != B.Geometry.MaterialRevision) return false;
-		if (A.Sources.Num() != B.Sources.Num() || A.Predecessors.Num() != B.Predecessors.Num() || A.MaximumPageLevel != B.MaximumPageLevel) return false;
-		for (int32 I = 0; I < A.Predecessors.Num(); ++I)
-			if (A.Predecessors[I].Geometry != B.Predecessors[I].Geometry || A.Predecessors[I].Stamp != B.Predecessors[I].Stamp ||
-				A.Predecessors[I].bWanted != B.Predecessors[I].bWanted || A.Predecessors[I].bReady != B.Predecessors[I].bReady ||
-				A.Predecessors[I].bHasGeometry != B.Predecessors[I].bHasGeometry) return false;
-		for (int32 I = 0; I < A.Sources.Num(); ++I) if (!SameStageInfluence(A.Sources[I], B.Sources[I])) return false;
-		return true;
-	}
-
-	bool StageFailureInputsCurrent(const FVoxelTerrainStageCacheNode& Goal, const FVoxelTerrainSpatialKey& Key,
-		TConstArrayView<FVoxelTerrainStageSource> Sources, const FVoxelCoverageIndex& Predecessor, const uint8 MaximumLevel,
+	bool StageInputsCurrent(const FVoxelTerrainStageCacheNode& Goal, const FVoxelTerrainSpatialKey& Key,
+		TConstArrayView<FVoxelTerrainStageSource> Sources, const FVoxelCoverageIndex* Predecessor, const uint8 MaximumLevel,
 		const int32 Samples, const int32 MinZ, const int32 MaxZ, const double Pixels, const uint64 Generator,
 		const uint64 Material, const FVoxelTerrainPageCostLimits& Limits, const uint8 MaximumPageLevel,
 		const FVoxelTerrainResources* Resources)
@@ -450,21 +426,15 @@ namespace
 			if (!Old || !SameStageInfluence(*Old, Source)) return false;
 		}
 		if (SourceCount != Goal.Sources.Num()) return false;
+		if (!Predecessor) return Goal.PredecessorInputVersions.IsEmpty();
 		FIntVector QueryMin, QueryMax;
-		for (int32 Axis = 0; Axis < 3; ++Axis)
-		{ QueryMin[Axis] = int32(FMath::Max<int64>(MIN_int32, int64(Min[Axis]) - 1)); QueryMax[Axis] = int32(FMath::Min<int64>(MAX_int32, int64(Max[Axis]) + 1)); }
-		FVoxelCoverageLocalSnapshot Counts;
-		Predecessor.CountCapture(QueryMin, QueryMax, Counts);
-		if (Counts.MatchedRecords != Goal.Predecessors.Num()) return false;
-		bool Same = true;
-		Predecessor.AnyRecord(QueryMin, QueryMax, [&](const FVoxelCoverageRecord& Record)
+		GetStageInputBounds(Min, Max, QueryMin, QueryMax);
+		int32 Index = 0;
+		const bool bChanged = Predecessor->AnyRecordInputVersion(QueryMin, QueryMax, [&](uint64 Version)
 		{
-			const auto* Old = Goal.Predecessors.FindByPredicate([&](const auto& Entry) { return Entry.Geometry.Key == Record.Geometry.Key; });
-			Same = Old && Old->Geometry == Record.Geometry && Old->Stamp == Record.Stamp && Old->bWanted == Record.bWanted &&
-				Old->bReady == Record.bReady && Old->bHasGeometry == Record.bHasGeometry;
-			return !Same;
+			return !Goal.PredecessorInputVersions.IsValidIndex(Index) || Goal.PredecessorInputVersions[Index++] != Version;
 		});
-		return Same;
+		return !bChanged && Index == Goal.PredecessorInputVersions.Num();
 	}
 	template<typename VisitorType>
 	void VisitStageFailedRoots(const FVoxelTerrainStageCacheIndex& Index, VisitorType&& Visitor)
@@ -524,13 +494,23 @@ namespace
 	bool EnqueueStageRoot(FVoxelTerrainStageWork& Work, const FVoxelTerrainSpatialKey& Key, const uint8 MaximumPageLevel,
 		FVoxelTerrainStagePlan& Plan, FString& Error)
 	{
-		if (const auto* Previous = Work.Membership.Find(Key); Previous && *Previous <= MaximumPageLevel) return true;
-		const int32 Membership = Work.Membership.Num() + (Work.Membership.Contains(Key) ? 0 : 1);
-		const int32 QueueCapacity = Work.Queue.Num() < Work.Queue.Max() ? Work.Queue.Max() :
-			FMath::Max(Work.Queue.Num() + 1, FMath::Min(1 << 22, FMath::Max(16, Work.Queue.Max() * 2)));
-		const int32 MembershipCapacity = FMath::Max(Membership, FMath::Min(1 << 20, FMath::Max(16, Work.Membership.Num() * 2)));
-		if (!ReserveStageWork(Work, Work.Ranges.Max(), QueueCapacity, MembershipCapacity, Plan, Error)) return false;
-		Work.Membership.FindOrAdd(Key) = MaximumPageLevel; Work.Queue.Add({Key, MaximumPageLevel}); return true;
+		const auto* Existing = Work.Membership.Find(Key);
+		if (Existing && *Existing <= MaximumPageLevel) return true;
+		const int32 Members = Work.Membership.Num() + int32(!Existing);
+		const bool bGrowMembers = !Existing &&
+			!VoxelGenerationAllocation::Private::SetCanReserve<TPair<FVoxelTerrainSpatialKey, uint8>>(Work.Membership, Members);
+		const bool bGrowQueue = Work.Queue.Num() == Work.Queue.Max();
+		if (bGrowQueue || bGrowMembers)
+		{
+			const int32 QueueCapacity = bGrowQueue ? FMath::Max(Work.Queue.Num() + 1,
+				FMath::Min(1 << 22, FMath::Max(16, Work.Queue.Max() * 2))) : Work.Queue.Num();
+			const int32 MemberCapacity = bGrowMembers ? FMath::Max(Members,
+				FMath::Min(1 << 20, FMath::Max(16, Work.Membership.Num() * 2))) : Members;
+			if (!ReserveStageWork(Work, Work.Ranges.Num(), QueueCapacity, MemberCapacity, Plan, Error)) return false;
+		}
+		Work.Membership.FindOrAdd(Key) = MaximumPageLevel;
+		Work.Queue.Add({Key, MaximumPageLevel});
+		return true;
 	}
 	bool StageRangeForBounds(const FIntVector& Min, const FIntVector& Max, const bool Column, const uint8 Level,
 		FVoxelTerrainStageRootRange& Out)
@@ -581,6 +561,12 @@ namespace
 		FStageCacheNodePtr FailureInputs = nullptr, EVoxelTerrainResourceAdmission FailureAdmission = EVoxelTerrainResourceAdmission::None,
 		uint64 WaitVersion = 0, uint8 FailedMaximumPageLevel = MAX_uint8)
 	{
+		if (FailureAdmission == EVoxelTerrainResourceAdmission::None)
+		{
+			const auto* Existing = FindStageSpatialEntry(*Work.Candidate, Key);
+			if ((!Existing && !Value) || (Existing && Existing->Value == Value && Existing->FailureAdmission == EVoxelTerrainResourceAdmission::None))
+				return true;
+		}
 		const int32 PathCount = 28 - Key.Level;
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Grant;
 		if (Cache.Resources)
@@ -633,14 +619,49 @@ namespace
 		}
 		return Node && Node->bPage ? Node : nullptr;
 	}
+	template<typename VisitorType>
+	bool VisitStagePages(const FVoxelTerrainStageCacheNode* Node, VisitorType& Visitor)
+	{
+		if (!Node || !Node->PageCount) return true;
+		if (Node->bPage && !Visitor(*Node)) return false;
+		for (const auto& Child : Node->Children) if (!VisitStagePages(Child.Get(), Visitor)) return false;
+		return true;
+	}
+
+	template<typename VisitorType>
+	bool VisitStageOutput(const FVoxelTerrainStageCacheIndex* Index, VisitorType&& Visitor)
+	{
+		if (!Index) return true;
+		const auto Visit = [&](auto&& Self, const FVoxelTerrainStageSpatialNode* Node) -> bool
+		{
+			if (!Node || !Node->PageCount) return true;
+			if (!VisitStagePages(Node->Value.Get(), Visitor)) return false;
+			for (const auto& Child : Node->Children) if (!Self(Self, Child.Get())) return false;
+			return true;
+		};
+		for (const auto& Slot : Index->Slots) if (!Visit(Visit, Slot.Get())) return false;
+		return true;
+	}
+
+	FVoxelTerrainStageOutputCounts CountStageOutput(const FVoxelTerrainStageCacheIndex* Index)
+	{
+		FVoxelTerrainStageOutputCounts Counts;
+		if (Index) for (const auto& Slot : Index->Slots)
+		{
+			if (!Slot) continue;
+			Counts.Pages += Slot->PageCount;
+			Counts.ResolutionFloorPages += Slot->FloorPageCount;
+			Counts.FailedRoots += Slot->FailedRootCount;
+		}
+		return Counts;
+	}
+
 	bool ReplayStageCache(const FStageCacheNodePtr& Node, FVoxelTerrainStagePlan& Plan, FString& Error)
 	{
-		if (!Node) return true;
-		if (Node->bPage)
+		auto Append = [&](const FVoxelTerrainStageCacheNode& Page)
 		{
-			if (!AppendStagePage(Plan, Node->Geometry, Node->Cost, Node->Priority, Node->bFloor, Error)) return false;
-		}
-		for (const auto& Child : Node->Children) if (!ReplayStageCache(Child, Plan, Error)) return false;
-		return true;
+			return AppendStagePage(Plan, Page.Geometry, Page.Cost, Page.Priority, Page.bFloor, Error);
+		};
+		return VisitStagePages(Node.Get(), Append);
 	}
 }

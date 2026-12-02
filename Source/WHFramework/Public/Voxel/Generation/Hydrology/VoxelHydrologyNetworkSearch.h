@@ -22,6 +22,7 @@ struct WHFRAMEWORK_API FVoxelHydrologyNetworkCell
 	FIntPoint ParentCell = FIntPoint::ZeroValue;
 	bool bHasParent = false;
 	int32 ReceiverFloorZ = MIN_int32;
+	int64 StepsToReceiver = 0;
 	bool operator==(const FVoxelHydrologyNetworkCell& InOther) const = default;
 };
 
@@ -80,7 +81,6 @@ private:
 		None,
 		LoadRegion,
 		ResetSolve,
-		SpillSeeds,
 		Spill,
 		Anchors,
 		Plateaus,
@@ -94,7 +94,9 @@ private:
 		Sort,
 		Hash,
 		Ready,
-		Taken
+		Taken,
+		RestoreLowerSpills,
+		SeedLowerSpillBoundary
 	};
 
 	struct FRegion
@@ -104,6 +106,8 @@ private:
 		uint64 Fingerprint = 0;
 		const FVoxelHydrologyRegionGraph* SliceGraph = nullptr;
 		int32 NextSliceRegion = INDEX_NONE;
+		int32 FirstNode = INDEX_NONE;
+		bool bContiguousNodes = true;
 	};
 
 	struct FNode
@@ -111,21 +115,32 @@ private:
 		FIntPoint Cell = FIntPoint::ZeroValue;
 		FIntPoint ParentCell = FIntPoint::ZeroValue;
 		int32 ParentIndex = INDEX_NONE;
+		uint32 ParentSteps = 0;
+		int64 StepsToReceiver = 0;
 		int32 ReceiverFloorZ = MIN_int32;
 		int32 ReceiverBlocker = INDEX_NONE;
 		int32 ReceiverCaller = INDEX_NONE;
 		uint8 ReceiverState = 0;
+		uint8 EdgeCount = 0;
+		uint8 BoundaryFaces = 0;
 		int32 Region = INDEX_NONE;
 		int32 LocalIndex = INDEX_NONE;
 		int32 GroundZ = 0;
 		int32 WaterZ = MIN_int32;
+		int32 PreviousUpperSpillZ = MAX_int32;
+		int32 LowerSpillWitness = INDEX_NONE;
+		int32 NextLowerSpillBoundary = INDEX_NONE;
 		FVoxelHydrologyRegionPotential Potential;
 		FVoxelHydrologyRegionPotential LowerPotential;
 		FIntPoint LowerParentCell = FIntPoint::ZeroValue;
+		int32 AcrossFace[4] = {INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE};
 		uint8 UnknownFaces = 0;
+		uint8 LowerProfileParentMask = 0;
 		bool bIncluded = false;
 		bool bHasParent = false;
 		bool bLowerHasParent = false;
+		bool bNewUpperBoundary = false;
+		bool bRetainedLowerSpill = false;
 		bool IsReceiver() const { return WaterZ != MIN_int32; }
 	};
 
@@ -141,6 +156,14 @@ private:
 		bool bAtEnd = false;
 	};
 
+	// 一个 Advance 内的只读借用。续算必须重新取得并核对区域图。
+	struct FNodeEdges
+	{
+		const FNode* Node = nullptr;
+		const FVoxelHydrologyRegionGraph* Graph = nullptr;
+		const FVoxelHydrologyRegionNode* Source = nullptr;
+	};
+
 	struct FEvent
 	{
 		int32 Index = INDEX_NONE;
@@ -153,10 +176,11 @@ private:
 	EVoxelHydrologyClosureRead ReadKnownRegion(int32 InRegion, FReadRegion InRead,
 		const FVoxelHydrologyRegionGraph*& OutGraph, FString& OutError);
 	bool AppendNode(int32 InRegion, int32 InLocalIndex, const FVoxelHydrologyRegionGraph& InGraph, int32& OutIndex, FString& OutError);
-	EVoxelHydrologyClosureRead ReadConnection(int32 InNode, int32 InSlot, FReadRegion InRead,
-		FConnection& OutConnection, FString& OutError);
-	EVoxelHydrologyClosureRead ResolveNeighborPotential(int32 InNode, const FConnection& InConnection, FReadRegion InRead,
-		FVoxelHydrologyRegionPotential& OutPotential, FString& OutError);
+	template<EStage Use>
+	EVoxelHydrologyClosureRead ReadConnection(const FNode& InNode, int32& InOutSlot, FReadRegion InRead,
+		FNodeEdges& InOutEdges, FConnection& OutConnection, FString& OutError);
+	bool ResolveNeighborPotential(const FNode& InNode, const FConnection& InConnection, const FNodeEdges& InEdges,
+		FVoxelHydrologyRegionPotential& OutPotential, FString& OutError) const;
 	bool EventLess(const FEvent& InFirst, const FEvent& InSecond) const;
 	bool IsSolveRoot(const FNode& InNode) const;
 	bool Push(const FEvent& InEvent, FString& OutError);
@@ -190,9 +214,22 @@ private:
 	uint64 RegionReadRequests = 0;
 	uint64 SliceGraphHits = 0;
 	uint64 RegionEdgeVisits = 0;
+	uint64 NodeEdgeBindings = 0;
+	uint64 BatchedEdgeSteps = 0;
+	uint64 ReusedUpperNodes = 0;
+	uint64 UpperBoundarySeeds = 0;
+	uint64 ReusedLowerNodes = 0;
+	uint64 RecomputedLowerNodes = 0;
+	uint64 LowerBoundarySeeds = 0;
 	uint64 BarrierDistanceQueries = 0;
+	uint64 ResolvedParentProfiles = 0;
+	uint64 ReusedParentProfiles = 0;
 	bool bSolvingLower = true;
 	bool bEntireRegion = false;
+	bool bExtendUpperSpills = false;
+	bool bReciprocalLowerFaces = true;
+	int32 PreviousUpperNodeCount = 0;
+	int32 FirstLowerSpillBoundary = INDEX_NONE;
 	int32 Cursor = 0;
 	int32 Slot = 0;
 	int32 Current = INDEX_NONE;

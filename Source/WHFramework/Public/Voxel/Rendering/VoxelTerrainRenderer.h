@@ -50,6 +50,8 @@ struct WHFRAMEWORK_API FVoxelTerrainRenderCoarse final : FVoxelTaskCustomPayload
 	FGuid SourceId;
 	bool bFinalPartition = false;
 	TArray<FBox> CoverageExclusions;
+	// 出生时的粗层圆形边界，首次局部移动后由它和实际呈现的近景共同接管。
+	TArray<FBox> InitialStageExclusions;
 	uint64 DrawTriangles = 0;
 	bool bDrawMetricsAvailable = false;
 	TSharedPtr<const FVoxelTerrainCoarseMesh, ESPMode::ThreadSafe> Geometry;
@@ -62,7 +64,7 @@ struct WHFRAMEWORK_API FVoxelTerrainRenderCoarse final : FVoxelTaskCustomPayload
 	mutable TAtomic<bool> bResidentResourcesReady{false};
 	mutable FVoxelTerrainCoarseRetirementAttempt RetirementAttempt;
 	bool IsResourceReady() const;
-	bool Owns(const FBox& InWorldCellBounds) const;
+	bool Owns(const FBox& InWorldCellBounds, bool bInAfterFineHandoff = false) const;
 	void UpdateDrawMetrics();
 	virtual uint64 GetAllocatedBytes() const override;
 };
@@ -112,6 +114,8 @@ public:
 	FVoxelTerrainRenderer& operator=(const FVoxelTerrainRenderer&) = delete;
 	EVoxelTerrainResourceAdmission GetNativeStateAdmission() const;
 	uint64 GetCoarseAdmissionVersion() const;
+	void AppendPresentedColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
+		const FBox& InArea, TArray<FBox>& OutSpans) const;
 	void VisitNativeControlSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
 	static void VisitCoarseSources(const FVoxelTerrainRenderCoarse& InCoarse, const FVoxelTerrainResources& InResources,
 		FVoxelGenerationRequiredSourceScope::FVisit InVisit);
@@ -137,7 +141,8 @@ public:
 		const FVoxelTerrainServicePriority& InPriority = FVoxelTerrainServicePriority(),
 		double InFirstQueuedSeconds = -1.0,
 		EVoxelTerrainResourceAdmission* OutAdmission = nullptr,
-		const FVoxelGenerationConsumerKey& InConsumer = {});
+		const FVoxelGenerationConsumerKey& InConsumer = {},
+		TFunction<void(const FIntVector&)> InOnAtomSubmitted = {});
 	bool PrepareCoarseTransaction(
 		TSharedPtr<const FVoxelTerrainRenderCoarse, ESPMode::ThreadSafe> InCoarse,
 		bool bInRemove,
@@ -178,6 +183,9 @@ public:
 		double& OutMilliseconds, FString& OutError) const;
 #endif
 	TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> CapturePresentedSnapshot() const;
+	void SetDynamicFineCoverage(bool bInDynamic);
+	bool ReusePresentedSourceChunks(FVoxelTerrainRenderCoarse& InOutItem) const;
+	bool HasPresentedFineCoverage(const FBox& InCellBounds) const;
 	bool HasPresentedCoverage(const FBox& InCellBounds) const;
 	bool RequiresF0RuntimeData(const FIntVector& InSection,
 		TFunctionRef<bool(const FIntVector&, const FVoxelFineOwnerEvidence&)> InIsReplacementCurrent) const;
@@ -196,6 +204,7 @@ private:
 	FVoxelGenerationConsumerKey BootstrapConsumer;
 	EVoxelTerrainResourceAdmission BootstrapAdmission = EVoxelTerrainResourceAdmission::None;
 	uint64 BootstrapCapacityVersion = 0;
+	bool bDynamicFineCoverage = false;
 	bool bStopped = false;
 	bool bStopInProgress = false;
 	bool bStopPrepared = false;

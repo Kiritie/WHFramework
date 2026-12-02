@@ -92,6 +92,10 @@ struct WHFRAMEWORK_API FInventoryClientRequest
     UPROPERTY(BlueprintReadWrite)
     FGuid TargetEntityId;
 
+    // Optional generation of a reusable gameplay target observed by the requester.
+    UPROPERTY(BlueprintReadWrite)
+    FGuid TargetInstanceId;
+
     UPROPERTY(BlueprintReadWrite)
     FVector TargetLocation = FVector::ZeroVector;
 
@@ -212,6 +216,7 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FInventoryViewSnapshot, const FInventorySnap
 DECLARE_MULTICAST_DELEGATE_OneParam(FInventoryViewDelta, const FInventoryDelta&);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FInventoryViewChanges, const FInventoryDelta&, const FInventoryChangeSet&);
 DECLARE_MULTICAST_DELEGATE_OneParam(FInventoryRequestFinished, const FInventoryCommandResult&);
+DECLARE_MULTICAST_DELEGATE_OneParam(FInventoryRetiredSlotRequestConfirmed, const FInventoryClientRequestReceipt&);
 DECLARE_MULTICAST_DELEGATE_OneParam(FInventoryRequestQueued, const FInventoryClientRequest&);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FInventoryViewClosed, const FGuid&, EInventoryResultCode);
 DECLARE_MULTICAST_DELEGATE_ThreeParams(FInventoryConnectionReset, const FGuid&, const FGuid&, EInventoryResultCode);
@@ -268,6 +273,7 @@ public:
     /** 已应用视图的前后差异；重同步不含逐笔事务身份。 */
     FInventoryViewChanges OnAppliedChanges;
     FInventoryRequestFinished OnResult;
+    FInventoryRetiredSlotRequestConfirmed OnRetiredSlotRequestConfirmed;
     FInventoryRequestQueued OnRequestQueued;
     FInventoryViewClosed OnSessionClosed;
     FInventoryConnectionReset OnConnectionReset;
@@ -293,6 +299,7 @@ private:
 		FGuid Store;
 		FGuid Epoch;
 		FGuid OwnerInventory;
+		FGuid EarlyOwnerSnapshotSession;
 	};
 
 	bool DrainClientResets(FString& OutError);
@@ -345,6 +352,9 @@ private:
 	TArray<uint64> QueuedRequestNotifications;
 	TArray<FClientResetBatch> ClientResetBatches;
 	TArray<FDeferredClientBegin> DeferredClientBegins;
+	FGuid OwnerSnapshotSessionToRefresh;
+	double NextOwnerSnapshotRefresh = 0.0;
+	bool bCheckedRetiredSlotRequests = false;
 	TSharedPtr<FInventoryClientReceiptLedger, ESPMode::ThreadSafe> ClientReceiptLedger;
 	bool bDrainingClientResets = false;
 	bool bApplyingDeferredClientBegins = false;
@@ -382,6 +392,12 @@ private:
 
     UFUNCTION(Server, Reliable)
     void ServerResync(FGuid InInventoryId, FGuid InSessionId);
+
+    UFUNCTION(Server, Reliable)
+    void ServerRecoverSlotReceipts(FGuid InConnectionId, FGuid InStoreId, FGuid InOwnerSessionId);
+
+    UFUNCTION(Client, Reliable)
+    void ClientRecoverSlotReceipts(FGuid InConnectionId, FGuid InStoreId, const TArray<uint8>& InReceipts);
 
     UFUNCTION(Server, Reliable)
     void ServerSubmit(const FInventoryClientRequest& InRequest);

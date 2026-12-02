@@ -1,6 +1,7 @@
 #include "Voxel/Generation/Landform/VoxelLandform.h"
 
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 
 namespace
 {
@@ -32,30 +33,28 @@ FVoxelLandformSample FVoxelLandformGenerator::Sample(
 	return SampleWithRidge(InX, InY, InClimate.RidgeQ15);
 }
 
-FVoxelLandformSample FVoxelLandformGenerator::SampleWithRidge(
-	const int32 InX,
-	const int32 InY,
-	const int32 InRidgeQ15) const
+template<typename NoiseType>
+static FVoxelLandformSample SampleTerrainLandform(const FVoxelGenerationSettings& Generation,
+	const int32 InX, const int32 InY, const int32 InRidgeQ15, NoiseType& Noise)
 {
-	const FVoxelGenerationSettings& Generation = Recipe->Settings;
 	const FVoxelLandformGenerationSettings& Settings = Generation.Landform;
 	const int32 WarpX = static_cast<int32>(
-		static_cast<int64>(VoxelGeneration::Noise2D(
+		static_cast<int64>(Noise.Sample(EVoxelTerrainNoiseChannel::WarpX,
 			Generation.Seed, InX, InY, Settings.DomainPeriod, WarpXSalt)) *
 		Settings.DomainWarpCells / 32768);
 	const int32 WarpY = static_cast<int32>(
-		static_cast<int64>(VoxelGeneration::Noise2D(
+		static_cast<int64>(Noise.Sample(EVoxelTerrainNoiseChannel::WarpY,
 			Generation.Seed, InX, InY, Settings.DomainPeriod, WarpYSalt)) *
 		Settings.DomainWarpCells / 32768);
 	const int32 DomainX = static_cast<int32>(FMath::Clamp<int64>(
 		static_cast<int64>(InX) + WarpX, MIN_int32, MAX_int32));
 	const int32 DomainY = static_cast<int32>(FMath::Clamp<int64>(
 		static_cast<int64>(InY) + WarpY, MIN_int32, MAX_int32));
-	const int32 Domain = VoxelGeneration::Noise2D(
+	const int32 Domain = Noise.Sample(EVoxelTerrainNoiseChannel::Domain,
 		Generation.Seed, DomainX, DomainY, Settings.DomainPeriod, DomainSalt);
-	const int32 Relief = VoxelGeneration::Noise2D(
+	const int32 Relief = Noise.Sample(EVoxelTerrainNoiseChannel::LandformRelief,
 		Generation.Seed, DomainX, DomainY, Settings.ReliefPeriod, ReliefSalt);
-	const int32 Plateau = VoxelGeneration::Noise2D(
+	const int32 Plateau = Noise.Sample(EVoxelTerrainNoiseChannel::LandformPlateau,
 		Generation.Seed, DomainX, DomainY, Settings.PlateauPeriod, PlateauSalt);
 
 	FVoxelLandformSample Result;
@@ -134,4 +133,16 @@ FVoxelLandformSample FVoxelLandformGenerator::SampleWithRidge(
 	Result.Dominant = Kinds[BestIndex];
 	Result.ReliefQ15 = Relief;
 	return Result;
+}
+
+FVoxelLandformSample FVoxelLandformGenerator::SampleWithRidge(const int32 InX, const int32 InY, const int32 InRidgeQ15) const
+{
+	FVoxelScalarTerrainNoise Noise;
+	return SampleTerrainLandform(Recipe->Settings, InX, InY, InRidgeQ15, Noise);
+}
+
+FVoxelLandformSample FVoxelLandformGenerator::SampleWithRidge(const int32 InX, const int32 InY,
+	const int32 InRidgeQ15, FVoxelTerrainNoiseBatch& InNoise) const
+{
+	return SampleTerrainLandform(Recipe->Settings, InX, InY, InRidgeQ15, InNoise);
 }

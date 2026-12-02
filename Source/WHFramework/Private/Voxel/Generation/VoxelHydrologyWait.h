@@ -33,6 +33,11 @@ public:
 	FVoxelHydrologyWaitScope(const FVoxelHydrologyWaitScope&) = delete;
 	FVoxelHydrologyWaitScope& operator=(const FVoxelHydrologyWaitScope&) = delete;
 
+	static bool HasBlockedProducer()
+	{
+		return Active && Active->Wait.IsBlocked();
+	}
+
 	static void Observe(const TSharedPtr<const TAtomic<uint64>, ESPMode::ThreadSafe>& InAvailability)
 	{
 		if (!Active) return;

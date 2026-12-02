@@ -3,11 +3,13 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
+#include "Voxel/Task/VoxelTerrainParallel.h"
 
 namespace
 {
@@ -787,81 +789,8 @@ bool FVoxelGenerationPipeline::GenerateSectionWindow(
 		WindowBlocks = MakeArrayView(Blocks);
 	}
 
-	// 一列共享同一份自然采样，每格仍执行完整生成阶段，避免反复争用列缓存锁。
-	uint32 Symbols[SectionSide];
-#if !UE_BUILD_SHIPPING
-	static const bool bValidateColumnScratch = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelColumnScratch"));
-#endif
-	for (int32 Y = InWindow.Min.Y; Y < InWindow.Max.Y; ++Y)
-	{
-		for (int32 X = InWindow.Min.X; X < InWindow.Max.X; ++X)
-		{
-			const FIntPoint Position(WorldMin.X + X, WorldMin.Y + Y);
-			const FVoxelColumnSample* NaturalColumn = nullptr;
-#if !UE_BUILD_SHIPPING
-			bool bReusedColumn = false;
-#endif
-			if (InColumnScratch)
-			{
-				const int64 LocalX = int64(Position.X) - InColumnScratch->Min.X;
-				const int64 LocalY = int64(Position.Y) - InColumnScratch->Min.Y;
-				if (LocalX >= 0 && LocalX < InColumnScratch->Side && LocalY >= 0 && LocalY < InColumnScratch->Side)
-				{
-					const int32 Index = int32(LocalX + LocalY * InColumnScratch->Side);
-					if (!InColumnScratch->Valid[Index])
-					{
-						if (!Query.SampleEnvironmentColumn(Position.X, Position.Y, InColumnScratch->Columns[Index], OutError, InCancel))
-						{
-							return false;
-						}
-						InColumnScratch->Valid[Index] = 1;
-						++InColumnScratch->Misses;
-					}
-					else
-					{
-						++InColumnScratch->Hits;
-#if !UE_BUILD_SHIPPING
-						bReusedColumn = true;
-#endif
-					}
-					NaturalColumn = &InColumnScratch->Columns[Index];
-				}
-			}
-			if (!Query.SampleColumnSymbols(Position, WorldMin.Z + InWindow.Min.Z,
-				MakeArrayView(Symbols, InWindow.Max.Z - InWindow.Min.Z), OutError, NaturalColumn))
-			{
-				return false;
-			}
-#if !UE_BUILD_SHIPPING
-			if (bValidateColumnScratch && bReusedColumn && (InColumnScratch->Hits % 1024) == 1)
-			{
-				uint32 Reference[SectionSide];
-				const int32 Count = InWindow.Max.Z - InWindow.Min.Z;
-				if (!Query.SampleColumnSymbols(Position, WorldMin.Z + InWindow.Min.Z, MakeArrayView(Reference, Count), OutError))
-				{
-					return false;
-				}
-				for (int32 Index = 0; Index < Count; ++Index)
-				{
-					if (Symbols[Index] != Reference[Index])
-					{
-						OutError = FString::Printf(TEXT("Fine natural column scratch mismatch at (%d,%d,%d): cached=%u fresh=%u"),
-							Position.X, Position.Y, WorldMin.Z + InWindow.Min.Z + Index, Symbols[Index], Reference[Index]);
-						return false;
-					}
-				}
-			}
-#endif
-			for (int32 Z = InWindow.Min.Z; Z < InWindow.Max.Z; ++Z)
-			{
-				if (!Config->ToRuntime(Symbols[Z - InWindow.Min.Z], WindowBlocks[InWindow.Index(FIntVector(X, Y, Z))]))
-				{
-					OutError = TEXT("Voxel generation returned an invalid recipe symbol");
-					return false;
-				}
-			}
-		}
-	}
+	if (!SampleSectionColumns(Query, WorldMin, InWindow, WindowBlocks, Consumer, InColumnScratch,
+		InCancel, bRequirePlanPreflight && bInAllowPartialOutput, OutError)) return false;
 
 	if (Overlay && !Overlay->ApplySectionWindow(InSectionCoordinate, InWindow, WindowBlocks,
 		OutError, InCancel))
@@ -880,6 +809,168 @@ bool FVoxelGenerationPipeline::GenerateSectionWindow(
 	}
 
 	OutError.Reset();
+	return true;
+}
+
+bool FVoxelGenerationPipeline::SampleSectionColumns(const FVoxelGenerationQuery& InQuery, const FIntVector& InOrigin,
+	const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks,
+	const FVoxelGenerationConsumerKey& InConsumer, FVoxelGenerationColumnScratch* InScratch,
+	const TAtomic<bool>* InCancel, bool bAllowPublishedRows, FString& OutError) const
+{
+	using FWaterWindow = FVoxelGenerationQuery::FPublishedHydrologyWindow;
+	FWaterWindow Water;
+	bool bUseWater = false;
+	const bool bFullExactBase = InConsumer.Kind == EVoxelGenerationConsumerKind::F0Section && InWindow.Num() == VoxelBlock::Volume;
+	// 完整基底与较大的分片采样都能共享已发布的水文；每行只写自己的体素，不需要跨行暂存列。
+	if (bAllowPublishedRows && (bFullExactBase || (InScratch && InWindow.Num() >= VoxelBlock::Volume / 4)))
+	{
+		const FIntPoint Min(InOrigin.X + InWindow.Min.X, InOrigin.Y + InWindow.Min.Y);
+		const FIntPoint Max(InOrigin.X + InWindow.Max.X - 1, InOrigin.Y + InWindow.Max.Y - 1);
+		if (!InQuery.TryCapturePublishedHydrologyWindow(Min, Max, Water, bUseWater, OutError)) return false;
+	}
+	TOptional<FVoxelGenerationRequiredSourceScope> WaterSources;
+	if (bUseWater) WaterSources.Emplace(Cache->GetResources().Get(), &Water,
+		[](const void* Source, FVoxelGenerationRequiredSourceScope::FVisit Visit)
+		{
+			static_cast<const FWaterWindow*>(Source)->VisitRequiredSources(Visit);
+		});
+	struct FRowResult
+	{
+		int32 Hits = 0;
+		int32 Misses = 0;
+		bool bSucceeded = true;
+		FString Error;
+	};
+	FRowResult Results[VoxelBlock::Size];
+	const int32 Depth = InWindow.Max.Z - InWindow.Min.Z;
+	const int32 SliceArea = (InWindow.Max.X - InWindow.Min.X) * (InWindow.Max.Y - InWindow.Min.Y);
+	const int32 MinZ = InOrigin.Z + InWindow.Min.Z;
+	const int32 RowCount = InWindow.Max.Y - InWindow.Min.Y;
+	const auto SampleRow = [&](int32 Y, FRowResult& Row, FVoxelTerrainHeightBatch* Heights)
+	{
+		uint32 Symbols[VoxelBlock::Size];
+		for (int32 X = InWindow.Min.X; X < InWindow.Max.X; ++X)
+		{
+			const FIntPoint XY(InOrigin.X + X, InOrigin.Y + Y);
+			FVoxelColumnSample Local;
+			FVoxelColumnSample* Column = nullptr;
+			uint8* Valid = nullptr;
+			if (InScratch)
+			{
+				const int64 LocalX = int64(XY.X) - InScratch->Min.X;
+				const int64 LocalY = int64(XY.Y) - InScratch->Min.Y;
+				if (LocalX >= 0 && LocalX < InScratch->Side && LocalY >= 0 && LocalY < InScratch->Side)
+				{
+					const int32 Index = int32(LocalX + LocalY * InScratch->Side);
+					Column = &InScratch->Columns[Index];
+					Valid = &InScratch->Valid[Index];
+				}
+			}
+			if (Valid && *Valid)
+			{
+				++Row.Hits;
+			}
+			else if (Column || bUseWater)
+			{
+				if (!Column) Column = &Local;
+				if (bUseWater)
+				{
+					if (!InQuery.SamplePublishedEnvironmentColumn(XY.X, XY.Y, Water, *Column, Heights))
+					{
+						Row.Error = TEXT("Canceled");
+						return false;
+					}
+				}
+				else if (!InQuery.SampleEnvironmentColumn(XY.X, XY.Y, *Column, Row.Error, InCancel)) return false;
+				if (Valid)
+				{
+					*Valid = 1;
+					++Row.Misses;
+				}
+			}
+			if (!InQuery.SampleColumnSymbols(XY, MinZ, MakeArrayView(Symbols, Depth), Row.Error, Column)) return false;
+			FVoxelBlockState State;
+			int32 Destination = InWindow.Index(FIntVector(X, Y, InWindow.Min.Z));
+			for (int32 Index = 0; Index < Depth; ++Index, Destination += SliceArea)
+			{
+				if ((Index == 0 || Symbols[Index] != Symbols[Index - 1]) && !Config->ToRuntime(Symbols[Index], State))
+				{
+					Row.Error = TEXT("Voxel generation returned an invalid recipe symbol");
+					return false;
+				}
+				OutBlocks[Destination] = State;
+			}
+		}
+		return true;
+	};
+	if (bUseWater)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_SectionPublishedRows);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_ExactBasePublishedRows, bFullExactBase);
+		VoxelTerrainParallel::ForRanges(RowCount, 4, [&](int32 Begin, int32 End)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_SectionParallelRows, End - Begin < RowCount);
+			FVoxelGenerationConsumerScope Owner(InConsumer);
+			FVoxelTerrainHeightBatch Heights = InQuery.MakeTerrainHeightBatch();
+			for (int32 Row = Begin; Row < End; ++Row)
+			{
+				Results[Row].bSucceeded = SampleRow(Row + InWindow.Min.Y, Results[Row], &Heights);
+				if (!Results[Row].bSucceeded) return;
+			}
+		});
+		if (!InQuery.IsPublishedHydrologyWindowCurrent(Water))
+		{
+			OutError = TEXT("Canceled");
+			return false;
+		}
+	}
+	else
+	{
+		for (int32 Row = 0; Row < RowCount; ++Row)
+		{
+			Results[Row].bSucceeded = SampleRow(Row + InWindow.Min.Y, Results[Row], nullptr);
+			if (!Results[Row].bSucceeded) break;
+		}
+	}
+	for (int32 Row = 0; Row < RowCount; ++Row)
+	{
+		if (InScratch)
+		{
+			InScratch->Hits += Results[Row].Hits;
+			InScratch->Misses += Results[Row].Misses;
+		}
+		if (!Results[Row].bSucceeded)
+		{
+			OutError = MoveTemp(Results[Row].Error);
+			return false;
+		}
+	}
+#if !UE_BUILD_SHIPPING
+	static const bool bValidateColumns = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelColumnScratch"));
+	if (bValidateColumns && (InScratch || (bFullExactBase && bUseWater)))
+	{
+		uint32 Reference[VoxelBlock::Size];
+		for (int32 Y = InWindow.Min.Y; Y < InWindow.Max.Y; ++Y)
+			for (int32 X = InWindow.Min.X; X < InWindow.Max.X; ++X)
+			{
+				const FIntPoint XY(InOrigin.X + X, InOrigin.Y + Y);
+				if ((GetTypeHash(FIntVector(XY.X, XY.Y, MinZ)) & 1023u) != 0) continue;
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_SectionReferenceColumn);
+				if (!InQuery.SampleColumnSymbols(XY, MinZ, MakeArrayView(Reference, Depth), OutError)) return false;
+				for (int32 Index = 0; Index < Depth; ++Index)
+				{
+					FVoxelBlockState Expected;
+					const auto Actual = OutBlocks[InWindow.Index(FIntVector(X, Y, InWindow.Min.Z + Index))];
+					if (!Config->ToRuntime(Reference[Index], Expected) || Actual != Expected)
+					{
+						OutError = FString::Printf(TEXT("Fine column mismatch at (%d,%d,%d): sampled=%u reference=%u"),
+							XY.X, XY.Y, MinZ + Index, Actual.Pack(), Reference[Index]);
+						return false;
+					}
+				}
+			}
+	}
+#endif
 	return true;
 }
 

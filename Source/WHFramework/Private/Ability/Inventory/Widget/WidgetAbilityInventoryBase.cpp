@@ -205,6 +205,7 @@ void UWidgetAbilityInventoryBase::BindInventories(UInventoryNetworkComponent* In
     SnapshotHandle = InNetwork->OnSnapshot.AddUObject(this, &UWidgetAbilityInventoryBase::HandleSnapshot);
     DeltaHandle = InNetwork->OnDelta.AddUObject(this, &UWidgetAbilityInventoryBase::HandleDelta);
     ResultHandle = InNetwork->OnResult.AddUObject(this, &UWidgetAbilityInventoryBase::HandleResult);
+    RetiredResultHandle = InNetwork->OnRetiredSlotRequestConfirmed.AddUObject(this, &UWidgetAbilityInventoryBase::HandleRetiredSlotResult);
     QueuedHandle = InNetwork->OnRequestQueued.AddUObject(this, &UWidgetAbilityInventoryBase::HandleRequestQueued);
     ClosedHandle = InNetwork->OnSessionClosed.AddUObject(this, &UWidgetAbilityInventoryBase::HandleClosed);
     const TArray<FGuid> RequestedInventories = InventoryIds;
@@ -246,6 +247,7 @@ void UWidgetAbilityInventoryBase::UnbindInventories()
         Network->OnSnapshot.Remove(SnapshotHandle);
         Network->OnDelta.Remove(DeltaHandle);
         Network->OnResult.Remove(ResultHandle);
+        Network->OnRetiredSlotRequestConfirmed.Remove(RetiredResultHandle);
         Network->OnRequestQueued.Remove(QueuedHandle);
         Network->OnSessionClosed.Remove(ClosedHandle);
         for (const FGuid& InventoryId : InventoryIds)
@@ -594,6 +596,14 @@ void UWidgetAbilityInventoryBase::HandleDelta(const FInventoryDelta& InDelta)
     }
 }
 
+void UWidgetAbilityInventoryBase::HandleRetiredSlotResult(const FInventoryClientRequestReceipt& InReceipt)
+{
+    if (!Network.IsValid() || Network->GetStoreId() != InReceipt.StoreId || !InventoryIds.Contains(InReceipt.SourceInventoryId) ||
+        !PendingSlots.IsEmpty()) return;
+    SetResultText(FText::Format(NSLOCTEXT("WH.Inventory", "RecoveredSlotCommit", "已确认上次连接的库存操作，实际处理 {0} 个。"),
+        FText::AsNumber(InReceipt.Result.AcceptedCount)));
+}
+
 void UWidgetAbilityInventoryBase::HandleResult(const FInventoryCommandResult& InResult)
 {
     if (!PendingSlots.Contains(InResult.RequestId))
@@ -871,7 +881,13 @@ bool UWidgetAbilityInventoryBase::AcceptDrop(const UInventoryDragOperation& InDr
     {
         return false;
     }
-    const FInventorySlotState* Source = FindSlot(InDrag.InventoryId, InDrag.Slot);
+    const FInventorySnapshot* SourceView = Network->FindView(InDrag.InventoryId);
+    if (!SourceView || SourceView->Revision != InDrag.SourceRevision)
+    {
+        SetResultText(NSLOCTEXT("WH.Inventory", "DragRevisionChanged", "拖动期间来源库存已变化，请重新选择物品。"));
+        return false;
+    }
+    const FInventorySlotState* Source = SourceView->FindSlot(InDrag.Slot);
     const FInventorySlotState* Target = FindSlot(InTargetInventoryId, InTargetSlot);
     if (!Source || !Target || Source->bLocked || Target->bLocked || InDrag.Quantity <= 0 ||
         Source->Item.Signature() != InDrag.Signature || Source->Item.Count < InDrag.Quantity ||
@@ -880,7 +896,7 @@ bool UWidgetAbilityInventoryBase::AcceptDrop(const UInventoryDragOperation& InDr
         return false;
     }
     FInventoryClientRequest Request;
-    Request.Operation = EInventoryOperationType::Move;
+    Request.Operation = Target->Item.IsEmpty() ? EInventoryOperationType::Move : EInventoryOperationType::Merge;
     Request.SourceInventoryId = InDrag.InventoryId;
     Request.TargetInventoryId = InTargetInventoryId;
     Request.SourceSlot = InDrag.Slot;
@@ -938,20 +954,28 @@ bool UWidgetAbilityInventoryBase::RequestSplit(FGuid InInventoryId, FInventorySl
 
 bool UWidgetAbilityInventoryBase::OpenSplit(const FInventoryClientRequest& InRequest)
 {
-    const FInventorySlotState* Source = FindSlot(InRequest.SourceInventoryId, InRequest.SourceSlot);
-    const FInventorySlotState* Target = FindSlot(InRequest.TargetInventoryId, InRequest.TargetSlot);
-    if (!Network.IsValid() || !Source || !Target || Source->bLocked || Target->bLocked || !Target->Item.IsEmpty() ||
+    const FInventorySnapshot* SourceView = Network.IsValid() ? Network->FindView(InRequest.SourceInventoryId) : nullptr;
+    const FInventorySnapshot* TargetView = Network.IsValid() ? Network->FindView(InRequest.TargetInventoryId) : nullptr;
+    const FInventorySlotState* Source = SourceView ? SourceView->FindSlot(InRequest.SourceSlot) : nullptr;
+    const FInventorySlotState* Target = TargetView ? TargetView->FindSlot(InRequest.TargetSlot) : nullptr;
+    if (!Source || !Target || Source->bLocked || Target->bLocked ||
+        (!Target->Item.IsEmpty() && !Source->Item.CanStackWith(Target->Item)) ||
         Source->Item.Count <= 1 || Source->Item.InstanceId.IsValid())
     {
         return false;
     }
     const int32 StackCount = Source->Item.Count;
     const FInventoryStackSignature Signature = Source->Item.Signature();
+    const auto Operation = Target->Item.IsEmpty() ? EInventoryOperationType::Split : EInventoryOperationType::Merge;
+    const uint64 SourceRevision = SourceView->Revision;
+    const uint64 TargetRevision = TargetView->Revision;
     CancelSplit();
     SplitRequest = InRequest;
-    SplitRequest.Operation = EInventoryOperationType::Split;
+    SplitRequest.Operation = Operation;
     SplitRequest.bAllowPartial = false;
     SplitSignature = Signature;
+    SplitSourceRevision = SourceRevision;
+    SplitTargetRevision = TargetRevision;
     SplitWorldEpoch = Network->GetWorldEpoch();
     SplitSourceSessionId = Network->GetSessionId(InRequest.SourceInventoryId);
     SplitTargetSessionId = Network->GetSessionId(InRequest.TargetInventoryId);
@@ -965,19 +989,23 @@ bool UWidgetAbilityInventoryBase::OpenSplit(const FInventoryClientRequest& InReq
 
 void UWidgetAbilityInventoryBase::ConfirmSplitQuantity(int32 InQuantity)
 {
-    if (SplitRequest.Operation != EInventoryOperationType::Split)
+    if (SplitRequest.Operation != EInventoryOperationType::Split && SplitRequest.Operation != EInventoryOperationType::Merge)
     {
         return;
     }
     FInventoryClientRequest Request = SplitRequest;
     Request.Quantity = InQuantity;
-    const FInventorySlotState* Source = FindSlot(Request.SourceInventoryId, Request.SourceSlot);
-    const FInventorySlotState* Target = FindSlot(Request.TargetInventoryId, Request.TargetSlot);
+    const FInventorySnapshot* SourceView = Network.IsValid() ? Network->FindView(Request.SourceInventoryId) : nullptr;
+    const FInventorySnapshot* TargetView = Network.IsValid() ? Network->FindView(Request.TargetInventoryId) : nullptr;
+    const FInventorySlotState* Source = SourceView ? SourceView->FindSlot(Request.SourceSlot) : nullptr;
+    const FInventorySlotState* Target = TargetView ? TargetView->FindSlot(Request.TargetSlot) : nullptr;
     const bool bMatches = Network.IsValid() && SplitWorldEpoch == Network->GetWorldEpoch() &&
         SplitSourceSessionId.IsValid() && SplitSourceSessionId == Network->GetSessionId(Request.SourceInventoryId) &&
         SplitTargetSessionId.IsValid() && SplitTargetSessionId == Network->GetSessionId(Request.TargetInventoryId) &&
         Source && Target && !Source->bLocked && !Target->bLocked && Source->Item.Signature() == SplitSignature &&
-        Request.Quantity > 0 && Request.Quantity < Source->Item.Count && Target->Item.IsEmpty();
+        SourceView->Revision == SplitSourceRevision && TargetView->Revision == SplitTargetRevision &&
+        Request.Quantity > 0 && Request.Quantity < Source->Item.Count &&
+        (Request.Operation == EInventoryOperationType::Split ? Target->Item.IsEmpty() : Source->Item.CanStackWith(Target->Item));
     CancelSplit();
     if (bMatches)
     {
@@ -1002,6 +1030,8 @@ void UWidgetAbilityInventoryBase::CancelSplit()
 {
     SplitRequest = FInventoryClientRequest();
     SplitSignature = FInventoryStackSignature();
+    SplitSourceRevision = 0;
+    SplitTargetRevision = 0;
     SplitWorldEpoch.Invalidate();
     SplitSourceSessionId.Invalidate();
     SplitTargetSessionId.Invalidate();

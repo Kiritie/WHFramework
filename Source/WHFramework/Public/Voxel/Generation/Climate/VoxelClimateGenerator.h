@@ -3,6 +3,8 @@
 #include "CoreMinimal.h"
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
 
+struct FVoxelTerrainNoiseBatch;
+
 // 地形采样只使用这三个分量；完整气候仍由 FVoxelClimateSample 表示。
 struct WHFRAMEWORK_API FVoxelTerrainClimateSample
 {
@@ -31,6 +33,7 @@ public:
 public:
     FVoxelClimateSample Sample(int32 InX, int32 InY) const;
     FVoxelTerrainClimateSample SampleTerrainClimate(int32 InX, int32 InY) const;
+    FVoxelTerrainClimateSample SampleTerrainClimate(int32 InX, int32 InY, FVoxelTerrainNoiseBatch& InNoise) const;
     int32 SampleRidgeQ15(int32 InX, int32 InY) const;
 
 private:

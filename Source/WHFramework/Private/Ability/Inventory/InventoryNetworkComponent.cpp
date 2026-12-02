@@ -4,6 +4,7 @@
 #include "Ability/Inventory/InventoryCommandTypes.h"
 
 #include "Ability/Inventory/InventorySnapshotCodec.h"
+#include "Ability/Inventory/InventorySlotCommitReceipts.h"
 #include "Ability/Inventory/InventoryTransactionService.h"
 #include "Ability/Inventory/InventoryModule.h"
 #include "Engine/World.h"
@@ -237,6 +238,10 @@ bool FInventoryClientRequest::NetSerialize(FArchive& InArchive, UPackageMap* InM
         return true;
     }
     InArchive << TargetEntityId;
+    uint8 HasInstance = TargetInstanceId.IsValid() ? 1 : 0;
+    InArchive.SerializeBits(&HasInstance, 1);
+    if (HasInstance) InArchive << TargetInstanceId;
+    else if (InArchive.IsLoading()) TargetInstanceId.Invalidate();
     InArchive << TargetLocation;
     InArchive << PlacementYaw;
     if(TargetLocation.ContainsNaN() || !FMath::IsFinite(PlacementYaw) || !InventoryNetworkFormat::SerializeSignature(InArchive, ExpectedSignature) ||
@@ -404,6 +409,12 @@ void UInventoryNetworkComponent::TickComponent(float InDeltaTime, ELevelTick InT
     if(Controller->IsLocalController())
     {
         const double Now = FPlatformTime::Seconds();
+        if (OwnerSnapshotSessionToRefresh.IsValid() && ConnectionId.IsValid() && OwnerInventoryId.IsValid() &&
+            !World->GetProfiles().IsEmpty() && Now >= NextOwnerSnapshotRefresh)
+        {
+            NextOwnerSnapshotRefresh = Now + 2.0;
+            ServerResync(OwnerInventoryId, OwnerSnapshotSessionToRefresh);
+        }
         TArray<uint64> RequestIds;
         Pending.GetKeys(RequestIds);
         RequestIds.Sort();
@@ -766,6 +777,40 @@ void UInventoryNetworkComponent::ServerResync_Implementation(FGuid InInventoryId
         return;
     }
     SendSnapshot(*Session);
+}
+
+void UInventoryNetworkComponent::ServerRecoverSlotReceipts_Implementation(FGuid InConnectionId, FGuid InStoreId, FGuid InOwnerSessionId)
+{
+    UInventoryModule* World = InventoryModule.Get();
+    const FServerSession* Session = Sessions.Find(OwnerInventoryId);
+    APlayerController* Controller = Cast<APlayerController>(GetOwner());
+    if (!World || !World->IsReady() || !Controller || !Controller->HasAuthority() || !PlayerId.IsValid() ||
+        !InConnectionId.IsValid() || InConnectionId != ConnectionId || InStoreId != ConnectionStoreId || InStoreId != World->GetStoreId() ||
+        !Session || InOwnerSessionId != Session->SessionId || World->ValidateAccess(Controller, PlayerId, OwnerInventoryId, false) != EInventoryResultCode::Success ||
+        !ConsumeBudget(1.0)) return;
+    if (const FInventoryDomainRecord* Record = InventorySlotCommitReceipts::Find(*World, PlayerId); Record && !Record->bDeleted)
+        ClientRecoverSlotReceipts(ConnectionId, InStoreId, Record->Bytes);
+}
+
+void UInventoryNetworkComponent::ClientRecoverSlotReceipts_Implementation(FGuid InConnectionId, FGuid InStoreId, const TArray<uint8>& InReceipts)
+{
+    const FInventorySnapshot* View = FindView(OwnerInventoryId);
+    if (InConnectionId != ConnectionId || InStoreId != ConnectionStoreId || !View || !ClientReceiptLedger ||
+        InReceipts.Num() > InventorySlotCommitReceipts::MaximumBytes) return;
+    FGuid OwnerId;
+    FString Error;
+    TArray<InventorySlotCommitReceipts::FEntry> Entries;
+    if (!InventorySlotCommitReceipts::Decode(InReceipts, OwnerId, Entries, Error) || OwnerId != View->OwnerId) return;
+    for (const auto& Entry : Entries)
+    {
+        if (InConnectionId != ConnectionId || InStoreId != ConnectionStoreId) return;
+        FInventoryClientRequestReceipt Retired;
+        if (Entry.Connection == ConnectionId || !ClientReceiptLedger->Find(Entry.Connection, Entry.Result.RequestId, Retired) ||
+            Retired.StoreId != InStoreId || !Retired.DomainAction.IsNone() || Retired.Result.Code != EInventoryResultCode::ConfirmationPending) continue;
+        Retired.Result = Entry.Result;
+        ClientReceiptLedger->Record(Retired);
+        OnRetiredSlotRequestConfirmed.Broadcast(Retired);
+    }
 }
 
 bool UInventoryNetworkComponent::BuildIdentity(const FInventoryClientRequest& InRequest, TArray<uint8>& OutBytes) const
@@ -1201,6 +1246,8 @@ void UInventoryNetworkComponent::ClientReset_Implementation(FGuid InConnectionId
 		QueuedRequestNotifications.Remove(RequestId);
 	}
     Views.Reset();
+    OwnerSnapshotSessionToRefresh.Invalidate();
+    NextOwnerSnapshotRefresh = 0.0;
     LocallyClosedSessions.Reset();
     Assemblies.Reset();
     ConnectionId.Invalidate();
@@ -1343,6 +1390,9 @@ void UInventoryNetworkComponent::ApplyDeferredClientBegins()
         ConnectionStoreId = Begin.Store;
         WorldEpoch = Begin.Epoch;
         OwnerInventoryId = Begin.OwnerInventory;
+        OwnerSnapshotSessionToRefresh = Begin.EarlyOwnerSnapshotSession;
+        NextOwnerSnapshotRefresh = 0.0;
+        bCheckedRetiredSlotRequests = false;
         NextRequestId = 1;
     }
 }
@@ -1350,7 +1400,7 @@ void UInventoryNetworkComponent::ApplyDeferredClientBegins()
 void UInventoryNetworkComponent::ClientBegin_Implementation(FGuid InConnectionId, FGuid InWorldId, FGuid InStoreId, FGuid InWorldEpoch, FGuid InOwnerInventoryId)
 {
     if (bClientResetDeliveryClosed || !InConnectionId.IsValid()) return;
-    DeferredClientBegins.Add({InConnectionId, InWorldId, InStoreId, InWorldEpoch, InOwnerInventoryId});
+    DeferredClientBegins.Add({InConnectionId, InWorldId, InStoreId, InWorldEpoch, InOwnerInventoryId, {}});
     ApplyDeferredClientBegins();
 }
 
@@ -1375,6 +1425,25 @@ bool UInventoryNetworkComponent::ConsumeRecordedRequestResult(const FGuid& InCon
 void UInventoryNetworkComponent::ClientSnapshot_Implementation(const FInventorySnapshotChunk& InChunk)
 {
     UInventoryModule* World = InventoryModule.Get();
+    if (InChunk.ConnectionId.IsValid() && InChunk.SessionId.IsValid())
+    {
+        // 连接控制和快照的可靠 RPC 可早于本地模块 BeginPlay 或目录配置。仅保存当前连接的受权会话。
+        if (FDeferredClientBegin* Begin = DeferredClientBegins.FindByPredicate([&InChunk](const FDeferredClientBegin& Entry)
+        {
+            return Entry.Connection == InChunk.ConnectionId && Entry.Store == InChunk.StoreId &&
+                Entry.Epoch == InChunk.WorldEpoch && Entry.OwnerInventory == InChunk.InventoryId;
+        }))
+        {
+            Begin->EarlyOwnerSnapshotSession = InChunk.SessionId;
+            return;
+        }
+        if ((!World || World->GetProfiles().IsEmpty()) && InChunk.ConnectionId == ConnectionId &&
+            InChunk.StoreId == ConnectionStoreId && InChunk.WorldEpoch == WorldEpoch && InChunk.InventoryId == OwnerInventoryId)
+        {
+            OwnerSnapshotSessionToRefresh = InChunk.SessionId;
+            return;
+        }
+    }
     if(!World || !ConnectionId.IsValid() || InChunk.ConnectionId != ConnectionId || InChunk.StoreId != ConnectionStoreId ||
        InChunk.WorldEpoch != WorldEpoch || !InChunk.SessionId.IsValid() || LocallyClosedSessions.Contains(InChunk.SessionId) || !InChunk.TransferId.IsValid() ||
        InChunk.TotalBytes < 1 || InChunk.TotalBytes > FInventorySnapshotCodec::MaximumBytes || InChunk.Count < 1 ||
@@ -1490,8 +1559,17 @@ void UInventoryNetworkComponent::ClientSnapshot_Implementation(const FInventoryS
     View.SessionId = InChunk.SessionId;
     View.Snapshot = MoveTemp(Snapshot);
     Views.Add(InChunk.InventoryId, MoveTemp(View));
+    if (InChunk.InventoryId == OwnerInventoryId && InChunk.SessionId == OwnerSnapshotSessionToRefresh)
+        OwnerSnapshotSessionToRefresh.Invalidate();
     const FInventorySnapshot Published = Views.FindChecked(InChunk.InventoryId).Snapshot;
     OnSnapshot.Broadcast(Published);
+    if (ConnectionId == InChunk.ConnectionId && ConnectionStoreId == InChunk.StoreId && InChunk.InventoryId == OwnerInventoryId &&
+        GetSessionId(OwnerInventoryId) == InChunk.SessionId && !bCheckedRetiredSlotRequests && ClientReceiptLedger)
+    {
+        bCheckedRetiredSlotRequests = true;
+        if (GetWorld()->GetNetMode() != NM_Standalone && ClientReceiptLedger->HasUnconfirmedSlotRequest(ConnectionStoreId, ConnectionId))
+            ServerRecoverSlotReceipts(ConnectionId, ConnectionStoreId, InChunk.SessionId);
+    }
     if(AppliedView.ConnectionId.IsValid() && ConnectionId == AppliedView.ConnectionId && ConnectionStoreId == AppliedView.StoreId &&
        WorldEpoch == AppliedView.WorldEpoch && GetSessionId(AppliedView.InventoryId) == AppliedView.SessionId)
     {
@@ -1584,6 +1662,8 @@ void UInventoryNetworkComponent::ClientResult_Implementation(FGuid InConnectionI
 void UInventoryNetworkComponent::ClientClosed_Implementation(FGuid InConnectionId, FGuid InInventoryId, FGuid InSessionId, EInventoryResultCode InReason)
 {
     if(!ConnectionId.IsValid() || InConnectionId != ConnectionId) return;
+    if (InInventoryId == OwnerInventoryId && OwnerSnapshotSessionToRefresh.IsValid() && InSessionId == OwnerSnapshotSessionToRefresh)
+        OwnerSnapshotSessionToRefresh.Invalidate();
     if(InInventoryId == OwnerInventoryId && InReason != EInventoryResultCode::Success)
     {
         UE_LOG(LogTemp, Warning, TEXT("Owner inventory session closed: owner=%s inventory=%s session=%s reason=%d"),

@@ -394,7 +394,7 @@ FInventoryCommandResult FInventoryTransactionService::ExecuteNew(const FInventor
         Plan.Code = EInventoryResultCode::Success;
     }
     FInventoryCommitCoordinator Coordinator(World);
-    Result = Coordinator.Commit(MoveTemp(Plan), PreparedRequest, Error);
+    Result = Coordinator.Commit(MoveTemp(Plan), PreparedRequest, InAuthority, Error);
     if (!Result.IsSuccess() && !Error.IsEmpty()) UE_LOG(LogTemp, Warning, TEXT("Inventory commit failed: %s"), *Error);
     return Result;
 }

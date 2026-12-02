@@ -10,6 +10,7 @@ namespace
 		uint64 Fingerprint = VoxelGeneration::Mix((uint64(uint32(InControl.Cell.X)) << 32) | uint32(InControl.Cell.Y));
 		Fingerprint = VoxelGeneration::Mix(Fingerprint ^ uint64(uint32(InControl.Potential.SpillZ)) ^ uint64(InControl.Potential.PlateauDistance));
 		Fingerprint = VoxelGeneration::Mix(Fingerprint ^ uint32(InControl.ReceiverFloorZ));
+		Fingerprint = VoxelGeneration::Mix(Fingerprint ^ uint64(InControl.StepsToReceiver));
 		return VoxelGeneration::Mix(Fingerprint ^ ((uint64(uint32(InControl.ParentCell.X)) << 32) |
 			uint32(InControl.ParentCell.Y)) ^ uint64(InControl.bHasParent));
 	}

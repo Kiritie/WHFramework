@@ -11,6 +11,7 @@ enum class EVoxelGenerationPlanKind : uint8
 	Ecology,
 	HydrologyTopology,
 	HydrologyPath,
+	HydrologyWaterProfile,
 	Count
 };
 

@@ -4,18 +4,16 @@
 
 #include "Voxel/Network/VoxelNetworkCodec.h"
 #include "Voxel/Serialization/VoxelBinaryCodec.h"
-#include "Voxel/Rendering/VoxelWaterView.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
+#include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
 #include "Voxel/VoxelModule.h"
 
 namespace
 {
-	constexpr uint32 RepresentationMagic = 0x34505256;
-	constexpr uint16 RepresentationVersion = 9;
-	constexpr int32 MaxRepresentationRawBytes = 32 * 1024 * 1024;
-	constexpr int32 MaxCells = 1 << 20;
-	constexpr uint32 MaxDistantCells = 16384;
+	constexpr uint32 RepresentationMagic = 0x31505356;
+	constexpr int32 MaxRepresentationRawBytes = FVoxelRepresentationSync::MaximumRawPartBytes;
 
 	bool ValidateRepresentationRequest(const FVoxelRepresentationRequest& InRequest, FString& OutError)
 	{
@@ -68,55 +66,7 @@ namespace
 		return Writer.IsValid();
 	}
 
-	void ReadGeometry(FVoxelByteReader& Reader, FVoxelTerrainGeometry& Geometry, uint64& RequestId, uint64 Revision)
-	{
-		FVoxelGeometryWireHeader Header;
-		FString Error;
-		if (!VoxelGeometryWire::Decode(Reader.View(VoxelGeometryWire::HeaderBytes), Header, Error) || Header.ContentRevision != Revision)
-		{ Reader.Reject(); return; }
-		Geometry = Header.Geometry;
-		RequestId = Header.RequestId;
-	}
-
-	void WriteTileKey(FVoxelByteWriter& InWriter, const FIntPoint& InCoordinate, const uint8 InLevel)
-	{
-		InWriter.I32(InCoordinate.X);
-		InWriter.I32(InCoordinate.Y);
-		InWriter.U8(InLevel);
-	}
-
-	void WriteDistantCells(FVoxelByteWriter& InWriter, TConstArrayView<FVoxelDistantCell> InCells)
-	{
-		InWriter.U32(InCells.Num());
-		for (const FVoxelDistantCell& Cell : InCells)
-		{
-			InWriter.I32(Cell.Min.X); InWriter.I32(Cell.Min.Y); InWriter.I32(Cell.Min.Z);
-			InWriter.I32(Cell.Max.X); InWriter.I32(Cell.Max.Y); InWriter.I32(Cell.Max.Z);
-			InWriter.U32(Cell.State.Pack());
-			InWriter.U64(Cell.SourceTreeId.High);
-			InWriter.U64(Cell.SourceTreeId.Low);
-		}
-	}
-
-	void ReadDistantCells(FVoxelByteReader& InReader, TArray<FVoxelDistantCell>& OutCells)
-	{
-		const uint32 Count = InReader.U32();
-		if (Count > MaxDistantCells || !InReader.IsValid() || uint64(Count) * 44 > uint64(InReader.Remaining())) { InReader.Reject(); return; }
-		OutCells.Reserve(Count);
-		for (uint32 Index = 0; Index < Count && InReader.IsValid(); ++Index)
-		{
-			FVoxelDistantCell Cell;
-			Cell.Min.X = InReader.I32(); Cell.Min.Y = InReader.I32(); Cell.Min.Z = InReader.I32();
-			Cell.Max.X = InReader.I32(); Cell.Max.Y = InReader.I32(); Cell.Max.Z = InReader.I32();
-			Cell.State = FVoxelBlockState::Unpack(InReader.U32());
-			Cell.SourceTreeId.High = InReader.U64();
-			Cell.SourceTreeId.Low = InReader.U64();
-			if (Cell.State.IsAir() || Cell.Min.X >= Cell.Max.X ||
-				Cell.Min.Y >= Cell.Max.Y || Cell.Min.Z >= Cell.Max.Z) InReader.Reject();
-			if (InReader.IsValid()) OutCells.Add(Cell);
-		}
-	}
-
+	// All bodies carry only sparse block overrides in the actual sampling halo.
 	bool AcquireRepresentationWorking(const uint64 Bytes,
 		TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources, const FVoxelGenerationConsumerKey& Consumer,
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& OutLease, FString& OutError)
@@ -213,318 +163,200 @@ namespace
 	}
 }
 
-bool FVoxelRepresentationSync::PrepareServerBuild(
-	UVoxelModule& InModule,
-	const FVoxelRepresentationRequest& InRequest,
-	FVoxelRepresentationBuildInput& OutInput,
-	FString& OutError, const FVoxelGenerationConsumerKey* InConsumer)
+bool FVoxelRepresentationSync::PrepareServerBuild(UVoxelModule& InModule, const FVoxelRepresentationRequest& InRequest,
+	FVoxelRepresentationBuildInput& OutInput, FString& OutError, const FVoxelGenerationConsumerKey* InConsumer)
 {
-	const FVoxelWorldRuntime* Runtime = InModule.GetRuntime();
-	FVoxelRepresentationBuildInput Input;
-	Input.Request = InRequest;
-	Input.Settings = InModule.GetManifest().Settings;
-	Input.Lod = InModule.GetViewSettings().Lod;
-	Input.Config = InModule.GetGenerationConfig();
-	Input.Cache = InModule.GetGenerationCache();
-	Input.Generator = InModule.GetGenerator();
-	Input.Registry = InModule.GetRegistry();
-	if (!Input.Config || !Input.Cache || !Input.Generator || !Input.Registry || !Runtime)
-	{
-		OutError = TEXT("Voxel representation dependencies are unavailable");
-		return false;
-	}
-
-	if (!ValidateRepresentationRequest(InRequest, OutError)) return false;
+	const auto* Runtime = InModule.GetRuntime();
+	if (!Runtime || !ValidateRepresentationRequest(InRequest, OutError)) return false;
+	if (!InModule.GetRegionStore().IsDirectoryReady())
+	{ OutError = TEXT("WaitingOverlay: authoritative save directory is not ready"); return false; }
 	FVoxelGenerationBounds Bounds;
-	if (!ResolveBuildBounds(InRequest.Geometry, Input.Settings, Bounds, OutError)) return false;
-	if (!InModule.EnsureEnvironmentBounds(Bounds, EVoxelWorkClass::Exploration, 0, 0.0, 0.0).bReady ||
-		!Input.Generator->EnsureCoarseOverlayBoundsReady(Bounds, EVoxelWorkClass::Exploration, 0).bReady)
-	{ OutError = TEXT("DependencyNotReady: representation environment"); return false; }
-	if (!InModule.CaptureFineOverlays(Bounds, Input.OverlayCapture, OutError, InConsumer))
-	{
-		return false;
-	}
+	if (!ResolveBuildBounds(InRequest.Geometry, InModule.GetManifest().Settings, Bounds, OutError)) return false;
+	FVoxelRepresentationBuildInput Input;
+	FVoxelOverlaySectionPage Page{InRequest.Part, SectionsPerPart};
+	if (!InModule.CaptureFineOverlays(Bounds, Input.OverlayCapture, OutError, InConsumer, &Page)) return false;
+	Input.bLastPart = Page.bLast;
+	Input.Request = InRequest;
 	Input.Revision = Runtime->GetChangeHierarchy().CaptureVersionSnapshot().GetGeometryRevision(InRequest.Geometry);
 	OutInput = MoveTemp(Input);
 	OutError.Reset();
 	return true;
 }
 
-bool FVoxelRepresentationSync::EncodeSurface(
-	const FVoxelSurfaceTileData& InData,
-	FVoxelBinaryBuffer& OutBytes,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer)
+bool FVoxelRepresentationSync::EncodeSparsePart(const FVoxelGeometryWireHeader& InHeader, const uint32 InPart,
+	const FVoxelGenerationBounds& InBounds, const FVoxelOverlaySnapshotSet& InSnapshot, FVoxelBinaryBuffer& OutBytes,
+	FString& OutError, TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
+	const FVoxelGenerationConsumerKey& InConsumer, const TAtomic<bool>* InCancel)
 {
-	if (!InData.Geometry.Validate(OutError) ||
-		InData.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Surface, FIntVector(InData.Key.Coordinate.X, InData.Key.Coordinate.Y, 0), InData.Key.Level} ||
-		InData.Side <= 1 || InData.Side > 257 || InData.Step != InData.Geometry.SampleStepCells || InData.LocalMinCells != FIntPoint::ZeroValue ||
-		int64(InData.Side - 1) * InData.Step != InData.Geometry.Key.SideCells())
-	{ OutError = TEXT("Surface representation disagrees with its actual geometry"); return false; }
-	const int32 Count = InData.Side * InData.Side;
-	if (Count <= 0 || Count > MaxCells || InData.GroundZ.Num() != Count || InData.WaterZ.Num() != Count ||
-		InData.SurfaceStates.Num() != Count || InData.Biome.Num() != Count || InData.Flags.Num() != Count ||
-		InData.DistantCells.Num() > MaxDistantCells)
+	if (!InBounds.IsValid()) { OutError = TEXT("Invalid remote overlay sampling bounds"); return false; }
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> SortLease;
+	const uint64 KeyBytes = VoxelBoundedAllocation::ArrayBytes<FIntVector>(InSnapshot.Num());
+	if (KeyBytes && !AcquireRepresentationWorking(KeyBytes, InResources, InConsumer, SortLease, OutError)) return false;
+	const FVoxelGenerationRequiredSourceScope KeySource(&InResources.Get(), SortLease.Get());
+	TArray<FIntVector> Keys;
+	Keys.Reserve(InSnapshot.Num());
+	if (!InSnapshot.VisitModifiedOverlays(InBounds, [&Keys](const FIntVector& Key, const FVoxelOverlaySnapshot&)
 	{
-		OutError = TEXT("Voxel surface representation is invalid");
-		return false;
-	}
-	const uint64 RawBytes = 102 + uint64(Count) * 15 + uint64(InData.DistantCells.Num()) * 44;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> RawLease;
-	FVoxelByteWriter Writer{int32(RawBytes)};
-	if (!ReserveRawWriter(RawBytes, Writer, InResources, InConsumer, RawLease, OutError)) return false;
-	Writer.U32(RepresentationMagic); Writer.U16(RepresentationVersion); Writer.U8(2);
-	WriteTileKey(Writer, InData.Key.Coordinate, InData.Key.Level);
-	Writer.U64(InData.Revision);
-	if (!WriteGeometry(Writer, InData.Geometry, InData.RequestId, InData.Revision, OutError)) return false;
-	Writer.U16(InData.Side); Writer.I32(InData.Step); Writer.U32(Count);
+		Keys.Add(Key);
+		return true;
+	}, OutError, InCancel)) return false;
+	Keys.Sort([](const FIntVector& A, const FIntVector& B)
+	{
+		if (A.X != B.X) return A.X < B.X;
+		if (A.Y != B.Y) return A.Y < B.Y;
+		return A.Z < B.Z;
+	});
+	const int32 Count = Keys.Num();
+	if (Count > SectionsPerPart) { OutError = TEXT("Sparse directory page exceeds its section limit"); return false; }
+	int32 MaxBlocks = 0;
+	uint64 RawBytes = 73 + uint64(Count) * 22;
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
-		Writer.I32(InData.GroundZ[Index]); Writer.I32(InData.WaterZ[Index]);
-		Writer.U32(InData.SurfaceStates[Index].Pack()); Writer.U16(InData.Biome[Index]); Writer.U8(InData.Flags[Index]);
+		const int32 Blocks = InSnapshot.Find(Keys[Index])->Blocks.Num();
+		if (Blocks > VoxelBlock::Volume) { OutError = TEXT("Invalid sparse overlay cell count"); return false; }
+		MaxBlocks = FMath::Max(MaxBlocks, Blocks);
+		RawBytes += uint64(Blocks) * 6;
 	}
-	WriteDistantCells(Writer, InData.DistantCells);
-	return FinishCompressed(Writer, OutBytes, OutError, InResources, InConsumer, RawLease);
-}
-
-bool FVoxelRepresentationSync::DecodeSurface(
-	TConstArrayView<uint8> InBytes,
-	FVoxelSurfaceTileData& OutData,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer,
-	const FVoxelGeometryWireHeader* InExpected)
-{
-	FVoxelBinaryBuffer Raw;
-	if (!OpenCompressed(InBytes, Raw, OutError, InResources, InConsumer)) return false;
-	FVoxelByteReader Reader(Raw.Bytes);
-	if (Reader.U32() != RepresentationMagic || Reader.U16() != RepresentationVersion || Reader.U8() != 2)
-	{
-		OutError = TEXT("Voxel surface representation header is invalid"); return false;
-	}
-	FVoxelSurfaceTileData Data;
-	Data.Key.Coordinate.X = Reader.I32(); Data.Key.Coordinate.Y = Reader.I32(); Data.Key.Level = Reader.U8();
-	Data.Revision = Reader.U64();
-	ReadGeometry(Reader, Data.Geometry, Data.RequestId, Data.Revision);
-	if (!Reader.IsValid() || (InExpected && !VoxelGeometryWire::ValidateExpected(
-		{Data.Geometry, Data.RequestId, Data.Revision}, *InExpected, OutError))) return false;
-	if (Data.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Surface, FIntVector(Data.Key.Coordinate.X, Data.Key.Coordinate.Y, 0), Data.Key.Level})
-	{ OutError = TEXT("Representation payload key disagrees with geometry header"); return false; }
-	Data.Side = Reader.U16(); Data.Step = Reader.I32();
-	const uint32 Count = Reader.U32();
-	if (Data.Step != Data.Geometry.SampleStepCells || Data.Side <= 1 || Data.Side > 257 || int64(Data.Side - 1) * Data.Step != Data.Geometry.Key.SideCells() || Count != static_cast<uint32>(Data.Side * Data.Side) || Count > MaxCells || !Reader.IsValid() || uint64(Count) * 15 > uint64(Reader.Remaining()))
-	{ OutError = TEXT("Invalid surface sampling resolution"); return false; }
-	Data.GroundZ.Reserve(Count); Data.WaterZ.Reserve(Count); Data.SurfaceStates.Reserve(Count);
-	Data.Biome.Reserve(Count); Data.Flags.Reserve(Count);
-	for (uint32 Index = 0; Index < Count && Reader.IsValid(); ++Index)
-	{
-		Data.GroundZ.Add(Reader.I32()); Data.WaterZ.Add(Reader.I32());
-		Data.SurfaceStates.Add(FVoxelBlockState::Unpack(Reader.U32())); Data.Biome.Add(Reader.U16()); Data.Flags.Add(Reader.U8());
-	}
-	ReadDistantCells(Reader, Data.DistantCells);
-	if (!Reader.End()) { OutError = TEXT("Voxel surface representation payload is invalid"); return false; }
-	OutData = MoveTemp(Data); OutError.Reset(); return true;
-}
-
-bool FVoxelRepresentationSync::EncodeMacro(
-	const FVoxelMacroTileData& InData,
-	FVoxelBinaryBuffer& OutBytes,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer)
-{
-	if (!InData.Geometry.Validate(OutError) ||
-		InData.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Macro, FIntVector(InData.Key.Coordinate.X, InData.Key.Coordinate.Y, 0), InData.Key.Level} ||
-		InData.Side <= 1 || InData.Side > 257 || InData.Step != InData.Geometry.SampleStepCells || InData.LocalMinCells != FIntPoint::ZeroValue ||
-		int64(InData.Side - 1) * InData.Step != InData.Geometry.Key.SideCells())
-	{ OutError = TEXT("Macro representation disagrees with its actual geometry"); return false; }
-	const int32 Count = InData.Side * InData.Side;
-	if (Count <= 0 || Count > MaxCells || InData.Height.Num() != Count || InData.WaterHeight.Num() != Count ||
-		InData.WaterKind.Num() != Count ||
-		InData.SurfaceStates.Num() != Count || InData.ForestCoverage.Num() != Count ||
-		InData.LargeStructures.Num() > 4096 || InData.DistantCells.Num() > MaxDistantCells)
-	{
-		OutError = TEXT("Voxel macro representation is invalid"); return false;
-	}
-	const uint64 RawBytes = 104 + uint64(Count) * 14 + uint64(InData.LargeStructures.Num()) * 16 +
-		uint64(InData.DistantCells.Num()) * 44;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> RawLease;
-	FVoxelByteWriter Writer{int32(RawBytes)};
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CellsLease, RawLease;
+	const uint64 CellBytes = VoxelBoundedAllocation::ArrayBytes<int32>(MaxBlocks);
+	if (CellBytes && !AcquireRepresentationWorking(CellBytes, InResources, InConsumer, CellsLease, OutError)) return false;
+	const FVoxelGenerationRequiredSourceScope CellSource(&InResources.Get(), CellsLease.Get());
+	FVoxelByteWriter Writer(MaximumRawPartBytes);
 	if (!ReserveRawWriter(RawBytes, Writer, InResources, InConsumer, RawLease, OutError)) return false;
-	Writer.U32(RepresentationMagic); Writer.U16(RepresentationVersion); Writer.U8(3);
-	WriteTileKey(Writer, InData.Key.Coordinate, InData.Key.Level);
-	Writer.U64(InData.Revision);
-	if (!WriteGeometry(Writer, InData.Geometry, InData.RequestId, InData.Revision, OutError)) return false;
-	Writer.U16(InData.Side); Writer.I32(InData.Step); Writer.U32(Count);
+	Writer.U32(RepresentationMagic);
+	if (!WriteGeometry(Writer, InHeader.Geometry, InHeader.RequestId, InHeader.ContentRevision, OutError)) return false;
+	Writer.U32(InPart);
+	Writer.U8(uint8(Count));
+	TArray<int32> Cells;
+	Cells.Reserve(MaxBlocks);
 	for (int32 Index = 0; Index < Count; ++Index)
 	{
-		if (InData.WaterKind[Index] > static_cast<uint8>(EVoxelWaterKind::Edited))
+		if (InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
+		const FIntVector Section = Keys[Index];
+		const auto& Overlay = *InSnapshot.Find(Section);
+		const FIntVector Origin = Section * VoxelBlock::Size;
+		Cells.Reset();
+		for (const auto& Pair : Overlay.Blocks)
 		{
-			OutError = TEXT("Voxel macro water kind is invalid"); return false;
+			if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume) { OutError = TEXT("Invalid authoritative sparse index"); return false; }
+			if (InBounds.Contains(Origin + VoxelCoord::Unlinear(uint16(Pair.Key)))) Cells.Add(Pair.Key);
 		}
-		Writer.I32(InData.Height[Index]); Writer.I32(InData.WaterHeight[Index]); Writer.U32(InData.SurfaceStates[Index].Pack());
-		Writer.U8(InData.WaterKind[Index]); Writer.U8(InData.ForestCoverage[Index]);
+		Cells.Sort();
+		FVoxelNetworkCodec::WriteVector(Writer, Section);
+		Writer.U64(Overlay.Revision);
+		Writer.U16(uint16(Cells.Num()));
+		for (const int32 Cell : Cells)
+		{
+			Writer.U16(uint16(Cell));
+			Writer.U32(Overlay.Blocks.FindChecked(Cell).Pack());
+		}
 	}
-	Writer.U16(InData.LargeStructures.Num());
-	for (const FVoxelMacroStructureProxy& Structure : InData.LargeStructures)
-	{
-		Writer.I32(Structure.Coordinate.X); Writer.I32(Structure.Coordinate.Y); Writer.I32(Structure.GroundZ);
-		Writer.U16(Structure.StructureIndex); Writer.U16(Structure.Radius);
-	}
-	WriteDistantCells(Writer, InData.DistantCells);
-	return FinishCompressed(Writer, OutBytes, OutError, InResources, InConsumer, RawLease);
+	if (!FinishCompressed(Writer, OutBytes, OutError, InResources, InConsumer, RawLease)) return false;
+	return true;
 }
 
-bool FVoxelRepresentationSync::DecodeMacro(
-	TConstArrayView<uint8> InBytes,
-	FVoxelMacroTileData& OutData,
-	FString& OutError,
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer,
-	const FVoxelGeometryWireHeader* InExpected)
+bool FVoxelRepresentationSync::DecodeSparsePart(TConstArrayView<uint8> InBytes, const FVoxelGeometryWireHeader& InExpected,
+	const uint32 InPart, const FVoxelGenerationBounds& InBounds, const FVoxelRegistrySnapshot& InRegistry,
+	TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe>& OutSnapshot, FString& OutError,
+	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources, const FVoxelGenerationConsumerKey& InConsumer)
 {
 	FVoxelBinaryBuffer Raw;
 	if (!OpenCompressed(InBytes, Raw, OutError, InResources, InConsumer)) return false;
+	const FVoxelGenerationRequiredSourceScope RawSource(&InResources.Get(), Raw.ResourceLease.Get());
 	FVoxelByteReader Reader(Raw.Bytes);
-	if (Reader.U32() != RepresentationMagic || Reader.U16() != RepresentationVersion || Reader.U8() != 3)
+	if (Reader.U32() != RepresentationMagic) { OutError = TEXT("Invalid sparse overlay magic"); return false; }
+	FVoxelGeometryWireHeader Header;
+	if (!VoxelGeometryWire::Decode(Reader.View(VoxelGeometryWire::HeaderBytes), Header, OutError) ||
+		!VoxelGeometryWire::ValidateExpected(Header, InExpected, OutError) ||
+		Header.ContentRevision != InExpected.ContentRevision || Reader.U32() != InPart)
+	{ OutError = TEXT("Sparse overlay identity does not match request"); return false; }
+	const int32 Count = Reader.U8();
+	if (!InBounds.IsValid() || Count > SectionsPerPart) { OutError = TEXT("Invalid sparse overlay header"); return false; }
+	const auto Parse = [&](FVoxelByteReader Cursor, FVoxelOverlaySnapshotSet* Output, uint64& Capacity)
 	{
-		OutError = TEXT("Voxel macro representation header is invalid"); return false;
-	}
-	FVoxelMacroTileData Data;
-	Data.Key.Coordinate.X = Reader.I32(); Data.Key.Coordinate.Y = Reader.I32(); Data.Key.Level = Reader.U8();
-	Data.Revision = Reader.U64();
-	ReadGeometry(Reader, Data.Geometry, Data.RequestId, Data.Revision);
-	if (!Reader.IsValid() || (InExpected && !VoxelGeometryWire::ValidateExpected(
-		{Data.Geometry, Data.RequestId, Data.Revision}, *InExpected, OutError))) return false;
-	if (Data.Geometry.Key != FVoxelTerrainSpatialKey{EVoxelTerrainRepresentation::Macro, FIntVector(Data.Key.Coordinate.X, Data.Key.Coordinate.Y, 0), Data.Key.Level})
-	{ OutError = TEXT("Representation payload key disagrees with geometry header"); return false; }
-	Data.Side = Reader.U16(); Data.Step = Reader.I32();
-	const uint32 Count = Reader.U32();
-	if (Data.Step != Data.Geometry.SampleStepCells || Data.Side <= 1 || Data.Side > 257 || int64(Data.Side - 1) * Data.Step != Data.Geometry.Key.SideCells() || Count != static_cast<uint32>(Data.Side * Data.Side) || Count > MaxCells || !Reader.IsValid() || uint64(Count) * 14 > uint64(Reader.Remaining()))
-	{ OutError = TEXT("Invalid macro sampling resolution"); return false; }
-	Data.Height.Reserve(Count); Data.WaterHeight.Reserve(Count); Data.WaterKind.Reserve(Count); Data.SurfaceStates.Reserve(Count);
-	Data.ForestCoverage.Reserve(Count);
-	for (uint32 Index = 0; Index < Count && Reader.IsValid(); ++Index)
-	{
-		Data.Height.Add(Reader.I32()); Data.WaterHeight.Add(Reader.I32()); Data.SurfaceStates.Add(FVoxelBlockState::Unpack(Reader.U32()));
-		const uint8 Kind = Reader.U8();
-		if (Kind > static_cast<uint8>(EVoxelWaterKind::Edited)) Reader.Reject();
-		Data.WaterKind.Add(Kind); Data.ForestCoverage.Add(Reader.U8());
-	}
-	const uint16 StructureCount = Reader.U16();
-	if (StructureCount > 4096 || !Reader.IsValid() || uint64(StructureCount) * 16 > uint64(Reader.Remaining())) { OutError = TEXT("Invalid macro structure count"); return false; }
-	Data.LargeStructures.Reserve(StructureCount);
-	for (uint16 Index = 0; Index < StructureCount && Reader.IsValid(); ++Index)
-	{
-		FVoxelMacroStructureProxy Structure;
-		Structure.Coordinate.X = Reader.I32(); Structure.Coordinate.Y = Reader.I32(); Structure.GroundZ = Reader.I32();
-		Structure.StructureIndex = Reader.U16(); Structure.Radius = Reader.U16(); Data.LargeStructures.Add(Structure);
-	}
-	ReadDistantCells(Reader, Data.DistantCells);
-	if (!Reader.End()) { OutError = TEXT("Voxel macro representation payload is invalid"); return false; }
-	OutData = MoveTemp(Data); OutError.Reset(); return true;
+		FIntVector Previous;
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			const FIntVector Section = FVoxelNetworkCodec::ReadVector(Cursor);
+			const uint64 Revision = Cursor.U64();
+			const int32 Num = Cursor.U16();
+			if (!VoxelCoord::IsValidSection({Section.X, Section.Y, Section.Z}, InBounds.Min.Z, InBounds.Max.Z) ||
+				Num > VoxelBlock::Volume || Num * 6 > Cursor.Remaining() ||
+				(Index && !(Previous.X != Section.X ? Previous.X < Section.X :
+					Previous.Y != Section.Y ? Previous.Y < Section.Y : Previous.Z < Section.Z))) return false;
+			const FIntVector Origin = Section * VoxelBlock::Size;
+			if (!InBounds.Intersects({Origin, Origin + FIntVector(VoxelBlock::Size)})) return false;
+			Previous = Section;
+			Capacity += VoxelBoundedAllocation::MapBytes<int32, FVoxelBlockState>(Num);
+			FVoxelOverlaySnapshot* Entry = nullptr;
+			if (Output)
+			{
+				Entry = &Output->Sections.Add(Section);
+				Entry->Section = Section;
+				Entry->Revision = Revision;
+				Entry->Blocks.Reserve(Num);
+			}
+			int32 PreviousCell = INDEX_NONE;
+			for (int32 Item = 0; Item < Num; ++Item)
+			{
+				const int32 Cell = Cursor.U16();
+				const auto State = FVoxelBlockState::Unpack(Cursor.U32());
+				if (Cell <= PreviousCell || Cell >= VoxelBlock::Volume || !InRegistry.IsValid(State) ||
+					!InBounds.Contains(Origin + VoxelCoord::Unlinear(uint16(Cell)))) return false;
+				if (Entry) Entry->Blocks.Add(Cell, State);
+				PreviousCell = Cell;
+			}
+		}
+		return Cursor.End();
+	};
+	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelOverlaySnapshotSet>() +
+		VoxelBoundedAllocation::MapBytes<FIntVector, FVoxelOverlaySnapshot>(Count);
+	if (!Parse(Reader, nullptr, Bytes)) { OutError = TEXT("Invalid sparse overlay cells or bounds"); return false; }
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+	FVoxelGenerationRequiredCapacity Required;
+	if (!FVoxelGenerationRequiredSourceScope::Collect(InResources.Get(), nullptr, Required, OutError)) return false;
+	const auto Admission = InResources->TryAcquire(InConsumer, EVoxelTerrainResourcePool::Input, Bytes, Lease, 0,
+		Required.Bytes[int32(EVoxelTerrainResourcePool::Input)], Required.LeaseCount);
+	if (Admission != EVoxelTerrainResourceAdmission::Granted) { OutError = RepresentationCodecError(Admission); return false; }
+	auto Decoded = VoxelBoundedAllocation::MakeWorkerShared<FVoxelOverlaySnapshotSet>(Lease);
+	Decoded->ResourceLease = Lease;
+	Decoded->Sections.Reserve(Count);
+	uint64 Ignored = 0;
+	if (!Parse(Reader, Decoded.Get(), Ignored)) { OutError = TEXT("Sparse overlay read failed"); return false; }
+	verify(Lease->Resize(VoxelBoundedAllocation::WorkerSharedBytes<FVoxelOverlaySnapshotSet>() + Decoded->GetAllocatedBytes()));
+	OutSnapshot = MoveTemp(Decoded);
+	OutError.Reset();
+	return true;
 }
 
-FVoxelRepresentationPageBuild::FVoxelRepresentationPageBuild(
-	TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
-	const FVoxelGenerationConsumerKey& InConsumer)
-	: Resources(MoveTemp(InResources)), Consumer(InConsumer)
+FVoxelRepresentationPageBuild::FVoxelRepresentationPageBuild(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
+	const FVoxelGenerationConsumerKey& InConsumer) : Resources(MoveTemp(InResources)), Consumer(InConsumer)
 {
 }
 
 bool FVoxelRepresentationPageBuild::Initialize(FVoxelRepresentationBuildInput&& InInput, FString& OutError)
 {
-	if (!Consumer.IsValid() || !InInput.Config || !InInput.Cache || !InInput.Generator || !InInput.Registry)
-	{ OutError = TEXT("Invalid immutable representation build input"); return false; }
-	if (!ValidateRepresentationRequest(InInput.Request, OutError)) return false;
-	const int64 Samples = InInput.Request.Geometry.Key.SideCells() / InInput.Request.Geometry.SampleStepCells;
-	if (Samples > (InInput.Request.Geometry.Key.IsColumn() ? 256 : 128))
-	{ OutError = TEXT("Oversized: server representation sampling exceeds wire limits"); return false; }
-	FVoxelRepresentationPageBuild Candidate(Resources, Consumer);
-	Candidate.Input = MoveTemp(InInput);
-	const bool bGeometryReady = Candidate.Heightfield.Initialize(Candidate.Input.Request.Geometry, OutError);
-	if (!bGeometryReady || !Candidate.OverlayReader.Initialize(MoveTemp(Candidate.Input.OverlayCapture), OutError)) return false;
-	*this = MoveTemp(Candidate);
-	return true;
-}
-
-uint64 FVoxelRepresentationPageBuild::InputBytes() const
-{
-	return OverlayReader.AllocatedBytes() + OverlayReadResult.ContentRevisions.GetAllocatedSize() +
-		(OverlayReadResult.Snapshot ? OverlayReadResult.Snapshot->GetAllocatedBytes() : 0) +
-		(OverlayReadResult.ReadLeaseSet ? OverlayReadResult.ReadLeaseSet->GetMetadataBytes() : 0) +
-		Heightfield.MaximumRetainedBytes();
-}
-
-uint64 FVoxelRepresentationPageBuild::RawCapacityBytes() const
-{
-	return Heightfield.MaximumRetainedBytes();
-}
-
-uint64 FVoxelRepresentationPageBuild::MaximumWireBytes() const
-{
-	FString Error;
-	if (!Input.Request.Geometry.Validate(Error)) return 0;
-	const int64 Samples = Input.Request.Geometry.Key.SideCells() / Input.Request.Geometry.SampleStepCells;
-	uint64 RawBytes = 102 + uint64((Samples + 1) * (Samples + 1)) * 15 + uint64(MaxDistantCells) * 44;
-	if (Input.Request.Type == EVoxelRepresentationWireType::MacroTerrain) RawBytes += 2 + 4096 * 16;
-	if (RawBytes == 0 || RawBytes > MaxRepresentationRawBytes) return 0;
-	const int32 Bound = VoxelBinary::CompressionBound(int32(RawBytes));
-	return Bound > 0 ? FMath::Min(uint64(Bound) + 16, uint64(FVoxelNetworkCodec::MaxRepresentationBytes)) : 0;
-}
-
-const FVoxelFineOverlayReadResult& FVoxelRepresentationPageBuild::GetOverlayReadResult() const
-{
-	return OverlayReadResult;
+	if (!Consumer.IsValid() || !ValidateRepresentationRequest(InInput.Request, OutError)) return false;
+	Input = MoveTemp(InInput);
+	return Reader.Initialize(MoveTemp(Input.OverlayCapture), OutError);
 }
 
 bool FVoxelRepresentationPageBuild::Advance(FVoxelBinaryBuffer& OutBytes, bool& bOutComplete,
 	FString& OutError, const TAtomic<bool>* InCancel)
 {
 	bOutComplete = false;
+	if (bTaken) { OutError = TEXT("Sparse overlay part is already taken"); return false; }
 	if (InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
-	if (bEncodedTaken) { OutError = TEXT("Representation encoding result was already taken"); return false; }
-	if (!OverlayReadResult.Snapshot)
+	if (!ReadResult.Snapshot)
 	{
 		const TAtomic<bool> NeverCanceled(false);
-		bool bReadComplete = false;
-		if (!OverlayReader.Advance(1, InCancel ? *InCancel : NeverCanceled, bReadComplete, OutError)) return false;
-		if (!bReadComplete) return true;
-		if (!OverlayReader.TakeResult(OverlayReadResult))
-		{
-			OutError = TEXT("Overlay固定读取结果不能提交");
-			return false;
-		}
+		bool bComplete = false;
+		if (!Reader.Advance(1, InCancel ? *InCancel : NeverCanceled, bComplete, OutError)) return false;
+		if (!bComplete) return true;
+		if (!Reader.TakeResult(ReadResult)) { OutError = TEXT("Cannot take pinned sparse overlay snapshot"); return false; }
 	}
-	if (!bGenerated)
-	{
-		const FVoxelOverlaySnapshotSet& Overlays = *OverlayReadResult.Snapshot;
-		if (Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy)
-		{
-			const FVoxelSurfaceProxyBuilder Builder(Input.Generator.ToSharedRef(), Input.Config.ToSharedRef(),
-				Input.Settings, Overlays, Input.Registry.ToSharedRef(), Input.Lod);
-			if (!Heightfield.Advance(Builder, SurfaceData, bGenerated, OutError, InCancel)) return false;
-			if (bGenerated) { SurfaceData.Revision = Input.Revision; SurfaceData.RequestId = Input.Request.Serial; }
-		}
-		else if (Input.Request.Type == EVoxelRepresentationWireType::MacroTerrain)
-		{
-			const FVoxelMacroTerrainBuilder Builder(Input.Generator.ToSharedRef(), Input.Config.ToSharedRef(),
-				Input.Settings, Overlays, Input.Registry.ToSharedRef(), Input.Lod);
-			if (!Heightfield.Advance(Builder, MacroData, bGenerated, OutError, InCancel)) return false;
-			if (bGenerated) { MacroData.Revision = Input.Revision; MacroData.RequestId = Input.Request.Serial; }
-		}
-		else { OutError = TEXT("Invalid representation type"); return false; }
-		// 生成与编码是两个 Worker 片段，原生成 scratch 在压缩接纳前归还。
-		return true;
-	}
-	// Codec 拒收保留冻结正文；再次执行只重试编码，不再次 Take/生成或更换身份。
-	const bool bEncoded = Input.Request.Type == EVoxelRepresentationWireType::SurfaceProxy
-		? FVoxelRepresentationSync::EncodeSurface(SurfaceData, OutBytes, OutError, Resources, Consumer)
-		: FVoxelRepresentationSync::EncodeMacro(MacroData, OutBytes, OutError, Resources, Consumer);
-	if (!bEncoded) return false;
-	SurfaceData = FVoxelSurfaceTileData{};
-	MacroData = FVoxelMacroTileData{};
-	bEncodedTaken = bOutComplete = true;
+	if (!FVoxelRepresentationSync::EncodeSparsePart({Input.Request.Geometry, Input.Request.Serial, Input.Revision},
+		Input.Request.Part, ReadResult.Bounds, *ReadResult.Snapshot, OutBytes, OutError, Resources, Consumer, InCancel)) return false;
+	bTaken = bOutComplete = true;
 	return true;
 }

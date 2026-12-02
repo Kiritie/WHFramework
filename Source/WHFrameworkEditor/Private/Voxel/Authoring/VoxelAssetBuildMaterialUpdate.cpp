@@ -1,9 +1,11 @@
 #include "VoxelAssetBuildMeshUpdate.h"
 
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionShadowReplace.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionVertexColor.h"
@@ -34,7 +36,8 @@ namespace VoxelMaterialBuildPrivate
 			if (!Original || (!Original->IsA<UMaterialExpressionVertexColor>() &&
 				!Original->IsA<UMaterialExpressionScalarParameter>() && !Original->IsA<UMaterialExpressionMultiply>() &&
 				!Original->IsA<UMaterialExpressionTextureCoordinate>() && !Original->IsA<UMaterialExpressionTime>() &&
-				!Original->IsA<UMaterialExpressionWorldPosition>() && !Original->IsA<UMaterialExpressionCustom>()))
+				!Original->IsA<UMaterialExpressionWorldPosition>() && !Original->IsA<UMaterialExpressionCustom>() &&
+				!Original->IsA<UMaterialExpressionConstant3Vector>() && !Original->IsA<UMaterialExpressionShadowReplace>()))
 			{
 				OutError = TEXT("The material contains an expression outside the generated voxel material format.");
 				return false;
@@ -96,6 +99,10 @@ namespace VoxelMaterialBuildPrivate
 				{
 					if (!Remap(Input.Input)) return false;
 				}
+			}
+			if (auto* ShadowPass = Cast<UMaterialExpressionShadowReplace>(Expression))
+			{
+				if (!Remap(ShadowPass->Default) || !Remap(ShadowPass->Shadow)) return false;
 			}
 		}
 		auto BaseColor = Source.GetEditorOnlyData()->BaseColor;

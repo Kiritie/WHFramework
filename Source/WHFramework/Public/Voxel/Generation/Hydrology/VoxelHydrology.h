@@ -216,6 +216,11 @@ struct WHFRAMEWORK_API FVoxelRiverMeanderPoint
     int32 MeanderOffset = 0;
     int32 Curvature = 0;
     bool bWalkableMargins = false;
+    int8 LeftBankBias = 0;
+    int8 RightBankBias = 0;
+    int32 TerrainWaterCapZ = MAX_int32;
+
+    int32 GetSurfaceWaterZ() const { return FMath::Min(WaterZ, TerrainWaterCapZ); }
 };
 
 struct WHFRAMEWORK_API FVoxelRiverRoute
@@ -263,6 +268,7 @@ struct WHFRAMEWORK_API FVoxelHydrologyInfluence
     int32 SurfaceWaterZ = MIN_int32;
     int32 GroundOverrideZ = MIN_int32;
 	int32 RiverDistanceCells = MAX_int32;
+	double RiverDistanceSquared = TNumericLimits<double>::Max();
 	int32 BankDistanceCells = MAX_int32;
     int32 SignedWetEdgeDistanceCells = MAX_int32;
     int32 RiverWaterPlane = MIN_int32;
@@ -344,6 +350,7 @@ struct WHFRAMEWORK_API FVoxelHydrologyPlan
 
 private:
     friend class FVoxelHydrologyComponentBuild;
+    friend class FVoxelTerrainWorkerComponent;
 	TArray<uint8> SelectedRiverCells;
 	TMap<
 		FIntPoint,
@@ -359,16 +366,22 @@ private:
 class WHFRAMEWORK_API FVoxelHydrologyGenerator
 {
 public:
+    using FFindHeightSource = TFunctionRef<bool(const FVoxelHydrologyRegionKey&,
+        TSharedPtr<const FVoxelHydrologyPlan, ESPMode::ThreadSafe>&)>;
     FVoxelHydrologyGenerator(
         TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> InRecipe,
         TSharedRef<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> InTerrain);
 
 public:
+    static bool DescribeTopology(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings,
+        FVoxelHydrologyGrid& OutGrid, FIntPoint& OutCoreMin, FIntPoint& OutCoreMax, FString& OutError);
+
     bool BuildTopology(
         const FVoxelHydrologyRegionKey& InKey,
         FVoxelHydrologyPlan& OutPlan,
         FString& OutError,
-        const TAtomic<bool>* InCancel = nullptr) const;
+        const TAtomic<bool>* InCancel = nullptr, uint64 Epoch = 0, uint64 Generation = 0,
+        const FFindHeightSource* InFindHeights = nullptr) const;
 
     bool BuildPlan(
         const FVoxelHydrologyRegionKey& InKey,
@@ -379,9 +392,9 @@ public:
 private:
     bool BuildHeightGrid(
         const FVoxelHydrologyRegionKey& InKey,
-        FVoxelHydrologyGrid& OutGrid,
+        FVoxelHydrologyGrid& OutGrid, FIntPoint& OutCoreMin, FIntPoint& OutCoreMax,
         FString& OutError,
-        const TAtomic<bool>* InCancel) const;
+        const TAtomic<bool>* InCancel, const FFindHeightSource* InFindHeights = nullptr) const;
 
     bool AddOceanOutlets(
         FVoxelHydrologyGrid& InOutGrid,
@@ -413,8 +426,7 @@ private:
 
     bool BuildLakes(
         const FVoxelHydrologyGrid& InGrid,
-        const FVoxelDrainageInput& InInput,
-        const FVoxelDrainageResult& InDrainage,
+        TConstArrayView<int32> InParents,
         const FVoxelHydrologyRegionKey& InOwnerRegion,
         TArray<FVoxelLakePlan>& OutLakes,
         FString& OutError,

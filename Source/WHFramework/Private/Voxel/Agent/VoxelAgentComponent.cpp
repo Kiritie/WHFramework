@@ -312,7 +312,8 @@ bool UVoxelAgentComponent::MakeIntent(
         {
             if(const UInventoryNetworkComponent* InventoryNetwork = BoundController->FindComponentByClass<UInventoryNetworkComponent>())
             {
-                View = InventoryNetwork->FindView(InventoryNetwork->GetOwnerInventoryId());
+                OutIntent.ExpectedInventoryId = InventoryNetwork->GetOwnerInventoryId();
+                View = InventoryNetwork->FindView(OutIntent.ExpectedInventoryId);
             }
         }
         if(View)
@@ -376,7 +377,8 @@ bool UVoxelAgentComponent::Send(
 
 		LastRequest =
 			InIntent.RequestId;
-		if (InIntent.Action == EVoxelEditAction::Place) LastPlacementRequest = InIntent.RequestId;
+		LastOperation = InIntent.OperationId;
+		if (InIntent.Action == EVoxelEditAction::Place) LastPlacementOperation = InIntent.OperationId;
 
 		const FVoxelEditReply Reply =
 			VoxelModule->
@@ -395,7 +397,7 @@ bool UVoxelAgentComponent::Send(
 	}
 
 	if (!Network.IsValid() ||
-		!Network->IsSessionReady())
+		!Network->CanSubmitEdit())
 	{
 		return false;
 	}
@@ -411,7 +413,8 @@ bool UVoxelAgentComponent::Send(
 
 	LastRequest =
 		InIntent.RequestId;
-	if (InIntent.Action == EVoxelEditAction::Place) LastPlacementRequest = InIntent.RequestId;
+	LastOperation = InIntent.OperationId;
+	if (InIntent.Action == EVoxelEditAction::Place) LastPlacementOperation = InIntent.OperationId;
 
 	return Network->
 		SubmitIntent(
@@ -602,12 +605,12 @@ bool UVoxelAgentComponent::UseTarget()
 void UVoxelAgentComponent::OnReply(
 	const FVoxelEditReply& InReply)
 {
-	if (InReply.RequestId == LastPlacementRequest)
+	if (InReply.OperationId.IsValid() && InReply.OperationId == LastPlacementOperation)
 	{
 		OnPlacementReply.Broadcast(InReply);
 	}
 	if (InReply.RequestId ==
-			LastRequest &&
+			LastRequest && InReply.OperationId == LastOperation &&
 		InReply.Code !=
 			EVoxelEditCode::Pending)
 	{

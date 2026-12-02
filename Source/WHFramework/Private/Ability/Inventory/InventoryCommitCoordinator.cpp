@@ -1,4 +1,6 @@
 #include "Ability/Inventory/InventoryCommitCoordinator.h"
+#include "Ability/Inventory/InventorySlotCommitReceipts.h"
+#include "Engine/World.h"
 #include "Ability/Inventory/InventoryItemTypes.h"
 #include "Ability/Inventory/InventorySnapshotTypes.h"
 #include "Ability/Inventory/InventoryCommandTypes.h"
@@ -99,7 +101,8 @@ bool FInventoryCommitCoordinator::Replay(const FInventoryJournalRecord& InRecord
     return true;
 }
 
-FInventoryCommandResult FInventoryCommitCoordinator::Commit(FInventoryPlan InPlan, const FInventoryBatchRequest& InRequest, FString& OutError)
+FInventoryCommandResult FInventoryCommitCoordinator::Commit(FInventoryPlan InPlan, const FInventoryBatchRequest& InRequest,
+    const FInventoryAuthorityContext& InAuthority, FString& OutError)
 {
     FInventoryCommandResult Result;
     Result.TransactionId = FGuid::NewGuid();
@@ -109,6 +112,17 @@ FInventoryCommandResult FInventoryCommitCoordinator::Commit(FInventoryPlan InPla
     Record.WorldId = World.WorldId;
     Record.TransactionId = Result.TransactionId;
     Record.Domains = InRequest.DomainChanges;
+    if (!InAuthority.IsServerDomain() && World.GetWorld() && World.GetWorld()->GetNetMode() != NM_Standalone)
+    {
+        FInventoryCommandResult Committed;
+        Committed.TransactionId = Record.TransactionId;
+        Committed.RequestId = InRequest.RequestId;
+        Committed.Code = InPlan.Code;
+        Committed.AcceptedCount = InPlan.AcceptedCount;
+        Committed.RemainingCount = InPlan.RemainingCount;
+        if (Record.Domains.Num() >= FInventoryJournal::MaximumDomainChanges ||
+            !InventorySlotCommitReceipts::Append(World, InAuthority, Committed, Record.Domains, OutError)) return Result;
+    }
     InPlan.Changes.TransactionId = Record.TransactionId;
     TSet<FGuid> Created;
     for(const FInventorySnapshot& Snapshot : InRequest.CreateInventories)

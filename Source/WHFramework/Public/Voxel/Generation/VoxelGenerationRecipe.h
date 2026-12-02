@@ -244,7 +244,7 @@ struct WHFRAMEWORK_API FVoxelStructureRuntimeDefinition
 
 struct WHFRAMEWORK_API FVoxelGenerationRecipe
 {
-	static constexpr uint32 CurrentAlgorithmVersion = 20;
+	static constexpr uint32 CurrentAlgorithmVersion = 23;
 
 	static constexpr bool IsSupportedAlgorithmVersion(const uint32 InVersion)
 	{

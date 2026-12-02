@@ -3,7 +3,9 @@
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "Hash/xxhash.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Geometry/VoxelCollisionBuilder.h"
+#include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Rendering/VoxelFineShardBuild.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
@@ -16,6 +18,12 @@
 
 namespace
 {
+	FBox ShardCellBounds(const FVoxelFineShardKey& Key)
+	{
+		const FVector Min(Key.Min);
+		return FBox(Min, Min + FVector(Key.SideCells));
+	}
+
 	TAutoConsoleVariable<int32> CVarVoxelFineWorkerMicrosteps(
 		TEXT("voxel.Fine.WorkerMicrosteps"), 32,
 		TEXT("同一次后台执行最多推进的 Fine 微步骤数量；1 保留单步执行。"), ECVF_Default);
@@ -133,6 +141,72 @@ struct FVoxelViewManager::FF0FineWorker
 	}
 };
 
+namespace
+{
+	EVoxelFineEmptyProof FindNaturalEmptyProof(const FVoxelWorldRuntime& InRuntime, const FVoxelFineMeshInput& InInput,
+		const int32 InMinZ, const int32 InMaxZ)
+	{
+		const auto Find = [&](const FIntVector& InKey) -> const FVoxelNaturalSectionSummary*
+		{
+			const int64 Bottom = int64(InKey.Z) * VoxelBlock::Size;
+			if (Bottom < InMinZ || Bottom + VoxelBlock::Size > InMaxZ) return nullptr;
+			const auto* Section = InRuntime.FindSection(InKey);
+			return Section && Section->Stamp.Epoch == InInput.WorldEpoch &&
+				(Section->Status == EVoxelSectionStatus::DataReady || Section->Status == EVoxelSectionStatus::BaseReady) &&
+				Section->NaturalSummary.Matches(InInput.GeneratorIdentity, InInput.RegistryRevision, InInput.ShapeRevision) ?
+				&Section->NaturalSummary : nullptr;
+		};
+		const FIntVector Center = InInput.Shard.Min / VoxelBlock::Size;
+		const auto* Summary = Find(Center);
+		if (!Summary) return EVoxelFineEmptyProof::None;
+		if (Summary->bAllAir) return EVoxelFineEmptyProof::Air;
+		if (!Summary->bAllOpaqueSolid) return EVoxelFineEmptyProof::None;
+		for (uint8 Face = 0; Face < 6; ++Face)
+		{
+			const auto* Neighbor = Find(Center + VoxelCoord::Direction(Face));
+			if (!Neighbor || !(Neighbor->OpaqueSolidFaces & (1 << (Face ^ 1)))) return EVoxelFineEmptyProof::None;
+		}
+		return EVoxelFineEmptyProof::Enclosed;
+	}
+
+	bool OverlayPreservesEmptyProof(const EVoxelFineEmptyProof InProof, const FIntVector& InSection,
+		const FVoxelOverlaySnapshotSet& InOverlay, const FVoxelRegistrySnapshot& InRegistry, const FVoxelShapeRegistry& InShapes)
+	{
+		if (InOverlay.Num() == 0) return true;
+		const auto CheckSection = [&](const FIntVector& Key, const int32 Axis, const int32 Plane)
+		{
+			const auto* Edits = InOverlay.Find(Key);
+			if (!Edits) return true;
+			const auto Affects = [&](const int32 Index)
+			{
+				return Axis == INDEX_NONE || VoxelCoord::Unlinear(uint16(Index))[Axis] == Plane;
+			};
+			for (const auto& Entity : Edits->Entities)
+				if (Entity.Key < 0 || Entity.Key >= VoxelBlock::Volume || Affects(Entity.Key)) return false;
+			for (const auto& Pair : Edits->Blocks)
+			{
+				if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume) return false;
+				if (!Affects(Pair.Key)) continue;
+				if (InProof == EVoxelFineEmptyProof::Air)
+				{
+					if (!Pair.Value.IsAir()) return false;
+				}
+				else if (!FVoxelNaturalSectionSummary::IsOpaqueSolid(InRegistry.Find(Pair.Value.TypeId), InShapes, Pair.Value.State))
+					return false;
+			}
+			return true;
+		};
+		if (!CheckSection(InSection, INDEX_NONE, 0)) return false;
+		if (InProof == EVoxelFineEmptyProof::Air) return true;
+		for (uint8 Face = 0; Face < 6; ++Face)
+		{
+			const int32 Plane = (Face & 1) ? VoxelBlock::Size - 1 : 0;
+			if (!CheckSection(InSection + VoxelCoord::Direction(Face), Face / 2, Plane)) return false;
+		}
+		return true;
+	}
+}
+
 struct FVoxelViewManager::FFineShardWorker
 {
 	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> SamplesReady;
@@ -162,6 +236,9 @@ struct FVoxelViewManager::FFineShardWorker
 	FVoxelGenerationBounds ExternalOwners;
 	TArray<FVoxelGenerationBounds> ExternalWindows;
 	TArray<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>, TInlineAllocator<8>> CenterBases;
+	FVoxelFineNeighborBases NeighborBases;
+	bool bRequireExistingBases = false;
+	EVoxelFineEmptyProof NaturalEmptyProof = EVoxelFineEmptyProof::None;
 	TAtomic<bool> bWaitingCapacity{false};
 	TAtomic<uint64> CapacityVersion{0};
 	uint64 BeforeCapacityBuild = 0;
@@ -261,11 +338,33 @@ struct FVoxelViewManager::FFineShardWorker
 		}
 		if (!Mesher)
 		{
+			if (!Samples && NaturalEmptyProof != EVoxelFineEmptyProof::None)
+			{
+				const FIntVector Section = Attempt.Input.Shard.Min / VoxelBlock::Size;
+				if (!OverlayPreservesEmptyProof(NaturalEmptyProof, Section, *Overlay->Snapshot, *Registry, *Shapes))
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineEmptyProofRejectedByOverlay);
+					Result.bCanceled = true;
+					Result.bFineEmptyProofRejectedByOverlay = true;
+					return Result;
+				}
+				// 空证明只需一个固定大小的输入，已随 Worker 统一授额。
+				auto Proven = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineShardSamples>(CaptureLease);
+				Proven->Attempt = Attempt;
+				Proven->RegistrationLease = RegistrationLease;
+				Proven->ResourceLease = CaptureLease;
+				Proven->OverlayVersion = Overlay->VersionProof;
+				Proven->EmptyProof = NaturalEmptyProof;
+				Proven->Snapshot.GridSide = Attempt.Input.Shard.SideCells;
+				Proven->Snapshot.Section = Section;
+				Samples = MoveTemp(Proven);
+			}
 			if (!Samples && !Sampler)
 			{
 				auto Candidate = MakeUnique<FVoxelFineShardSampler>(Generator, Overlay->Snapshot.ToSharedRef(), Resources,
 					Consumer, RegistrationLease, Overlay->VersionProof);
 				Candidate->SetCenterBases(MakeArrayView(CenterBases));
+				Candidate->SetNeighborBases(NeighborBases, bRequireExistingBases);
 				if (!ExternalWindows.IsEmpty())
 					Candidate->SetExternalModelQuery(*Registry, BlockSizeCm, ExternalWindows, ExternalOwners);
 				if (!Candidate->Initialize(Attempt, RecipeHash, WorldMinZ, WorldMaxZ, Result.Error))
@@ -281,10 +380,12 @@ struct FVoxelViewManager::FFineShardWorker
 				if (Progress == EVoxelFineBuildProgress::CapacityBlocked)
 					return Result.Error.StartsWith(TEXT("CapacityBlocked: Fine external model samples")) ? WaitCapacity() : WaitFacts();
 				if (Progress == EVoxelFineBuildProgress::Working) { Result.bSuccess = Result.bContinue = true; return Result; }
+				if (Progress == EVoxelFineBuildProgress::Canceled) { Result.bCanceled = true; return Result; }
 				if (Progress != EVoxelFineBuildProgress::Complete) return Result;
 				Samples = Sampler->TakeResult();
 				Sampler.Reset();
 				CenterBases.Reset();
+				NeighborBases = {};
 			}
 			if (!Samples) { Result.Error = TEXT("Fine Shard采样结果不完整"); return Result; }
 			if (SamplesReady) SamplesReady->Store(true);
@@ -365,6 +466,12 @@ const FVoxelInterestSet& FVoxelViewManager::GetFineBuildInterest(const FVoxelFin
 	return Current;
 }
 
+const FVoxelFineShardDemand* FVoxelViewManager::FindFineDemand(const FVoxelInterestSet& InInterest, const FVoxelFineShardKey& InKey) const
+{
+	if (const auto* Moving = Module.FindMovementFineDemand(InKey)) return Moving;
+	return InInterest.FineShardDemands.Find(InKey);
+}
+
 void FVoxelViewManager::RefreshExternalModelWindows(const FVoxelFineShardKey& InKey, FFineShardSlot& InOutSlot)
 {
 	const auto& Interest = GetFineBuildInterest(InKey);
@@ -441,6 +548,7 @@ bool FVoxelViewManager::ReserveFineShardSlots(const int32 InCount, FString& OutE
 	{
 		FinalBytes = FineShardSlots.GetAllocatedSize() + FineShardSlotOrder.GetAllocatedSize();
 		for (const auto& Queue : FinePresentationQueues) FinalBytes += Queue.GetAllocatedSize();
+		for (const auto& Queue : FineShardWorkQueues) FinalBytes += Queue.Slots.GetAllocatedSize();
 		PeakBytes = FinalBytes;
 		const auto CountGrowth = [&FinalBytes, &PeakBytes](const uint64 OldBytes, const uint64 NewBytes)
 		{
@@ -448,19 +556,29 @@ bool FVoxelViewManager::ReserveFineShardSlots(const int32 InCount, FString& OutE
 			PeakBytes = FMath::Max(PeakBytes, FinalBytes + NewBytes);
 			FinalBytes = FinalBytes - OldBytes + NewBytes;
 		};
-		CountGrowth(FineShardSlots.GetAllocatedSize(), VoxelBoundedAllocation::MapBytes<FVoxelFineShardKey, FFineShardSlot>(InCapacity));
+		using FSlotPair = TPair<FVoxelFineShardKey, FFineShardSlot>;
+		if (!VoxelGenerationAllocation::Private::SetCanReserve<FSlotPair>(FineShardSlots, InCapacity))
+			CountGrowth(FineShardSlots.GetAllocatedSize(), VoxelBoundedAllocation::MapBytes<FVoxelFineShardKey, FFineShardSlot>(InCapacity));
 		const uint64 SparseBytes = VoxelBoundedAllocation::SparseArrayBytes<FVoxelFineShardKey>(InCapacity);
 		CountGrowth(FineShardSlotOrder.GetAllocatedSize(), SparseBytes);
 		for (const auto& Queue : FinePresentationQueues) CountGrowth(Queue.GetAllocatedSize(), SparseBytes);
+		const uint64 WorkQueueBytes = VoxelBoundedAllocation::ArrayBytes<int32>(InCapacity);
+		for (const auto& Queue : FineShardWorkQueues)
+			if (Queue.Slots.Max() < InCapacity) CountGrowth(Queue.Slots.GetAllocatedSize(), WorkQueueBytes);
 		FineShardBackingAdmission = FineShardBackingLease ? FineShardBackingLease->TryResize(PeakBytes) :
-			Resources->TryAcquire(Owner, EVoxelTerrainResourcePool::Input, PeakBytes, Candidate);
+			Resources->TryAcquire(Owner, EVoxelTerrainResourcePool::Resident, PeakBytes, Candidate);
 		return FineShardBackingAdmission == EVoxelTerrainResourceAdmission::Granted;
 	};
 	// 增长余量不能阻塞当前真实需求；授额不足时只申请本次所需的容量。
 	if (!ReserveBacking(Capacity) && Capacity > InCount)
 	{
-		Capacity = InCount;
-		ReserveBacking(Capacity);
+		const int32 Batch = FMath::Max(32, FineShardBackingCapacity / 8);
+		Capacity = int32(FMath::Min<int64>(Capacity, int64(InCount) + Batch));
+		if (!ReserveBacking(Capacity))
+		{
+			Capacity = InCount;
+			ReserveBacking(Capacity);
+		}
 	}
 	if (FineShardBackingAdmission != EVoxelTerrainResourceAdmission::Granted)
 	{
@@ -473,7 +591,7 @@ bool FVoxelViewManager::ReserveFineShardSlots(const int32 InCount, FString& OutE
 			UE_LOG(LogTemp, Display, TEXT("Voxel Fine backing admission: requested=%d current=%d capacity=%d attempted=%d currentBytes=%llu peakBytes=%llu used=%llu limit=%llu admission=%d releaseVersion=%llu"),
 				InCount, FineShardSlots.Num(), FineShardBackingCapacity, Capacity,
 				FineShardBackingLease ? FineShardBackingLease->Bytes() : 0, PeakBytes,
-				State.Used[int32(EVoxelTerrainResourcePool::Input)], State.Limits.InputBytes,
+				State.Used[int32(EVoxelTerrainResourcePool::Resident)], State.Limits.ResidentBytes,
 				int32(FineShardBackingAdmission), Before);
 			NextBackingFailureLog = Now + 5.0;
 		}
@@ -493,6 +611,11 @@ bool FVoxelViewManager::ReserveFineShardSlots(const int32 InCount, FString& OutE
 		Queue.Reserve(Capacity);
 		ActualBytes += Queue.GetAllocatedSize();
 	}
+	for (auto& Queue : FineShardWorkQueues)
+	{
+		Queue.Slots.Reserve(Capacity);
+		ActualBytes += Queue.Slots.GetAllocatedSize();
+	}
 	check(ActualBytes <= FinalBytes);
 	if (Candidate) FineShardBackingLease = MoveTemp(Candidate);
 	verify(FineShardBackingLease->Resize(ActualBytes));
@@ -504,7 +627,7 @@ bool FVoxelViewManager::ReserveFineShardSlots(const int32 InCount, FString& OutE
 		const auto State = Resources->Snapshot();
 		UE_LOG(LogTemp, Display, TEXT("Voxel Fine initial backing: requested=%d current=%d capacity=%d bytes=%llu used=%llu limit=%llu"),
 			InCount, FineShardSlots.Num(), Capacity, ActualBytes,
-			State.Used[int32(EVoxelTerrainResourcePool::Input)], State.Limits.InputBytes);
+			State.Used[int32(EVoxelTerrainResourcePool::Resident)], State.Limits.ResidentBytes);
 	}
 #endif
 	OutError.Reset();
@@ -562,6 +685,7 @@ bool FVoxelViewManager::IsFineShardAdmissionWaiting(FFineShardSlot& InSlot)
 		Version <= InSlot.AdmissionCapacityVersion) return true;
 	InSlot.bWaitingAdmissionCapacity = false;
 	InSlot.AdmissionResources.Reset();
+	InSlot.bDependencyWake = true;
 	return false;
 }
 
@@ -615,6 +739,7 @@ void FVoxelViewManager::CancelFineShardAdmission(const FVoxelFineShardKey& InKey
 		return Kind == EVoxelTaskKind::BuildFineShard && Candidate == Stamp;
 	});
 	Module.ReleaseGenerationFacts(Consumer);
+	RefreshFineShardWorkQueue(InKey);
 }
 
 bool FVoxelViewManager::SubmitFineShardAdmission(const FVoxelFineShardKey& InKey,
@@ -645,15 +770,16 @@ bool FVoxelViewManager::SubmitFineShardAdmission(const FVoxelFineShardKey& InKey
 		}
 		Worker->PendingCapture.Reset();
 	}
-	const auto* Demand = GetFineBuildInterest(InKey).FineShardDemands.Find(InKey);
+	const auto* Demand = FindFineDemand(GetFineBuildInterest(InKey), InKey);
 	// 窗口外仅供碰撞的网格没有渲染发布优先级，但仍按自身需求提交构建。
-	const auto* Priority = Worker && Demand ? &Demand->ServicePriority : FindFineShardServicePriority(InKey);
-	if (!Priority) return false;
-	Request.ServiceBand = Priority->Band;
-	Request.SourcePriority = Priority->SourcePriority;
-	Request.SourceStableKey = Priority->SourceStableKey;
-	Request.DistanceScore = Priority->DistanceCells;
-	Request.ForwardScore = Priority->ForwardScore;
+	const auto* Planned = Worker && Demand ? &Demand->ServicePriority : FindFineShardServicePriority(InKey);
+	if (!Planned) return false;
+	const auto Priority = Module.GetFineMovementPriority(ShardCellBounds(InKey), *Planned);
+	Request.ServiceBand = Priority.Band;
+	Request.SourcePriority = Priority.SourcePriority;
+	Request.SourceStableKey = Priority.SourceStableKey;
+	Request.DistanceScore = Priority.DistanceCells;
+	Request.ForwardScore = Priority.ForwardScore;
 	Request.WorkClass = Request.ServiceBand <= EVoxelTerrainServiceBand::P1 ? EVoxelWorkClass::Critical :
 		F0Worker ? EVoxelWorkClass::Interactive : EVoxelWorkClass::Visible;
 	if (!Request.bBlockBound && !Request.BindGetBlockReason(Resources, Consumer, [Worker, F0Worker]
@@ -724,6 +850,7 @@ void FVoxelViewManager::ApplyF0FineShardResult(const FVoxelFineShardKey& InKey, 
 	const FVoxelSectionStamp& InSectionStamp, const FVoxelFineBuildAttempt& InAttempt,
 	const FVoxelGenerationConsumerKey& InConsumer, FVoxelTaskResult&& InResult)
 {
+	ON_SCOPE_EXIT { RefreshFineShardWorkQueue(InKey); };
 	const FIntVector Section = InKey.Min / VoxelBlock::Size;
 	auto* Current = FineShardSlots.Find(InKey);
 	const auto* Runtime = Module.GetRuntime();
@@ -757,6 +884,61 @@ void FVoxelViewManager::ApplyF0FineShardResult(const FVoxelFineShardKey& InKey, 
 	else UpdateDerivedCoverage();
 }
 
+void FVoxelViewManager::SetFineShardWorkQueue(FFineShardSlot& InSlot, const int32 InBand)
+{
+	if (InSlot.AdmissionQueueIndex != INDEX_NONE)
+	{
+		if (InBand == InSlot.AdmissionQueueBand) return;
+		auto& Old = FineShardWorkQueues[InSlot.AdmissionQueueBand].Slots;
+		const int32 Index = InSlot.AdmissionQueueIndex;
+		check(Old[Index] == InSlot.OrderIndex);
+		Old.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		if (Old.IsValidIndex(Index)) FineShardSlots.FindChecked(FineShardSlotOrder[Old[Index]]).AdmissionQueueIndex = Index;
+		if (InSlot.AdmissionQueueBand != 0) --FineShardReadyCount;
+		InSlot.AdmissionQueueIndex = INDEX_NONE;
+	}
+	if (InBand != INDEX_NONE)
+	{
+		check(InBand >= 0 && InBand < int32(EVoxelTerrainServiceBand::Count));
+		auto& Queue = FineShardWorkQueues[InBand].Slots;
+		check(Queue.Num() < FineShardBackingCapacity);
+		InSlot.AdmissionQueueBand = uint8(InBand);
+		InSlot.AdmissionQueueIndex = Queue.Add(InSlot.OrderIndex);
+		if (InBand != 0) ++FineShardReadyCount;
+	}
+}
+
+void FVoxelViewManager::RefreshFineShardWorkQueue(const FVoxelFineShardKey& InKey)
+{
+	auto* Slot = FineShardSlots.Find(InKey);
+	if (!Slot) return;
+	const auto& Interest = PendingInterestSnapshot ? *PendingInterestSnapshot : GetViewInterest();
+	const auto* Demand = FindFineDemand(Interest, InKey);
+	int32 Band = INDEX_NONE;
+	if (Demand && !bStopRequested && !Slot->bSubmitted && !Slot->Build.IsMeshReady() && Slot->Build.GetFailure().IsEmpty() &&
+		(!Demand->bCollisionOnly || !Module.IsCollisionReady(InKey.Min / VoxelBlock::Size)))
+	{
+		if (Slot->bWaitingAdmissionCapacity) Band = 0;
+		else if (Demand->ServicePriority.Band != EVoxelTerrainServiceBand::None && (Slot->PendingRequest.IsSet() || Slot->bDependencyWake))
+			Band = int32(Module.GetFineMovementPriority(ShardCellBounds(InKey), Demand->ServicePriority).Band);
+	}
+	SetFineShardWorkQueue(*Slot, Band);
+}
+
+bool FVoxelViewManager::IsFineShardWantedByAnyWindow(const FVoxelFineShardKey& InKey, const bool bRenderOnly) const
+{
+	if (Module.FindMovementFineDemand(InKey)) return true;
+	const auto Wants = [&](const FVoxelInterestSet* Snapshot)
+	{
+		if (!Snapshot) return false;
+		const auto* Demand = Snapshot->FineShardDemands.Find(InKey);
+		if (Demand && (!bRenderOnly || !Demand->bCollisionOnly)) return true;
+		const auto* Exact = InKey.SideCells == VoxelBlock::Size ? Snapshot->Exact.Find(InKey.Min / VoxelBlock::Size) : nullptr;
+		return Exact && Exact->bFineRender;
+	};
+	return Wants(AppliedInterestSnapshot.Get()) || Wants(PendingInterestSnapshot.Get()) || Wants(Module.GetDesiredInterestSnapshot().Get());
+}
+
 void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ViewFineShardAdmissions);
@@ -766,32 +948,63 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 	double StartedScanning = FPlatformTime::Seconds();
 	if (StartedScanning >= Deadline) return;
 	const auto& Keys = Interest.PublicationInputs->FineShards;
+	const bool bNewInputs = FineShardAdmissionInputs.Pin() != Interest.PublicationInputs;
+	if (bNewInputs)
+	{
+		// 游标只解释当前不可变列表；已发现的键在换窗后按新需求和优先级重新归队。
+		FineShardAdmissionInputs = Interest.PublicationInputs;
+		TArray<FVoxelFineShardKey, TFixedAllocator<2 * FFineShardAdmissionLane::MaximumPending>> Previous;
+		Previous.Append(CriticalFineShardAdmissions.Pending);
+		Previous.Append(BackgroundFineShardAdmissions.Pending);
+		CriticalFineShardAdmissions.DiscoveryCursor = BackgroundFineShardAdmissions.DiscoveryCursor = 0;
+		CriticalFineShardAdmissions.PendingCursor = BackgroundFineShardAdmissions.PendingCursor = 0;
+		CriticalFineShardAdmissions.RefreshCursor = BackgroundFineShardAdmissions.RefreshCursor = 0;
+		CriticalFineShardAdmissions.Pending.Reset();
+		BackgroundFineShardAdmissions.Pending.Reset();
+		for (const FVoxelFineShardKey& Key : Previous)
+		{
+			const auto* Demand = Interest.FineShardDemands.Find(Key);
+			if (!Demand || FineShardSlots.Contains(Key)) continue;
+			auto& Lane = Demand->ServicePriority.Band <= EVoxelTerrainServiceBand::P1 ? CriticalFineShardAdmissions : BackgroundFineShardAdmissions;
+			if (Lane.Pending.Num() < FFineShardAdmissionLane::MaximumPending) Lane.Pending.Add(Key);
+		}
+	}
 	const auto& Root = GetInputRoot();
 	const int64 InitialCount = int64(Keys.Num()) + Root.FineWanted.Num();
-	if (Root.bInitialLayout && InitialCount <= MAX_int32 && InitialCount > FineShardBackingCapacity)
+	const int64 RequiredSlots = Root.bInitialLayout ? InitialCount : Keys.Num();
+	if (bNewInputs && RequiredSlots <= MAX_int32 && RequiredSlots > FineShardBackingCapacity)
 	{
 		FString Error;
-		ReserveFineShardSlots(int32(InitialCount), Error, true);
+		ReserveFineShardSlots(int32(RequiredSlots), Error, true);
 		StartedScanning = FPlatformTime::Seconds();
 		if (StartedScanning >= Deadline) return;
 	}
 	const double ScanDeadline = StartedScanning + (Deadline - StartedScanning) * 0.5;
+	struct FCapturedAdmission
+	{
+		FVoxelFineShardKey Key;
+		FFineShardAdmissionLane* NewSlotLane;
+		bool bEventReady;
+	};
 	TArray<FVoxelTerrainServiceCandidate, TInlineAllocator<64>> Candidates;
-	TArray<FVoxelFineShardKey, TInlineAllocator<64>> Captured;
+	TArray<FCapturedAdmission, TInlineAllocator<64>> Captured;
+	TArray<FVoxelFineShardKey, TInlineAllocator<32>> DirectNewSlots;
 	int32 Submitted = 0;
 	int32 MeshReady = 0;
 	int32 Failed = 0;
 	int32 CapacityWaiting = 0;
 	int32 DependencyWaiting = 0;
 	int32 NewSlots = 0;
+	int32 EventCandidates = 0;
 	const bool bReportProgress = FPlatformTime::Seconds() >= NextInterestProgressLog;
 	ON_SCOPE_EXIT
 	{
 		if (bReportProgress)
 		{
-			UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission sample: slots=%d sampledNew=%d submitted=%d meshReady=%d failed=%d capacityWaiting=%d dependencyWaiting=%d candidates=%d workerMicrosteps=%d workerSliceMilliseconds=%.3f"),
+			UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission sample: slots=%d sampledNew=%d submitted=%d meshReady=%d failed=%d capacityWaiting=%d dependencyWaiting=%d candidates=%d workerMicrosteps=%d workerSliceMilliseconds=%.3f eventCandidates=%d readyQueue=%d capacityQueue=%d airProofAccepted=%llu enclosedProofAccepted=%llu"),
 				FineShardSlots.Num(), NewSlots, Submitted, MeshReady, Failed, CapacityWaiting, DependencyWaiting, Candidates.Num(),
-				CVarVoxelFineWorkerMicrosteps.GetValueOnGameThread(), CVarVoxelFineWorkerSliceMilliseconds.GetValueOnGameThread());
+				CVarVoxelFineWorkerMicrosteps.GetValueOnGameThread(), CVarVoxelFineWorkerSliceMilliseconds.GetValueOnGameThread(),
+				EventCandidates, FineShardReadyCount, FineShardWorkQueues[0].Slots.Num(), FineAirProofAccepted, FineEnclosedProofAccepted);
 			const auto CurrentInputs = GetViewInterest().PublicationInputs;
 			if (CurrentInputs)
 			{
@@ -834,18 +1047,22 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 			}
 		}
 	};
-	const TOptional<FVoxelFineShardKey> Continuation = FineShardAdmissionContinuation;
-	FineShardAdmissionContinuation.Reset();
-	const auto CaptureCandidate = [&](const FVoxelFineShardKey& Key)
+	check(FineShardScanSerial != MAX_uint64);
+	++FineShardScanSerial;
+	const auto CaptureCandidate = [&](const FVoxelFineShardKey& Key, FFineShardSlot* Slot, FFineShardAdmissionLane* NewSlotLane, const bool bEventReady = false)
 	{
-		const auto* Demand = Interest.FineShardDemands.Find(Key);
+		if (Slot && Slot->LastAdmissionScan == FineShardScanSerial) return;
+		if (!Slot && DirectNewSlots.Contains(Key)) return;
+		const bool bHadSlot = Slot != nullptr;
+		if (Slot) Slot->LastAdmissionScan = FineShardScanSerial;
+		ON_SCOPE_EXIT { if (bHadSlot) RefreshFineShardWorkQueue(Key); };
+		const auto* Demand = FindFineDemand(Interest, Key);
 		if (!Demand) return;
 		if (Demand->bCollisionOnly && Module.IsCollisionReady(Key.Min / VoxelBlock::Size))
 		{
-			if (&Interest == &GetViewInterest()) RetireFineShard(Key);
+			if (Slot && &Interest == &GetViewInterest() && !IsFineShardWantedByAnyWindow(Key, true)) RetireFineShard(Key);
 			return;
 		}
-		FFineShardSlot* Slot = FineShardSlots.Find(Key);
 		if (Slot)
 		{
 			RefreshExternalModelWindows(Key, *Slot);
@@ -858,7 +1075,8 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 				{
 					const FIntVector Section = Base + FIntVector(Index % Side, (Index / Side) % Side, Index / (Side * Side));
 					const auto* Exact = Interest.Exact.Find(Section);
-					if (Exact && (Exact->bCollision || Exact->bWarmupCollision) && !Module.IsCollisionReady(Section))
+					const bool bNeedsCollision = Module.FindMovementCollisionDemand(Section) || (Exact && (Exact->bCollision || Exact->bWarmupCollision));
+					if (bNeedsCollision && !Module.IsCollisionReady(Section))
 					{
 						Slot->Build.RequestPreparedGeometry();
 						Slot->bDependencyWake = true;
@@ -879,8 +1097,9 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 		}
 		else ++NewSlots;
 		FVoxelTerrainServiceCandidate& Candidate = Candidates.AddDefaulted_GetRef();
-		Candidate.Index = Captured.Add(Key);
-		Candidate.Priority = Demand->ServicePriority;
+		Candidate.Index = Captured.Add({Key, NewSlotLane, bEventReady});
+		EventCandidates += bEventReady ? 1 : 0;
+		Candidate.Priority = Module.GetFineMovementPriority(ShardCellBounds(Key), Demand->ServicePriority);
 		Candidate.FirstQueuedSeconds = Slot ? Slot->FirstQueuedSeconds : Demand->FirstQueuedSeconds;
 		Candidate.Sequence = Slot ? Slot->QueueSequence : Demand->QueueSequence;
 		Candidate.EstimatedMicroseconds = FineShardAdmissionCostMicroseconds;
@@ -889,33 +1108,130 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 	};
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionScan);
-		if (Continuation.IsSet())
+		int32 RemainingScans = 64;
 		{
-			CaptureCandidate(Continuation.GetValue());
-			if (!Candidates.IsEmpty()) FineShardAdmissionContinuation = Continuation;
-		}
-		int32 RemainingScans = 64 - Candidates.Num();
-		const auto ScanLane = [&](const int32 Start, const int32 Count, const int32 Limit, int32& Cursor, const double LaneDeadline)
-		{
-			const int32 ScanLimit = FMath::Min3(Limit, Count, RemainingScans);
-			for (int32 Scans = 0; Scans < ScanLimit &&
-				FPlatformTime::Seconds() < LaneDeadline; ++Scans)
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineMovementAdmission);
+			Module.VisitMovementSections([&](const FIntVector& Section)
 			{
-				if (Cursor >= Count) Cursor = 0;
-				const FVoxelFineShardKey Key = Keys[Start + Cursor++];
+				if (RemainingScans <= 32 || FPlatformTime::Seconds() >= ScanDeadline) return;
+				for (int32 Side = VoxelBlock::Size; Side <= 64; Side *= 2)
+				{
+					FIntVector Min;
+					if (!FVoxelFineSpatial::TrySnap(Section * VoxelBlock::Size, Side, Min)) continue;
+					const FVoxelFineShardKey Key{Min, Side};
+					if (!FindFineDemand(Interest, Key)) continue;
+					auto* Slot = FineShardSlots.Find(Key);
+					if (Slot && Slot->Build.IsMeshReady() && Slot->PresentationQueueIndex != INDEX_NONE)
+						EnqueueFinePresentation(Key);
+					CaptureCandidate(Key, Slot, nullptr);
+					if (!Slot) DirectNewSlots.AddUnique(Key);
+					--RemainingScans;
+					break;
+				}
+			});
+		}
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionCapacityWake);
+			auto& Waiting = FineShardWorkQueues[0];
+			const int32 Count = FMath::Min(8, Waiting.Slots.Num());
+			const double WakeDeadline = FMath::Lerp(StartedScanning, ScanDeadline, 0.125);
+			for (int32 Step = 0; Step < Count && !Waiting.Slots.IsEmpty() && FPlatformTime::Seconds() < WakeDeadline; ++Step)
+			{
+				if (Waiting.Cursor >= Waiting.Slots.Num()) Waiting.Cursor = 0;
+				const FVoxelFineShardKey Key = FineShardSlotOrder[Waiting.Slots[Waiting.Cursor++]];
+				auto& Slot = FineShardSlots.FindChecked(Key);
+				if (!IsFineShardAdmissionWaiting(Slot)) RefreshFineShardWorkQueue(Key);
 				--RemainingScans;
-				++FineShardAdmissionScans;
-				if (!Continuation.IsSet() || Key != Continuation.GetValue()) CaptureCandidate(Key);
 			}
+		}
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionReady);
+			constexpr int32 BandCount = int32(EVoxelTerrainServiceBand::Count);
+			int32 Visits[BandCount]{};
+			for (int32 Band = 1; Band < BandCount; ++Band) Visits[Band] = FineShardWorkQueues[Band].Slots.Num();
+			const double ReadyDeadline = FMath::Lerp(FPlatformTime::Seconds(), ScanDeadline, 0.5);
+			const int32 ReadyLimit = FMath::Min(32, FineShardReadyCount);
+			int32 IdleBands = 0;
+			for (int32 Step = 0; Step < ReadyLimit && IdleBands < BandCount - 1 && FPlatformTime::Seconds() < ReadyDeadline;)
+			{
+				const int32 Band = NextFineAdmissionBand;
+				NextFineAdmissionBand = Band == BandCount - 1 ? 1 : Band + 1;
+				auto& Queue = FineShardWorkQueues[Band];
+				if (Visits[Band] == 0 || Queue.Slots.IsEmpty()) { ++IdleBands; continue; }
+				IdleBands = 0;
+				--Visits[Band];
+				++Step;
+				--RemainingScans;
+				if (Queue.Cursor >= Queue.Slots.Num()) Queue.Cursor = 0;
+				const FVoxelFineShardKey Key = FineShardSlotOrder[Queue.Slots[Queue.Cursor++]];
+				CaptureCandidate(Key, &FineShardSlots.FindChecked(Key), nullptr, true);
+			}
+		}
+		FineShardAdmissionScans += 64 - RemainingScans;
+		const auto ScanLane = [&](const int32 Start, const int32 Count, const int32 Limit, FFineShardAdmissionLane& Lane, const double LaneDeadline)
+		{
+			if (Count == 0) return;
+			const int32 LaneLimit = FMath::Min(Limit, RemainingScans);
+			int32 Scans = 0;
+			const auto OfferMissing = [&](const FVoxelFineShardKey& Key)
+			{
+				const int32 Before = Candidates.Num();
+				if (!FineShardSlots.Contains(Key)) CaptureCandidate(Key, nullptr, &Lane);
+				return Candidates.Num() != Before;
+			};
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionDiscovery);
+				const double DiscoveryDeadline = FMath::Lerp(FPlatformTime::Seconds(), LaneDeadline, 0.5);
+				const int32 DiscoveryLimit = LaneLimit / 2;
+				const int32 RetainedVisits = FMath::Min(Lane.Pending.Num(), DiscoveryLimit);
+				for (int32 Visit = 0; Visit < RetainedVisits && FPlatformTime::Seconds() < DiscoveryDeadline; ++Visit)
+				{
+					if (Lane.PendingCursor >= Lane.Pending.Num()) Lane.PendingCursor = 0;
+					++Scans;
+					if (OfferMissing(Lane.Pending[Lane.PendingCursor])) ++Lane.PendingCursor;
+					else Lane.Pending.RemoveAt(Lane.PendingCursor, 1, EAllowShrinking::No);
+				}
+				// 首次遍历只向前。已发现但未建槽的项留到下一帧，包括授额不足的请求。
+				while (Lane.DiscoveryCursor < Count && Lane.Pending.Num() < DiscoveryLimit &&
+					Scans < DiscoveryLimit && FPlatformTime::Seconds() < DiscoveryDeadline)
+				{
+					const FVoxelFineShardKey& Key = Keys[Start + Lane.DiscoveryCursor++];
+					++Scans;
+					if (!Lane.Pending.Contains(Key) && OfferMissing(Key)) Lane.Pending.Add(Key);
+				}
+			}
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionRefresh);
+				// 接纳新输入时核对一次旧槽的越界模型、碰撞和表现；之后由实际事件唤醒。
+				const int32 RefreshLimit = FMath::Min(Count - Lane.RefreshCursor, LaneLimit - Scans);
+				for (int32 Step = 0; Step < RefreshLimit && FPlatformTime::Seconds() < LaneDeadline; ++Step)
+				{
+					const FVoxelFineShardKey& Key = Keys[Start + Lane.RefreshCursor++];
+					++Scans;
+					if (auto* Slot = FineShardSlots.Find(Key))
+					{
+						CaptureCandidate(Key, Slot, nullptr);
+					}
+					else if (Lane.Pending.Num() < LaneLimit / 2 && !Lane.Pending.Contains(Key) && OfferMissing(Key))
+					{
+						// 仍有需求的纯碰撞槽可以在上次满足后退休，再由内容变更重新唤起。
+						Lane.Pending.Add(Key);
+					}
+				}
+			}
+			RemainingScans -= Scans;
+			FineShardAdmissionScans += Scans;
 		};
 		const int32 CriticalCount = Interest.PublicationInputs->CriticalFineShardCount;
 		const int32 BackgroundCount = Keys.Num() - CriticalCount;
-		const double CriticalDeadline = BackgroundCount > 0 ? FMath::Lerp(StartedScanning, ScanDeadline, 0.5) : ScanDeadline;
-		ScanLane(0, CriticalCount, BackgroundCount > 0 ? 32 : 64, CriticalFineShardAdmissionCursor, CriticalDeadline);
-		ScanLane(CriticalCount, BackgroundCount, 64, FineShardAdmissionCursor, ScanDeadline);
+		const double CriticalDeadline = BackgroundCount > 0 ? FMath::Lerp(FPlatformTime::Seconds(), ScanDeadline, 0.5) : ScanDeadline;
+		const int32 CriticalLimit = BackgroundCount > 0 ? (RemainingScans + 1) / 2 : RemainingScans;
+		ScanLane(0, CriticalCount, CriticalLimit, CriticalFineShardAdmissions, CriticalDeadline);
+		ScanLane(CriticalCount, BackgroundCount, RemainingScans, BackgroundFineShardAdmissions, ScanDeadline);
 	}
 	FVoxelTerrainServiceCapacity Capacity;
 	Capacity.MaximumWaitSeconds = Module.GetViewSettings().Fine.MaximumBackgroundWaitSeconds;
+	Capacity.bPreserveDistanceOrder = Module.HasMovementSectionDemands();
 	const int32 MaximumAdmissions = FMath::Min(FMath::Max(1, Module.GetViewSettings().Budget.FineAdmissionPerFrame), Candidates.Num());
 	const uint64 CapturedOwnerIncarnation = TaskOwnerIncarnation;
 	for (int32 Attempt = 0; Attempt < MaximumAdmissions && FPlatformTime::Seconds() < Deadline; ++Attempt)
@@ -940,10 +1256,9 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 		if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
 		const double Started = FPlatformTime::Seconds();
 		++FineShardAdmissionAttempts;
-		if (Continuation.IsSet() && Captured[Chosen] == Continuation.GetValue()) ++FineShardAdmissionContinuationAttempts;
-		if (FineShardAdmissionContinuation.IsSet() && Captured[Chosen] == FineShardAdmissionContinuation.GetValue())
-			FineShardAdmissionContinuation.Reset();
-		RequestFineShard(Captured[Chosen], Deadline);
+		const FCapturedAdmission& Selected = Captured[Chosen];
+		FineShardReadyAttempts += Selected.bEventReady ? 1 : 0;
+		RequestFineShard(Selected.Key, Deadline);
 		const double Actual = FMath::Max(1.0, (FPlatformTime::Seconds() - Started) * 1000000.0);
 		verify(FineShardAdmissionSelection.Settle(Charge.Serial, Actual));
 		if (CapturedOwnerIncarnation != TaskOwnerIncarnation)
@@ -953,13 +1268,8 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 			return;
 		}
 		FineShardAdmissionCostMicroseconds = FMath::Lerp(FineShardAdmissionCostMicroseconds, Actual, 0.15);
-		if (const auto* Slot = FineShardSlots.Find(Captured[Chosen]); Slot && !Slot->bSubmitted &&
-			!Slot->bWaitingAdmissionCapacity && (Slot->PendingRequest.IsSet() || Slot->bDependencyWake) &&
-			Module.HasGenerationFactConsumer(Slot->Consumer))
-		{
-			// 消费者续跑保留独立候选，不回退新需求的轮转扫描。
-			FineShardAdmissionContinuation = Captured[Chosen];
-		}
+		const auto* Slot = FineShardSlots.Find(Selected.Key);
+		if (Selected.NewSlotLane && Slot) Selected.NewSlotLane->Pending.RemoveSingleSwap(Selected.Key, EAllowShrinking::No);
 		Candidates[Chosen].bRunnable = false;
 	}
 }
@@ -967,13 +1277,14 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const double InDeadlineSeconds)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineRequest);
+	ON_SCOPE_EXIT { RefreshFineShardWorkQueue(InKey); };
 	const auto& Interest = GetFineBuildInterest(InKey);
-	const auto* Demand = Interest.FineShardDemands.Find(InKey);
+	const auto* Demand = FindFineDemand(Interest, InKey);
 	const auto Generator = Module.GetGenerator();
 	const auto Registry = Module.GetRegistry();
 	const auto Shapes = Module.GetShapes();
 	if (!Demand || !Generator || !Registry || !Shapes) return false;
-	const auto Priority = Demand->ServicePriority;
+	const auto Priority = Module.GetFineMovementPriority(ShardCellBounds(InKey), Demand->ServicePriority);
 	FFineShardSlot* Slot = FineShardSlots.Find(InKey);
 	if (!Slot)
 	{
@@ -1025,7 +1336,20 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	if (!EnsureFineShardRegistration(InKey)) return false;
 	if (Slot->bSubmitted || Slot->Build.IsMeshReady() || !Slot->Build.GetFailure().IsEmpty() ||
 		IsFineShardAdmissionWaiting(*Slot)) return false;
+	if (Slot->PendingF0Worker)
+	{
+		const FIntVector Section = InKey.Min / VoxelBlock::Size;
+		const auto* Exact = GetViewInterest().Exact.Find(Section);
+		const auto* Data = Module.GetRuntime()->FindSection(Section);
+		if (Exact && Exact->bFineRender && Data && Data->Status == EVoxelSectionStatus::DataReady &&
+			Slot->PendingF0Worker->SectionStamp == Data->Stamp && Slot->PendingF0Worker->Revision == Data->CommittedRevision)
+			return RequestF0Fine(Section, Data->CommittedRevision);
+		CancelFineShardAdmission(InKey);
+		Slot = FineShardSlots.Find(InKey);
+		if (!Slot) return false;
+	}
 	const auto Attempt = Slot->Build.BeginAttempt();
+	if (Slot->PendingRequest.IsSet()) return SubmitFineShardAdmission(InKey, Attempt);
 	Slot->Consumer = {EVoxelGenerationConsumerKind::FineShard, WorldEpoch, FineShardOwnerId, Attempt.Input.Incarnation,
 		EVoxelGenerationSpatialKind::Bounds, InKey.Min, InKey.Bounds().Max, Attempt.Serial};
 	Slot->SubmittedStamp.WorldEpoch = WorldEpoch;
@@ -1033,7 +1357,6 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	Slot->SubmittedStamp.OwnerIncarnation = Attempt.Input.Incarnation;
 	Slot->SubmittedStamp.Token = Attempt.Serial;
 	Slot->SubmittedStamp.Revision = Attempt.Input.MeshRevision;
-	if (Slot->PendingRequest.IsSet()) return SubmitFineShardAdmission(InKey, Attempt);
 	if (!Slot->bDependencyWake) return false;
 	FVoxelGenerationBounds FactBounds;
 	FVoxelGenerationBounds OverlayBounds;
@@ -1057,20 +1380,84 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	const auto Consumer = Slot->Consumer;
 	const auto FactResources = Scheduler.GetRuntimeResources();
 	const uint64 BeforeFacts = FactResources->ReleaseVersionExcludingOwner(Consumer);
-	FVoxelGenerationDependencyStatus Facts;
+	const auto& Manifest = Module.GetManifest();
+	const auto& Runtime = *Module.GetRuntime();
+	const bool bCurrentAuthority = Module.IsAuthority() && Runtime.Epoch() == Attempt.Input.WorldEpoch &&
+		Manifest.BaseSampleHash == Attempt.Input.GeneratorIdentity;
+	const int32 Span = InKey.SideCells / VoxelBlock::Size;
+	const FIntVector Base = InKey.Min / VoxelBlock::Size;
+	const auto FindNaturalSection = [&](const FIntVector& Section) -> const FVoxelSection*
 	{
+		// 同一 Runtime 世代绑定不可变的生成管线，存档/玩家改动由本次 Overlay 快照单独合并。
+		const auto* Data = Runtime.FindSection(Section);
+		return Data && Data->Stamp.Epoch == Attempt.Input.WorldEpoch &&
+			(Data->Status == EVoxelSectionStatus::BaseReady || Data->Status == EVoxelSectionStatus::DataReady) ? Data : nullptr;
+	};
+	TArray<TSharedPtr<const TArray<FVoxelBlockState>, ESPMode::ThreadSafe>, TInlineAllocator<8>> CenterBases;
+	FVoxelFineNeighborBases NeighborBases;
+	const auto CaptureExistingBases = [&]
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineExistingBaseLookup);
+		check(bCurrentAuthority && CenterBases.IsEmpty() && Span <= 2);
+		for (int32 Z = 0; Z < Span; ++Z)
+		for (int32 Y = 0; Y < Span; ++Y)
+		for (int32 X = 0; X < Span; ++X)
+		{
+			const auto* Data = FindNaturalSection(Base + FIntVector(X, Y, Z));
+			CenterBases.Add(Data && Data->HasMaterializedBase() ? Data->BaseBlocks : nullptr);
+		}
+		if (Span != 1) return false;
+		bool bComplete = CenterBases[0].IsValid();
+		for (uint8 Face = 0; Face < UE_ARRAY_COUNT(NeighborBases.Faces); ++Face)
+		{
+			const FIntVector Section = Base + VoxelCoord::Direction(Face);
+			const int64 Bottom = int64(Section.Z) * VoxelBlock::Size;
+			if (Bottom < Manifest.Settings.MinZ || Bottom + VoxelBlock::Size > Manifest.Settings.MaxZ) continue;
+			const auto* Data = FindNaturalSection(Section);
+			if (Data && Data->NaturalSummary.Matches(Attempt.Input.GeneratorIdentity, Attempt.Input.RegistryRevision, Attempt.Input.ShapeRevision) &&
+				Data->NaturalSummary.bAllAir)
+				NeighborBases.NaturalAirFaces |= uint8(1 << Face);
+			else if (Data && Data->HasMaterializedBase()) NeighborBases.Faces[Face] = Data->BaseBlocks;
+			else bComplete = false;
+		}
+		return bComplete;
+	};
+	// 一次无前置任务的尝试。若弱引用在排队期间失效，下一次尝试走正式的自然事实请求。
+	const bool bCanProve = bCurrentAuthority && Span == 1 && !ExternalOwners.IsValid() &&
+		Slot->RejectedNaturalProofMeshRevision != Attempt.Input.MeshRevision;
+	const auto NaturalEmptyProof = bCanProve ?
+		FindNaturalEmptyProof(Runtime, Attempt.Input, Manifest.Settings.MinZ, Manifest.Settings.MaxZ) : EVoxelFineEmptyProof::None;
+	const bool bRequireExistingBases = NaturalEmptyProof == EVoxelFineEmptyProof::None && bCurrentAuthority && Span == 1 && Attempt.Serial == 1 &&
+		!ExternalOwners.IsValid() && CaptureExistingBases();
+	if (NaturalEmptyProof != EVoxelFineEmptyProof::None || bRequireExistingBases)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_FineNaturalProofAdmission, NaturalEmptyProof != EVoxelFineEmptyProof::None);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_FineFrozenInputs, bRequireExistingBases);
+		if (Module.HasGenerationFactConsumer(Consumer))
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineNaturalProofReleasedSubscription);
+			Module.ReleaseGenerationFacts(Consumer);
+			Slot = FineShardSlots.Find(InKey);
+			if (!Slot || Slot->Consumer != Consumer || !Slot->Build.IsCurrent(Attempt)) return false;
+		}
+	}
+	else
+	{
+		// 同步回调也可能在查询期间唤醒当前消费者，返回等待时保留这次通知。
+		Slot->bDependencyWake = false;
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineFacts);
-		Facts = Module.EnsureGenerationFacts(Consumer, FactBounds, Priority, true, InDeadlineSeconds);
+		const auto Facts = Module.EnsureGenerationFacts(Consumer, FactBounds, Priority, true, InDeadlineSeconds);
+		Slot = FineShardSlots.Find(InKey);
+		if (!Slot || Slot->Consumer != Consumer || !Slot->Build.IsCurrent(Attempt)) return false;
+		if (Facts.bFailed) return RejectFineShardAdmission(InKey, Attempt, Facts.Error, 0);
+		if (!Facts.bReady)
+		{
+			if (Facts.Error.StartsWith(TEXT("CapacityBlocked"))) WaitFineShardAdmission(*Slot, FactResources, BeforeFacts);
+			else Slot->bDependencyWake |= Facts.bNeedsAdvance;
+			return false;
+		}
 	}
-	Slot = FineShardSlots.Find(InKey);
-	if (!Slot || Slot->Consumer != Consumer || !Slot->Build.IsCurrent(Attempt)) return false;
-	if (Facts.bFailed) return RejectFineShardAdmission(InKey, Attempt, Facts.Error, 0);
-	if (!Facts.bReady)
-	{
-		if (Facts.Error.StartsWith(TEXT("CapacityBlocked"))) WaitFineShardAdmission(*Slot, FactResources, BeforeFacts);
-		else Slot->bDependencyWake = Facts.bNeedsAdvance;
-		return false;
-	}
+	Slot->bDependencyWake = true;
 	FString Error;
 	if (!Slot->PendingCapture.IsSet())
 	{
@@ -1089,7 +1476,8 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 		VoxelBoundedAllocation::ArrayBytes<FVoxelGenerationBounds>(ExternalWindows.Num()) +
 		VoxelBoundedAllocation::SharedBytes<TAtomic<bool>>() +
 		VoxelBoundedAllocation::SharedBytes<FVoxelFineOverlayReadResult>() +
-		FMemory::QuantizeSize(sizeof(FVoxelFineShardSampler), alignof(FVoxelFineShardSampler)) +
+		(NaturalEmptyProof == EVoxelFineEmptyProof::None ? FMemory::QuantizeSize(sizeof(FVoxelFineShardSampler), alignof(FVoxelFineShardSampler)) :
+			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardSamples>()) +
 		FMemory::QuantizeSize(sizeof(FVoxelFineShardMeshing), alignof(FVoxelFineShardMeshing));
 	const auto Resources = Scheduler.GetTerrainResources();
 	const uint64 BeforeCapture = Resources->ReleaseVersionExcludingOwner(Consumer);
@@ -1109,20 +1497,11 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	Slot->SamplesReadyLease = Worker->CaptureLease;
 	Slot->SamplesReady = Worker->SamplesReady;
 	Worker->Attempt = Attempt;
-	if (Module.IsAuthority())
-	{
-		const int32 Span = InKey.SideCells / VoxelBlock::Size;
-		const FIntVector Base = InKey.Min / VoxelBlock::Size;
-		const auto& Runtime = *Module.GetRuntime();
-		check(Span <= 2);
-		for (int32 Z = 0; Z < Span; ++Z)
-			for (int32 Y = 0; Y < Span; ++Y)
-				for (int32 X = 0; X < Span; ++X)
-				{
-					const auto* Data = Runtime.FindSection(Base + FIntVector(X, Y, Z));
-					Worker->CenterBases.Add(Data && Data->HasMaterializedBase() ? Data->BaseBlocks : nullptr);
-				}
-	}
+	if (NaturalEmptyProof == EVoxelFineEmptyProof::None && bCurrentAuthority && CenterBases.IsEmpty()) CaptureExistingBases();
+	Worker->CenterBases = MoveTemp(CenterBases);
+	Worker->NeighborBases = MoveTemp(NeighborBases);
+	Worker->bRequireExistingBases = bRequireExistingBases;
+	Worker->NaturalEmptyProof = NaturalEmptyProof;
 	Worker->ExternalOwners = ExternalOwners;
 	Worker->ExternalWindows.Reserve(ExternalWindows.Num());
 	Worker->ExternalWindows.Append(ExternalWindows);
@@ -1158,7 +1537,6 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	Request.WorkClass = Request.ServiceBand <= EVoxelTerrainServiceBand::P1 ? EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
 	Request.InputBytes = CaptureBytes;
 	Request.ReservedBytes = sizeof(FVoxelFineShardGeometry);
-	Request.FirstRunnableSeconds = Slot->FirstQueuedSeconds;
 	Request.bResumable = true;
 	Request.GenerationConsumer = Worker->Consumer;
 	Request.SetRequiredBindingInput(Worker->CaptureLease->Bytes(), 2);
@@ -1169,6 +1547,7 @@ void FVoxelViewManager::ApplyFineShardResult(const FVoxelFineShardKey& InKey, co
 	const FVoxelGenerationConsumerKey& InConsumer, FVoxelTaskResult&& InResult)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineApplyResult);
+	ON_SCOPE_EXIT { RefreshFineShardWorkQueue(InKey); };
 	Module.ReleaseGenerationFacts(InConsumer);
 	FFineShardSlot* Slot = FineShardSlots.Find(InKey);
 	if (Slot) RefreshExternalModelWindows(InKey, *Slot);
@@ -1189,6 +1568,7 @@ void FVoxelViewManager::ApplyFineShardResult(const FVoxelFineShardKey& InKey, co
 	const auto Disposition = Slot->Build.Complete(InAttempt, InResult.bCanceled || !bCurrent, Geometry, MoveTemp(InResult.Error));
 	if (Disposition == EVoxelFineAttemptDisposition::Canceled)
 	{
+		if (bCurrent && InResult.bFineEmptyProofRejectedByOverlay) Slot->RejectedNaturalProofMeshRevision = InAttempt.Input.MeshRevision;
 		if (bCurrent && InResult.bCanceled) ++TerrainWorkMetrics.Canceled;
 		else ++TerrainWorkMetrics.Stale;
 		const auto* Exact = InKey.SideCells == VoxelBlock::Size ? GetViewInterest().Exact.Find(InKey.Min / VoxelBlock::Size) : nullptr;
@@ -1203,6 +1583,16 @@ void FVoxelViewManager::ApplyFineShardResult(const FVoxelFineShardKey& InKey, co
 	}
 	if (Disposition == EVoxelFineAttemptDisposition::Accepted)
 	{
+		if (Geometry->EmptyProof == EVoxelFineEmptyProof::Air)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAirProofAccepted);
+			++FineAirProofAccepted;
+		}
+		else if (Geometry->EmptyProof == EVoxelFineEmptyProof::Enclosed)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineEnclosedProofAccepted);
+			++FineEnclosedProofAccepted;
+		}
 		Module.NotifyFineCollisionGeometryReady(InKey);
 		OnPresentationReady(InKey);
 	}
@@ -1248,7 +1638,7 @@ void FVoxelViewManager::OnOwnershipChanged(const FVoxelFineShardKey& InKey)
 void FVoxelViewManager::OnPresentationReady(const FVoxelFineShardKey& InKey)
 {
 	const auto* Slot = FineShardSlots.Find(InKey);
-	const auto* Demand = GetViewInterest().FineShardDemands.Find(InKey);
+	const auto* Demand = FindFineDemand(GetViewInterest(), InKey);
 	if (!Slot || !Slot->Build.IsMeshReady() || (Demand && Demand->bCollisionOnly)) return;
 	EnqueueFinePresentation(InKey);
 	bFinePresentationDirty = true;
@@ -1256,16 +1646,58 @@ void FVoxelViewManager::OnPresentationReady(const FVoxelFineShardKey& InKey)
 	MarkCoverageDirty({FIntPoint(Bounds.Min.X, Bounds.Min.Y), FIntPoint(Bounds.Max.X, Bounds.Max.Y)});
 }
 
+void FVoxelViewManager::WakeFineShardNaturalProofs(const FIntVector& InSection)
+{
+	const auto* Runtime = Module.GetRuntime();
+	if (bStopRequested || !Runtime || !Module.IsAuthority()) return;
+	const auto& Manifest = Module.GetManifest();
+	const auto Probe = [&](const FIntVector& Section)
+	{
+		const FVoxelFineShardKey Key{Section * VoxelBlock::Size, VoxelBlock::Size};
+		auto* Slot = FineShardSlots.Find(Key);
+		if (!Slot)
+		{
+			if (Section != InSection || !AppliedInterestSnapshot || !GetInputRoot().bInitialLayout) return;
+			const auto* Data = Runtime->FindSection(Section);
+			const auto* Demand = GetViewInterest().FineShardDemands.Find(Key);
+			if (!Demand || !Data || Data->Stamp.Epoch != WorldEpoch || Data->Status != EVoxelSectionStatus::DataReady) return;
+			// 已完成的体素可以直接提交近景采样，保留同档既有队列和未扫描区段的发现机会。
+			auto& Lane = Demand->ServicePriority.Band <= EVoxelTerrainServiceBand::P1 ? CriticalFineShardAdmissions : BackgroundFineShardAdmissions;
+			if (Lane.Pending.Num() < FFineShardAdmissionLane::MaximumPending / 2 && !Lane.Pending.Contains(Key))
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionFromExactSection);
+				Lane.Pending.Add(Key);
+			}
+			return;
+		}
+		if (Slot->bDependencyWake || Slot->bSubmitted || Slot->bWaitingAdmissionCapacity ||
+			Slot->ExternalModelOwners.IsValid() || !Slot->Build.GetPendingAttempt().IsSet()) return;
+		const auto& Input = Slot->Build.GetInput();
+		if (Slot->RejectedNaturalProofMeshRevision == Input.MeshRevision || Manifest.BaseSampleHash != Input.GeneratorIdentity ||
+			FindNaturalEmptyProof(*Runtime, Input, Manifest.Settings.MinZ, Manifest.Settings.MaxZ) == EVoxelFineEmptyProof::None) return;
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineNaturalProofWake);
+		Slot->bDependencyWake = true;
+		RefreshFineShardWorkQueue(Key);
+	};
+	Probe(InSection);
+	for (uint8 Face = 0; Face < 6; ++Face) Probe(InSection + VoxelCoord::Direction(Face));
+}
+
 void FVoxelViewManager::OnGenerationDependencyReady(const FVoxelGenerationConsumerKey& InConsumer)
 {
 	const FVoxelFineShardKey Key{InConsumer.Min, InConsumer.Max.X - InConsumer.Min.X};
-	if (auto* Slot = FineShardSlots.Find(Key); Slot && Slot->Consumer == InConsumer) Slot->bDependencyWake = true;
+	if (auto* Slot = FineShardSlots.Find(Key); Slot && Slot->Consumer == InConsumer)
+	{
+		Slot->bDependencyWake = true;
+		RefreshFineShardWorkQueue(Key);
+	}
 }
 
 void FVoxelViewManager::RetireFineShard(const FVoxelFineShardKey& InKey)
 {
 	auto* Slot = FineShardSlots.Find(InKey);
 	if (!Slot) return;
+	SetFineShardWorkQueue(*Slot, INDEX_NONE);
 	FFineShardSlot Retiring = MoveTemp(*Slot);
 	FineShardSlots.Remove(InKey);
 	if (Retiring.PresentationQueueIndex != INDEX_NONE)
@@ -1290,16 +1722,14 @@ void FVoxelViewManager::AdvanceNativeFineRetirement(const double InDeadline)
 	{
 		if (Module.GetRuntime()->GetChangeHierarchy().AdvanceFineReleases(1) == 0) break;
 	}
-	const auto Snapshot = AppliedInterestSnapshot;
-	if (!Snapshot || FineShardSlotOrder.IsEmpty()) return;
+	if (!AppliedInterestSnapshot || FineShardSlotOrder.IsEmpty()) return;
 	for (int32 Count = 0; Count < FMath::Min(16, FineShardSlotOrder.GetMaxIndex()) && FPlatformTime::Seconds() < Deadline; ++Count)
 	{
 		NativeFineRetirementCursor %= FineShardSlotOrder.GetMaxIndex();
 		const int32 Index = NativeFineRetirementCursor++;
 		if (!FineShardSlotOrder.IsValidIndex(Index)) continue;
 		const FVoxelFineShardKey Key = FineShardSlotOrder[Index];
-		const auto* RuntimeDemand = Key.SideCells == VoxelBlock::Size ? Snapshot->Exact.Find(Key.Min / VoxelBlock::Size) : nullptr;
-		if ((RuntimeDemand && RuntimeDemand->bFineRender) || Snapshot->FineShardDemands.Contains(Key)) continue;
+		if (IsFineShardWantedByAnyWindow(Key)) continue;
 		if (FPlatformTime::Seconds() >= Deadline) break;
 		RetireFineShard(Key);
 	}
@@ -1314,8 +1744,9 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 	const auto Shapes = Module.GetShapes();
 	if (!Section || Section->Status != EVoxelSectionStatus::DataReady || Section->CommittedRevision != InRevision ||
 		!Demand || !Demand->bFineRender || !Registry || !Shapes) return false;
-	const auto Priority = Demand->ServicePriority;
+	const auto Priority = Module.GetSectionMovementPriority(InSection, Demand->ServicePriority);
 	const FVoxelFineShardKey Key{InSection * VoxelBlock::Size, VoxelBlock::Size};
+	ON_SCOPE_EXIT { RefreshFineShardWorkQueue(Key); };
 	FFineShardSlot* Slot = FineShardSlots.Find(Key);
 	if (!Slot)
 	{
@@ -1353,6 +1784,9 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 	if (Slot->bSubmitted || Slot->Build.IsMeshReady() || !Slot->Build.GetFailure().IsEmpty() ||
 		IsFineShardAdmissionWaiting(*Slot)) return false;
 	const auto Attempt = Slot->Build.BeginAttempt();
+	if (Slot->PendingRequest.IsSet()) return SubmitFineShardAdmission(Key, Attempt);
+	if (!Slot->PendingF0Worker && Slot->Consumer.Kind == EVoxelGenerationConsumerKind::FineShard &&
+		Module.HasGenerationFactConsumer(Slot->Consumer) && GetFineBuildInterest(Key).FineShardDemands.Contains(Key)) return false;
 	Slot->Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, FineShardOwnerId,
 		Attempt.Input.Incarnation, InSection, Attempt.Serial);
 	Slot->SubmittedStamp.WorldEpoch = WorldEpoch;
@@ -1361,7 +1795,6 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 	Slot->SubmittedStamp.Token = Attempt.Serial;
 	Slot->SubmittedStamp.Revision = Attempt.Input.MeshRevision;
 	Slot->SubmittedStamp.Section = InSection;
-	if (Slot->PendingRequest.IsSet()) return SubmitFineShardAdmission(Key, Attempt);
 	const uint64 InputBytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardSamples>() +
 		VoxelBoundedAllocation::InitialGrowBytes<uint32>(4096) + 6 * VoxelBoundedAllocation::InitialGrowBytes<uint32>(256);
 	const uint64 WorkerBytes = VoxelBoundedAllocation::WorkerSharedBytes<FF0FineWorker>() +
@@ -1458,7 +1891,6 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 	Request.DistanceScore = Priority.DistanceCells;
 	Request.ForwardScore = Priority.ForwardScore;
 	Request.WorkClass = Request.ServiceBand <= EVoxelTerrainServiceBand::P1 ? EVoxelWorkClass::Critical : EVoxelWorkClass::Interactive;
-	Request.FirstRunnableSeconds = Slot->FirstQueuedSeconds;
 	Request.InputBytes = InputBytes + WorkerBytes;
 	Request.ReservedBytes = sizeof(FVoxelFineShardGeometry);
 	Request.bResumable = true;
@@ -1469,6 +1901,7 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 
 const FVoxelTerrainServicePriority* FVoxelViewManager::FindFineShardServicePriority(const FVoxelFineShardKey& InKey) const
 {
+	if (const auto* Moving = Module.FindMovementFineDemand(InKey)) return &Moving->ServicePriority;
 	const auto& Interest = GetViewInterest();
 	if (InKey.SideCells == VoxelBlock::Size)
 	{
@@ -1486,7 +1919,7 @@ void FVoxelViewManager::EnqueueFinePresentation(const FVoxelFineShardKey& InKey)
 	const auto* Priority = FindFineShardServicePriority(InKey);
 	if (!Priority) return;
 	Slot->bPresentationComplete = false;
-	const uint8 Band = static_cast<uint8>(Priority->Band);
+	const uint8 Band = static_cast<uint8>(Module.GetFineMovementPriority(ShardCellBounds(InKey), *Priority).Band);
 	if (Slot->PresentationQueueIndex != INDEX_NONE)
 	{
 		if (Band == Slot->PresentationQueueBand) return;
@@ -1510,17 +1943,42 @@ void FVoxelViewManager::OnFineOwnershipChanged(const FIntVector& InSection)
 
 void FVoxelViewManager::OnCollisionChanged(const FIntVector& InSection)
 {
+	const auto& Interest = PendingInterestSnapshot ? *PendingInterestSnapshot : GetViewInterest();
+	const auto* Exact = Interest.Exact.Find(InSection);
+	const bool bReady = Module.IsCollisionReady(InSection);
 	for (int32 Side = VoxelBlock::Size; Side <= 64; Side *= 2)
 	{
 		FIntVector Min;
 		if (!FVoxelFineSpatial::TrySnap(InSection * VoxelBlock::Size, Side, Min)) continue;
 		const FVoxelFineShardKey Key{Min, Side};
 		auto* Slot = FineShardSlots.Find(Key);
-		if (!Slot) continue;
-		const auto* Demand = GetViewInterest().FineShardDemands.Find(Key);
+		const auto* Demand = FindFineDemand(Interest, Key);
+		if (!Slot)
+		{
+			if (!bReady && Demand && Demand->bCollisionOnly)
+			{
+				auto& Lane = Demand->ServicePriority.Band <= EVoxelTerrainServiceBand::P1 ? CriticalFineShardAdmissions : BackgroundFineShardAdmissions;
+				if (!Lane.Pending.Contains(Key))
+				{
+					if (Lane.Pending.Num() < FFineShardAdmissionLane::MaximumPending) Lane.Pending.Add(Key);
+					else Lane.DiscoveryCursor = 0;
+				}
+			}
+			continue;
+		}
+		if (!bReady && (Module.FindMovementCollisionDemand(InSection) || (Exact && (Exact->bCollision || Exact->bWarmupCollision))))
+		{
+			if (Slot->Build.IsMeshReady() && !Slot->Build.GetPreparedGeometry())
+			{
+				Slot->Build.RequestPreparedGeometry();
+				Slot->bDependencyWake = true;
+			}
+			RefreshFineShardWorkQueue(Key);
+			continue;
+		}
 		if (Demand && Demand->bCollisionOnly)
 		{
-			if (Module.IsCollisionReady(InSection)) RetireFineShard(Key);
+			if (bReady && !IsFineShardWantedByAnyWindow(Key, true)) RetireFineShard(Key);
 			continue;
 		}
 		ReleasePresentedFineGeometry(Key, *Slot);
@@ -1554,110 +2012,181 @@ void FVoxelViewManager::ReleasePresentedFineGeometry(const FVoxelFineShardKey& I
 	InSlot.RenderGeometry.Reset();
 }
 
-void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
+bool FVoxelViewManager::IsFinePresentationInputCurrent(const FIntVector& InSection, const FVoxelFineOwnerEvidence& InEvidence) const
+{
+	const auto Proof = StaticCastSharedPtr<const FVoxelFineShardEvidence>(InEvidence.GeometryLease);
+	if (!Proof || InEvidence.Content.WorldEpoch != WorldEpoch || InEvidence.Content.SampleStepCells != 1) return false;
+	const auto& Input = Proof->Attempt.Input;
+	const auto& Key = Input.Shard;
+	const auto* Current = FineShardSlots.Find(Key);
+	const bool bExactWanted = GetInputRoot().FineWanted.Contains(InSection);
+	const auto* Demand = FindFineDemand(GetViewInterest(), Key);
+	const bool bDemanded = (Key.SideCells == VoxelBlock::Size && bExactWanted) ||
+		(Demand && !Demand->bCollisionOnly && (!bExactWanted || !IsFineGeometryPrepared(InSection)));
+	return bDemanded && Current && Current->Build.IsMeshReady() && Current->Build.GetInput() == Input &&
+		Current->Build.GetPreparedEvidence()->GeometryIdentity == Proof->GeometryIdentity &&
+		Module.IsOverlayVersionCurrent(Proof->OverlayVersion) &&
+		Module.GetRuntime()->GetChangeHierarchy().GetFineShardRevision(Key) == Input.DataRevision;
+}
+
+void FVoxelViewManager::FlushFinePresentations(FFinePresentationBatch& InBatch)
+{
+	if (InBatch.Atoms.IsEmpty()) return;
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FinePublishAtomBatch);
+	const auto Proof = StaticCastSharedPtr<const FVoxelFineShardEvidence>(InBatch.Atoms[0]->Evidence.GeometryLease);
+	auto* First = FineShardSlots.Find(Proof->Attempt.Input.Shard);
+	FGuid Transaction;
+	if (First)
+	{
+		Publisher->GetTerrainRenderer().PrepareAtomTransaction(InBatch.Atoms, AppliedInterestRevision, InBatch.bRequiresCollision,
+			[this](const FIntVector& Section, const FVoxelFineOwnerEvidence& Evidence) { return IsFinePresentationInputCurrent(Section, Evidence); },
+			[this, bRequiresCollision = InBatch.bRequiresCollision](const FIntVector& Section, const FVoxelFineOwnerEvidence&)
+			{ return !bRequiresCollision || Module.IsCollisionReady(Section); },
+			{}, Transaction, InBatch.Priority, InBatch.FirstQueued, nullptr, First->Consumer,
+			[this](const FIntVector& Section) { OnPresentationReady(Section); });
+	}
+	for (const auto& Atom : InBatch.Atoms)
+	{
+		const auto Member = StaticCastSharedPtr<const FVoxelFineShardEvidence>(Atom->Evidence.GeometryLease);
+		if (auto* Slot = FineShardSlots.Find(Member->Attempt.Input.Shard); Slot && Slot->RenderEvidence == Member)
+		{
+			// 若整批容量不足，成员从原有的单区段入场路径按各自额度重试。
+			Slot->BatchPublication = Transaction.IsValid() ? FFineShardSlot::EBatchPublication::Batched : FFineShardSlot::EBatchPublication::RetryIndividually;
+			Slot->RenderTransactions[0] = Transaction;
+		}
+	}
+	InBatch.Atoms.Reset();
+}
+
+bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, FFinePresentationBatches* InBatches)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FinePresentation);
-	if (!AppliedInterestSnapshot || FineShardSlotOrder.IsEmpty()) return;
+	if (!AppliedInterestSnapshot || FineShardSlotOrder.IsEmpty()) return false;
 	const double Deadline = FMath::Min(InDeadline, TerrainDeadline(0.25));
 	const double StartedScanning = FPlatformTime::Seconds();
-	if (StartedScanning >= Deadline) return;
+	if (StartedScanning >= Deadline) return false;
 	const double ScanDeadline = StartedScanning + (Deadline - StartedScanning) * 0.5;
 	FVoxelTerrainRenderer& Renderer = Publisher->GetTerrainRenderer();
 	FVoxelTerrainServiceCandidateSet CandidateSet;
+	const auto Offer = [&](const FVoxelFineShardKey& Key, const FVoxelTerrainServicePriority* MovementPriority = nullptr)
+	{
+		FFineShardSlot* Slot = FineShardSlots.Find(Key);
+		if (!Slot || !Slot->Build.IsMeshReady()) return false;
+		if (Slot->BatchPublication == FFineShardSlot::EBatchPublication::Queued) return false;
+		if (Slot->CollisionWaitDemandRevision != GetViewInterest().DemandRevision)
+		{
+			Slot->CollisionWaitMask = 0;
+			Slot->CollisionWaitDemandRevision = GetViewInterest().DemandRevision;
+		}
+		if (Slot->bRenderPrepared && Slot->RenderGeometry == Slot->Build.GetPreparedGeometry() &&
+			(!Slot->RenderGeometry || Slot->RenderLeaseCursor >= Slot->RenderGeometry->Pieces.Num()))
+		{
+			const int32 AtomCount = Slot->RenderAtoms.Num();
+			bool bAllWaitingOrPresented = AtomCount > 0;
+			bool bHasWait = false;
+			const int32 AtomSide = Key.SideCells / VoxelBlock::Size;
+			for (int32 AtomIndex = 0; AtomIndex < AtomCount && bAllWaitingOrPresented; ++AtomIndex)
+			{
+				if ((Slot->CollisionWaitMask & (1ull << AtomIndex)) != 0 ||
+					(Slot->RenderTransactions[AtomIndex].IsValid() && Renderer.IsTransactionPending(Slot->RenderTransactions[AtomIndex])))
+				{
+					bHasWait = true;
+					continue;
+				}
+				const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(AtomIndex % AtomSide,
+					(AtomIndex / AtomSide) % AtomSide, AtomIndex / (AtomSide * AtomSide));
+				if (Key.SideCells > VoxelBlock::Size && GetInputRoot().FineWanted.Contains(Section) && IsFineGeometryPrepared(Section)) continue;
+				const auto& Atom = Slot->RenderAtoms[AtomIndex];
+				const auto* Existing = Renderer.FindPresentedAtom(Section);
+				bAllWaitingOrPresented = Atom && Existing && Existing->Evidence.Owner == Atom->Evidence.Owner &&
+					Existing->Evidence.Content == Atom->Evidence.Content;
+			}
+			if (bAllWaitingOrPresented && bHasWait) return false;
+		}
+		if (Slot->RenderGeometry == Slot->Build.GetPreparedGeometry())
+		{
+			if (Slot->RenderAdmission == EVoxelTerrainResourceAdmission::CapacityBlocked)
+			{
+				uint64 Version = 0;
+				const auto BootstrapAdmission = Renderer.GetNativeStateAdmission();
+				if (Slot->bWaitingRenderBootstrap && (BootstrapAdmission == EVoxelTerrainResourceAdmission::CapacityUnachievable ||
+					BootstrapAdmission == EVoxelTerrainResourceAdmission::InvalidRequest))
+				{
+					Slot->RenderAdmission = BootstrapAdmission;
+					Slot->bWaitingRenderBootstrap = false;
+					return false;
+				}
+				const bool bBootstrapReady = Slot->bWaitingRenderBootstrap && BootstrapAdmission == EVoxelTerrainResourceAdmission::Granted;
+				if (!bBootstrapReady && (!Scheduler.GetTerrainResources()->TryGetReleaseVersionExcludingOwner(Slot->Consumer, Version) ||
+					Version <= Slot->RenderCapacityVersion)) return false;
+				Slot->RenderAdmission = EVoxelTerrainResourceAdmission::Granted;
+				Slot->bWaitingRenderBootstrap = false;
+			}
+			else if (Slot->RenderAdmission != EVoxelTerrainResourceAdmission::Granted) return false;
+		}
+		const auto* Priority = MovementPriority ? MovementPriority : FindFineShardServicePriority(Key);
+		if (!Priority) return false;
+		FVoxelTerrainServiceCandidate Candidate;
+		Candidate.Index = Slot->OrderIndex;
+		Candidate.Priority = MovementPriority ? *MovementPriority : Module.GetFineMovementPriority(ShardCellBounds(Key), *Priority);
+		Candidate.FirstQueuedSeconds = Slot->PresentationQueuedAt;
+		Candidate.Sequence = Slot->QueueSequence;
+		Candidate.EstimatedMicroseconds = FineShardPresentationCostMicroseconds;
+		Candidate.bRunnable = true;
+		CandidateSet.Add(Candidate);
+		return true;
+	};
+	bool bMovementCandidate = false;
+	if (Module.HasMovementSectionDemands() && (!InBatches || InBatches->ConsecutiveMovementPreparations < 2))
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineMovementPresentation);
+		Module.VisitMovementSectionDemands([&](const FIntVector& Section, const FVoxelFineShardDemand& Demand)
+		{
+			if (FPlatformTime::Seconds() >= ScanDeadline) return false;
+			const auto* Presented = Renderer.FindPresentedAtom(Section);
+			if (Presented && IsFinePresentationCurrent(Presented->Evidence)) return true;
+			const FVoxelFineShardKey Key{Section * VoxelBlock::Size, VoxelBlock::Size};
+			auto* Slot = FineShardSlots.Find(Key);
+			if (!Slot || !Slot->Build.IsMeshReady()) return true;
+			if (Slot->PresentationQueueIndex == INDEX_NONE) EnqueueFinePresentation(Key);
+			if (Slot->PresentationQueueIndex != INDEX_NONE && Offer(Key, &Demand.ServicePriority)) bMovementCandidate = true;
+			return true;
+		});
+	}
 	const int32 BandCount = static_cast<int32>(EVoxelTerrainServiceBand::Count) - 1;
 	const int32 FirstBand = FineShardPresentationCursor;
 	FineShardPresentationCursor = (FineShardPresentationCursor + 1) % BandCount;
-	for (int32 Offset = 0; Offset < BandCount && FPlatformTime::Seconds() < ScanDeadline; ++Offset)
+	for (int32 Offset = 0; !bMovementCandidate && Offset < BandCount && FPlatformTime::Seconds() < ScanDeadline; ++Offset)
 	{
 		const int32 Band = 1 + (FirstBand + Offset) % BandCount;
 		auto& Queue = FinePresentationQueues[Band];
 		const int32 ScanCount = Queue.GetMaxIndex();
-		for (int32 Scan = 0; Scan < ScanCount && FPlatformTime::Seconds() < ScanDeadline; ++Scan)
+		for (int32 Scan = 0; Scan < ScanCount && !Queue.IsEmpty() && FPlatformTime::Seconds() < ScanDeadline; ++Scan)
 		{
-			if (Queue.IsEmpty()) break;
 			FinePresentationQueueCursors[Band] %= Queue.GetMaxIndex();
 			const int32 Index = FinePresentationQueueCursors[Band]++;
-			if (!Queue.IsValidIndex(Index)) continue;
-			const auto& Key = Queue[Index];
-			FFineShardSlot* Slot = FineShardSlots.Find(Key);
-			if (!Slot || !Slot->Build.IsMeshReady()) continue;
-			if (Slot->CollisionWaitDemandRevision != GetViewInterest().DemandRevision)
-			{
-				Slot->CollisionWaitMask = 0;
-				Slot->CollisionWaitDemandRevision = GetViewInterest().DemandRevision;
-			}
-			if (Slot->bRenderPrepared && Slot->RenderGeometry == Slot->Build.GetPreparedGeometry() &&
-				(!Slot->RenderGeometry || Slot->RenderLeaseCursor >= Slot->RenderGeometry->Pieces.Num()))
-			{
-				const int32 AtomCount = Slot->RenderAtoms.Num();
-				bool bAllWaitingOrPresented = AtomCount > 0;
-				bool bHasWait = false;
-				const int32 AtomSide = Key.SideCells / VoxelBlock::Size;
-				for (int32 AtomIndex = 0; AtomIndex < AtomCount && bAllWaitingOrPresented; ++AtomIndex)
-				{
-					if ((Slot->CollisionWaitMask & (1ull << AtomIndex)) != 0 ||
-						(Slot->RenderTransactions[AtomIndex].IsValid() && Renderer.IsTransactionPending(Slot->RenderTransactions[AtomIndex])))
-					{
-						bHasWait = true;
-						continue;
-					}
-					const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(AtomIndex % AtomSide,
-						(AtomIndex / AtomSide) % AtomSide, AtomIndex / (AtomSide * AtomSide));
-					if (Key.SideCells > VoxelBlock::Size && GetInputRoot().FineWanted.Contains(Section) && IsFineGeometryPrepared(Section)) continue;
-					const auto& Atom = Slot->RenderAtoms[AtomIndex];
-					const auto* Existing = Renderer.FindPresentedAtom(Section);
-					bAllWaitingOrPresented = Atom && Existing && Existing->Evidence.Owner == Atom->Evidence.Owner &&
-						Existing->Evidence.Content == Atom->Evidence.Content;
-				}
-				if (bAllWaitingOrPresented && bHasWait) continue;
-			}
-			if (Slot->RenderGeometry == Slot->Build.GetPreparedGeometry())
-			{
-				if (Slot->RenderAdmission == EVoxelTerrainResourceAdmission::CapacityBlocked)
-				{
-					uint64 Version = 0;
-					const auto BootstrapAdmission = Renderer.GetNativeStateAdmission();
-					if (Slot->bWaitingRenderBootstrap && (BootstrapAdmission == EVoxelTerrainResourceAdmission::CapacityUnachievable ||
-						BootstrapAdmission == EVoxelTerrainResourceAdmission::InvalidRequest))
-					{
-						Slot->RenderAdmission = BootstrapAdmission;
-						Slot->bWaitingRenderBootstrap = false;
-						continue;
-					}
-					const bool bBootstrapReady = Slot->bWaitingRenderBootstrap && BootstrapAdmission == EVoxelTerrainResourceAdmission::Granted;
-					if (!bBootstrapReady && (!Scheduler.GetTerrainResources()->TryGetReleaseVersionExcludingOwner(Slot->Consumer, Version) ||
-						Version <= Slot->RenderCapacityVersion)) continue;
-					Slot->RenderAdmission = EVoxelTerrainResourceAdmission::Granted;
-					Slot->bWaitingRenderBootstrap = false;
-				}
-				else if (Slot->RenderAdmission != EVoxelTerrainResourceAdmission::Granted) continue;
-			}
-			const auto* Priority = FindFineShardServicePriority(Key);
-			if (!Priority) continue;
-			FVoxelTerrainServiceCandidate Candidate;
-			Candidate.Index = Slot->OrderIndex;
-			Candidate.Priority = *Priority;
-			Candidate.FirstQueuedSeconds = Slot->PresentationQueuedAt;
-			Candidate.Sequence = Slot->QueueSequence;
-			Candidate.EstimatedMicroseconds = FineShardPresentationCostMicroseconds;
-			Candidate.bRunnable = true;
-			CandidateSet.Add(Candidate);
+			if (Queue.IsValidIndex(Index)) Offer(Queue[Index]);
 		}
 	}
 	const auto Candidates = CandidateSet.GetCandidates();
-	if (Candidates.IsEmpty() || FPlatformTime::Seconds() >= Deadline) return;
+	// 轮询遍历了各档所有待发布项且没有可执行项时，同帧重复扫描也无法推进回执。
+	// 已用完扫描量子时继续下一轮，保留尚未访问的低优先级区段。
+	if (Candidates.IsEmpty()) return FPlatformTime::Seconds() >= ScanDeadline;
+	if (FPlatformTime::Seconds() >= Deadline) return true;
 	FVoxelTerrainServiceCapacity Capacity;
-	Capacity.bAllowOverdueOpportunity = Module.GetTerrainFrameContext().IsOverdueOpportunityAvailable();
+	Capacity.bPreserveDistanceOrder = Module.HasMovementSectionDemands();
+	Capacity.bAllowOverdueOpportunity = !bMovementCandidate && Module.GetTerrainFrameContext().IsOverdueOpportunityAvailable();
 	Capacity.MaximumWaitSeconds = Module.GetViewSettings().Fine.MaximumBackgroundWaitSeconds;
 	FVoxelTerrainServiceCharge Charge;
 	const int32 Chosen = FineShardPresentationSelection.Select(Candidates, Capacity, FPlatformTime::Seconds(), Charge);
-	if (Chosen == INDEX_NONE) return;
+	if (Chosen == INDEX_NONE) return true;
 	if (FPlatformTime::Seconds() >= Deadline)
 	{
 		verify(FineShardPresentationSelection.RefundBeforeStart(Charge.Serial));
-		return;
+		return true;
 	}
 	if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
+	if (InBatches) InBatches->ConsecutiveMovementPreparations = bMovementCandidate ? InBatches->ConsecutiveMovementPreparations + 1 : 0;
 	const double Started = FPlatformTime::Seconds();
 	const FVoxelFineShardKey Key = FineShardSlotOrder[Chosen];
 	FFineShardSlot& Slot = FineShardSlots.FindChecked(Key);
@@ -1681,7 +2210,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 		const uint64 Before = Resources->ReleaseVersionExcludingOwner(Slot.Consumer);
 		const auto Admission = Resources->TryAcquire(Slot.Consumer, EVoxelTerrainResourcePool::Staged, Bytes, Lease,
-			0, FineShardBackingLease ? FineShardBackingLease->Bytes() : 0, FineShardBackingLease ? 1 : 0);
+			0, 0, FineShardBackingLease ? 1 : 0);
 		ObserveRenderAdmission(Admission, Before);
 		if (Admission != EVoxelTerrainResourceAdmission::Granted) return nullptr;
 		auto Atom = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderAtom>(Lease);
@@ -1722,6 +2251,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			Slot.CollisionWaitDemandRevision = GetViewInterest().DemandRevision;
 			Slot.bRenderPrepared = false;
 			Slot.bPresentationComplete = Slot.bCycleNeedsPresentation = false;
+			Slot.BatchPublication = FFineShardSlot::EBatchPublication::Eligible;
 		}
 		// 已完成几何先转入 Resident，释放 Staged 后再创建发布 Atom 与上传 Chunk。
 		while (Geometry && Slot.RenderLeaseCursor < Geometry->Pieces.Num() + int32(UE_ARRAY_COUNT(Geometry->BlockingGeometry)))
@@ -1759,7 +2289,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			const uint64 Before = Resources->ReleaseVersionExcludingOwner(Slot.Consumer);
 			const auto Admission = Resources->TryAcquire(Slot.Consumer, EVoxelTerrainResourcePool::Staged,
 				VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardEvidence>(), Lease, 0,
-				FineShardBackingLease ? FineShardBackingLease->Bytes() : 0, FineShardBackingLease ? 1 : 0);
+				0, FineShardBackingLease ? 1 : 0);
 			ObserveRenderAdmission(Admission, Before);
 			if (Admission != EVoxelTerrainResourceAdmission::Granted) return false;
 			auto Evidence = VoxelBoundedAllocation::MakeWorkerShared<FVoxelFineShardEvidence>(Lease,
@@ -1770,7 +2300,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 		}
 		const int32 AtomSide = Key.SideCells / VoxelBlock::Size;
 		const int32 AtomCount = AtomSide * AtomSide * AtomSide;
-		check(AtomCount > 0 && AtomCount <= 64);
+		check(AtomCount > 0 && AtomCount <= FFineShardSlot::MaximumAtoms);
 		if (Slot.RenderAtoms.Num() < AtomCount)
 		{
 			const int32 AtomIndex = Slot.RenderAtoms.Num();
@@ -1812,7 +2342,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 					{
 						const uint64 Before = Resources->ReleaseVersionExcludingOwner(Slot.Consumer);
 						const auto Admission = Atom->MetadataLease->TryResize(Atom->GetAllocatedBytes() + NewBytes,
-							FineShardBackingLease ? FineShardBackingLease->Bytes() : 0, FineShardBackingLease ? 1 : 0);
+							0, FineShardBackingLease ? 1 : 0);
 						ObserveRenderAdmission(Admission, Before);
 						if (Admission != EVoxelTerrainResourceAdmission::Granted) return false;
 						Dest.Reserve(Dest.Num() + End - Start);
@@ -1845,7 +2375,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			const uint64 PeakBytes = Atom->GetAllocatedBytes() + (RefBytes > OldRefBytes ? RefBytes : 0);
 			const uint64 Before = Resources->ReleaseVersionExcludingOwner(Slot.Consumer);
 			const auto Admission = Atom->MetadataLease->TryResize(PeakBytes,
-				FineShardBackingLease ? FineShardBackingLease->Bytes() : 0, FineShardBackingLease ? 1 : 0);
+				0, FineShardBackingLease ? 1 : 0);
 			ObserveRenderAdmission(Admission, Before);
 			if (Admission != EVoxelTerrainResourceAdmission::Granted) return false;
 			Atom->Chunks.Reserve(Atom->Chunks.Num() + 1);
@@ -1856,7 +2386,8 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			EVoxelTerrainResourceAdmission ChunkAdmission = EVoxelTerrainResourceAdmission::None;
 			const uint64 BeforeChunk = Resources->ReleaseVersionExcludingOwner(Slot.Consumer);
 			const auto Chunk = Renderer.PrepareChunk(Slot.Consumer, Piece.Mesh, Slot.RenderBatchCursor,
-				FVector(Piece.Key.Min) * Module.BlockSize(), Module.BlockSize(), GetInputRoot().bInitialLayout, Slot.RenderTriangleCursor, UploadCount, &ChunkAdmission);
+				FVector(Piece.Key.Min) * Module.BlockSize(), Module.BlockSize(), GetInputRoot().bInitialLayout,
+				Slot.RenderTriangleCursor, UploadCount, &ChunkAdmission, false);
 			if (!Chunk)
 			{
 				ObserveRenderAdmission(ChunkAdmission, BeforeChunk);
@@ -1872,10 +2403,9 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 		Slot.bRenderPrepared = true;
 		TArray<TSharedPtr<const FVoxelTerrainRenderAtom, ESPMode::ThreadSafe>, TInlineAllocator<8>> Atoms;
 		TArray<int32, TInlineAllocator<8>> AtomIndices;
-		uint64 AtomMask = 0;
 		uint64 CollisionMask = 0;
 		bool bRequiresCollision = false;
-		const bool bPublishWholeShard = Key.SideCells == 32 && Module.GetViewSettings().Fine.MaximumPageLevel == 1;
+		const bool bPublishWholeShard = Key.SideCells == VoxelBlock::Size && Module.GetViewSettings().Fine.MaximumPageLevel == 1;
 		bool bWaitingForShard = false;
 		// 使用 Renderer 已有的 8-Atom 有界事务，同批保持相同碰撞契约。
 		for (int32 Scan = 0; Scan < FMath::Min(8, AtomCount); ++Scan)
@@ -1889,6 +2419,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 				if (Renderer.ConsumeTransactionFailure(PendingTransaction))
 				{
 					PendingTransaction.Invalidate();
+					if (Slot.BatchPublication == FFineShardSlot::EBatchPublication::Batched) return false;
 					Slot.RenderAdmission = EVoxelTerrainResourceAdmission::InvalidRequest;
 					return false;
 				}
@@ -1915,8 +2446,8 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			Slot.bCycleNeedsPresentation = true;
 			const auto* RuntimeDemand = GetViewInterest().Exact.Find(Section);
 			// 全窗口后台碰撞不应延迟已准备好的远处画面；近身、预热和模拟仍要求先有真实物理回执。
-			const bool bAtomRequiresCollision = RuntimeDemand &&
-				(RuntimeDemand->bMovementCriticalCollision || RuntimeDemand->bWarmupCollision || RuntimeDemand->bSimulation);
+			const bool bAtomRequiresCollision = Module.FindMovementCollisionDemand(Section) || (RuntimeDemand &&
+				(RuntimeDemand->bMovementCriticalCollision || RuntimeDemand->bWarmupCollision || RuntimeDemand->bSimulation));
 			if (bAtomRequiresCollision && !Module.IsCollisionReady(Section))
 			{
 				// 碰撞回执到达前不创建 Native 事务，避免封存失败后重复准备和合并。
@@ -1930,7 +2461,6 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			if (bAtomRequiresCollision) CollisionMask |= 1ull << AtomIndex;
 			Atoms.Add(Atom);
 			AtomIndices.Add(AtomIndex);
-			AtomMask |= 1ull << AtomIndex;
 		}
 		if (bPublishWholeShard && bWaitingForShard) return false;
 		if (Atoms.IsEmpty())
@@ -1938,37 +2468,41 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 			if (Slot.RenderAtomCursor == AtomCount && !Slot.bCycleNeedsPresentation) Slot.bPresentationComplete = true;
 			return !Slot.bPresentationComplete && !Slot.bCycleNeedsPresentation;
 		}
+		const auto& Priority = Candidates.FindByPredicate([Chosen](const auto& Candidate) { return Candidate.Index == Chosen; })->Priority;
+		const bool bCanBatch = GetInputRoot().bInitialLayout || (!bRequiresCollision && Priority.Band > EVoxelTerrainServiceBand::P1);
+		if (InBatches && Slot.BatchPublication == FFineShardSlot::EBatchPublication::Eligible && bCanBatch &&
+			Key.SideCells == VoxelBlock::Size && Atoms.Num() == 1)
+		{
+			auto& Batch = InBatches->Lanes[int32(Priority.Band)][bRequiresCollision ? 1 : 0];
+			if (!Batch.Atoms.IsEmpty() && Batch.Priority.SourceStableKey != Priority.SourceStableKey) FlushFinePresentations(Batch);
+			if (Batch.Atoms.IsEmpty())
+			{
+				Batch.Priority = Priority;
+				Batch.FirstQueued = Slot.FirstQueuedSeconds;
+				Batch.bRequiresCollision = bRequiresCollision;
+			}
+			Batch.Priority = FVoxelTerrainWorkSelection::Promote(Batch.Priority, Priority);
+			Batch.FirstQueued = FMath::Min(Batch.FirstQueued, Slot.FirstQueuedSeconds);
+			Slot.BatchPublication = FFineShardSlot::EBatchPublication::Queued;
+			Batch.Atoms.Add(Atoms[0]);
+			if (Batch.Atoms.Num() == 8) FlushFinePresentations(Batch);
+			return false;
+		}
+		if (Slot.BatchPublication == FFineShardSlot::EBatchPublication::Batched)
+			Slot.BatchPublication = FFineShardSlot::EBatchPublication::RetryIndividually;
 		FGuid Transaction;
 		EVoxelTerrainResourceAdmission TransactionAdmission = EVoxelTerrainResourceAdmission::Granted;
 		const uint64 BeforeTransaction = Scheduler.GetTerrainResources()->ReleaseVersionExcludingOwner(Slot.Consumer);
 		if (Renderer.PrepareAtomTransaction(Atoms, AppliedInterestRevision, bRequiresCollision,
-			[this, Key, Input = Slot.RenderEvidence->Attempt.Input](const FIntVector& CheckSection, const FVoxelFineOwnerEvidence& Evidence)
-			{
-				const auto* Current = FineShardSlots.Find(Key);
-				const bool bExactWanted = GetInputRoot().FineWanted.Contains(CheckSection);
-				const auto* Demand = GetViewInterest().FineShardDemands.Find(Key);
-				const bool bDemanded = (Key.SideCells == VoxelBlock::Size && bExactWanted) ||
-					(Demand && !Demand->bCollisionOnly && (!bExactWanted || !IsFineGeometryPrepared(CheckSection)));
-				return bDemanded && Current && Current->Build.GetInput() == Input && Current->Build.IsMeshReady() &&
-					Module.IsOverlayVersionCurrent(Current->Build.GetPreparedEvidence()->OverlayVersion) &&
-					Evidence.Content.WorldEpoch == WorldEpoch && Evidence.Content.SampleStepCells == 1 &&
-					Module.GetRuntime()->GetChangeHierarchy().GetFineShardRevision(Key) == Input.DataRevision;
-			},
+			[this](const FIntVector& CheckSection, const FVoxelFineOwnerEvidence& Evidence) { return IsFinePresentationInputCurrent(CheckSection, Evidence); },
 			[this, Key, AtomSide, CollisionMask](const FIntVector& CheckSection, const FVoxelFineOwnerEvidence&)
 			{
 				const FIntVector Local = CheckSection - Key.Min / VoxelBlock::Size;
 				const int32 Index = Local.X + AtomSide * (Local.Y + AtomSide * Local.Z);
 				return (CollisionMask & (1ull << Index)) == 0 || Module.IsCollisionReady(CheckSection);
 			},
-			[this, Key, AtomMask]
-			{
-				const int32 Side = Key.SideCells / VoxelBlock::Size;
-				for (int32 Index = 0; Index < Side * Side * Side; ++Index)
-					if (AtomMask & (1ull << Index)) OnPresentationReady(Key.Min / VoxelBlock::Size +
-						FIntVector(Index % Side, (Index / Side) % Side, Index / (Side * Side)));
-			}, Transaction,
-			Candidates.FindByPredicate([Chosen](const auto& Candidate) { return Candidate.Index == Chosen; })->Priority, Slot.FirstQueuedSeconds,
-			&TransactionAdmission, Slot.Consumer))
+			{}, Transaction, Priority, Slot.FirstQueuedSeconds, &TransactionAdmission, Slot.Consumer,
+			[this](const FIntVector& Section) { OnPresentationReady(Section); }))
 		{
 			for (const int32 Index : AtomIndices) Slot.RenderTransactions[Index] = Transaction;
 			return true;
@@ -1994,6 +2528,7 @@ void FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline)
 	const double Actual = FMath::Max(1.0, (FPlatformTime::Seconds() - Started) * 1000000.0);
 	verify(FineShardPresentationSelection.Settle(Charge.Serial, Actual));
 	FineShardPresentationCostMicroseconds = FMath::Lerp(FineShardPresentationCostMicroseconds, Actual, 0.15);
+	return true;
 }
 
 void FVoxelViewManager::OnPresentationReady(const FIntVector& InSection)
@@ -2033,12 +2568,13 @@ TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FVoxelViewManager
 	bool bStaleGeometry = false;
 	const auto& Interest = Module.GetCurrentInterest();
 	const auto* Exact = Interest.Exact.Find(InSection);
-	for (int32 Side = VoxelBlock::Size; Side <= 64; Side *= 2)
+	const int32 MaxSide = Module.FindMovementCollisionDemand(InSection) ? VoxelBlock::Size : 64;
+	for (int32 Side = VoxelBlock::Size; Side <= MaxSide; Side *= 2)
 	{
 		FIntVector Min;
 		if (!FVoxelFineSpatial::TrySnap(InSection * VoxelBlock::Size, Side, Min)) continue;
 		const FVoxelFineShardKey Key{Min, Side};
-		const bool bWanted = (Side == VoxelBlock::Size && Exact && Exact->bFineRender) || Interest.FineShardDemands.Contains(Key);
+		const bool bWanted = (Side == VoxelBlock::Size && Exact && Exact->bFineRender) || FindFineDemand(Interest, Key);
 		if (!bWanted) continue;
 		bOutExpected = true;
 		const auto* Slot = FineShardSlots.Find(Key);
@@ -2068,7 +2604,7 @@ bool FVoxelViewManager::IsFineGeometryPrepared(const FIntVector& InSection) cons
 		if (!FVoxelFineSpatial::TrySnap(InSection * VoxelBlock::Size, Side, Min)) continue;
 		const FVoxelFineShardKey Key{Min, Side};
 		const bool bExactWanted = GetInputRoot().FineWanted.Contains(InSection);
-		const auto* Demand = GetViewInterest().FineShardDemands.Find(Key);
+		const auto* Demand = FindFineDemand(GetViewInterest(), Key);
 		if (bExactWanted ? Side != VoxelBlock::Size : !Demand || Demand->bCollisionOnly) continue;
 		const auto* Slot = FineShardSlots.Find(Key);
 		if (Slot && Slot->Build.IsMeshReady() && Module.IsOverlayVersionCurrent(Slot->Build.GetPreparedEvidence()->OverlayVersion) &&
@@ -2173,7 +2709,8 @@ bool FVoxelViewManager::IsLatestFinePresented(const FIntVector& InSection) const
 	const auto* Actual = Publisher->GetTerrainRenderer().FindPresentedAtom(InSection);
 #if !UE_BUILD_SHIPPING
 	static double NextMissingFineDiagnostic = 0.0;
-	if (!Actual && GetInputRoot().FineWanted.Contains(InSection) && FPlatformTime::Seconds() >= NextMissingFineDiagnostic)
+	if (!Actual && FPlatformTime::Seconds() >= NextMissingFineDiagnostic &&
+		(GetInputRoot().FineWanted.Contains(InSection) || Module.FindMovementFineDemand({InSection * VoxelBlock::Size, VoxelBlock::Size})))
 	{
 		NextMissingFineDiagnostic = FPlatformTime::Seconds() + 5.0;
 		if (const auto* Slot = FineShardSlots.Find({InSection * VoxelBlock::Size, VoxelBlock::Size}))

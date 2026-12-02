@@ -3,6 +3,8 @@
 #include "Misc/ScopeExit.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
+#include "Voxel/Rendering/VoxelTerrainRenderer.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Task/VoxelTerrainResources.h"
 #include "Voxel/VoxelModule.h"
@@ -118,7 +120,8 @@ void FVoxelViewManager::CleanupRetiredRepresentations(const double InNow)
 			ResetRetirementContinuation();
 			break;
 		}
-		if (ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
+		if (RetirementInterestSnapshot != (AppliedInterestSnapshot ? AppliedInterestSnapshot : Module.GetCurrentInterestSnapshot()) ||
+			ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
 			!CoverageIndex.IsRangeCurrent(RetirementCoverageRoot, Min, Max, true) ||
 			!HeightfieldCoverageIndex.IsRangeCurrent(RetirementHeightfieldRoot, Min, Max, true) ||
 			!Module.GetRuntime()->GetChangeHierarchy().IsVersionSnapshotCurrent(RetirementContentSnapshot,
@@ -181,15 +184,62 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 		const double Age = InNow - InLastWanted;
 		return Age >= RetireDelaySeconds && (bReplacementReady || (!bInsideDomain && Age >= OutsideDomainRetireDelaySeconds));
 	};
-	const auto InsideCurrentDomain = [this](auto&& Query)
+	bool bInsideDomain = false, bReplacement = false;
+	if (Candidate.Representation == 2 || Candidate.Representation == 3)
 	{
-		TGuardValue<bool> ReadCurrent(bRetirementReadScope, false);
-		return Query();
-	};
-
-	FCoveragePassSnapshot Snapshot;
-	co_await BuildCoverageSnapshotSteps(Snapshot);
-	if (!Snapshot.bComplete) co_return;
+		const bool bSurface = Candidate.Representation == 2;
+		const FIntPoint XY(Candidate.Coordinate.X, Candidate.Coordinate.Y);
+		const FVoxelTerrainSpatialKey Spatial{bSurface ? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro,
+			Candidate.Coordinate, Candidate.Level};
+		const FVoxelViewSourceId Source = bSurface ? SurfaceSources.FindRef({XY, Candidate.Level}) : MacroSources.FindRef({XY, Candidate.Level});
+		const FBox Area(FVector(RetirementBounds.Min.X, RetirementBounds.Min.Y, -1.e12), FVector(RetirementBounds.Max.X, RetirementBounds.Max.Y, 1.e12));
+		TArray<FBox> OldSpans, Needed;
+		Publisher->GetTerrainRenderer().AppendPresentedColumnFootprint(Spatial, Source.Value, Area, OldSpans);
+		if (!OldSpans.IsEmpty())
+		{
+			VoxelCoarseFootprint::FDisks Disks[2];
+			VoxelCoarseFootprint::Gather(GetViewInterest(), Disks);
+			Disks[0].Append(Disks[1]);
+			VoxelCoarseFootprint::Append(Spatial, Disks[0], true, Needed);
+			TSet<FIntVector> Fine;
+			TSet<FVoxelSurfaceTileKey> Surface;
+			TSet<FVoxelMacroTileKey> Macro;
+			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CandidateLease;
+			bool bCaptured = false;
+			co_await CaptureCoverageCandidateSteps(Fine, Surface, Macro, CandidateLease, bCaptured);
+			if (!bCaptured) co_return;
+			TArray<FBox> Replacements;
+			co_await GatherPresentedCoarseSpansSteps(RetirementBounds, Surface, Macro, Replacements);
+			TArray<FVoxelCoverageRect> Confirmed;
+			Confirmed.Reserve(Replacements.Num());
+			for (const auto& Span : Replacements)
+				Confirmed.Add({{int32(Span.Min.X), int32(Span.Min.Y)}, {int32(Span.Max.X), int32(Span.Max.Y)}});
+			for (const auto& Existing : OldSpans)
+				for (const auto& Requested : Needed)
+				{
+					co_await FVoxelGameThreadContinuation::Yield();
+					const FBox Overlap = Existing.Overlap(Requested);
+					if (!Overlap.IsValid || Overlap.GetVolume() <= 0.0) continue;
+					bInsideDomain = true;
+					const FVoxelCoverageRect Required{{int32(Overlap.Min.X), int32(Overlap.Min.Y)}, {int32(Overlap.Max.X), int32(Overlap.Max.Y)}};
+					co_await VoxelCoverage::IsFullyCovered2DSteps(Required, Confirmed, bReplacement);
+					if (!bReplacement) co_return;
+				}
+			if (!bInsideDomain)
+				for (const auto& Pair : GetViewInterest().Sources)
+				{
+					const auto& View = Pair.Value;
+					if (!View.Source.Has(EVoxelStreamingCapability::FineVisual)) continue;
+					const auto Intersects = [&](const auto& Bounds)
+					{
+						const FBox Window(FVector(Bounds.Min), FVector(Bounds.Max));
+						return OldSpans.ContainsByPredicate([&](const FBox& Span) { return Span.Overlap(Window).GetVolume() > 0.0; });
+					};
+					if ((View.GetCurrentWindow().Serial && Intersects(View.GetCurrentWindow().Bounds)) ||
+						(View.GetPendingWindow().IsSet() && Intersects(View.GetPendingWindow()->Bounds))) co_return;
+				}
+		}
+	}
 	if (Candidate.Representation == 0)
 	{
 		const FVoxelFinePageKey Page{Candidate.Coordinate, Candidate.Level};
@@ -232,10 +282,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (Publisher->IsGroupBusy({2, Key.Coordinate, Key.Level}))
 			co_return;
-		bool bReplacement = false;
-		co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Key), Snapshot.Macro, bReplacement);
-		if (GetInputRoot().SurfaceWanted.Contains(Key) || !CanRetire(SurfaceLastWanted.FindRef(Key), bReplacement,
-			InsideCurrentDomain([this, Key] { return IsSurfaceInsideRenderDomain(Key); })))
+		if (GetInputRoot().SurfaceWanted.Contains(Key) || !CanRetire(SurfaceLastWanted.FindRef(Key), bReplacement, bInsideDomain))
 			co_return;
 		if (!Publisher->Retire(SurfaceSources.FindRef(Key))) co_return;
 		if (!Publisher->Retire(WaterSources.FindRef(Key))) co_return;
@@ -277,10 +324,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (Publisher->IsGroupBusy({3, Key.Coordinate, Key.Level}))
 			co_return;
-		bool bReplacement = false;
-		co_await VoxelCoverage::IsFullyCovered2DSteps(MacroCoverageRect(Key), Snapshot.Surface, bReplacement);
-		if (GetInputRoot().MacroWanted.Contains(Key) || !CanRetire(MacroLastWanted.FindRef(Key), bReplacement,
-			InsideCurrentDomain([this, Key] { return IsMacroInsideRenderDomain(Key); })))
+		if (GetInputRoot().MacroWanted.Contains(Key) || !CanRetire(MacroLastWanted.FindRef(Key), bReplacement, bInsideDomain))
 			co_return;
 		if (!Publisher->Retire(MacroSources.FindRef(Key))) co_return;
 		while (!ReleaseRetirementGeometry({EVoxelTerrainRepresentation::Macro, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level}))

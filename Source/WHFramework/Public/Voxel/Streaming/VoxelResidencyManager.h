@@ -8,7 +8,7 @@
 class FVoxelTerrainFrameContext;
 struct FVoxelInterestDelta;
 
-// 事件节点内嵌于已授予的规划输出；GT 入队只转移强引用，逐帧有界读取不可变 Delta。
+// 两个逐帧队列共享不可变的区段增删键，不延长已提交规划快照的生命周期。
 struct WHFRAMEWORK_API FVoxelResidencyDemandEvents
 {
 	virtual ~FVoxelResidencyDemandEvents() = default;

@@ -27,11 +27,60 @@ struct WHFRAMEWORK_API FVoxelFineSectionCoverage
 	bool bContentVersionsCurrent = false;
 };
 
+enum class EVoxelFineSafetyStage : uint8
+{
+	None,
+	History,
+	Connection,
+	Guard,
+	Forecast,
+	Window
+};
+
+enum class EVoxelFineReceiptMissing : uint8
+{
+	None = 0,
+	World = 1,
+	Snapshot = 2,
+	Visual = 4,
+	Collision = 8,
+	Content = 16,
+	Window = 32
+};
+ENUM_CLASS_FLAGS(EVoxelFineReceiptMissing)
+
+struct WHFRAMEWORK_API FVoxelFineHandoffBlock
+{
+	EVoxelFineSafetyStage Stage = EVoxelFineSafetyStage::None;
+	FIntVector Section = FIntVector::ZeroValue;
+	EVoxelFineReceiptMissing Missing = EVoxelFineReceiptMissing::None;
+
+	bool operator==(const FVoxelFineHandoffBlock&) const = default;
+	const TCHAR* GetStageName() const;
+	FString DescribeMissing() const;
+};
+
+struct WHFRAMEWORK_API FVoxelFineMovementReceipt
+{
+	bool bValid = false;
+	uint64 WorldEpoch = 0;
+	uint64 CoverageRoot = 0;
+	FIntVector From = FIntVector::ZeroValue;
+	FIntVector Confirmed = FIntVector::ZeroValue;
+	FVoxelGenerationBounds ProofBounds;
+	FVoxelFineHandoffBlock FirstBlock;
+};
+
 struct WHFRAMEWORK_API FVoxelFineSafetyResult
 {
 	uint64 CoverageRootSerial = 0;
 	bool bWholeGuardCovered = false;
 	bool bWholeSweepCovered = false;
+	bool bHistoryCovered = false;
+	bool bConnectionCovered = false;
+	FVoxelFineMovementReceipt Movement;
+	FVoxelGenerationBounds SweptSections;
+	FVoxelGenerationBounds ForecastSections;
 	TSet<FIntVector> MissingSections;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
 
@@ -77,7 +126,7 @@ public:
 		FVoxelFineMigrationDecision& OutDecision, FString& OutError);
 	bool EvaluateSafety(const FVoxelFineSafetyContext& InSafetyContext,
 		TFunctionRef<FVoxelFineSectionCoverage(const FIntVector&)> InCommittedCoverage,
-		FVoxelFineSafetyResult& OutSafety, FString& OutError, bool bInCollectMissing = true) const;
+		FVoxelFineSafetyResult& OutSafety, FString& OutError, bool bInCollectMissing = true, bool bInTrackProgress = false) const;
 	bool CommitPending(uint64 InExpectedSerial,
 		TFunctionRef<FVoxelFineShardReadiness(const FVoxelFineShardKey&)> InReadiness,
 		TFunctionRef<bool(const FIntVector&)> InCollisionReady,
@@ -91,22 +140,33 @@ public:
 	bool Retains(const FVoxelFineShardKey& InKey) const;
 	const FVoxelFineWindow& GetCurrent() const;
 	const TOptional<FVoxelFineWindow>& GetPending() const;
+	const TOptional<FVoxelGenerationBounds>& GetPreviousMovementWindowBounds() const { return PreviousMovementWindowBounds; }
 	const TSet<FIntVector>& GetGuard() const;
+	bool IsMovementCorridorSection(const FIntVector& InSection) const { return MovementCorridor && MovementCorridor->Contains(InSection); }
+	int32 GetMovementCorridorCount() const { return MovementCorridor ? MovementCorridor->Num() : 0; }
 	uint64 GetRuntimeDemandRevision() const;
 	uint64 GetResidencyRevision() const;
 	uint64 GetPriorityRevision() const;
 	void Reset();
 
 private:
-	bool GatherSafetySweep(const FVoxelFineSafetyContext& InSafetyContext, TSet<FIntVector>& OutSweep, FString& OutError,
-		FVoxelFineSpatialCapacity* InCapacity = nullptr) const;
+	friend class FVoxelInterestRuntime;
+	bool TrackMovementCorridor(const FIntVector& InPrevious, const FIntVector& InAccepted, FString& OutError);
+	void ReleaseVerifiedReturn(const FVoxelFineSafetyResult& InSafety);
+	bool BuildResidents(const FVoxelFineWindow* InPending, const TSet<FIntVector>* InCorridor,
+		TSharedPtr<const TSet<FVoxelFineShardKey>, ESPMode::ThreadSafe>& OutResidents, FString& OutError) const;
+	bool AdoptVerifiedWindow(uint64 InExpectedSerial, uint64 InCoverageRootSerial, const FVoxelFineSafetyResult& InSafety,
+		bool bInMovementHandoff, TVoxelFineSetDelta<FVoxelFineShardKey>* OutDelta, FString& OutError,
+		FVoxelFineHandoffBlock* OutWindowBlock = nullptr);
 
 	FGuid Source;
 	FVoxelFineWindowSettings Settings;
 	TSharedPtr<const FVoxelFineWindow, ESPMode::ThreadSafe> Current;
 	TSharedPtr<const TOptional<FVoxelFineWindow>, ESPMode::ThreadSafe> CurrentOptional;
 	TSharedPtr<const TOptional<FVoxelFineWindow>, ESPMode::ThreadSafe> Pending;
+	TOptional<FVoxelGenerationBounds> PreviousMovementWindowBounds;
 	TSharedPtr<const TSet<FVoxelFineShardKey>, ESPMode::ThreadSafe> Residents;
+	TSharedPtr<const TSet<FIntVector>, ESPMode::ThreadSafe> MovementCorridor;
 	TSharedPtr<const TSet<FIntVector>, ESPMode::ThreadSafe> Guard;
 	TOptional<FIntVector> GuardStartAnchor;
 	TOptional<FIntVector> GuardEndAnchor;

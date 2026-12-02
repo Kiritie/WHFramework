@@ -22,6 +22,7 @@ public:
 	bool Find(const FGuid& InConnectionId, uint64 InRequestId, FInventoryClientRequestReceipt& OutReceipt) const;
 	bool Consume(const FGuid& InConnectionId, uint64 InRequestId, FInventoryClientRequestReceipt& OutReceipt);
 	TArray<FInventoryClientRequestReceipt> GetReceipts() const;
+	bool HasUnconfirmedSlotRequest(const FGuid& InStoreId, const FGuid& InCurrentConnection) const;
 
 private:
 	TMap<FGuid, TMap<uint64, FInventoryClientRequestReceipt>> Receipts;

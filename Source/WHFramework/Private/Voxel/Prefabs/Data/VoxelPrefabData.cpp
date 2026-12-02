@@ -2,6 +2,9 @@
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 #include "Voxel/Voxels/VoxelItemBridge.h"
+#include "UObject/PropertyTag.h"
+#include "UObject/UnrealType.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include <cmath>
 
 namespace
@@ -49,6 +52,42 @@ namespace
     }
 }
 
+bool FVoxelPrefabPackedCells::Serialize(FStructuredArchive::FSlot Slot)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PrefabSerializePackedCells);
+    Slot << Bytes;
+    return true;
+}
+
+bool FVoxelPrefabPackedCells::SerializeFromMismatchedTag(const FPropertyTag& Tag, FStructuredArchive::FSlot Slot)
+{
+    const UE::FPropertyTypeName Type = Tag.GetType();
+    if (Type.GetName() != NAME_ArrayProperty || Type.GetParameterCount() != 1 ||
+        Type.GetParameter(0).GetName() != NAME_ByteProperty || Type.GetParameter(0).GetParameterCount() != 0) return false;
+
+    TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PrefabLoadPackedCellArray);
+    FArchive& Ar = Slot.GetUnderlyingArchive();
+    if (Ar.IsTextFormat() || Ar.ArUseCustomPropertyList || Ar.ArPreserveArrayElements)
+    {
+        const FArrayProperty* ArrayProperty = FindFieldChecked<FArrayProperty>(StaticStruct(), GET_MEMBER_NAME_CHECKED(FVoxelPrefabPackedCells, Bytes));
+        ArrayProperty->SerializeItem(Slot, &Bytes, nullptr);
+        return true;
+    }
+
+    // 既有正式资产的 Array<uint8> 正文是 int32 数量及等长字节。先用属性自己的范围校验数量。
+    FStructuredArchive::FStream Stream = Slot.EnterStream();
+    int32 Count = 0;
+    Stream.EnterElement() << Count;
+    if (Ar.IsError() || Count < 0 || int64(Count) + int64(sizeof(int32)) != int64(Tag.Size))
+    {
+        Ar.SetError();
+        return true;
+    }
+    Bytes.SetNumUninitialized(Count);
+    if (Count > 0) Stream.EnterElement().Serialize(Bytes.GetData(), Count);
+    return true;
+}
+
 UVoxelPrefabData::UVoxelPrefabData()
 {
     Type = TEXT("VoxelPrefab");
@@ -68,18 +107,18 @@ FBox UVoxelPrefabData::GetVoxelBounds() const
         Bounds += FVector(Position);
         Bounds += FVector(Position) + FVector(1.0);
     }
-    if (!PackedCells.IsEmpty())
+    if (!PackedCells.Bytes.IsEmpty())
     {
-        if (PackedCells.Num() < 4 ||
-            4ull + static_cast<uint64>(ReadU32(PackedCells.GetData())) * 16ull !=
-                static_cast<uint64>(PackedCells.Num()))
+        if (PackedCells.Bytes.Num() < 4 ||
+            4ull + static_cast<uint64>(ReadU32(PackedCells.Bytes.GetData())) * 16ull !=
+                static_cast<uint64>(PackedCells.Bytes.Num()))
         {
             return Bounds;
         }
-        const uint32 Count = ReadU32(PackedCells.GetData());
+        const uint32 Count = ReadU32(PackedCells.Bytes.GetData());
         for (uint32 Index = 0; Index < Count; ++Index)
         {
-            const uint8* Source = PackedCells.GetData() + 4 + Index * 16;
+            const uint8* Source = PackedCells.Bytes.GetData() + 4 + Index * 16;
             const FIntVector Raw(static_cast<int32>(ReadU32(Source)),
                 static_cast<int32>(ReadU32(Source + 4)),
                 static_cast<int32>(ReadU32(Source + 8)));
@@ -204,7 +243,7 @@ bool UVoxelPrefabData::SetPackedData(const FVoxelPrefabSaveData& Value, FString&
         WriteU16(Target + 14, Cell.bClear ? 0 : static_cast<uint16>(Cell.Item.State));
     }
     PackedPalette = MoveTemp(Palette);
-    PackedCells = MoveTemp(Encoded);
+    PackedCells.Bytes = MoveTemp(Encoded);
     Data.Cells.Reset();
     Data.Objects = Value.Objects;
     return true;
@@ -212,20 +251,20 @@ bool UVoxelPrefabData::SetPackedData(const FVoxelPrefabSaveData& Value, FString&
 
 bool UVoxelPrefabData::DecodeCells(FVoxelPrefabSaveData& OutData, FString& Error) const
 {
-    if (PackedCells.IsEmpty())
+    if (PackedCells.Bytes.IsEmpty())
     {
         OutData = Data;
         Error.Reset();
         return true;
     }
-    if (PackedCells.Num() < 4)
+    if (PackedCells.Bytes.Num() < 4)
     {
         Error = TEXT("Packed prefab header is truncated");
         return false;
     }
-    const uint32 Count = ReadU32(PackedCells.GetData());
+    const uint32 Count = ReadU32(PackedCells.Bytes.GetData());
     if ((Count == 0 && Data.Objects.IsEmpty()) || 4ull + static_cast<uint64>(Count) * 16ull !=
-        static_cast<uint64>(PackedCells.Num()))
+        static_cast<uint64>(PackedCells.Bytes.Num()))
     {
         Error = TEXT("Packed prefab cell length is invalid");
         return false;
@@ -235,7 +274,7 @@ bool UVoxelPrefabData::DecodeCells(FVoxelPrefabSaveData& OutData, FString& Error
     Result.Cells.SetNum(static_cast<int32>(Count));
     for (uint32 Index = 0; Index < Count; ++Index)
     {
-        const uint8* Source = PackedCells.GetData() + 4 + Index * 16;
+        const uint8* Source = PackedCells.Bytes.GetData() + 4 + Index * 16;
         FVoxelPrefabCell& Cell = Result.Cells[static_cast<int32>(Index)];
         Cell.Offset = FIntVector(static_cast<int32>(ReadU32(Source)),
             static_cast<int32>(ReadU32(Source + 4)),
@@ -268,7 +307,7 @@ bool UVoxelPrefabData::DecodeCells(FVoxelPrefabSaveData& OutData, FString& Error
 }
 
 bool UVoxelPrefabData::ValidateCells(const FVoxelPrefabSaveData& Value,
-    const FVoxelRegistrySnapshot& Registry, FString& Error)
+    const FVoxelRegistrySnapshot& Registry, FString& Error, TMap<FIntVector, FVoxelBlockState>* OutBlocks)
 {
     Error.Reset();
     TSet<FGuid> ObjectIds;
@@ -301,6 +340,7 @@ bool UVoxelPrefabData::ValidateCells(const FVoxelPrefabSaveData& Value,
         }
         Blocks.Add(Cell.Offset, Cell.bClear ? FVoxelBlockState() : State);
     }
+    if (OutBlocks) *OutBlocks = MoveTemp(Blocks);
     // Empty means an explicitly empty asset/preview. World placement rejects an empty edit.
     return true;
 }

@@ -8,12 +8,14 @@
 class FVoxelAquiferGenerator;
 class FVoxelBiomeGenerator;
 class FVoxelCaveGenerator;
+struct FVoxelCaveCellSample;
 class FVoxelClimateGenerator;
 class FVoxelEcologyGenerator;
 class FVoxelHydrologyGenerator;
 using FVoxelHydrologyPlanner = FVoxelHydrologyGenerator;
 class FVoxelSurfaceGenerator;
 class FVoxelTerrainGenerator;
+struct FVoxelTerrainHeightBatch;
 enum class EVoxelEcologySourceKind : uint8;
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -94,9 +96,10 @@ public:
 		const FVoxelHydrologyRegionKey& InKey,
 		FVoxelHydrologyPlanPtr& OutPlan,
 		FString& OutError,
-		const TAtomic<bool>* InCancel = nullptr, bool bInScheduleTopology = false) const;
+		const TAtomic<bool>* InCancel = nullptr, bool bInScheduleHydrologyDependencies = false) const;
 
-	bool AdvanceHydrologyPath(const FVoxelHydrologyRegionKey& InKey, FString& OutError, const TAtomic<bool>* InCancel) const;
+	bool AdvanceHydrologyComponent(const FVoxelHydrologyRegionKey& InKey, EVoxelHydrologyChannelDetail InDetail,
+		FString& OutError, const TAtomic<bool>* InCancel) const;
 	bool CrossesRiverPath(const FIntPoint& From, const FIntPoint& To, bool& OutCrosses, FString& OutError) const;
 	bool SampleRoutePlanningColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError) const;
 	bool EnsureHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
@@ -176,6 +179,43 @@ public:
 		TFunctionRef<bool(const FVoxelColumnSample&)> InAcceptBase, bool& OutAccepted,
 		FVoxelColumnSample& OutColumn, FString& OutError, const TAtomic<bool>* InCancel = nullptr) const;
 
+	/** Read terrain and climate before published water and surface materials are applied. */
+	bool GetBaseColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError,
+		const TAtomic<bool>* InCancel = nullptr) const;
+
+	/** Finish an existing base column with published hydrology. A miss leaves the column untouched and schedules no work. */
+	bool TryFinishPublishedEnvironmentColumn(int32 InX, int32 InY, FVoxelColumnSample& InOutBase,
+		bool& bOutReady, FString& OutError) const;
+
+	struct FPublishedHydrologyWindow
+	{
+		void VisitRequiredSources(FVoxelGenerationRequiredSourceScope::FVisit Visit) const;
+	private:
+		friend class FVoxelGenerationQuery;
+		static constexpr int32 MaxSide = 4;
+		TSharedPtr<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> ConfigIdentity;
+		TSharedPtr<FVoxelGenerationPlanCache, ESPMode::ThreadSafe> CacheIdentity;
+		FVoxelGenerationConsumerKey Consumer;
+		uint64 Generation = 0;
+		FIntPoint Min = FIntPoint::ZeroValue;
+		FIntPoint Max = FIntPoint::ZeroValue;
+		FIntPoint First = FIntPoint::ZeroValue;
+		int32 Width = 0;
+		FVoxelHydrologyPlanPtr Plans[MaxSide * MaxSide];
+		const FVoxelHydrologyPlan* WaterAt(int32 X, int32 Y, const FVoxelGenerationRecipe& Recipe) const;
+	};
+	// Inclusive bounds. A missing tile is an optional read and leaves observed dependencies unchanged.
+	bool TryCapturePublishedHydrologyWindow(const FIntPoint& Min, const FIntPoint& Max, FPublishedHydrologyWindow& Out,
+		bool& bReady, FString& Error) const;
+	bool IsPublishedHydrologyWindowCurrent(const FPublishedHydrologyWindow& Window) const;
+	FVoxelTerrainHeightBatch MakeTerrainHeightBatch() const;
+	// Each lane writes its own output. The owner checks the window generation after joining the lanes.
+	bool SamplePublishedEnvironmentColumn(int32 X, int32 Y, const FPublishedHydrologyWindow& Window,
+		FVoxelColumnSample& Out, FVoxelTerrainHeightBatch* InHeights = nullptr) const;
+	// Returns the ground height, slope and surface water fields consumed by placement and road grading.
+	bool SamplePublishedGroundColumns(TConstArrayView<FIntPoint> Cells, TArrayView<FVoxelColumnSample> Out,
+		bool& bReady, FString& Error) const;
+
 	bool SampleColumn(
 		int32 InX,
 		int32 InY,
@@ -245,6 +285,7 @@ private:
 		TArray<FVoxelEcologyPlanPtr> Ecology;
 		TArray<FVoxelFeaturePlanPtr> Features;
 		TArray<FVoxelStructurePlanPtr> Structures;
+		TArray<EVoxelGenerationStage, TFixedAllocator<uint8(EVoxelGenerationStage::TopLayer) + 1>> ActiveStages;
 		FVoxelGenerationBounds Bounds;
 		const TAtomic<bool>* Cancel = nullptr;
 		bool bColumnsPrepared = false;
@@ -268,20 +309,13 @@ private:
 		uint32& OutSymbol,
 		const TAtomic<bool>* InCancel) const;
 
-	bool ResolveSymbol(const FIntVector& InPosition, FVoxelColumnSample InColumn,
+	bool ResolveSymbol(const FIntVector& InPosition, const FVoxelColumnSample& InColumn,
 		uint32& OutValue, FString& OutError) const;
-
-	bool GetBaseColumn(
-		int32 InX,
-		int32 InY,
-		FVoxelColumnSample& OutColumn,
-		FString& OutError,
-		const TAtomic<bool>* InCancel) const;
 
 	bool ComputeBaseColumn(
 		int32 InX,
 		int32 InY,
-		FVoxelColumnSample& OutColumn) const;
+		FVoxelColumnSample& OutColumn, FVoxelTerrainHeightBatch* InHeights = nullptr) const;
 
 	bool ComputeNaturalColumn(
 		int32 InX,
@@ -291,7 +325,7 @@ private:
 		const TAtomic<bool>* InCancel) const;
 
 	bool FinishNaturalColumn(int32 InX, int32 InY, FVoxelColumnSample& InOutColumn,
-		FString& OutError, const TAtomic<bool>* InCancel) const;
+		FString& OutError, const TAtomic<bool>* InCancel, const FVoxelHydrologyPlan* InPublishedWater = nullptr) const;
 
 	bool ApplyHydrology(
 		int32 InX,
@@ -308,7 +342,8 @@ private:
 	bool ApplyStage(
 		EVoxelGenerationStage InStage,
 		const FIntVector& InPosition,
-		FVoxelColumnSample& InOutColumn,
+		const FVoxelColumnSample& InColumn,
+		const FVoxelCaveCellSample& InCave,
 		uint32& InOutValue,
 		FString& OutError,
 		bool* OutNaturalDecoration = nullptr) const;
@@ -319,19 +354,11 @@ private:
 	uint64 CacheGeneration = 0;
 	TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources;
 	FVoxelGenerationConsumerKey Consumer;
-	uint64 GeneratorInputBytes = 0;
 	// 同步调用者强持输出，Query 只冻结已授额下限，不接管其寿命。
 	uint64 RequiredOutputInputBytes = 0;
 	int32 RequiredOutputLeaseCount = 0;
 	FVoxelGenerationRequiredSource RequiredOutputSource;
-	TSharedPtr<const FVoxelClimateGenerator, ESPMode::ThreadSafe> Climate;
-	TSharedPtr<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> Terrain;
-	TSharedPtr<const FVoxelBiomeGenerator, ESPMode::ThreadSafe> Biome;
-	TSharedPtr<const FVoxelHydrologyPlanner, ESPMode::ThreadSafe> Hydrology;
-	TSharedPtr<const FVoxelCaveGenerator, ESPMode::ThreadSafe> Cave;
-	TSharedPtr<const FVoxelAquiferGenerator, ESPMode::ThreadSafe> Aquifer;
-	TSharedPtr<const FVoxelSurfaceGenerator, ESPMode::ThreadSafe> Surface;
-	TSharedPtr<const FVoxelEcologyGenerator, ESPMode::ThreadSafe> Ecology;
+	FVoxelGenerationSamplers Samplers;
 	FPreparedState Prepared;
 	const FPreparedState* Preparing = nullptr;
 	bool bUseColumnCache = true;

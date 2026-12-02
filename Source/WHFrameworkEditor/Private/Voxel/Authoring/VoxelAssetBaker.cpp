@@ -37,6 +37,8 @@
 #include "JsonObjectConverter.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionShadowReplace.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
@@ -577,12 +579,19 @@ void FVoxelAssetBaker::AddFoliageWind(UMaterial& InMaterial)
 	Wind->Inputs[1].Input.Connect(0, Time);
 	Wind->Inputs[2].InputName = TEXT("P");
 	Wind->Inputs[2].Input.Connect(0, Position);
+	auto* RestPose = NewObject<UMaterialExpressionConstant3Vector>(&InMaterial);
+	RestPose->Constant = FLinearColor::Black;
+	auto* WindPass = NewObject<UMaterialExpressionShadowReplace>(&InMaterial);
+	WindPass->Default.Connect(0, Wind);
+	WindPass->Shadow.Connect(0, RestPose);
 	FMaterialExpressionCollection& Expressions = InMaterial.GetExpressionCollection();
 	Expressions.AddExpression(UV);
 	Expressions.AddExpression(Time);
 	Expressions.AddExpression(Position);
 	Expressions.AddExpression(Wind);
-	InMaterial.GetEditorOnlyData()->WorldPositionOffset.Connect(0, Wind);
+	Expressions.AddExpression(RestPose);
+	Expressions.AddExpression(WindPass);
+	InMaterial.GetEditorOnlyData()->WorldPositionOffset.Connect(0, WindPass);
 	InMaterial.TwoSided = true;
 }
 
@@ -2404,7 +2413,7 @@ FString FVoxelAssetBaker::SourceFingerprint(const FVoxelAssetData& InData, EVoxe
 	Hash += TEXT(":IconFraming=") + FramingText;
 	if (InData.bStaticFoliageWind)
 	{
-		Hash += TEXT(":StaticFoliageLOD-v2");
+		Hash += TEXT(":StaticFoliageLOD-v2:RestPoseShadow-v1");
 	}
 	// A builder change must invalidate saved products even when source data is unchanged.
 	return FMD5::HashAnsiString(*(Hash + TEXT(":StaticVertexColor-v2")));

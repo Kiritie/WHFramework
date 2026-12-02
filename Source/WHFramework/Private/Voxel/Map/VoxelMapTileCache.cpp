@@ -256,9 +256,7 @@ void FVoxelMapTileCache::ReleaseRequest(const FGuid& InSource)
 
 void FVoxelMapTileCache::RefreshRequests()
 {
-	TSet<FVoxelMapTileKey> Targets;
 	TSet<FVoxelMapTileKey> Desired;
-	TArray<FVoxelMapTileKey> Requests;
 	for (const auto& View : Views)
 	{
 		for (const FVoxelMapTileKey& Key : View.Value.Keys)
@@ -267,24 +265,23 @@ void FVoxelMapTileCache::RefreshRequests()
 			{
 				continue;
 			}
-			Targets.Add(Key);
-			if (!Desired.Contains(Key))
+			Desired.Add(Key);
+		}
+	}
+	TArray<FVoxelMapTileKey> Requests = Desired.Array();
+	for (const FVoxelMapTileKey& Key : Requests)
+	{
+		if (FTile* Tile = Tiles.Find(Key))
+		{
+			Tile->LastUse = ++Sequence;
+		}
+		else
+		{
+			// 当前缩放尚未就绪时，正在显示的父瓦片仍计入缓存使用。
+			FVoxelMapTileKey Parent;
+			if (FindCachedParentBrush(Key, Parent))
 			{
-				Desired.Add(Key);
-				Requests.Add(Key);
-			}
-			if (FTile* Tile = Tiles.Find(Key))
-			{
-				Tile->LastUse = ++Sequence;
-			}
-			if (Key.Step < 512)
-			{
-				const FVoxelMapTileKey Parent = ParentKey(Key, 512);
-				if (!Desired.Contains(Parent))
-				{
-					Desired.Add(Parent);
-					Requests.Add(Parent);
-				}
+				Tiles.FindChecked(Parent).LastUse = ++Sequence;
 			}
 		}
 	}
@@ -310,14 +307,8 @@ void FVoxelMapTileCache::RefreshRequests()
 		}
 		return Distance;
 	};
-	Requests.Sort([&Targets, &DistanceSquared](const FVoxelMapTileKey& Left, const FVoxelMapTileKey& Right)
+	Requests.Sort([&DistanceSquared](const FVoxelMapTileKey& Left, const FVoxelMapTileKey& Right)
 	{
-		const bool bLeftTarget = Targets.Contains(Left);
-		const bool bRightTarget = Targets.Contains(Right);
-		if (bLeftTarget != bRightTarget)
-		{
-			return bLeftTarget;
-		}
 		const double LeftDistance = DistanceSquared(Left);
 		const double RightDistance = DistanceSquared(Right);
 		if (LeftDistance != RightDistance)
@@ -820,13 +811,9 @@ FBox2f FVoxelMapTileCache::ParentUV(const FVoxelMapTileKey& InKey, const FVoxelM
 	return FBox2f(FVector2f(MinX, 1.0 - MinY - Scale), FVector2f(MinX + Scale, 1.0 - MinY));
 }
 
-bool FVoxelMapTileCache::FindDrawBrush(const FVoxelMapTileKey& InKey, FSlateBrush& OutBrush) const
+const FSlateBrush* FVoxelMapTileCache::FindCachedParentBrush(const FVoxelMapTileKey& InKey, FVoxelMapTileKey& OutParent) const
 {
-	if (const FSlateBrush* Brush = FindBrush(InKey))
-	{
-		OutBrush = *Brush;
-		return true;
-	}
+	if (Tiles.IsEmpty()) return nullptr;
 	for (const int32 Step : { 8, 16, 32, 128, 512 })
 	{
 		if (Step <= InKey.Step)
@@ -836,10 +823,26 @@ bool FVoxelMapTileCache::FindDrawBrush(const FVoxelMapTileKey& InKey, FSlateBrus
 		const FVoxelMapTileKey Parent = ParentKey(InKey, Step);
 		if (const FSlateBrush* Brush = FindBrush(Parent))
 		{
-			OutBrush = *Brush;
-			OutBrush.SetUVRegion(ParentUV(InKey, Parent));
-			return true;
+			OutParent = Parent;
+			return Brush;
 		}
+	}
+	return nullptr;
+}
+
+bool FVoxelMapTileCache::FindDrawBrush(const FVoxelMapTileKey& InKey, FSlateBrush& OutBrush) const
+{
+	if (const FSlateBrush* Brush = FindBrush(InKey))
+	{
+		OutBrush = *Brush;
+		return true;
+	}
+	FVoxelMapTileKey Parent;
+	if (const FSlateBrush* Brush = FindCachedParentBrush(InKey, Parent))
+	{
+		OutBrush = *Brush;
+		OutBrush.SetUVRegion(ParentUV(InKey, Parent));
+		return true;
 	}
 	return false;
 }

@@ -95,6 +95,19 @@ bool FVoxelTerrainBuildShard::Validate(const FVoxelTerrainGeometry& InGeometry,
 	return true;
 }
 
+bool VoxelStreamingGeometry::TryGetCoarseDiskRow(const FIntPoint& InCenter, const int32 InRadius,
+	const int64 InRowY, int64& OutFirstX, int64& OutPastLastX)
+{
+	constexpr int64 Side = SpatialBaseSideCells;
+	const double Dy = double(InRowY + Side / 2) - InCenter.Y;
+	const double Remaining = FMath::Square(double(InRadius)) - FMath::Square(Dy);
+	if (InRadius <= 0 || Remaining < 0.0) return false;
+	const double Reach = FMath::Sqrt(Remaining);
+	OutFirstX = FMath::CeilToInt64((InCenter.X - Reach - Side / 2) / Side) * Side;
+	OutPastLastX = (FMath::FloorToInt64((InCenter.X + Reach - Side / 2) / Side) + 1) * Side;
+	return OutFirstX < OutPastLastX;
+}
+
 int64 VoxelStreamingGeometry::FloorDivide(const int64 InValue, const int64 InDivisor)
 {
 	check(InDivisor > 0);

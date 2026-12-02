@@ -37,6 +37,7 @@ public:
 	static bool IsActive();
 	static bool RequiresReadyPlans();
 	static bool CanPublish();
+	static const TAtomic<bool>* GetCancellation();
 	static FString PublishBlockError();
 	static const FVoxelTaskStamp* GetTaskStamp();
 	static const FVoxelGenerationConsumerKey* GetConsumerKey();

@@ -36,6 +36,7 @@ class APlayerController;
 struct FAbilityItem;
 class FSaveGameStorage;
 struct FVoxelFineOverlayCapture;
+struct FVoxelOverlaySectionPage;
 struct FVoxelFineOverlayReadResult;
 struct FVoxelFineOverlayVersionProof;
 struct FVoxelOverlayCommitNotification;
@@ -47,6 +48,7 @@ class FVoxelGenerationPipeline;
 class FVoxelGenerationPlanCache;
 class IVoxelGenerationOverlay;
 class FVoxelInterestRuntime;
+struct FVoxelInterestSourceCapture;
 class FVoxelMapTileCache;
 class FVoxelOverlayReplica;
 class UVoxelModuleNetworkComponent;
@@ -147,7 +149,8 @@ public:
 	bool CreateWorldFromProfile(int32 InSeed, FString& OutError, EVoxelTerrainType InTerrainType = EVoxelTerrainType::Default);
 	bool StartWorld(const FVoxelWorldManifest& InManifest, bool bInRemote, FString& OutError);
 	bool StopWorld(bool bDiscardDirty, FString& OutError);
-	bool CanStopWorld(FString& OutError) const;
+	bool CanStopWorld(FString& OutError, bool bDiscardDirty = false) const;
+	virtual bool CanDiscardOnHostTermination() const;
 	EVoxelRetirementStatus GetRetirementStatus() const { return RetirementStatus; }
 	const FString& GetRetirementError() const { return RetirementError; }
 	bool ValidateWorldData(const FParameter& InData, FString& OutError) const;
@@ -205,8 +208,8 @@ public:
 	FVoxelWorldRuntime* GetRuntime();
 	const FVoxelWorldRuntime* GetRuntime() const;
 	bool CaptureFineOverlays(const FVoxelGenerationBounds& InBounds, FVoxelFineOverlayCapture& OutCapture, FString& OutError,
-		const FVoxelGenerationConsumerKey* InConsumer = nullptr) const;
-	bool IsOverlayReadCurrent(const FVoxelFineOverlayReadResult& InResult) const;
+		const FVoxelGenerationConsumerKey* InConsumer = nullptr, FVoxelOverlaySectionPage* InOutPage = nullptr) const;
+	bool IsOverlayReadCurrent(const FVoxelFineOverlayReadResult& InResult, bool bCheckEntireBounds = true) const;
 	bool IsOverlayVersionCurrent(const TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe>& InProof) const;
 	FVoxelOverlayReplica* GetOverlayReplica() const;
 	void RegisterTerrainNetwork(UVoxelModuleNetworkComponent* InComponent);
@@ -284,6 +287,14 @@ public:
 	bool IsSourceAdmittedAt(const FGuid& InId, const FIntVector& InCell, uint64 InEpoch) const;
 	void CancelProjectTask(const FVoxelTaskStamp& InStamp);
 	void CollectStreamingSourcesForOwner(const AActor* InOwner, TArray<FVoxelStreamingSource>& OutSources) const;
+	const FVoxelStreamingSource& GetSchedulingSource(const FVoxelStreamingSource& InAccepted) const;
+	FVoxelTerrainServicePriority GetFineMovementPriority(const FBox& InCellBounds, FVoxelTerrainServicePriority InPlanned) const;
+	FVoxelTerrainServicePriority GetSectionMovementPriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const;
+	void VisitMovementSections(TFunctionRef<void(const FIntVector&)> InVisit) const;
+	bool HasMovementSectionDemands() const { return !MovementSectionDemands.IsEmpty(); }
+	void VisitMovementSectionDemands(TFunctionRef<bool(const FIntVector&, const FVoxelFineShardDemand&)> InVisit) const;
+	const FVoxelExactDemand* FindMovementCollisionDemand(const FIntVector& InSection) const;
+	const FVoxelFineShardDemand* FindMovementFineDemand(const FVoxelFineShardKey& InKey) const;
 	FVoxelStreamingReadiness QueryStreamingReadiness(const FGuid& InId) const;
 	FVoxelFrameTimings GetFrameTimings() const;
 	FVoxelTerrainFrameContext& GetTerrainFrameContext();
@@ -295,13 +306,15 @@ public:
 		const FVoxelGenerationBounds& InBounds, FIntVector& OutSection, FString& OutLastError) const;
 	void ForceVoxelStreamingRefresh();
 	bool SetRemoteChangeState(const FIntVector& InSection, EVoxelSectionChangeState InState, FString& OutError);
-	bool ApplyRemoteRepresentation(const FVoxelRepresentationReply& InReply, FString& OutError);
+	bool ApplyRemoteRepresentation(const FVoxelRepresentationReply& InReply, const FVoxelTerrainGeometry& InExpected, FString& OutError);
+	TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> GetRemoteRepresentationInterest(
+		const FVoxelTerrainSpatialKey& InKey, const FVoxelTerrainGeometry* InExpected) const;
 	bool InvalidateRemoteRepresentations(const FVoxelRepresentationInvalidate& InInvalidate,
 		int32& InOutCursor, FString& OutError, int32 InMaximumEntries = 8);
 	bool RequestRemoteRepresentation(
 		EVoxelRepresentationWireType InType,
 		const FVoxelRepresentationWireKey& InKey,
-		uint64 InKnownRevision);
+		uint64 InKnownRevision, uint32 InPart = 0, const FVoxelTerrainGeometry* InExpected = nullptr);
 	bool EnqueueNetworkRepresentationTask(FVoxelTaskRequest&& InRequest);
 	void CancelTerrainNetworkTask(const FVoxelTaskStamp& InStamp);
 	bool BeginProjectMutation();
@@ -338,7 +351,7 @@ public:
 		APlayerController* InController,
 		AActor* InSource,
 		const FVoxelEditIntent& InIntent,
-		bool bTrustedStandaloneCreative = false);
+		bool bTrustedStandaloneCreative = false, bool bConfirmOnly = false);
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin, FString& OutError);
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
 		FInventoryCommandResult& OutResult, FString& OutError);
@@ -381,6 +394,7 @@ protected:
 	bool RetirePartialWorldStart(FString& OutError);
 	virtual bool OnWorldStopping(FString& OutError);
 	virtual void OnSimulationResidencyChanged(const FVoxelSimulationResidencyDelta& InDelta);
+	virtual TOptional<bool> FindCommittedEdit(const FGuid& InEventId, TConstArrayView<uint8> InFingerprint) const;
 	virtual bool BuildInteractionPlan(
 		const FVoxelTraceResult& InHit,
 		EVoxelEditAction InAction,
@@ -537,6 +551,7 @@ private:
 	TSharedPtr<FVoxelInventoryDomainBridge> InventoryBridge;
 	FInventoryVoxelContribution InventoryContribution;
 	TSharedPtr<const FVoxelInterestRuntime, ESPMode::ThreadSafe> InterestRuntime;
+	TWeakPtr<FVoxelInterestSourceCapture, ESPMode::ThreadSafe> ActiveInterestMotion;
 	TSharedPtr<const FVoxelInterestRuntime, ESPMode::ThreadSafe> DesiredInterestRuntime;
 	TSharedPtr<const FVoxelTaskCustomPayload, ESPMode::ThreadSafe> DesiredInterestTaskPayload;
 	TUniquePtr<FVoxelEmergeManager> EmergeManager;
@@ -580,6 +595,16 @@ private:
 	uint64 Epoch = 0;
 	mutable uint64 NextOverlayCaptureSerial = 0;
 	TMap<FGuid, FSource> Sources;
+	struct FMovementSectionDemand
+	{
+		FVoxelExactDemand Collision;
+		FVoxelFineShardDemand Fine;
+		uint64 Frame = 0;
+	};
+	TMap<FIntVector, FMovementSectionDemand> MovementSectionDemands;
+	uint64 MovementDemandSequence = 0;
+	void VisitMovementCorridor(TFunctionRef<void(const FIntVector&)> InVisit) const;
+	void RefreshMovementSectionDemands();
 	TMap<TWeakObjectPtr<AActor>, FBreak> Breaking;
 	TMap<FString, TArray<uint8>> UnloadedSceneFiles;
 	TOptional<FVoxelSceneSaveCaptureBuilder> SceneSaveBuilder;

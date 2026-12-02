@@ -5,6 +5,10 @@
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
+#include "Voxel/Generation/VoxelGenerationQuery.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
+#include "Voxel/Generation/Hydrology/VoxelHydrology.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 
 namespace
@@ -266,6 +270,7 @@ bool FVoxelSurfaceProxyBuilder::Build(
 	{
 		return false;
 	}
+	if (!BuildRiverWetMasks(Data, ModifiedBlocks, OutError, InCancel)) return false;
 	if (!BuildDistantCells(Data, ModifiedBlocks, OutError, InCancel))
 	{
 		return false;
@@ -291,6 +296,123 @@ bool FVoxelSurfaceProxyBuilder::Build(
 
 	OutError.Reset();
 	return true;
+}
+
+bool FVoxelSurfaceProxyBuilder::BuildRiverWetMasks(FVoxelSurfaceTileData& Data,
+	const TMap<FIntVector, FVoxelBlockState>& Edits, FString& Error, const TAtomic<bool>* Cancel) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_SurfaceRiverWetFootprints);
+	Data.RiverWetMask.SetNumZeroed(Data.GroundZ.Num());
+	const FIntPoint Origin = Data.GetBuildOrigin();
+	const int32 MaskSide = FMath::Min(8, Data.Step);
+	const int32 PatchSide = Data.Step / MaskSide;
+	const auto Cache = Generator->GetPlanCache();
+	const uint64 Generation = Cache->GetHydrologyGeneration();
+	FVoxelHydrologyPlanPtr Plan;
+	FVoxelHydrologyRegionKey LastKey;
+	FVoxelTerrainNoiseBatch TerrainNoise;
+	const auto SampleWet = [&](int32 X, int32 Y, int32 Ground, int32& OutBed, int32& OutWater)
+	{
+		OutBed = Ground;
+		OutWater = MIN_int32;
+		if (Config->Samplers.Terrain && Config->Samplers.BoundRecipe == Config->Recipe.Get())
+		{
+			const auto Key = FVoxelGenerationQuery::HydrologyKeyForVoxel(X, Y, Settings, Config->Recipe->AlgorithmVersion);
+			if (!Plan || Key.Coordinate != LastKey.Coordinate)
+			{
+				if (!Cache->FindHydrology(Key, Plan))
+				{
+					FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::Hydrology, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
+					Error = TEXT("DependencyNotReady: river footprint awaits its published hydrology");
+					return false;
+				}
+				LastKey = Key;
+			}
+			const int32 Original = Config->Samplers.Terrain->SampleSurfaceHeight(X, Y, TerrainNoise);
+			FVoxelHydrologyInfluence Water;
+			if (Plan->Sample(X, Y, Original, Water) && Water.bRiver && Water.SurfaceWaterZ > Ground)
+			{
+				OutBed = FMath::Max(Ground, Water.GroundOverrideZ);
+				OutWater = Water.SurfaceWaterZ;
+			}
+		}
+		else
+		{
+			FVoxelColumnSample Column;
+			if (!Generator->SampleColumn(X, Y, Column, Error, Cancel)) return false;
+			if (Column.bRiver && Column.SurfaceWaterZ > Ground)
+			{
+				OutBed = FMath::Max(Ground, Column.SurfaceZ);
+				OutWater = Column.SurfaceWaterZ;
+			}
+		}
+		return true;
+	};
+	for (int32 Y = 0; Y + 1 < Data.Side; ++Y)
+	{
+		for (int32 X = 0; X + 1 < Data.Side; ++X)
+		{
+			const int32 I = X + Y * Data.Side;
+			if ((Data.Flags[I] & (VoxelSurface_River | VoxelSurface_Lake | VoxelSurface_Ocean)) != VoxelSurface_River ||
+				Data.WaterZ[I] <= Data.GroundZ[I] || Data.GroundZ[I] == MIN_int32) continue;
+			if (Data.Step == 1) { Data.RiverWetMask[I] = 1; continue; }
+			const FIntPoint Cell = Origin + FIntPoint(X * Data.Step, Y * Data.Step);
+			uint64 Mask = 0;
+			int32 Lower[64], Upper[64];
+			int32 CommonLow = Data.GroundZ[I] + 1, CommonHigh = MAX_int32;
+			for (int32 PatchY = 0; PatchY < MaskSide; ++PatchY)
+			{
+				if (Cancel && Cancel->Load()) { Error = TEXT("Canceled"); return false; }
+				for (int32 PatchX = 0; PatchX < MaskSide; ++PatchX)
+				{
+					const FIntPoint Min = Cell + FIntPoint(PatchX, PatchY) * PatchSide;
+					const int32 Bit = PatchY * MaskSide + PatchX;
+					int32 Low = Data.GroundZ[I] + 1, High = MAX_int32;
+					for (int32 V = 0; V < PatchSide && Low <= High; ++V)
+					{
+						if ((V & 15) == 0 && Cancel && Cancel->Load()) { Error = TEXT("Canceled"); return false; }
+						for (int32 U = 0; U < PatchSide; ++U)
+						{
+							int32 Bed, Water;
+							if ((U & 255) == 255 && Cancel && Cancel->Load()) { Error = TEXT("Canceled"); return false; }
+							if (PatchX == 0 && PatchY == 0 && U == 0 && V == 0 && Edits.IsEmpty())
+							{
+								Bed = Data.GroundZ[I];
+								Water = Data.WaterZ[I];
+							}
+							else if (!SampleWet(Min.X + U, Min.Y + V, Data.GroundZ[I], Bed, Water)) return false;
+							Low = FMath::Max(Low, Bed + 1);
+							High = FMath::Min(High, Water);
+							if (Low > High) break;
+						}
+					}
+					if (Low > High) continue;
+					Mask |= 1ull << Bit;
+					Lower[Bit] = Low;
+					Upper[Bit] = High;
+					CommonLow = FMath::Max(CommonLow, Low);
+					CommonHigh = FMath::Min(CommonHigh, High);
+				}
+			}
+			const int32 Surface = CommonLow <= CommonHigh ? FMath::Clamp(Data.WaterZ[I], CommonLow, CommonHigh) : Data.WaterZ[I];
+			for (int32 Bit = 0; Bit < MaskSide * MaskSide && Mask; ++Bit)
+			{
+				if (!(Mask & (1ull << Bit))) continue;
+				if (Lower[Bit] > Surface || Upper[Bit] < Surface) { Mask &= ~(1ull << Bit); continue; }
+				if (Edits.IsEmpty()) continue;
+				const FIntPoint Min = Cell + FIntPoint(Bit % MaskSide, Bit / MaskSide) * PatchSide;
+				for (int32 V = 0; V < PatchSide && (Mask & (1ull << Bit)); ++V)
+					for (int32 U = 0; U < PatchSide; ++U)
+						if (const auto* Edit = Edits.Find(FIntVector(Min.X + U, Min.Y + V, Surface)); Edit && Edit->TypeId != Config->Water.TypeId)
+						{ Mask &= ~(1ull << Bit); break; }
+			}
+			Data.RiverWetMask[I] = Mask;
+			Data.WaterZ[I] = Mask ? Surface : MIN_int32;
+		}
+	}
+	if (Generation == Cache->GetHydrologyGeneration()) return true;
+	Error = TEXT("Canceled");
+	return false;
 }
 
 bool FVoxelSurfaceProxyBuilder::CaptureModifiedBlocks(

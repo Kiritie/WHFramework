@@ -303,8 +303,8 @@ bool FVoxelNetworkCodec::EncodeSectionSnapshot(
 	FString& OutError)
 {
 	if (InValue.Revision == 0 ||
-		InValue.Blocks.Num() > MaxPatchWrites ||
-		InValue.Entities.Num() > MaxPatchWrites)
+		InValue.Blocks.Num() > VoxelBlock::Volume ||
+		InValue.Entities.Num() > VoxelBlock::Volume)
 	{
 		OutError = TEXT("Voxel section snapshot size or revision is invalid");
 		return false;
@@ -346,7 +346,7 @@ bool FVoxelNetworkCodec::DecodeSectionSnapshot(
 	Value.Section = ReadVector(Reader);
 	Value.Revision = Reader.U64();
 	const uint16 BlockCount = Reader.U16();
-	if (BlockCount > MaxPatchWrites)
+	if (BlockCount > VoxelBlock::Volume || int64(BlockCount) * 7 > Reader.Remaining())
 	{
 		OutError = TEXT("Voxel section snapshot has too many block writes");
 		return false;
@@ -361,7 +361,7 @@ bool FVoxelNetworkCodec::DecodeSectionSnapshot(
 		}
 	}
 	const uint16 EntityCount = Reader.U16();
-	if (EntityCount > MaxPatchWrites)
+	if (EntityCount > VoxelBlock::Volume || int64(EntityCount) * 11 > Reader.Remaining())
 	{
 		OutError = TEXT("Voxel section snapshot has too many entity writes");
 		return false;
@@ -528,6 +528,7 @@ bool FVoxelNetworkCodec::EncodeRepresentationRequest(
 	Writer.U8(InValue.Key.Level);
 	Writer.U64(InValue.KnownRevision);
 	Writer.U64(InValue.Serial);
+	Writer.U32(InValue.Part);
 	Writer.Raw(GeometryBytes);
 	return Writer.Finish(OutBytes);
 }
@@ -543,6 +544,7 @@ bool FVoxelNetworkCodec::DecodeRepresentationRequest(
 	Value.Key.Level = Reader.U8();
 	Value.KnownRevision = Reader.U64();
 	Value.Serial = Reader.U64();
+	Value.Part = Reader.U32();
 	TArray<uint8> GeometryBytes;
 	FVoxelGeometryWireHeader Header;
 	FString GeometryError;
@@ -579,13 +581,15 @@ bool FVoxelNetworkCodec::EncodeRepresentationReply(
 		return false;
 	}
 	FVoxelByteWriter Writer(MaxRepresentationBytes + 64);
-	Writer.Reserve(InValue.DataView().Num() + 35);
+	Writer.Reserve(InValue.DataView().Num() + 40);
 	Writer.U8(static_cast<uint8>(InValue.Type));
 	WriteVector(Writer, InValue.Key.Coordinate);
 	Writer.U8(InValue.Key.Level);
 	Writer.U64(InValue.Serial);
 	Writer.U64(InValue.Revision);
 	Writer.U8(static_cast<uint8>(InValue.Kind));
+	Writer.U32(InValue.Part);
+	Writer.U8(InValue.bLastPart ? 1 : 0);
 	Writer.Blob(InValue.DataView(), MaxRepresentationBytes);
 	if (!Writer.Finish(OutBytes))
 	{
@@ -626,6 +630,10 @@ bool FVoxelNetworkCodec::DecodeRepresentationReplyView(TConstArrayView<uint8> In
 	Value.Serial = Reader.U64();
 	Value.Revision = Reader.U64();
 	Value.Kind = static_cast<EVoxelRepresentationReplyKind>(Reader.U8());
+	Value.Part = Reader.U32();
+	const uint8 Last = Reader.U8();
+	if (Last > 1 || (!Last && Value.Kind != EVoxelRepresentationReplyKind::Data)) Reader.Reject();
+	Value.bLastPart = Last != 0;
 	const auto Data = Reader.BlobView(MaxRepresentationBytes);
 	if (!Reader.End() ||
 		(Value.Type != EVoxelRepresentationWireType::SurfaceProxy && Value.Type != EVoxelRepresentationWireType::MacroTerrain) ||
@@ -706,8 +714,8 @@ bool FVoxelNetworkCodec::EncodeIntent(
 	const FVoxelEditIntent& InIntent,
 	TArray<uint8>& OutBytes)
 {
-	if (InIntent.RequestId == 0 || !InIntent.InventoryStoreId.IsValid() ||
-		InIntent.PlacementYaw > 3 ||
+	if (InIntent.RequestId == 0 || !InIntent.OperationId.IsValid() || !InIntent.InventoryStoreId.IsValid() ||
+		InIntent.PlacementYaw > 3 || InIntent.Action == EVoxelEditAction::None ||
 		static_cast<uint8>(InIntent.Action) > static_cast<uint8>(EVoxelEditAction::Use) ||
 		InIntent.Origin.ContainsNaN() ||
 		InIntent.Direction.ContainsNaN())
@@ -717,6 +725,7 @@ bool FVoxelNetworkCodec::EncodeIntent(
 	FVoxelByteWriter Writer(1024);
 	Writer.U64(InIntent.RequestId);
 	Writer.Guid(InIntent.InventoryStoreId);
+	Writer.Guid(InIntent.OperationId);
 	Writer.U8(static_cast<uint8>(InIntent.Action));
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
@@ -745,6 +754,7 @@ bool FVoxelNetworkCodec::EncodeIntent(
 	Writer.U32(InIntent.ExpectedInventoryGeneration);
 	Writer.U64(InIntent.ExpectedRevision);
 	Writer.U8(InIntent.PlacementYaw);
+	Writer.U8(InIntent.bConfirmOnly ? 1 : 0);
 	return Writer.Finish(OutBytes);
 }
 
@@ -760,8 +770,9 @@ bool FVoxelNetworkCodec::DecodeIntent(
 	FVoxelEditIntent Value;
 	Value.RequestId = Reader.U64();
 	Value.InventoryStoreId = Reader.Guid();
+	Value.OperationId = Reader.Guid();
 	const uint8 Action = Reader.U8();
-	if (Value.RequestId == 0 || !Value.InventoryStoreId.IsValid() || Action > static_cast<uint8>(EVoxelEditAction::Use))
+	if (Value.RequestId == 0 || !Value.OperationId.IsValid() || !Value.InventoryStoreId.IsValid() || Action > static_cast<uint8>(EVoxelEditAction::Use))
 	{
 		return false;
 	}
@@ -786,9 +797,11 @@ bool FVoxelNetworkCodec::DecodeIntent(
 	Value.ExpectedInventoryGeneration = Reader.U32();
 	Value.ExpectedRevision = Reader.U64();
 	Value.PlacementYaw = Reader.U8();
+	const uint8 ConfirmOnly = Reader.U8();
+	Value.bConfirmOnly = ConfirmOnly == 1;
 	const double DirectionLength = Value.Direction.SizeSquared();
 	if (!Reader.End() ||
-		Value.PlacementYaw > 3 ||
+		ConfirmOnly > 1 || Value.PlacementYaw > 3 ||
 		DirectionLength < 0.99 ||
 		DirectionLength > 1.01 ||
 		(!ItemId.IsEmpty() && !Value.ExpectedItemID.IsValid()) ||
@@ -809,8 +822,11 @@ bool FVoxelNetworkCodec::EncodeReply(
 	const FVoxelEditReply& InReply,
 	TArray<uint8>& OutBytes)
 {
+	if (!InReply.RequestId || !InReply.OperationId.IsValid() ||
+		static_cast<uint8>(InReply.Code) > static_cast<uint8>(EVoxelEditCode::ConfirmationPending)) return false;
 	FVoxelByteWriter Writer(1024);
 	Writer.U64(InReply.RequestId);
+	Writer.Guid(InReply.OperationId);
 	Writer.U8(static_cast<uint8>(InReply.Code));
 	Writer.String(InReply.Reason, 768);
 	return Writer.Finish(OutBytes);
@@ -823,8 +839,9 @@ bool FVoxelNetworkCodec::DecodeReply(
 	FVoxelByteReader Reader(InBytes);
 	FVoxelEditReply Value;
 	Value.RequestId = Reader.U64();
+	Value.OperationId = Reader.Guid();
 	const uint8 Code = Reader.U8();
-	if (Code > static_cast<uint8>(EVoxelEditCode::ConfirmationPending))
+	if (!Value.RequestId || !Value.OperationId.IsValid() || Code > static_cast<uint8>(EVoxelEditCode::ConfirmationPending))
 	{
 		return false;
 	}

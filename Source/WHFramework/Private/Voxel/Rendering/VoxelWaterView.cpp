@@ -90,6 +90,7 @@ bool FVoxelWaterViewBuilder::Build(
 	Water.Step = InSurface.Step;
 	Water.GroundZ = InSurface.GroundZ;
 	Water.WaterZ = InSurface.WaterZ;
+	Water.RiverWetMask = InSurface.RiverWetMask;
 
 	OutWater =
 		MoveTemp(Water);

@@ -696,7 +696,7 @@ bool FVoxelHeightfieldMesher::BuildMacro(
 
 	FVoxelSectionMeshResult WaterMesh;
 	if (!BuildWaterGrid(InMacro.Side, InMacro.Step, InMacro.Height, InMacro.WaterHeight,
-		InMacro.WaterKind, InRegistry, WaterMesh, OutError, InCancel, InMaximumTextureStretchCells, Window)) return false;
+		InMacro.WaterKind, InMacro.RiverWetMask, InRegistry, WaterMesh, OutError, InCancel, InMaximumTextureStretchCells, Window)) return false;
 	for (auto& Batch : WaterMesh.Batches)
 		if (!Batch.Mesh.Triangles.IsEmpty() || Batch.Mesh.PlannedVertices > 0) Mesh.Batches.Add(MoveTemp(Batch));
 	if (!AppendDistantCells(InMacro.DistantCells,
@@ -722,12 +722,12 @@ bool FVoxelHeightfieldMesher::BuildWater(
 	const double InMaximumTextureStretchCells, const FIntRect& InWindow)
 {
 	return BuildWaterGrid(InWater.Side, InWater.Step, InWater.GroundZ, InWater.WaterZ,
-		InWater.WaterKind, InRegistry, OutMesh, OutError, InCancel, InMaximumTextureStretchCells, InWindow);
+		InWater.WaterKind, InWater.RiverWetMask, InRegistry, OutMesh, OutError, InCancel, InMaximumTextureStretchCells, InWindow);
 }
 
 bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InStep,
 	TConstArrayView<int32> InGroundZ, TConstArrayView<int32> InWaterZ,
-	TConstArrayView<uint8> InWaterKind, const FVoxelRegistrySnapshot& InRegistry,
+	TConstArrayView<uint8> InWaterKind, TConstArrayView<uint64> InRiverWetMask, const FVoxelRegistrySnapshot& InRegistry,
 	FVoxelSectionMeshResult& OutMesh, FString& OutError, const TAtomic<bool>* InCancel,
 	const double InMaximumTextureStretchCells, const FIntRect& InWindow)
 {
@@ -781,9 +781,38 @@ bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InS
 			TopMaterialFace);
 
 	FVoxelSectionMeshResult Mesh;
-
-
-
+	const uint8 RiverKind = static_cast<uint8>(EVoxelWaterKind::River);
+	const int32 MaskSide = FMath::Min(8, InStep), Patch = InStep / MaskSide;
+	// Only connect genuinely wet columns across a vertical step. There is no translucent sheet on a dry shore.
+	const auto RiverStep = [&](int32 X, int32 Y, bool bAlongX)
+	{
+		const int32 A = X + Y * InSide, B = A + (bAlongX ? 1 : InSide);
+		if (InWaterKind[A] != RiverKind || InWaterKind[B] != RiverKind || InWaterZ[A] == InWaterZ[B] ||
+			!InRiverWetMask.IsValidIndex(B)) return;
+		const int32 High = InWaterZ[A] > InWaterZ[B] ? A : B, Low = High == A ? B : A;
+		const double Bottom = double(FMath::Max(InGroundZ[High], InWaterZ[Low])) + 1., Top = double(InWaterZ[High]) + 1.;
+		if (Bottom >= Top) return;
+		const auto Touch = [&](int32 I)
+		{
+			const int32 BitA = bAlongX ? I * MaskSide + MaskSide - 1 : (MaskSide - 1) * MaskSide + I;
+			const int32 BitB = bAlongX ? I * MaskSide : I;
+			return (InRiverWetMask[A] & (1ull << BitA)) && (InRiverWetMask[B] & (1ull << BitB));
+		};
+		for (int32 Begin = 0; Begin < MaskSide;)
+		{
+			if (!Touch(Begin)) { ++Begin; continue; }
+			int32 End = Begin + 1;
+			while (End < MaskSide && Touch(End)) ++End;
+			FVector P = bAlongX ? FVector((X+1)*InStep, Y*InStep+Begin*Patch, Top) : FVector(X*InStep+Begin*Patch, (Y+1)*InStep, Top);
+			FVector Q = bAlongX ? FVector((X+1)*InStep, Y*InStep+End*Patch, Top) : FVector(X*InStep+End*Patch, (Y+1)*InStep, Top);
+			const uint8 FaceIndex = bAlongX ? (High == A ? FacePositiveX : FaceNegativeX) : (High == A ? FacePositiveY : FaceNegativeY);
+			if (bAlongX == (High == A)) Swap(P,Q);
+			const auto& SideFace = WaterDefinition->Face(0, FaceIndex);
+			auto& Batch = FindOrAddBatch(Mesh, EVoxelRenderGroup::Water, SideFace.Bank, RiverKind);
+			AppendQuad(Batch.Mesh, P, Q, FVector(Q.X,Q.Y,Bottom), FVector(P.X,P.Y,Bottom), SideFace);
+			Begin = End;
+		}
+	};
 	constexpr int32 StripeWidth = 256;
 	for (int32 StripeMinX = Window.Min.X; StripeMinX < Window.Max.X; StripeMinX += StripeWidth)
 	{
@@ -799,6 +828,8 @@ bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InS
 			}
 			for (int32 X = StripeMinX; X < StripeMaxX; ++X)
 			{
+				RiverStep(X, Y, true);
+				RiverStep(X, Y, false);
 				if (CoveredUntilY[X - StripeMinX] > Y) continue;
 				const int32 First = X + Y * InSide;
 				const int32 Height = InWaterZ[First];
@@ -807,6 +838,10 @@ bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InS
 				{
 					if (!Kind || Height == MIN_int32 || CoveredUntilY[CandidateX - StripeMinX] > Y) return false;
 					const int32 Index = CandidateX + CandidateY * InSide;
+					if (Kind == static_cast<uint8>(EVoxelWaterKind::River))
+						return InRiverWetMask.IsValidIndex(Index) && InRiverWetMask[Index] == VoxelHeightfieldWater::FullRiverMask(InStep) &&
+							InWaterKind[Index] == Kind && InWaterZ[Index] == Height &&
+							InGroundZ[Index] != MIN_int32 && Height > InGroundZ[Index];
 					for (const int32 Corner : {Index, Index + 1, Index + InSide, Index + InSide + 1})
 						if (InWaterKind[Corner] != Kind || InWaterZ[Corner] != Height || Height < InGroundZ[Corner]) return false;
 					return true;
@@ -835,7 +870,7 @@ bool FVoxelHeightfieldMesher::BuildWaterGrid(const int32 InSide, const int32 InS
 							auto& Batch = FindOrAddBatch(Mesh, EVoxelRenderGroup::Water, Face.Bank, Variant);
 							if (bFullCell) AppendQuad(Batch.Mesh, Polygon[0], Polygon[1], Polygon[2], Polygon[3], Face);
 							else AppendWaterPolygon(Batch.Mesh, Polygon, Face);
-						});
+						}, InRiverWetMask.IsValidIndex(First) ? InRiverWetMask[First] : 0);
 				}
 			}
 		}

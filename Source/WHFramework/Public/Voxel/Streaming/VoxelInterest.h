@@ -27,6 +27,7 @@ struct WHFRAMEWORK_API FVoxelSourceInterest
 	TSet<FIntVector> SimulationSections;
 	TSharedPtr<const FVoxelFineResidency, ESPMode::ThreadSafe> FineResidency;
 	bool bRequiresTravelBarrier = false;
+	FVoxelFineMovementReceipt MovementReceipt;
 
 	const FVoxelFineWindow& GetCurrentWindow() const
 	{

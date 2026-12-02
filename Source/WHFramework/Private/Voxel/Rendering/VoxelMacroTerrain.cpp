@@ -78,6 +78,7 @@ bool FVoxelMacroTerrainBuilder::Build(
 
 	Data.Height = MoveTemp(Surface.GroundZ);
 	Data.WaterHeight = MoveTemp(Surface.WaterZ);
+	Data.RiverWetMask = MoveTemp(Surface.RiverWetMask);
 	Data.SurfaceStates = MoveTemp(Surface.SurfaceStates);
 
 	if (Config->TerrainType == EVoxelTerrainType::Superflat)

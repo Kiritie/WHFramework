@@ -238,13 +238,16 @@ bool FVoxelCaveNoEarlyRoomTest::RunTest(const FString& InParameters)
 	FVoxelCavePlan Plan;
 	FString Error;
 	TestTrue(TEXT("Room transition cave plan builds"), BuildEntranceTestPlan(Plan, Error));
+	bool bHasChamber = false;
 	for (const FVoxelCaveSegment& Segment : Plan.Segments)
 	{
-		if (Segment.Start == Segment.End)
+		if (Segment.ChamberWidths.Y != 0)
 		{
-			TestTrue(TEXT("Room starts below transition depth"), 96 - Segment.Start.Z >= 12);
+			bHasChamber = true;
+			TestTrue(TEXT("Chamber node lies below transition depth"), 96 - Segment.End.Z >= 12);
 		}
 	}
+	TestTrue(TEXT("The seeded cave plan has chambers"), bHasChamber);
 	return true;
 }
 

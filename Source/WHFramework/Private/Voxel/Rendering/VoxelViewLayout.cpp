@@ -3,7 +3,7 @@
 #include "Misc/ScopeExit.h"
 #include "HAL/IConsoleManager.h"
 #include "Voxel/Rendering/VoxelViewPublisher.h"
-#include "Voxel/Rendering/VoxelMeshClipper.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelTerrainRenderer.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
@@ -28,14 +28,13 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 {
 	const double ResolveStart = FPlatformTime::Seconds();
 	const auto ContentSnapshot = Module.GetRuntime()->GetChangeHierarchy().CaptureVersionSnapshot();
-	const auto PresentedFine = CapturePresentedSnapshot();
 	FPublicationSources Sources;
 	Sources.bScoped = !GetInputRoot().bInitialLayout && !bActiveCoverageFull;
-	auto& TargetTerrainNodes = InLayout.TargetTerrainNodes;
-	auto& LocalFineKeys = InLayout.LocalFineKeys;
 	const bool bInitialLayout = GetInputRoot().bInitialLayout;
 
 #if !UE_BUILD_SHIPPING
+	const auto PresentedFine = CapturePresentedSnapshot();
+	const auto& TargetTerrainNodes = InLayout.TargetTerrainNodes;
 	TArray<FVoxelViewKey, TInlineAllocator<2>> PointHandoffKeys;
 	TSet<FVoxelViewKey> PointReadyTargets;
 	if (FPlatformTime::Seconds() >= NextPointHandoffLog)
@@ -66,12 +65,6 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 	}
 #endif
 	const double PlanMilliseconds = (ResolveStart - InLayout.PlanningStartedSeconds) * 1000.0;
-	auto& FineBoxes = Sources.FineBoxes;
-	auto& CommonHeightfieldBoxes = Sources.HeightfieldBoxes;
-	auto Box = [](const FVoxelCoverageBox& Bounds)
-	{
-		return FBox(FVector(Bounds.Min), FVector(Bounds.Max));
-	};
 	auto Column = [](const FVoxelCoverageRect& Bounds)
 	{
 		return FBox(FVector(Bounds.Min.X, Bounds.Min.Y, -1.e12), FVector(Bounds.Max.X, Bounds.Max.Y, 1.e12));
@@ -93,20 +86,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 	}
 #endif
 	auto& RecheckCoverageRects = Sources.RecheckCoverageRects;
-	const double NormalizeStarted = FPlatformTime::Seconds();
-	if (!bInitialLayout)
-	{
-		const auto DynamicFine = MakeShared<TArray<FBox>, ESPMode::ThreadSafe>();
-		for (const FIntVector& Key : LocalFineKeys)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (GetInputRoot().FineWanted.Contains(Key) && IsFineCoverageReady(Key, PresentedFine.Get()))
-				DynamicFine->Add(Box(FineCoverageBox(Key)));
-		}
-		co_await VoxelMeshClipper::NormalizeBoxesSteps(*DynamicFine);
-		FineBoxes = CommonHeightfieldBoxes = DynamicFine;
-	}
-	const double NormalizeMilliseconds = (FPlatformTime::Seconds() - NormalizeStarted) * 1000.0;
+	// 移动时近景由同一原生提交中的 Atom 树裁切，不把上一帧的近景洞写回粗层源。
 	const double BoxesMilliseconds = (FPlatformTime::Seconds() - ResolveStart) * 1000.0;
 	if (bInitialLayout)
 		co_await PublishInitialSourcesSteps(InLayout, Sources);
@@ -213,11 +193,30 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 	{
 		UE_LOG(LogTemp, Display, TEXT("Voxel layout phase wall ms: plan=%.3f masksAndTopology=%.3f sources=%.3f commit=%.3f"), PlanMilliseconds, BoxesMilliseconds,
 			SourcesMilliseconds, (Now - ResolveStart) * 1000.0 - BoxesMilliseconds - SourcesMilliseconds);
-		UE_LOG(LogTemp, Display, TEXT("Voxel layout masks elapsed ms: masks=%.3f fine=%d heightfield=%d initialLayout=%d fullMaskInputs=%d"),
-			NormalizeMilliseconds,
-			FineBoxes ? FineBoxes->Num() : 0, CommonHeightfieldBoxes ? CommonHeightfieldBoxes->Num() : 0,
-			bInitialLayout, bActiveCoverageFull || bInitialLayout);
 		NextTimingLog = Now + 5.0;
+	}
+}
+
+FVoxelGameThreadContinuation FVoxelViewManager::GatherPresentedCoarseSpansSteps(const FVoxelCoverageRect& Rect,
+	const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys, const TSet<FVoxelMacroTileKey>& LocalMacroKeys, TArray<FBox>& Spans) const
+{
+	const FBox Area(FVector(Rect.Min.X, Rect.Min.Y, -1.e12), FVector(Rect.Max.X, Rect.Max.Y, 1.e12));
+	const auto& Renderer = Publisher->GetTerrainRenderer();
+	for (const auto& Key : LocalSurfaceKeys)
+	{
+		co_await FVoxelGameThreadContinuation::Yield();
+		const auto Source = SurfaceSources.FindRef(Key);
+		if (!Source || !GetInputRoot().SurfaceWanted.Contains(Key) || !Rect.Intersects(SurfaceCoverageRect(Key))) continue;
+		Renderer.AppendPresentedColumnFootprint(
+			{EVoxelTerrainRepresentation::Surface, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, Source.Value, Area, Spans);
+	}
+	for (const auto& Key : LocalMacroKeys)
+	{
+		co_await FVoxelGameThreadContinuation::Yield();
+		const auto Source = MacroSources.FindRef(Key);
+		if (!Source || !GetInputRoot().MacroWanted.Contains(Key) || !Rect.Intersects(MacroCoverageRect(Key))) continue;
+		Renderer.AppendPresentedColumnFootprint(
+			{EVoxelTerrainRepresentation::Macro, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, Source.Value, Area, Spans);
 	}
 }
 
@@ -227,12 +226,18 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 	const auto& LocalSurfaceKeys = InLayout.LocalSurfaceKeys;
 	const auto& LocalMacroKeys = InLayout.LocalMacroKeys;
 	auto& RecheckCoverageRects = InSources.RecheckCoverageRects;
-	const auto CommonHeightfieldBoxes = InSources.HeightfieldBoxes;
-	const auto& CoverageSnapshot = InLayout.CoverageSnapshot;
-	const auto Column = [](const FVoxelCoverageRect& Bounds) { return FBox(FVector(Bounds.Min.X, Bounds.Min.Y, -1.e12), FVector(Bounds.Max.X, Bounds.Max.Y, 1.e12)); };
 
-	const auto& SurfaceExclusionKeys = LocalSurfaceKeys;
-	const auto& MacroExclusionKeys = LocalMacroKeys;
+	VoxelCoarseFootprint::FDisks Disks[2];
+	VoxelCoarseFootprint::Gather(GetViewInterest(), Disks);
+	const auto RetiringCoverage = [&](const FVoxelCoverageRect& Rect, TArray<FBox>& Spans, bool& bHidden) -> FVoxelGameThreadContinuation
+	{
+		co_await GatherPresentedCoarseSpansSteps(Rect, LocalSurfaceKeys, LocalMacroKeys, Spans);
+		TArray<FVoxelCoverageRect> Projected;
+		Projected.Reserve(Spans.Num());
+		for (const FBox& Span : Spans)
+			Projected.Add({{int32(Span.Min.X), int32(Span.Min.Y)}, {int32(Span.Max.X), int32(Span.Max.Y)}});
+		co_await VoxelCoverage::IsFullyCovered2DSteps(Rect, Projected, bHidden);
+	};
 	for (const FVoxelSurfaceTileKey& LocalKey : LocalSurfaceKeys)
 	{
 		co_await FVoxelGameThreadContinuation::Yield();
@@ -262,44 +267,21 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 			continue;
 		}
 		const bool bWanted = GetInputRoot().SurfaceWanted.Contains(Pair.Key);
-		bool bHidden = false;
-		if (!bWanted)
-			co_await VoxelCoverage::IsFullyCovered2DSteps(SurfaceCoverageRect(Pair.Key), CoverageSnapshot.Macro, bHidden);
 		const FVoxelCoverageRect SourceRect = SurfaceCoverageRect(Pair.Key);
-		if (!CoverageAffects(SourceRect))
-		{
-			Publisher->SetHidden(Group, Pair.Value, bHidden || bDiscardSource);
-			if (Water) Publisher->SetHidden(Group, Water, bHidden || bDiscardWater);
-			continue;
-		}
+		bool bHidden = false;
 		TArray<FBox> Exclusions;
-		for (const FVoxelSurfaceTileKey& Key : SurfaceExclusionKeys)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (SurfaceReady.Contains(Key) &&
-				GetInputRoot().SurfaceWanted.Contains(Key) && Key != Pair.Key &&
-				(!bWanted || Key.Level < Pair.Key.Level))
-				if (SourceRect.Intersects(SurfaceCoverageRect(Key)))
-					Exclusions.Add(Column(SurfaceCoverageRect(Key)));
-		}
-		if (!bWanted)
-		{
-			for (const FVoxelMacroTileKey& Key : LocalMacroKeys)
-			{
-				co_await FVoxelGameThreadContinuation::Yield();
-				if (MacroReady.Contains(Key) && GetInputRoot().MacroWanted.Contains(Key))
-					if (SourceRect.Intersects(MacroCoverageRect(Key)))
-						Exclusions.Add(Column(MacroCoverageRect(Key)));
-			}
-		}
+		if (bWanted)
+			VoxelCoarseFootprint::Append({EVoxelTerrainRepresentation::Surface, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level}, Disks[0], false, Exclusions);
+		else
+			co_await RetiringCoverage(SourceRect, Exclusions, bHidden);
 		if (!bHidden)
 		{
 			if (SourceDisposition == EVoxelCoverageSourceDisposition::Include && !Publisher->IsCommitted(Pair.Value))
 				RecheckCoverageRects.Add(SourceRect);
 			if (SourceDisposition == EVoxelCoverageSourceDisposition::Include)
-				co_await UpdatePublicationCoverageSteps(InSources, Group, Pair.Value, Exclusions, CommonHeightfieldBoxes, !bOwnerWanted, false);
+				co_await UpdatePublicationCoverageSteps(InSources, Group, Pair.Value, Exclusions, nullptr, !bOwnerWanted, false);
 			if (Water && WaterDisposition == EVoxelCoverageSourceDisposition::Include)
-				co_await UpdatePublicationCoverageSteps(InSources, Group, Water, MoveTemp(Exclusions), CommonHeightfieldBoxes, !bOwnerWanted, false);
+				co_await UpdatePublicationCoverageSteps(InSources, Group, Water, MoveTemp(Exclusions), nullptr, !bOwnerWanted, false);
 		}
 		if (bHidden || SourceDisposition != EVoxelCoverageSourceDisposition::PreserveWithoutUpdate)
 			Publisher->SetHidden(Group, Pair.Value, bHidden || bDiscardSource);
@@ -329,38 +311,18 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 			continue;
 		}
 		const bool bWanted = GetInputRoot().MacroWanted.Contains(Pair.Key);
-		bool bHidden = false;
-		if (!bWanted)
-			co_await VoxelCoverage::IsFullyCovered2DSteps(MacroCoverageRect(Pair.Key), CoverageSnapshot.Surface, bHidden);
 		const FVoxelCoverageRect SourceRect = MacroCoverageRect(Pair.Key);
-		if (!CoverageAffects(SourceRect))
-		{
-			Publisher->SetHidden(Group, Pair.Value, bHidden);
-			continue;
-		}
+		bool bHidden = false;
 		TArray<FBox> Exclusions;
-		for (const FVoxelSurfaceTileKey& Key : SurfaceExclusionKeys)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (SurfaceReady.Contains(Key) &&
-				GetInputRoot().SurfaceWanted.Contains(Key))
-				if (SourceRect.Intersects(SurfaceCoverageRect(Key)))
-					Exclusions.Add(Column(SurfaceCoverageRect(Key)));
-		}
-		for (const FVoxelMacroTileKey& Key : MacroExclusionKeys)
-		{
-			co_await FVoxelGameThreadContinuation::Yield();
-			if (MacroReady.Contains(Key) &&
-				GetInputRoot().MacroWanted.Contains(Key) && Key != Pair.Key &&
-				(!bWanted || Key.Level < Pair.Key.Level))
-				if (SourceRect.Intersects(MacroCoverageRect(Key)))
-					Exclusions.Add(Column(MacroCoverageRect(Key)));
-		}
+		if (bWanted)
+			VoxelCoarseFootprint::Append({EVoxelTerrainRepresentation::Macro, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level}, Disks[1], false, Exclusions);
+		else
+			co_await RetiringCoverage(SourceRect, Exclusions, bHidden);
 		if (!bHidden && Disposition == EVoxelCoverageSourceDisposition::Include)
 		{
 			if (!Publisher->IsCommitted(Pair.Value))
 				RecheckCoverageRects.Add(SourceRect);
-			co_await UpdatePublicationCoverageSteps(InSources, Group, Pair.Value, MoveTemp(Exclusions), CommonHeightfieldBoxes, !bOwnerWanted, false);
+			co_await UpdatePublicationCoverageSteps(InSources, Group, Pair.Value, MoveTemp(Exclusions), nullptr, !bOwnerWanted, false);
 		}
 		if (bHidden || Disposition != EVoxelCoverageSourceDisposition::PreserveWithoutUpdate)
 			Publisher->SetHidden(Group, Pair.Value, bHidden);
@@ -372,6 +334,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::UpdatePublicationCoverageSteps(c
 	const bool bInRetainPresented, const bool bInKeepRetainedLocal)
 {
 	bool bSuccess = false;
+	Publisher->SetOwnershipChanged(InGroup, false, GetInputRoot().bInitialLayout);
 	if (InSources.bScoped)
 		co_await Publisher->SetScopedCoverageSteps(InGroup, InSource, MoveTemp(InBoxes), MoveTemp(InCommon), InSources.ScopeBoxes, bSuccess, bInRetainPresented);
 	else if (bInRetainPresented && bInKeepRetainedLocal)

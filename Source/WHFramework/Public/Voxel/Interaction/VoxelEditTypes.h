@@ -31,6 +31,7 @@ enum class EVoxelEditCode : uint8
 struct WHFRAMEWORK_API FVoxelEditIntent
 {
     uint64 RequestId = 0;
+    FGuid OperationId = FGuid::NewGuid();
     FGuid InventoryStoreId;
     EVoxelEditAction Action = EVoxelEditAction::Use;
     FVector Origin = FVector::ZeroVector;
@@ -44,6 +45,7 @@ struct WHFRAMEWORK_API FVoxelEditIntent
     uint32 ExpectedInventoryGeneration = 1;
     uint64 ExpectedRevision = 0;
 	uint8 PlacementYaw = 0;
+    bool bConfirmOnly = false;
 
 	bool HasSamePlacementSource(const FVoxelEditIntent& InOther) const
 	{
@@ -58,6 +60,7 @@ struct WHFRAMEWORK_API FVoxelEditReply
     uint64 RequestId = 0;
     EVoxelEditCode Code = EVoxelEditCode::Rejected;
     FString Reason;
+    FGuid OperationId;
 };
 
 struct WHFRAMEWORK_API FVoxelInteractionPlan
@@ -66,6 +69,7 @@ struct WHFRAMEWORK_API FVoxelInteractionPlan
     EVoxelEditAction Action = EVoxelEditAction::None;
     uint64 RequestId = 0;
     FGuid EventId;
+    TArray<uint8> RequestFingerprint;
     FGuid ObjectId;
     FIntVector ObjectAnchor = FIntVector::ZeroValue;
     FName ObjectAction;

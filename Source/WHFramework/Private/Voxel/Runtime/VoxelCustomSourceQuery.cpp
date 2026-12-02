@@ -1,4 +1,5 @@
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
@@ -7,6 +8,7 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 	const TConstArrayView<FVoxelCellEdit> InPlannedEdits, const FVoxelPreparedInventoryCommit* InPrepared,
 	FVoxelCustomSourceResults& OutResults, FString& OutError) const
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_RuntimeGatherCustomSources);
 	check(IsInGameThread());
 	OutResults.Reset();
 	TArray<FIntVector>& OutSources = OutResults.Sources;
@@ -95,14 +97,52 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 		const bool bNeedsNaturalBlocks = !Prepared && !Section->HasMaterializedBase();
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NaturalLease;
 		TArray<FVoxelBlockState> NaturalBlocks;
+		const FIntVector SectionOrigin = VoxelCoord::Origin(Key);
+		const FIntVector LocalMin = OwnerMin - SectionOrigin;
+		const FIntVector LocalMax = OwnerMax - SectionOrigin + FIntVector(1);
+		const auto RegionWindow = [&](const int32 Region)
+		{
+			const FIntVector Base = VoxelCustomRegions::Origin(Region);
+			return FVoxelSectionWindow{Base.ComponentMax(LocalMin),
+				(Base + FIntVector(VoxelCustomRegions::Side)).ComponentMin(LocalMax)};
+		};
+		// 生成器仍应用完整的自然地形及项目覆盖，只让确实可能持有越界模型的格进入临时窗口。
+		FVoxelSectionWindow NaturalWindow{FIntVector(VoxelBlock::Size), FIntVector::ZeroValue};
+		if (bNeedsNaturalBlocks)
+		{
+			for (int32 Region = 0; Region < VoxelCustomRegions::Count; ++Region)
+			{
+				if (!(Regions & (uint64(1) << Region))) continue;
+				const FVoxelSectionWindow Window = RegionWindow(Region);
+				if (!Window.IsValid()) continue;
+				NaturalWindow.Min = NaturalWindow.Min.ComponentMin(Window.Min);
+				NaturalWindow.Max = NaturalWindow.Max.ComponentMax(Window.Max);
+			}
+		}
+		const auto ReadWindow = [&]()
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_RuntimeCustomSourceWindow);
+			const int32 Num = NaturalWindow.Num();
+			check(Num > 0);
+			const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId,
+				Section->Stamp.Token, SectionPosition, ++NextAllocationSerial);
+			if (!TerrainResources->Acquire(Consumer, EVoxelTerrainResourcePool::Working,
+				VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(Num), NaturalLease))
+			{
+				OutError = TEXT("CapacityBlocked: Custom source natural window");
+				return false;
+			}
+			NaturalBlocks.SetNumUninitialized(Num);
+			return GenerateNaturalWindow(*Section, SectionPosition, NaturalWindow,
+				MakeArrayView(NaturalBlocks), NaturalLease.Get(), OutError);
+		};
 		for (int32 Region = 0; Region < VoxelCustomRegions::Count; ++Region)
 		{
 			if (!(Regions & (uint64(1) << Region))) continue;
-			const FIntVector SectionOrigin = VoxelCoord::Origin(Key);
-			const FIntVector Base = VoxelCustomRegions::Origin(Region);
-			const FIntVector First = Base.ComponentMax(OwnerMin - SectionOrigin);
-			const FIntVector Last = (Base + FIntVector(VoxelCustomRegions::Side - 1)).ComponentMin(OwnerMax - SectionOrigin);
-			if (First.X > Last.X || First.Y > Last.Y || First.Z > Last.Z) continue;
+			const FVoxelSectionWindow Window = RegionWindow(Region);
+			if (!Window.IsValid()) continue;
+			const FIntVector& First = Window.Min;
+			const FIntVector Last = Window.Max - FIntVector(1);
 			const FIntVector Count = Last - First + FIntVector(1);
 			IndexedCells += Count.X * Count.Y * Count.Z;
 			if (IndexedCells > MaximumIndexedCells)
@@ -111,24 +151,6 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 				OutError = TEXT("CapacityUnachievable: Custom source cell traversal exceeds budget");
 				return EVoxelCustomSourceQuery::Invalid;
 			}
-			if (bNeedsNaturalBlocks && NaturalBlocks.IsEmpty())
-			{
-				const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId, Section->Stamp.Token,
-					SectionPosition, ++NextAllocationSerial);
-				if (!TerrainResources->Acquire(Consumer, EVoxelTerrainResourcePool::Working,
-					VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(VoxelBlock::Volume), NaturalLease))
-				{
-					OutResults.Reset();
-					OutError = TEXT("CapacityBlocked: Custom source natural blocks");
-					return EVoxelCustomSourceQuery::NeedsData;
-				}
-				if (!BuildNaturalBlocks(*Section, SectionPosition, NaturalBlocks, NaturalLease.Get(), OutError))
-				{
-					OutResults.Reset();
-					return EVoxelCustomSourceQuery::NeedsData;
-				}
-				for (const auto& Override : Section->Overlay) NaturalBlocks[Override.Key] = Override.Value;
-			}
 			for (int32 DZ = First.Z; DZ <= Last.Z; ++DZ)
 			for (int32 DY = First.Y; DY <= Last.Y; ++DY)
 			for (int32 DX = First.X; DX <= Last.X; ++DX)
@@ -136,9 +158,20 @@ EVoxelCustomSourceQuery FVoxelWorldRuntime::GatherCustomSources(const FBox& InBo
 				const FIntVector Local(DX, DY, DZ);
 				const FIntVector Cell = SectionOrigin + Local;
 				const int32 Index = VoxelCoord::Linear(Local);
-				const FVoxelBlockState& State = !InPlannedEdits.IsEmpty() && PlanIndices[Index] != INDEX_NONE
-					? InPlannedEdits[PlanIndices[Index]].Value : Prepared ? Prepared->Data.Blocks[Index]
-					: bNeedsNaturalBlocks ? NaturalBlocks[Index] : Section->GetMaterializedBlock(Index);
+				FVoxelBlockState State;
+				if (!InPlannedEdits.IsEmpty() && PlanIndices[Index] != INDEX_NONE) State = InPlannedEdits[PlanIndices[Index]].Value;
+				else if (Prepared) State = Prepared->Data.Blocks[Index];
+				else if (!bNeedsNaturalBlocks) State = Section->GetMaterializedBlock(Index);
+				else if (const FVoxelBlockState* Override = Section->Overlay.Find(Index)) State = *Override;
+				else
+				{
+					if (NaturalBlocks.IsEmpty() && !ReadWindow())
+					{
+						OutResults.Reset();
+						return EVoxelCustomSourceQuery::NeedsData;
+					}
+					State = NaturalBlocks[NaturalWindow.Index(Local)];
+				}
 				const FVoxelRuntimeDefinition* Definition = Registry->Find(State.TypeId);
 				if (!Definition || Definition->Shape != EVoxelShapeKind::Custom) continue;
 				const FVector WorldOrigin = FVector(Cell) * InBlockSize + FVector(InBlockSize * 0.5, InBlockSize * 0.5, 0.0);

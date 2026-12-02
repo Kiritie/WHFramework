@@ -1,9 +1,37 @@
 #pragma once
 #include "Asset/Primary/PrimaryAssetBase.h"
 #include "Voxel/VoxelModuleTypes.h"
+#include "Serialization/StructuredArchive.h"
 #include "VoxelPrefabData.generated.h"
 
 struct FVoxelRegistrySnapshot;
+struct FVoxelBlockState;
+struct FPropertyTag;
+
+/** 已编码的体素正文按连续字节读写。资产系统无需解释每个字节的属性。 */
+USTRUCT()
+struct WHFRAMEWORK_API FVoxelPrefabPackedCells
+{
+    GENERATED_BODY()
+
+    UPROPERTY()
+    TArray<uint8> Bytes;
+
+    bool Serialize(FStructuredArchive::FSlot Slot);
+    bool SerializeFromMismatchedTag(const FPropertyTag& Tag, FStructuredArchive::FSlot Slot);
+    bool operator==(const FVoxelPrefabPackedCells& Other) const { return Bytes == Other.Bytes; }
+};
+
+template<>
+struct TStructOpsTypeTraits<FVoxelPrefabPackedCells> : TStructOpsTypeTraitsBase2<FVoxelPrefabPackedCells>
+{
+    enum
+    {
+        WithStructuredSerializer = true,
+        WithStructuredSerializeFromMismatchedTag = true,
+        WithIdenticalViaEquality = true
+    };
+};
 
 /** Finite, explicitly positioned block definitions. Never a second live world. */
 UCLASS(BlueprintType)
@@ -34,7 +62,7 @@ public:
     TArray<FPrimaryAssetId> PackedPalette;
 
     UPROPERTY()
-    TArray<uint8> PackedCells;
+    FVoxelPrefabPackedCells PackedCells;
 
     bool SetPackedData(const FVoxelPrefabSaveData& Value, FString& Error);
     /** 原始单元，不应用资产的 CenterOffset。 */
@@ -46,6 +74,7 @@ public:
     /** 偏移后的局部编辑范围，包含清空单元；无效配置返回无效包围盒。 */
     FBox GetVoxelBounds() const;
     bool Validate(const FVoxelRegistrySnapshot& Registry, FString& Error) const;
+    /** Optionally transfer the resolved blocks after the entire prefab has passed validation. */
     static bool ValidateCells(const FVoxelPrefabSaveData& Value,
-        const FVoxelRegistrySnapshot& Registry, FString& Error);
+        const FVoxelRegistrySnapshot& Registry, FString& Error, TMap<FIntVector, FVoxelBlockState>* OutBlocks = nullptr);
 };

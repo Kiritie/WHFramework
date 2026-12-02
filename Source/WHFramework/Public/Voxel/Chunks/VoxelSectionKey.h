@@ -14,6 +14,42 @@ struct WHFRAMEWORK_API FVoxelSectionKey
 namespace VoxelCoord
 {
     WHFRAMEWORK_API int32 FloorDiv(int32 V,int32 D);
+    inline constexpr int32 RegionSectionsPerSide = 8;
+    inline constexpr int32 RegionCellsPerSide = RegionSectionsPerSide * VoxelBlock::Size;
+    inline constexpr int32 RegionSectionCount = RegionSectionsPerSide * RegionSectionsPerSide * RegionSectionsPerSide;
+    inline constexpr int32 SceneColumnSectionsPerSide = RegionSectionsPerSide;
+    inline constexpr int32 SceneColumnCellsPerSide = SceneColumnSectionsPerSide * VoxelBlock::Size;
+
+    inline FIntVector RegionForSection(const FIntVector& SectionKey)
+    {
+        return FIntVector(FloorDiv(SectionKey.X, RegionSectionsPerSide), FloorDiv(SectionKey.Y, RegionSectionsPerSide),
+            FloorDiv(SectionKey.Z, RegionSectionsPerSide));
+    }
+
+    inline FIntVector RegionForCell(const FIntVector& Cell)
+    {
+        return FIntVector(FloorDiv(Cell.X, RegionCellsPerSide), FloorDiv(Cell.Y, RegionCellsPerSide), FloorDiv(Cell.Z, RegionCellsPerSide));
+    }
+
+    inline bool TryRegionCellBounds(const FIntVector& Region, FIntVector& Min, FIntVector& Max)
+    {
+        constexpr int32 Limit = VoxelBlock::MaxAbsCoordinate / RegionCellsPerSide;
+        if (Region.GetMin() < -Limit || Region.GetMax() >= Limit) return false;
+        Min = Region * RegionCellsPerSide;
+        Max = Min + FIntVector(RegionCellsPerSide);
+        return true;
+    }
+
+    inline FIntVector SceneColumnForSection(const FIntVector& SectionKey)
+    {
+        return FIntVector(FloorDiv(SectionKey.X, SceneColumnSectionsPerSide), FloorDiv(SectionKey.Y, SceneColumnSectionsPerSide), 0);
+    }
+
+    inline FIntRect SceneColumnCellBounds(const FIntVector& ColumnKey)
+    {
+        const FIntPoint Min(ColumnKey.X * SceneColumnCellsPerSide, ColumnKey.Y * SceneColumnCellsPerSide);
+        return FIntRect(Min, Min + FIntPoint(SceneColumnCellsPerSide));
+    }
     WHFRAMEWORK_API bool IsValid(const FIntVector& P);
     WHFRAMEWORK_API FVoxelSectionKey Section(const FIntVector& P);
     WHFRAMEWORK_API FIntVector Origin(const FVoxelSectionKey& K);

@@ -130,6 +130,10 @@ public:
 		TArray<FVoxelOverlayRegionHead>&& InCatchupHeads, TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InHeadLease,
 		TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources, const FVoxelGenerationConsumerKey& InConsumer);
 	bool Advance(FVoxelOverlayEncodedMessage& OutMessage, bool& bOutComplete, FString& OutError);
+	bool IsWaitingForWindowReceipt() const { return PendingWindow.Window.IsSet(); }
+	bool HasWindowReceiptTimedOut(double InNow, double InTimeout, bool bInTransportDrained);
+	const FGuid& GetSnapshotId() const { return SnapshotId; }
+	void AcknowledgeWindow(const FVoxelOverlayWindowReceipt& InReceipt);
 	FVoxelGenerationConsumerKey GetConsumer() const { return Consumer; }
 	void VisitResourceSources(const FVoxelTerrainResources& InResources, FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
 
@@ -142,6 +146,11 @@ private:
 	FVoxelGenerationConsumerKey Consumer;
 	TSharedPtr<const FVoxelOverlayWirePayload, ESPMode::ThreadSafe> ActivePayload;
 	FGuid SnapshotId = FGuid::NewGuid();
+	FVoxelOverlayWindowReceipt PendingWindow;
+	FVoxelOverlaySnapshotWindow Window;
+	uint32 WindowBytes = 0;
+	double WindowDrainedAt = 0.0;
+	bool bWindowed = false;
 	int32 RegionCursor = 0;
 	int32 DirectoryPage = 0;
 	int32 PayloadCursor = 0;

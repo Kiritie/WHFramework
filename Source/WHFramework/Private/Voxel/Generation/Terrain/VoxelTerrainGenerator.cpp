@@ -2,6 +2,7 @@
 #include "Voxel/Generation/Climate/VoxelClimateGenerator.h"
 #include "Voxel/Generation/Landform/VoxelLandform.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 
 FVoxelTerrainGenerator::FVoxelTerrainGenerator(
     TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> InRecipe,
@@ -37,18 +38,20 @@ FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 In
     return SampleMacroFromTerrainClimate(InX, InY, Climate->SampleTerrainClimate(InX, InY));
 }
 
-FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 InY, const FVoxelClimateSample& InClimate) const
+FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 InY, const FVoxelClimateSample& InClimate,
+    FVoxelTerrainHeightBatch* InHeights) const
 {
-    return SampleMacroFromTerrainClimate(InX, InY, FVoxelTerrainClimateSample(InClimate));
+    if (InHeights && &InHeights->Terrain != this) InHeights = nullptr;
+    return SampleMacroFromTerrainClimate(InX, InY, FVoxelTerrainClimateSample(InClimate), InHeights);
 }
 
 FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacroFromTerrainClimate(
-    int32 InX, int32 InY, const FVoxelTerrainClimateSample& InClimate) const
+    int32 InX, int32 InY, const FVoxelTerrainClimateSample& InClimate, FVoxelTerrainHeightBatch* InHeights) const
 {
     FVoxelMacroTerrainSample Result;
     Result.SurfaceZ = SampleHeightAndLandformFromTerrainClimate(InX, InY, InClimate, Result.Landform);
     Result.DensityHeight = Result.SurfaceZ;
-    Result.SlopePermille = SampleSlopePermille(InX, InY, Result.SurfaceZ);
+    Result.SlopePermille = SampleSlopePermille(InX, InY, Result.SurfaceZ, InHeights);
     return Result;
 }
 
@@ -67,22 +70,23 @@ int32 FVoxelTerrainGenerator::SampleDensityQ16(
     return int32(FMath::Clamp<int64>(Density, MIN_int32, MAX_int32));
 }
 
-int32 FVoxelTerrainGenerator::SampleRawHeight(
+template<typename NoiseType>
+static int32 SampleTerrainRawHeight(
+    const FVoxelGenerationSettings& Settings,
     int32 InX,
     int32 InY,
     const FVoxelTerrainClimateSample& InClimate,
-    const FVoxelLandformSample& InLandform) const
+    const FVoxelLandformSample& InLandform, NoiseType& Noise)
 {
-    const FVoxelGenerationSettings& Settings = Recipe->Settings;
     const FVoxelLandformGenerationSettings& Shape = Settings.Landform;
     const int32 Relief = InLandform.ReliefQ15;
-    const int32 Hills = VoxelGeneration::Noise2D(
+    const int32 Hills = Noise.Sample(EVoxelTerrainNoiseChannel::Hills,
         Settings.Seed, InX, InY, Shape.HillsPeriod, 0x41E3B521AC5D7039ull);
-    const int32 HillDetail = VoxelGeneration::Noise2D(
+    const int32 HillDetail = Noise.Sample(EVoxelTerrainNoiseChannel::HillDetail,
         Settings.Seed, InX, InY, Shape.HillsDetailPeriod, 0xA6432C559FAC107Bull);
-    const int32 ValleyNoise = VoxelGeneration::Noise2D(
+    const int32 ValleyNoise = Noise.Sample(EVoxelTerrainNoiseChannel::Valley,
         Settings.Seed, InX, InY, Shape.ValleyPeriod, 0x21DFAD741E6C03B5ull);
-    const int32 Plateau = VoxelGeneration::Noise2D(
+    const int32 Plateau = Noise.Sample(EVoxelTerrainNoiseChannel::TerrainPlateau,
         Settings.Seed, InX, InY, Shape.PlateauPeriod, 0xA92162DC8805EE4Bull);
     const int32 Ridge = FMath::Abs(InClimate.RidgeQ15);
     const int32 Erosion = FMath::Clamp(
@@ -118,7 +122,7 @@ int32 FVoxelTerrainGenerator::SampleRawHeight(
     Height -= static_cast<int64>(ValleyMask) * Shape.ValleyDepth *
         FMath::Min<int64>(ValleyWeight, 32767) / (32767ll * 32767);
 
-    Height += static_cast<int64>(VoxelGeneration::Noise2D(
+    Height += static_cast<int64>(Noise.Sample(EVoxelTerrainNoiseChannel::Detail,
         Settings.Seed,
         InX,
         InY,
@@ -133,18 +137,53 @@ int32 FVoxelTerrainGenerator::SampleRawHeight(
         Height + OceanBias, Settings.MinZ, static_cast<int64>(Settings.MaxZ) - 1));
 }
 
-int32 FVoxelTerrainGenerator::SampleSlopePermille(int32 InX, int32 InY, int32 InCenterHeight) const
+int32 FVoxelTerrainGenerator::SampleRawHeight(int32 InX, int32 InY, const FVoxelTerrainClimateSample& InClimate,
+    const FVoxelLandformSample& InLandform) const
+{
+    FVoxelScalarTerrainNoise Noise;
+    return SampleTerrainRawHeight(Recipe->Settings, InX, InY, InClimate, InLandform, Noise);
+}
+
+int32 FVoxelTerrainGenerator::SampleSurfaceHeight(int32 InX, int32 InY, FVoxelTerrainNoiseBatch& InNoise) const
+{
+    const auto ClimateSample = Climate->SampleTerrainClimate(InX, InY, InNoise);
+    const auto LandformSample = Landform.SampleWithRidge(InX, InY, ClimateSample.RidgeQ15, InNoise);
+    return SampleTerrainRawHeight(Recipe->Settings, InX, InY, ClimateSample, LandformSample, InNoise);
+}
+
+void FVoxelTerrainHeightBatch::Remember(int32 X, int32 Y, int32 Height)
+{
+    FRow& Row = Rows[uint32(Y) % RowCount];
+    if (Row.Y != Y)
+    {
+        Row.Y = Y;
+        Row.Valid = 0;
+    }
+    const uint32 Column = uint32(X) % ColumnCount;
+    Row.X[Column] = X;
+    Row.Heights[Column] = Height;
+    Row.Valid |= uint64(1) << Column;
+}
+
+int32 FVoxelTerrainHeightBatch::Sample(int32 X, int32 Y)
+{
+    const FRow& Row = Rows[uint32(Y) % RowCount];
+    const uint32 Column = uint32(X) % ColumnCount;
+    if (Row.Y == Y && (Row.Valid & (uint64(1) << Column)) && Row.X[Column] == X) return Row.Heights[Column];
+    const int32 Height = Terrain.SampleSurfaceHeight(X, Y, Noise);
+    Remember(X, Y, Height);
+    return Height;
+}
+
+int32 FVoxelTerrainGenerator::SampleSlopePermille(int32 InX, int32 InY, int32 InCenterHeight,
+    FVoxelTerrainHeightBatch* InHeights) const
 {
     // 边缘使用相同距离的单侧差分，不把域外样本 Clamp 成重复边缘 cell。
     const int32 SampleX = static_cast<int32>(VoxelGeneration::IsWorldCell(int64(InX) + 4) ? int64(InX) + 4 : int64(InX) - 4);
     const int32 SampleY = static_cast<int32>(VoxelGeneration::IsWorldCell(int64(InY) + 4) ? int64(InY) + 4 : int64(InY) - 4);
-    const FVoxelTerrainClimateSample XClimate = Climate->SampleTerrainClimate(SampleX, InY);
-    const FVoxelTerrainClimateSample YClimate = Climate->SampleTerrainClimate(InX, SampleY);
-
-    const int32 XHeight = SampleRawHeight(
-        SampleX, InY, XClimate, Landform.SampleWithRidge(SampleX, InY, XClimate.RidgeQ15));
-    const int32 YHeight = SampleRawHeight(
-        InX, SampleY, YClimate, Landform.SampleWithRidge(InX, SampleY, YClimate.RidgeQ15));
+    // 外部传入的气候可以不同于配方采样。因此只缓存独立求出的邻点高度。
+    const int32 XHeight = InHeights ? InHeights->Sample(SampleX, InY) : SampleSurfaceHeight(SampleX, InY);
+    const int32 YHeight = InHeights ? InHeights->Sample(InX, SampleY) : SampleSurfaceHeight(InX, SampleY);
 
     const int64 Delta = FMath::Max(
         FMath::Abs(int64(XHeight) - InCenterHeight),

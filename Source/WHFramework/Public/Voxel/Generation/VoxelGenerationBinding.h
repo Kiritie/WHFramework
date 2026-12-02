@@ -1,13 +1,45 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/StaticArray.h"
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
 
 class UVoxelWorldGenerationProfile;
 class FVoxelTerrainResources;
 class FVoxelTerrainResourceLease;
+class FVoxelClimateGenerator;
+class FVoxelTerrainGenerator;
+class FVoxelBiomeGenerator;
+class FVoxelCaveGenerator;
+class FVoxelAquiferGenerator;
+class FVoxelSurfaceGenerator;
+class FVoxelEcologyGenerator;
 struct FVoxelGenerationConsumerKey;
+
+/** Immutable samplers bound to one recipe. Prepared windows and consumer state belong to each query. */
+struct WHFRAMEWORK_API FVoxelGenerationSamplers
+{
+	static constexpr int32 Count = 7;
+	using FLeases = TStaticArray<TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>, Count>;
+	static TStaticArray<uint64, Count> AllocationSizes();
+	static uint64 AllocationBytes();
+#if WITH_DEV_AUTOMATION_TESTS
+	static bool CreateUnfrozen(TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> Recipe,
+		const TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe>& Resources, const FVoxelGenerationConsumerKey& Consumer,
+		FVoxelGenerationSamplers& OutSamplers, FString& OutError);
+#endif
+	void Initialize(TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> InRecipe, const FLeases& InLeases);
+
+	const FVoxelGenerationRecipe* BoundRecipe = nullptr;
+	TSharedPtr<const FVoxelClimateGenerator, ESPMode::ThreadSafe> Climate;
+	TSharedPtr<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> Terrain;
+	TSharedPtr<const FVoxelBiomeGenerator, ESPMode::ThreadSafe> Biome;
+	TSharedPtr<const FVoxelCaveGenerator, ESPMode::ThreadSafe> Cave;
+	TSharedPtr<const FVoxelAquiferGenerator, ESPMode::ThreadSafe> Aquifer;
+	TSharedPtr<const FVoxelSurfaceGenerator, ESPMode::ThreadSafe> Surface;
+	TSharedPtr<const FVoxelEcologyGenerator, ESPMode::ThreadSafe> Ecology;
+};
 
 struct WHFRAMEWORK_API FVoxelGenerationRuntimeConfig
 {
@@ -15,6 +47,7 @@ struct WHFRAMEWORK_API FVoxelGenerationRuntimeConfig
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InputLease;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> RecipeInputLease;
 	TSharedPtr<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> Recipe;
+	FVoxelGenerationSamplers Samplers;
 	EVoxelTerrainType TerrainType = EVoxelTerrainType::Default;
 	uint64 RegistryHash = 0;
 	TArray<uint16> SymbolToRuntime;

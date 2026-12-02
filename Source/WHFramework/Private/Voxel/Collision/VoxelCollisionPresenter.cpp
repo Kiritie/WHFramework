@@ -2,6 +2,7 @@
 
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
+#include "EngineGlobals.h"
 #include "GameFramework/Actor.h"
 #include "Misc/ScopeExit.h"
 #include "Physics/PhysicsInterfaceCore.h"
@@ -133,14 +134,10 @@ struct FVoxelCollisionPresenter::FControlState
 
 namespace
 {
-	bool HasCollisionGroupDemand(const TMap<FIntVector, FVoxelExactDemand>& InDemand, const FIntVector& InAnchor)
+	bool UsesClientFineGeometry(const UVoxelModule& Module)
 	{
-		for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
-		{
-			const auto* Demand = InDemand.Find(VoxelCollisionGroup::Member(InAnchor, Index));
-			if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision)) return false;
-		}
-		return true;
+		const UWorld* World = Module.GetWorld();
+		return World && (World->GetNetMode() == NM_Standalone || World->GetNetMode() == NM_Client);
 	}
 
 	bool IsCollisionSectionCurrent(const FVoxelSection* InSection, const bool bInFromFineGeometry)
@@ -223,6 +220,43 @@ FVoxelCollisionPresenter::FBodyRecord* FVoxelCollisionPresenter::FindBody(const 
 	return Control ? Control->Index.Find(InSection) : nullptr;
 }
 
+const FVoxelExactDemand* FVoxelCollisionPresenter::FindCollisionDemand(const FIntVector& InSection,
+	const TMap<FIntVector, FVoxelExactDemand>& InPlanned) const
+{
+	const auto* Movement = Module.FindMovementCollisionDemand(InSection);
+	const auto* Planned = InPlanned.Find(InSection);
+	if (!Movement) return Planned;
+	if (Planned && (Planned->bCollision || Planned->bWarmupCollision) &&
+		Planned->ServicePriority.SourceStableKey != Movement->ServicePriority.SourceStableKey &&
+		Planned->ServicePriority.Band != EVoxelTerrainServiceBand::None &&
+		Planned->ServicePriority.Band < Movement->ServicePriority.Band) return Planned;
+	return Movement;
+}
+
+bool FVoxelCollisionPresenter::HasCollisionGroupDemand(const FIntVector& InAnchor,
+	const TMap<FIntVector, FVoxelExactDemand>& InPlanned) const
+{
+	for (int32 Index = 0; Index < VoxelCollisionGroup::MemberCount; ++Index)
+	{
+		const auto* Demand = FindCollisionDemand(VoxelCollisionGroup::Member(InAnchor, Index), InPlanned);
+		if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision)) return false;
+	}
+	return true;
+}
+
+const FVoxelSection* FVoxelCollisionPresenter::FindSectionForCollision(const FIntVector& InSection,
+	const bool bAllowMovementAllocation)
+{
+	auto* Runtime = Module.GetRuntime();
+	if (!Runtime || Runtime->Epoch() != WorldEpoch) return nullptr;
+	if (const auto* Existing = Runtime->FindSection(InSection))
+		return Existing->Retirement.State == EVoxelRuntimeRetirementState::Detaching ? nullptr : Existing;
+	if (!bAllowMovementAllocation || !Module.FindMovementCollisionDemand(InSection)) return nullptr;
+	// 移动需求只取得有界、可退休的区段身份。几何照常来自当前的近景网格。
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionAllocateMovementSection);
+	return Runtime->FindOrAllocate(InSection, GFrameCounter);
+}
+
 FVoxelCollisionPresenter::FBodyRecord* FVoxelCollisionPresenter::FindOrAddBody(
 	const FVoxelGenerationConsumerKey& InConsumer)
 {
@@ -254,10 +288,10 @@ void FVoxelCollisionPresenter::RemoveBody(FBodyRecord& InBody)
 
 bool FVoxelCollisionPresenter::IsDemanded(const FIntVector& InSection) const
 {
-	const auto* Demand = Module.GetCurrentInterest().Exact.Find(InSection);
+	const auto* Demand = FindCollisionDemand(InSection, Module.GetCurrentInterest().Exact);
 	// 实际 Nav 查询/路径尚未归还时，Source 和 Simulation 退出也不撤销其物理输入。
-	return Module.IsSimulationResident(InSection) || Module.IsNavigationResident(InSection) ||
-		(Demand && (Demand->bCollision || Demand->bWarmupCollision));
+	return (Demand && (Demand->bCollision || Demand->bWarmupCollision)) ||
+		Module.IsSimulationResident(InSection) || Module.IsNavigationResident(InSection);
 }
 
 bool FVoxelCollisionPresenter::EnsureNavigationDemand(const FIntVector& InSection)
@@ -340,7 +374,12 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	if (!Snapshot || !Snapshot->PublicationInputs) return;
 	const auto& Keys = Snapshot->PublicationInputs->RuntimeSections;
 	const bool bFixedGroups = Module.GetViewSettings().Fine.MaximumPageLevel == 1;
-	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+	const bool bCanUseEarlyFineGeometry = UsesClientFineGeometry(Module);
+	if (bCanUseEarlyFineGeometry && (!StandaloneDemandRevision.IsSet() || StandaloneDemandRevision.GetValue() != InInterestRevision))
+	{
+		StandaloneDemandRevision = InInterestRevision;
+		StandaloneDiscoveryRemaining = Keys.Num();
+	}
 	const double Deadline = Module.GetTerrainFrameContext().Deadline(bFixedGroups ? 1.0 : 0.5);
 #if !UE_BUILD_SHIPPING
 	if (FPlatformTime::Seconds() >= NextActiveDiagnostic)
@@ -441,12 +480,11 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	const auto CanRequestCollision = [&](const FIntVector& Key, const FVoxelExactDemand* Demand, bool* OutKnownEmpty = nullptr)
 	{
 		const FIntVector Anchor = VoxelCollisionGroup::Anchor(Key);
-		const bool bGroup = bFixedGroups && HasCollisionGroupDemand(InDemand, Anchor);
+		const bool bGroup = bFixedGroups && HasCollisionGroupDemand(Anchor, InDemand);
 		if (bGroup && Key != Anchor) return false;
 		const auto& Runtime = *Module.GetRuntime();
-		const bool bSnapshotInputReady = bGroup ? HasCollisionGroupSections(Runtime, Anchor, false) :
-			IsCollisionSectionCurrent(Runtime.FindSection(Key), false);
-		if (!bSnapshotInputReady && !bCanUseEarlyFineGeometry) return false;
+		if (!bCanUseEarlyFineGeometry && !(bGroup ? HasCollisionGroupSections(Runtime, Anchor, false) :
+			IsCollisionSectionCurrent(Runtime.FindSection(Key), false))) return false;
 		bool bFineGeometryExpected = false;
 		const auto Geometry = View ? View->FindFineCollisionGeometry(Key, bFineGeometryExpected) : nullptr;
 		if (bCanUseEarlyFineGeometry)
@@ -476,14 +514,15 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		FVoxelSectionCollisionResult Probe;
 		return Geometry && Probe.BindFineGeometry(Geometry, Key);
 	};
-	const auto AddDemandCandidate = [&](const FIntVector& Key)
+	const auto AddDemandCandidate = [&](const FIntVector& Key, const bool bMovement = false)
 	{
 		if (CapturedSections.Contains(Key)) return;
-		const auto* Demand = InDemand.Find(Key);
-		const auto* Data = Module.GetRuntime()->FindSection(Key);
+		const auto* Demand = FindCollisionDemand(Key, InDemand);
+		if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision)) return;
+		const auto* Data = FindSectionForCollision(Key, bMovement);
 		FBodyRecord* Body = FindBody(Key);
-		if (!Demand || (!Demand->bCollision && !Demand->bWarmupCollision) ||
-			!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) ||
+		if (!bMovement && bCanUseEarlyFineGeometry && !Body && StandaloneDiscoveryRemaining == 0) return;
+		if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) ||
 			(Body && Body->GroupAnchor) ||
 			(IsReady(Key, Data, Body) && (!Body || Body->OcclusionRefreshMask == 0))) return;
 		if (Body && (Body->Prepared || Body->Sync))
@@ -494,7 +533,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			CapturedSections.Add(Key);
 			auto& Candidate = Candidates.AddDefaulted_GetRef();
 			Candidate.Index = Operations.Add({Key, true});
-			Candidate.Priority = Demand->ServicePriority;
+			Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
 			Candidate.FirstQueuedSeconds = Body->QueuedAt;
 			Candidate.Sequence = Body->QueueSerial;
 			Candidate.EstimatedMicroseconds = StepCostMicroseconds;
@@ -508,7 +547,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, false});
-		Candidate.Priority = Demand->ServicePriority;
+		Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
 		Candidate.FirstQueuedSeconds = Body && Body->RequestedStamp == Stamp ? Body->QueuedAt : QueuedAt;
 		Candidate.Sequence = Data->Stamp.Token;
 		Candidate.EstimatedMicroseconds = StepCostMicroseconds;
@@ -534,7 +573,19 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			return;
 		}
 		const FIntVector Key = Body->Section;
-		const auto* Demand = InDemand.Find(Key);
+		const auto* Demand = FindCollisionDemand(Key, InDemand);
+		if (bCanUseEarlyFineGeometry && EmptySubmissionsRemaining > 0 && Demand &&
+			Demand->ServicePriority.Band > EVoxelTerrainServiceBand::P1 && Body->Prepared && Body->Prepared->IsEmpty() &&
+			!Body->bInstalled && !Body->Component && !Body->Sync && FPlatformTime::Seconds() < EmptySubmissionDeadline)
+		{
+			BatchPreparedEmpty(Key);
+			if (Body->Sync)
+			{
+				--EmptySubmissionsRemaining;
+				CapturedSections.Add(Key);
+				return;
+			}
+		}
 		if (Body->GroupAnchor && !Body->Prepared && !Body->Sync && !Body->bGroupInvalidated &&
 			Scheduler.Has(Body->PreparedStamp, EVoxelTaskKind::BuildCollision)) return;
 		if (Body->GroupAnchor && !Body->Prepared && !Body->Sync && IsReady(Key) && IsGroupCurrent(*Body))
@@ -577,7 +628,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, !bGenerate});
-		if (Demand) Candidate.Priority = Demand->ServicePriority;
+		if (Demand) Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
 		else if (bGenerate) Candidate.Priority = {EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 		else Candidate.Priority = {EVoxelTerrainServiceBand::P6, 0.0, 0.0, MAX_int32, OwnerId};
 		Candidate.FirstQueuedSeconds = Body->QueuedAt;
@@ -587,6 +638,21 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	};
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionCollectCandidates);
+		Module.VisitMovementSections([&](const FIntVector& Key)
+		{
+			if (FPlatformTime::Seconds() >= CollectionDeadline) return;
+			if (auto* Body = FindBody(Key); Body && Body->GroupAnchor && Module.FindMovementCollisionDemand(Key))
+			{
+				// 单人 8 米碰撞组由本区段持有。烹饪、安装和物理确认均沿同一走廊优先推进。
+				if (Body->GroupAnchor.GetValue() == Key && (Body->bActive || (!Body->bHasFailure && !IsReady(Key))))
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionServiceMovementOwner);
+					AddBodyCandidate(Body);
+				}
+				return;
+			}
+			AddDemandCandidate(Key, true);
+		});
 		// 全窗口碰撞可能包含数万个 Section；关键移动需求须独立轮询，不能等待全表扫描。
 		const TArray<int32>& Critical = Snapshot->ExactAdmissionLanes[0];
 #if !UE_BUILD_SHIPPING
@@ -606,7 +672,8 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 #endif
 		const bool bCriticalCandidates = !Candidates.IsEmpty();
 		const int32 DemandScanLimit = bFixedGroups && Control && Control->ActiveCount > 0 ? 8 : 32;
-		for (int32 Scan = 0; Scan < FMath::Min(DemandScanLimit, Keys.Num()) &&
+		const int32 DiscoveryCount = bCanUseEarlyFineGeometry ? FMath::Min(StandaloneDiscoveryRemaining, Keys.Num()) : Keys.Num();
+		for (int32 Scan = 0; Scan < FMath::Min(DemandScanLimit, DiscoveryCount) &&
 			(!bFixedGroups || FPlatformTime::Seconds() < CollectionDeadline); ++Scan)
 		{
 #if !UE_BUILD_SHIPPING
@@ -614,6 +681,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 #endif
 			DemandCursor %= Keys.Num();
 			AddDemandCandidate(Keys[DemandCursor++]);
+			if (bCanUseEarlyFineGeometry) --StandaloneDiscoveryRemaining;
 		}
 #if !UE_BUILD_SHIPPING
 		TickWindow.Candidates[1] = Candidates.Num() - PreviousCandidates;
@@ -714,7 +782,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			++TickWindow.AdvanceCalls;
 			if (Work >= PreviousCollisionStepsPerTick) ++TickWindow.ExtraAdvanceCalls;
 #endif
-			const auto* Demand = InDemand.Find(Operation.Section);
+			const auto* Demand = FindCollisionDemand(Operation.Section, InDemand);
 			FVoxelExactDemand NavigationDemand;
 			NavigationDemand.bCollision = true;
 			NavigationDemand.ServicePriority = {EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
@@ -776,7 +844,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 	{
 		if (!InBody.Sync->bComplete.Load()) return;
 		const auto* Data = Module.GetRuntime()->FindSection(InSection);
-		const bool bCurrent = !InBody.bRetiring && InBody.Sync->bCommitted.Load() && InBody.SyncPrepared &&
+		const bool bCurrent = !InBody.bRetiring && IsDemanded(InSection) && InBody.Sync->bCommitted.Load() && InBody.SyncPrepared &&
 			IsCollisionSectionCurrent(Data, InBody.SyncPrepared->FineGeometry.IsValid()) &&
 			InBody.InstalledStamp == CaptureInputStamp(InSection) &&
 			(!InBody.SyncPrepared->FineGeometry || Module.IsOverlayVersionCurrent(InBody.SyncPrepared->FineGeometry->OverlayVersion)) &&
@@ -899,9 +967,9 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 		Component->RegisterComponent();
 		if (!Component->BeginPrepareTriangles(InBody.Prepared, Module.BlockSize(), InBody.PreparingLease)) return;
 	}
-	const auto* CurrentDemand = Module.GetCurrentInterest().Exact.Find(InSection);
+	const auto* CurrentDemand = FindCollisionDemand(InSection, Module.GetCurrentInterest().Exact);
 	const FVoxelTerrainServicePriority ServicePriority = CurrentDemand &&
-		(CurrentDemand->bCollision || CurrentDemand->bWarmupCollision) ? CurrentDemand->ServicePriority :
+		(CurrentDemand->bCollision || CurrentDemand->bWarmupCollision) ? Module.GetSectionMovementPriority(InSection, CurrentDemand->ServicePriority) :
 		FVoxelTerrainServicePriority{EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 	const auto Retirement = Module.GetPhysicsRetirement();
 	if (!InBody.PreparingComponent->BeginDetachedCook(Scheduler, Consumer, InBody.PreparingLease,
@@ -1029,12 +1097,12 @@ bool FVoxelCollisionPresenter::TryPrepareGroup(const FIntVector& InSection,
 	const bool bSharedMesh = InGeometry && InGeometry->Attempt.Input.Shard.SideCells >= VoxelCollisionGroup::SideCells &&
 		GroupInput.BindFineGeometry(InGeometry, Anchor, VoxelCollisionGroup::SideCells);
 	if (bFixedGroup && !HasCollisionGroupSections(*Module.GetRuntime(), Anchor, bSharedMesh))
-		return HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, Anchor);
+		return HasCollisionGroupDemand(Anchor, Module.GetCurrentInterest().Exact);
 	if (!bFixedGroup && (!Module.IsAuthority() || !bSharedMesh ||
 		(GroupInput.FineNonemptyAtoms & (GroupInput.FineNonemptyAtoms - 1)) == 0)) return false;
 	const auto* View = Module.GetViewManager();
 	bool bAwaitingFineGeometry = false;
-	if (!bSharedMesh && Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone) return bFixedGroup;
+	if (!bSharedMesh && UsesClientFineGeometry(Module)) return bFixedGroup;
 	if (bFixedGroup && Module.IsAuthority() && !InGeometry && View && !RequiresImmediateCollision(InDemand))
 	{
 		const auto AvailableGeometry = View->FindFineCollisionGeometry(Anchor, bAwaitingFineGeometry);
@@ -1255,11 +1323,13 @@ void FVoxelCollisionPresenter::ResetGroup(FBodyRecord& InOwner, const FGuid& InR
 }
 
 void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, const uint64 InRevision,
-	const FVoxelExactDemand& InDemand)
+	const FVoxelExactDemand& InPlannedDemand, const TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe>& InReadyGeometry)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionRequest);
+	FVoxelExactDemand Demand = InPlannedDemand;
+	Demand.ServicePriority = Module.GetSectionMovementPriority(InSection, Demand.ServicePriority);
 	const auto* Data = Module.GetRuntime()->FindSection(InSection);
-	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
+	const bool bCanUseEarlyFineGeometry = UsesClientFineGeometry(Module);
 	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry)) return;
 	if (!Module.IsAuthority())
 	{
@@ -1280,17 +1350,23 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	if (Scheduler.Has(Stamp, EVoxelTaskKind::BuildCollision)) return;
 	bool bFineGeometryExpected = false;
 	const auto* View = Module.GetViewManager();
-	const auto FineGeometry = View ? View->FindFineCollisionGeometry(InSection, bFineGeometryExpected) : nullptr;
+	const auto FineGeometry = InReadyGeometry ? InReadyGeometry : View ? View->FindFineCollisionGeometry(InSection, bFineGeometryExpected) : nullptr;
 	const bool bRequiresFineGeometry = bCanUseEarlyFineGeometry;
 	if (!FineGeometry && (bRequiresFineGeometry || Data->Status != EVoxelSectionStatus::DataReady)) return;
 	const bool bCanBuildCriticalGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1 &&
-		RequiresImmediateCollision(InDemand) &&
-		HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, VoxelCollisionGroup::Anchor(InSection));
+		RequiresImmediateCollision(Demand) &&
+		HasCollisionGroupDemand(VoxelCollisionGroup::Anchor(InSection), Module.GetCurrentInterest().Exact);
 	if (bFineGeometryExpected && !FineGeometry && !bCanBuildCriticalGroup) return;
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, InSection, ++NextLeaseSerial);
 	const auto Resources = Scheduler.GetTerrainResources();
 	FBodyRecord* Body = FindOrAddBody(Consumer);
-	if (!Body || Body->GroupAnchor) return;
+	if (!Body)
+	{
+		if (bRequiresFineGeometry) StandaloneDemandRevision.Reset();
+		return;
+	}
+	if (Body->GroupAnchor || Body->bRetiring || Body->Sync || Body->PreparingComponent ||
+		(Body->bHasFailure && Body->FailedStamp == Stamp)) return;
 	if (Body->RequestedStamp != Stamp)
 	{
 		Body->bCapacityBlocked = false;
@@ -1301,17 +1377,30 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	}
 	if ((Body->Prepared && Body->PreparedStamp == Stamp) ||
 		(Body->SyncPrepared && Body->InstalledStamp == Stamp)) return;
-	if (TryPrepareGroup(InSection, FineGeometry, InDemand)) return;
+	if (!bRequiresFineGeometry && TryPrepareGroup(InSection, FineGeometry, Demand)) return;
 	if (FineGeometry)
 	{
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 		if (!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged,
-			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionCollisionResult>(), Lease)) return;
+			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelSectionCollisionResult>(), Lease))
+		{
+			if (bRequiresFineGeometry) Control->Activate(*Body);
+			return;
+		}
 		auto Shared = VoxelBoundedAllocation::MakeWorkerShared<FVoxelSectionCollisionResult>(Lease);
 		Shared->ResourceLease = MoveTemp(Lease);
 		Shared->Stamp = Stamp;
 		if (Shared->BindFineGeometry(FineGeometry, InSection))
 		{
+			// 单机的一组恰是一个 8 米区段。直接发布刚校验的 CPU 几何，避免再枚举整组和重读几何。
+			static_assert(VoxelCollisionGroup::MemberCount == 1 && VoxelCollisionGroup::SideCells == VoxelBlock::Size);
+			const bool bStandaloneGroup = bRequiresFineGeometry && Module.GetViewSettings().Fine.MaximumPageLevel == 1 &&
+				(Demand.bCollision || Demand.bWarmupCollision) && HasCollisionGroupDemand(InSection, Module.GetCurrentInterest().Exact);
+			if (bStandaloneGroup)
+			{
+				Body->GroupAnchor = InSection;
+				Body->bGroupInvalidated = false;
+			}
 			Body->AdmissionConsumer = {};
 			Body->bCapacityBlocked = false;
 			Body->RequestedUnknownHaloMask = 0;
@@ -1322,6 +1411,7 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 			Control->Activate(*Body);
 #if !UE_BUILD_SHIPPING
 			++SharedMeshBuilds;
+			if (bStandaloneGroup) ++Control->SharedMeshGroupsPrepared;
 			if (Body->Prepared->IsEmpty()) ++EmptyBuilds;
 			else ++NonemptyBuilds;
 #endif
@@ -1342,11 +1432,11 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 	FVoxelTaskRequest Request;
 	Request.Kind = EVoxelTaskKind::BuildCollision;
 	Request.Stamp = Stamp;
-	Request.ServiceBand = InDemand.ServicePriority.Band;
-	Request.SourceStableKey = InDemand.ServicePriority.SourceStableKey;
-	Request.SourcePriority = InDemand.ServicePriority.SourcePriority;
-	Request.DistanceScore = InDemand.ServicePriority.DistanceCells;
-	Request.ForwardScore = InDemand.ServicePriority.ForwardScore;
+	Request.ServiceBand = Demand.ServicePriority.Band;
+	Request.SourceStableKey = Demand.ServicePriority.SourceStableKey;
+	Request.SourcePriority = Demand.ServicePriority.SourcePriority;
+	Request.DistanceScore = Demand.ServicePriority.DistanceCells;
+	Request.ForwardScore = Demand.ServicePriority.ForwardScore;
 	Request.WorkClass = FVoxelTerrainWorkSelection::IsNear(Request.ServiceBand) ? EVoxelWorkClass::Critical :
 		Request.ServiceBand == EVoxelTerrainServiceBand::P6 ? EVoxelWorkClass::Background : EVoxelWorkClass::Interactive;
 	Request.FirstRunnableSeconds = Body->QueuedAt;
@@ -1440,6 +1530,7 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 
 void FVoxelCollisionPresenter::InvalidateSection(const FIntVector& InSection)
 {
+	ON_SCOPE_EXIT { Module.NotifyCollisionChanged(InSection); };
 	if (auto* Body = FindBody(InSection))
 	{
 		if (Body->GroupAnchor)
@@ -1478,7 +1569,6 @@ void FVoxelCollisionPresenter::InvalidateNeighbors(const FIntVector& InSection)
 			Neighbor[Axis] = int32(Coordinate);
 			if (!FindBody(Neighbor)) continue;
 			InvalidateSection(Neighbor);
-			Module.NotifyCollisionChanged(Neighbor);
 		}
 	}
 }
@@ -1514,7 +1604,7 @@ void FVoxelCollisionPresenter::NotifyFineGeometryReady(const FVoxelFineShardKey&
 	if (Side <= 0 || Side > 4 || InKey.SideCells % VoxelBlock::Size != 0) return;
 	const FIntVector First = InKey.Min / VoxelBlock::Size;
 	if (InKey.SideCells == VoxelCollisionGroup::SideCells && Module.GetViewSettings().Fine.MaximumPageLevel == 1 &&
-		HasCollisionGroupDemand(Module.GetCurrentInterest().Exact, First))
+		HasCollisionGroupDemand(First, Module.GetCurrentInterest().Exact))
 	{
 		QueueReadySection(First);
 		return;
@@ -1529,11 +1619,12 @@ void FVoxelCollisionPresenter::QueueReadySection(const FIntVector& InSection)
 {
 	const auto& Demands = Module.GetCurrentInterest().Exact;
 	const FIntVector Anchor = VoxelCollisionGroup::Anchor(InSection);
-	const bool bGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1 && HasCollisionGroupDemand(Demands, Anchor);
+	const bool bGroup = Module.GetViewSettings().Fine.MaximumPageLevel == 1 && HasCollisionGroupDemand(Anchor, Demands);
 	const FIntVector Key = bGroup ? Anchor : InSection;
-	const auto* Data = Module.GetRuntime()->FindSection(Key);
-	const bool bCanUseEarlyFineGeometry = Module.GetWorld() && Module.GetWorld()->GetNetMode() == NM_Standalone;
-	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) || !IsDemanded(Key) ||
+	if (!IsDemanded(Key)) return;
+	const auto* Data = FindSectionForCollision(Key, true);
+	const bool bCanUseEarlyFineGeometry = UsesClientFineGeometry(Module);
+	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry) ||
 		(bGroup && !HasCollisionGroupSections(*Module.GetRuntime(), Anchor, bCanUseEarlyFineGeometry))) return;
 	if (const auto* Existing = FindBody(Key); Existing &&
 		(Existing->bActive || Existing->GroupAnchor || (IsReady(Key, Data, Existing) && Existing->OcclusionRefreshMask == 0))) return;
@@ -1541,12 +1632,19 @@ void FVoxelCollisionPresenter::QueueReadySection(const FIntVector& InSection)
 	{
 		bool bExpected = false;
 		const auto Geometry = View->FindFineCollisionGeometry(Key, bExpected);
-		const auto* Demand = bGroup ? Demands.Find(Key) : nullptr;
-		if (!Geometry && (bCanUseEarlyFineGeometry || (bExpected && !(Demand && RequiresImmediateCollision(*Demand)))))
+		const auto* Demand = FindCollisionDemand(Key, Demands);
+		if (!Geometry && (bCanUseEarlyFineGeometry || (bExpected && !(bGroup && Demand && RequiresImmediateCollision(*Demand)))))
 		{
 			// 先尝试完成有完整 Exact 空气证据的组；其他组仍等待正常的近景几何输入。
-			if (!bCanUseEarlyFineGeometry && Demand && Module.IsAuthority()) TryPrepareGroup(Key, nullptr, *Demand);
+			if (!bCanUseEarlyFineGeometry && bGroup && Demand && Module.IsAuthority()) TryPrepareGroup(Key, nullptr, *Demand);
 			return;
+		}
+		if (bCanUseEarlyFineGeometry && Geometry && Demand && (Demand->bCollision || Demand->bWarmupCollision))
+		{
+			// 几何到达或区段就绪时只登记不可变输入，烹饪、旧体替换和 Chaos 回执依旧在 Tick 的预算内。
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionGeometryReadyAdmission);
+			RequestCollision(Key, Data->CommittedRevision, *Demand, Geometry);
+			if (const auto* Body = FindBody(Key); Body && Body->Prepared) return;
 		}
 	}
 	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, OwnerId, Data->Incarnation, Key, ++NextLeaseSerial);
@@ -1555,6 +1653,7 @@ void FVoxelCollisionPresenter::QueueReadySection(const FIntVector& InSection)
 		if (Body->RequestedStamp.OwnerIncarnation == 0) Body->RequestedStamp = CaptureInputStamp(Key);
 		Control->Activate(*Body);
 	}
+	else if (bCanUseEarlyFineGeometry) StandaloneDemandRevision.Reset();
 }
 
 bool FVoxelCollisionPresenter::IsReady(const FIntVector& InSection) const
@@ -1575,7 +1674,8 @@ bool FVoxelCollisionPresenter::HasCurrentCollisionFailure(const FIntVector& InSe
 	}
 	const FVoxelSection* Data = Runtime->FindSection(InSection);
 	const FBodyRecord* Body = FindBody(InSection);
-	if (!Data || Data->Status != EVoxelSectionStatus::DataReady || !Body || !Body->bHasFailure ||
+	const bool bFromFineGeometry = UsesClientFineGeometry(Module);
+	if (!IsCollisionSectionCurrent(Data, bFromFineGeometry) || !Body || !Body->bHasFailure ||
 		Body->bRetiring || Body->bCapacityBlocked || IsReady(InSection, Data, Body))
 	{
 		return false;
@@ -1651,6 +1751,8 @@ void FVoxelCollisionPresenter::Reset()
 	Coverage.Reset();
 	DemandCursor = 0;
 	CriticalDemandCursor = 0;
+	StandaloneDemandRevision.Reset();
+	StandaloneDiscoveryRemaining = 0;
 #if !UE_BUILD_SHIPPING
 	NextActiveDiagnostic = 0.0;
 	EmptyBuilds = NonemptyBuilds = SharedMeshBuilds = EmptyReceipts = NonemptyReceipts = 0;

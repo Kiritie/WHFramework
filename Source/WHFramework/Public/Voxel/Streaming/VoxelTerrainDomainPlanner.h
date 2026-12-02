@@ -20,7 +20,7 @@ public:
 	bool AdvanceDirtyRoots(EVoxelTerrainRepresentation InRepresentation, uint8 InMaximumLevel, int32 InMaximumSamples,
 		int32 InMinZ, int32 InMaxZ, double InTargetPixels, uint64 InGenerator, uint64 InMaterial,
 		FVoxelTerrainStagePlan& OutPlan, FString& OutError, const FVoxelCoverageIndex* InPredecessor,
-		const FVoxelTerrainPageCostLimits& InLimits);
+		const FVoxelTerrainPageCostLimits& InLimits, bool bInExportPages = true);
 	void Reset();
 	bool HasRetryReady() const;
 	bool HasPendingWork() const;

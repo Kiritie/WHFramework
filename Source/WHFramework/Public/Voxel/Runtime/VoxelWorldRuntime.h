@@ -147,6 +147,7 @@ public:
 	void SetSectionEventCallback(TFunction<void(const FIntVector&, const FVoxelSectionStamp&, EVoxelRuntimeSectionEvent)> InCallback);
 
 	void ReleaseMaterializedBase(const FIntVector& InSection);
+	const TSharedRef<const FVoxelShapeRegistry, ESPMode::ThreadSafe>& GetShapeRegistry() const { return Shapes; }
 	bool TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const;
 	// 仅枚举可能与世界空间包围盒相交的 Custom 来源格；输出为调用方持有的临时内存。
 	EVoxelCustomSourceQuery GatherCustomSources(const FBox& InBounds, double InBlockSize,
@@ -158,7 +159,7 @@ public:
 		TArray<FVoxelBlockState>&& InBaseBlocks,
 		FString& OutError,
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InResourceLease = nullptr,
-		TOptional<uint64> InPlainNaturalCustomRegionMask = {});
+		TOptional<uint64> InPlainNaturalCustomRegionMask = {}, const FVoxelNaturalSectionSummary& InNaturalSummary = {});
 	bool PublishFinal(
 		const FIntVector& InSection,
 		uint64 InRevision,
@@ -231,12 +232,19 @@ public:
 	}
 #endif
 	void SetRemoteSectionValidator(TFunction<bool(const FIntVector&, uint64)> InValidator);
+	void SetNetworkBaseRetention(TFunction<bool(const FIntVector&)> InNeedsBase)
+	{
+		NeedsNetworkBase = MoveTemp(InNeedsBase);
+	}
 
 private:
 	friend class FVoxelResidencyManager;
 	void NotifySectionEvent(const FIntVector& InSection, EVoxelRuntimeSectionEvent InEvent);
 	bool ReadNaturalBlock(const FVoxelSection& InSection, const FIntVector& InPosition,
 		FVoxelBlockState& OutState, FString& OutError) const;
+	bool GenerateNaturalWindow(const FVoxelSection& InSection, const FIntVector& InKey,
+		const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks,
+		const FVoxelTerrainResourceLease* InOutputLease, FString& OutError) const;
 	bool BuildNaturalBlocks(const FVoxelSection& InSection, const FIntVector& InKey,
 		TArray<FVoxelBlockState>& OutBlocks, const FVoxelTerrainResourceLease* InOutputLease, FString& OutError) const;
 	bool PackSnapshotWindow(const FVoxelSection& InSection, const FIntVector& InKey,
@@ -321,6 +329,7 @@ private:
 	FGuid JournalOwnerId = FGuid::NewGuid();
 	uint64 AuthorityCommitCut = 0;
 	TFunction<bool(const FIntVector&, uint64)> RemoteSectionValidator;
+	TFunction<bool(const FIntVector&)> NeedsNetworkBase;
 	TFunction<void(const FIntVector&, const FVoxelSectionStamp&, EVoxelRuntimeSectionEvent)> SectionEventCallback;
 };
 

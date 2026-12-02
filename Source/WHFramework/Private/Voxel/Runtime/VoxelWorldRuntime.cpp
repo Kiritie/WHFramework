@@ -1,4 +1,5 @@
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #include "Ability/Inventory/InventoryJournal.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
@@ -20,6 +21,56 @@ namespace VoxelWorldRuntimePrivate
 	constexpr int32 RuntimeSectionSide = VoxelBlock::Size;
 	constexpr int32 SectionVolume = RuntimeSectionSide * RuntimeSectionSide * RuntimeSectionSide;
 	constexpr uint64 EntityCodecScratchBytes = 64 * 1024;
+
+	using FNaturalBlocks = TArray<FVoxelBlockState>;
+
+	struct FNaturalBaseDeleter
+	{
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+		void operator()(FNaturalBlocks* InBlocks) const;
+	};
+
+	using FNaturalBaseController = SharedPointerInternals::TReferenceControllerWithDeleter<FNaturalBlocks,
+		FNaturalBaseDeleter, ESPMode::ThreadSafe>;
+
+	struct FDeleteNaturalBase
+	{
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+		TUniquePtr<FNaturalBlocks> Blocks;
+
+		FDeleteNaturalBase(const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& InLease, FNaturalBlocks* InBlocks)
+			: Lease(InLease), Blocks(InBlocks)
+		{
+		}
+
+		FDeleteNaturalBase(FDeleteNaturalBase&&) = default;
+
+		void operator()()
+		{
+			Blocks.Reset();
+		}
+
+		~FDeleteNaturalBase()
+		{
+			if (!Lease) return;
+			Blocks.Reset();
+			// 最后一个强引用已释放，异步析构工作结束。弱引用仅占用引用控制块。
+			verify(Lease->Resize(VoxelBoundedAllocation::NewBytes<FNaturalBaseController>()));
+		}
+	};
+
+	void FNaturalBaseDeleter::operator()(FNaturalBlocks* InBlocks) const
+	{
+		FDeleteNaturalBase Delete(Lease, InBlocks);
+		if (IsInGameThread() || IsInRenderingThread()) UE::Tasks::Launch(UE_SOURCE_LOCATION, MoveTemp(Delete));
+		else Delete();
+	}
+
+	// 发布和上游结果均按已有的 worker 数组布局授额。
+	static_assert(sizeof(FNaturalBaseController) == sizeof(SharedPointerInternals::TReferenceControllerWithDeleter<
+		FNaturalBlocks, VoxelBoundedAllocation::TWorkerDeleter<FNaturalBlocks>, ESPMode::ThreadSafe>));
+	static_assert(sizeof(UE::Tasks::Private::TExecutableTask<FDeleteNaturalBase>) ==
+		sizeof(UE::Tasks::Private::TExecutableTask<VoxelBoundedAllocation::TWorkerDeleteTask<FNaturalBlocks>>));
 
 	bool RegenerateSectionWindow(const FVoxelGenerationPipeline& InGenerator, const FVoxelGenerationConsumerKey& InConsumer,
 		const FIntVector& InSection, const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks,
@@ -145,6 +196,7 @@ FVoxelWorldRuntime::FVoxelWorldRuntime(
 	, Registry(InRegistry)
 	, Generator(InGenerator)
 	, Shapes(InShapes)
+	, ChangeHierarchy(!bInAuthority)
 	, CommittedJournal(InWorldEpoch)
 	, TerrainResources(InResources)
 {
@@ -321,15 +373,23 @@ bool FVoxelWorldRuntime::ReadNaturalBlock(const FVoxelSection& InSection, const 
 	}
 	const FIntVector Local = VoxelCoord::Local(InPosition);
 	const FIntVector Section = ToSection(InPosition);
-	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId, InSection.Stamp.Token, Section, ++NextAllocationSerial);
 	FVoxelBlockState Generated;
-	if (!VoxelWorldRuntimePrivate::RegenerateSectionWindow(*Generator, Consumer, Section,
-		{Local, Local + FIntVector(1)}, MakeArrayView(&Generated, 1), OutError, nullptr))
+	if (!GenerateNaturalWindow(InSection, Section, {Local, Local + FIntVector(1)},
+		MakeArrayView(&Generated, 1), nullptr, OutError))
 	{
 		return false;
 	}
 	OutState = Generated;
 	return true;
+}
+
+bool FVoxelWorldRuntime::GenerateNaturalWindow(const FVoxelSection& InSection, const FIntVector& InKey,
+	const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks,
+	const FVoxelTerrainResourceLease* InOutputLease, FString& OutError) const
+{
+	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId, InSection.Stamp.Token, InKey, ++NextAllocationSerial);
+	return VoxelWorldRuntimePrivate::RegenerateSectionWindow(*Generator, Consumer, InKey, InWindow,
+		OutBlocks, OutError, InOutputLease);
 }
 
 bool FVoxelWorldRuntime::BuildNaturalBlocks(const FVoxelSection& InSection, const FIntVector& InKey,
@@ -340,10 +400,9 @@ bool FVoxelWorldRuntime::BuildNaturalBlocks(const FVoxelSection& InSection, cons
 		OutBlocks = *InSection.BaseBlocks;
 		return true;
 	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_RuntimeEditMaterializeSection);
 	OutBlocks.SetNumUninitialized(SectionVolume);
-	const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, RuntimeOwnerId, InSection.Stamp.Token, InKey, ++NextAllocationSerial);
-	return VoxelWorldRuntimePrivate::RegenerateSectionWindow(*Generator, Consumer, InKey, FVoxelSectionWindow(),
-		MakeArrayView(OutBlocks), OutError, InOutputLease);
+	return GenerateNaturalWindow(InSection, InKey, FVoxelSectionWindow(), MakeArrayView(OutBlocks), InOutputLease, OutError);
 }
 
 bool FVoxelWorldRuntime::PublishBase(
@@ -352,7 +411,7 @@ bool FVoxelWorldRuntime::PublishBase(
 	TArray<FVoxelBlockState>&& InBaseBlocks,
 	FString& OutError,
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InResourceLease,
-	TOptional<uint64> InPlainNaturalCustomRegionMask)
+	TOptional<uint64> InPlainNaturalCustomRegionMask, const FVoxelNaturalSectionSummary& InNaturalSummary)
 {
 	check(IsInGameThread());
 	FVoxelSection* Section = FindSection(InSection);
@@ -397,8 +456,10 @@ bool FVoxelWorldRuntime::PublishBase(
 		OutError = TEXT("CapacityBlocked: Runtime自然基底接纳配额");
 		return false;
 	}
-	Section->BaseBlocks = VoxelBoundedAllocation::MakeWorkerShared<TArray<FVoxelBlockState>>(MoveTemp(InResourceLease), MoveTemp(InBaseBlocks));
+	Section->BaseBlocks = TSharedPtr<TArray<FVoxelBlockState>, ESPMode::ThreadSafe>(
+		new TArray<FVoxelBlockState>(MoveTemp(InBaseBlocks)), VoxelWorldRuntimePrivate::FNaturalBaseDeleter{MoveTemp(InResourceLease)});
 	Section->PlainNaturalCustomRegionMask = InPlainNaturalCustomRegionMask;
+	Section->NaturalSummary = InNaturalSummary;
 	Section->Status = EVoxelSectionStatus::BaseReady;
 	Section->Error.Reset();
 	OutError.Reset();
@@ -537,6 +598,7 @@ bool FVoxelWorldRuntime::PublishFinal(
 	Section->bCollisionDirty = true;
 	Section->bFineMeshDirty = true;
 	if (Journal && Journal != ExistingJournal) RetainJournal(InSection, MoveTemp(Journal));
+	if (NeedsNetworkBase && !NeedsNetworkBase(InSection)) ReleaseMaterializedBase(InSection);
 	// 物化已提交事实不产生新的内容版本；编辑提交与 Replica 根交换负责内容失效。
 	OutError.Reset();
 	return true;
@@ -557,6 +619,7 @@ bool FVoxelWorldRuntime::PackSnapshotWindow(const FVoxelSection& InSection, cons
 			VoxelBoundedAllocation::ArrayBytes<FVoxelBlockState>(Count), ScratchLease)) return false;
 		Natural.SetNumUninitialized(Count);
 		FString Error;
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_RuntimePackSnapshotWindow);
 		if (!VoxelWorldRuntimePrivate::RegenerateSectionWindow(*Generator, Consumer, InKey, InWindow,
 			MakeArrayView(Natural), Error, ScratchLease.Get())) return false;
 	}
@@ -1267,7 +1330,8 @@ bool FVoxelWorldRuntime::InvalidateRemoteSection(const FIntVector& InSection, FS
 		NotifySectionEvent(InSection, EVoxelRuntimeSectionEvent::IdentityChanging);
 		check(NextToken < MAX_uint64);
 		Section->Stamp.Token = NextToken++;
-		Section->Status = EVoxelSectionStatus::BaseReady;
+		// A released base is rematerialized by the ordinary exact worker for this new remote revision.
+		Section->Status = Section->HasMaterializedBase() ? EVoxelSectionStatus::BaseReady : EVoxelSectionStatus::Allocated;
 		Section->bCollisionDirty = Section->bFineMeshDirty = true;
 		NotifySectionEvent(InSection, EVoxelRuntimeSectionEvent::Allocated);
 	}
@@ -1766,8 +1830,7 @@ namespace
 {
 	FIntVector JournalRegionOf(const FIntVector& InSection)
 	{
-		return FIntVector(VoxelGeneration::FloorDivide(InSection.X, 8),
-			VoxelGeneration::FloorDivide(InSection.Y, 8), VoxelGeneration::FloorDivide(InSection.Z, 8));
+		return VoxelCoord::RegionForSection(InSection);
 	}
 }
 

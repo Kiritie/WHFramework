@@ -104,6 +104,9 @@ namespace VoxelStreamingGeometry
 	inline constexpr int32 MaximumInitialSideCells = 256;
 
 	WHFRAMEWORK_API int64 FloorDivide(int64 InValue, int64 InDivisor);
+	/** World X span of grid-aligned base cells whose XY centers lie inside the disk at this row. */
+	WHFRAMEWORK_API bool TryGetCoarseDiskRow(const FIntPoint& InCenter, int32 InRadius, int64 InRowY,
+		int64& OutFirstX, int64& OutPastLastX);
 	WHFRAMEWORK_API bool ValidateInitialSide(int32 InSide, uint8 InMaximumFineLevel, FString& OutError);
 	WHFRAMEWORK_API bool TryLevel(int32 InSide, uint8& OutLevel, FString& OutError);
 	WHFRAMEWORK_API bool TrySamplingBounds(const FVoxelTerrainGeometry& InGeometry,

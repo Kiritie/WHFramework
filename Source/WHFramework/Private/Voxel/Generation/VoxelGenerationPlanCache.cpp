@@ -412,8 +412,13 @@ namespace
 		const bool bInAllowWorkerWait,
 		TFunctionRef<void(uint64)> InRecordWait,
 		TFunction<void(bool)> InRecordLookup = {},
-		const bool bInObserveHydrologyBuild = false)
+		const bool bInObserveHydrologyBuild = false,
+		const TAtomic<bool>* InBatchCancel = nullptr)
 	{
+		const auto IsCanceled = [InCancel, InBatchCancel]
+		{
+			return (InCancel && InCancel->Load()) || (InBatchCancel && InBatchCancel->Load());
+		};
 		struct FOutputSource
 		{
 			const TConstCachePtr<KeyType, ValueType>& Value;
@@ -617,7 +622,7 @@ namespace
 				{
 					break;
 				}
-				if (InCancel && InCancel->Load())
+				if (IsCanceled())
 				{
 					OutError =
 						TEXT("Canceled");
@@ -641,7 +646,7 @@ namespace
 
 			{
 				FReadScopeLock Scope(InLock);
-				if (InCancel && InCancel->Load())
+				if (IsCanceled())
 				{
 					OutError = TEXT("Canceled");
 					return false;
@@ -679,7 +684,7 @@ namespace
 		FString BuildError;
 
 		bool bSuccess =
-			(!InCancel || !InCancel->Load()) &&
+			!IsCanceled() &&
 			InBuild(
 				LocalValue,
 				BuildError);
@@ -697,7 +702,7 @@ namespace
 
 		TConstCachePtr<KeyType, ValueType> BuiltValue;
 
-		if (bSuccess && (!InCancel || !InCancel->Load()))
+		if (bSuccess && !IsCanceled())
 		{
 			LocalValue.ResourceLease = BodyLease;
 			BuiltValue = BodyLease ? VoxelBoundedAllocation::MakeWorkerShared<const ValueType>(BodyLease, MoveTemp(LocalValue)) :
@@ -710,7 +715,7 @@ namespace
 				InLock);
 
 			// builder 返回 true 仍可能已经撤销；发布前在原锁内重新验收。
-			const bool bCanceled = InCancel && InCancel->Load();
+			const bool bCanceled = IsCanceled();
 			const TSharedPtr<BuildGateType, ESPMode::ThreadSafe>* Current =
 				InBuilds.Find(InKey);
 			if (Current && *Current == Gate && !Gate->bCompleted)
@@ -865,6 +870,7 @@ namespace
 		int32& InOutCursor,
 		int32& InOutBudget,
 		TRetiredCacheValues<ValueType>& OutRetired,
+		TAtomic<uint64>* AvailabilityRevision,
 		KeepPredicate&& InKeep,
 		const bool bRetireUnreferenced = false)
 	{
@@ -907,6 +913,11 @@ namespace
 				if (TSharedPtr<const ValueType, ESPMode::ThreadSafe>* Retired =
 					InValues.Find(Key))
 				{
+					if (AvailabilityRevision)
+					{
+						check(AvailabilityRevision->Load() != MAX_uint64);
+						++(*AvailabilityRevision);
+					}
 					/**
 					 * 把最后一个 shared ref Move 到锁外释放。
 					 * 避免大型 plan/array 在 shard lock 内析构。
@@ -1015,9 +1026,9 @@ struct FVoxelGenerationPlanCache::FHydrologyRegionOwner
 			FVoxelGenerationRequiredSourceScope::VisitLease(Config->InputLease.Get(), InVisit);
 			FVoxelGenerationRequiredSourceScope::VisitLease(Config->RecipeInputLease.Get(), InVisit);
 		}
-		if (Climate) InVisit({Climate.Get(), 0, EVoxelTerrainResourcePool::Input,
+		if (Climate && (!Config || Config->Samplers.Climate != Climate)) InVisit({Climate.Get(), 0, EVoxelTerrainResourcePool::Input,
 			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelClimateGenerator>()});
-		if (Terrain) InVisit({Terrain.Get(), 0, EVoxelTerrainResourcePool::Input,
+		if (Terrain && (!Config || Config->Samplers.Terrain != Terrain)) InVisit({Terrain.Get(), 0, EVoxelTerrainResourcePool::Input,
 			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelTerrainGenerator>()});
 		for (const auto& Pair : Tiles)
 		{
@@ -1600,15 +1611,15 @@ bool FVoxelGenerationPlanCache::FindNaturalColumn(const FIntPoint& InPosition, F
 	return OutEntry.IsValid();
 }
 
-bool FVoxelGenerationPlanCache::FindHydrologyPath(const FVoxelHydrologyRegionKey& InKey,
-	TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutPath) const
+bool FVoxelGenerationPlanCache::FindHydrologyComponent(const FVoxelHydrologyRegionKey& InKey,
+	const EVoxelHydrologyChannelDetail InDetail, TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutComponent) const
 {
 	const FPlanShard& Shard = *PlanShards[PlanShardIndex(InKey)];
 	FReadScopeLock Scope(Shard.Lock);
-	const auto* Found = Shard.RiverComponents.Values.Find({InKey.Coordinate, EVoxelHydrologyChannelDetail::Connectivity});
-	OutPath = Found ? *Found : nullptr;
-	if (OutPath && (OutPath->Generation != HydrologyGeneration.Load() || bHydrologyResetting.Load())) OutPath.Reset();
-	return OutPath.IsValid();
+	const auto* Found = Shard.RiverComponents.Values.Find({InKey.Coordinate, InDetail});
+	OutComponent = Found ? *Found : nullptr;
+	if (OutComponent && (OutComponent->Generation != HydrologyGeneration.Load() || bHydrologyResetting.Load())) OutComponent.Reset();
+	return OutComponent.IsValid();
 }
 
 bool FVoxelGenerationPlanCache::HasPlan(const EVoxelGenerationPlanKind InKind, const FIntVector& InCoordinate) const
@@ -1616,9 +1627,12 @@ bool FVoxelGenerationPlanCache::HasPlan(const EVoxelGenerationPlanKind InKind, c
 	switch (InKind)
 	{
 	case EVoxelGenerationPlanKind::HydrologyPath:
+	case EVoxelGenerationPlanKind::HydrologyWaterProfile:
 	{
-		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Path;
-		const bool bHit = FindHydrologyPath({FIntPoint(InCoordinate.X, InCoordinate.Y)}, Path);
+		const auto Detail = InKind == EVoxelGenerationPlanKind::HydrologyPath ?
+			EVoxelHydrologyChannelDetail::Connectivity : EVoxelHydrologyChannelDetail::WaterProfile;
+		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Component;
+		const bool bHit = FindHydrologyComponent({FIntPoint(InCoordinate.X, InCoordinate.Y)}, Detail, Component);
 		RecordPlanLookup(InKind, bHit);
 		return bHit;
 	}
@@ -1709,6 +1723,7 @@ void FVoxelGenerationPlanCache::HasPlans(TArrayView<FVoxelGenerationPlanAvailabi
 			switch (Query.Kind)
 			{
 			case EVoxelGenerationPlanKind::HydrologyPath:
+			case EVoxelGenerationPlanKind::HydrologyWaterProfile:
 			case EVoxelGenerationPlanKind::HydrologyTopology:
 			case EVoxelGenerationPlanKind::Hydrology:
 			{
@@ -1751,9 +1766,12 @@ void FVoxelGenerationPlanCache::HasPlans(TArrayView<FVoxelGenerationPlanAvailabi
 				switch (Query.Kind)
 				{
 				case EVoxelGenerationPlanKind::HydrologyPath:
+				case EVoxelGenerationPlanKind::HydrologyWaterProfile:
 				{
-					const FVoxelHydrologyChannelKey Key{FIntPoint(Query.Coordinate.X, Query.Coordinate.Y), EVoxelHydrologyChannelDetail::Connectivity};
-					Query.bReady = IsPresent(Shard.RiverComponents.Values.Find(Key));
+					const auto Detail = Query.Kind == EVoxelGenerationPlanKind::HydrologyPath ?
+						EVoxelHydrologyChannelDetail::Connectivity : EVoxelHydrologyChannelDetail::WaterProfile;
+					const auto* Found = Shard.RiverComponents.Values.Find({FIntPoint(Query.Coordinate.X, Query.Coordinate.Y), Detail});
+					Query.bReady = IsPresent(Found) && (*Found)->Generation == HydrologyGeneration.Load() && !bHydrologyResetting.Load();
 					break;
 				}
 				case EVoxelGenerationPlanKind::HydrologyTopology:
@@ -2007,7 +2025,7 @@ bool FVoxelGenerationPlanCache::GetOrBuildHydrology(
 		FString&)> InBuild,
 	FVoxelHydrologyPlanPtr& OutPlan,
 	FString& OutError,
-	const TAtomic<bool>* InCancel)
+	const TAtomic<bool>* InCancel, const TAtomic<bool>* InBatchCancel)
 {
 	FPlanShard& Shard =
 		*PlanShards[
@@ -2044,13 +2062,16 @@ bool FVoxelGenerationPlanCache::GetOrBuildHydrology(
 			[this](const uint64 InWait)
 			{
 				RecordGateWait(InWait);
-			}, [this](const bool bHit) { RecordPlanLookup(EVoxelGenerationPlanKind::Hydrology, bHit); });
+			}, [this](const bool bHit) { RecordPlanLookup(EVoxelGenerationPlanKind::Hydrology, bHit); }, false, InBatchCancel);
 }
 
-bool FVoxelGenerationPlanCache::FindHydrologyTopology(const FVoxelHydrologyRegionKey& InKey, FVoxelHydrologyPlanPtr& OutPlan) const
+bool FVoxelGenerationPlanCache::FindHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
+	FVoxelHydrologyPlanPtr& OutPlan, const uint64 InExpectedGeneration) const
 {
 	const FPlanShard& Shard = *PlanShards[PlanShardIndex(InKey)];
 	FReadScopeLock Scope(Shard.Lock);
+	if (InExpectedGeneration && (bHydrologyResetting.Load() || HydrologyGeneration.Load() != InExpectedGeneration))
+		return false;
 	if (const auto* Found = Shard.HydrologyTopology.Find(InKey))
 	{
 		OutPlan = *Found;
@@ -2129,11 +2150,43 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyGraph(const FVoxelHydrologyRegio
     FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
     FVoxelHydrologyRegionGraphPtr& OutGraph, FString& OutError, const TAtomic<bool>* InCancel)
 {
+    const auto& Settings = InConfig->Recipe->Settings;
+    const FVoxelHydrologyPlan* Tiles[FVoxelHydrologyMacroInput::MaximumRegionInputTiles]{};
+    FIntPoint First;
+    int32 Width = 0;
     const auto ReadCell = [&](const FIntPoint& InCell, FVoxelHydrologyRegionSample& OutSample, FString& InError)
     {
+        if (Width == 0)
+        {
+            FIntPoint Last;
+            if (!FVoxelHydrologyMacroInput::GetRegionInputRange(InKey, Settings, First, Last))
+            {
+                InError = TEXT("Invalid hydrology graph topology range");
+                return EVoxelHydrologyClosureRead::Failed;
+            }
+            Width = Last.X - First.X + 1;
+            bool bMissing = false;
+            for (int64 Y = First.Y; Y <= Last.Y; ++Y)
+                for (int64 X = First.X; X <= Last.X; ++X)
+                {
+                    const FVoxelHydrologyRegionKey Key{FIntPoint(int32(X), int32(Y))};
+                    auto& Tile = Tiles[(Y - First.Y) * Width + X - First.X];
+                    Tile = InLookup(Key);
+                    if (!Tile)
+                    {
+                        if (!InRequestTile(Key, InError)) return EVoxelHydrologyClosureRead::Failed;
+                        bMissing = true;
+                    }
+                }
+            if (bMissing) return EVoxelHydrologyClosureRead::Pending;
+        }
+        // 拓扑正文由调用者固定到本次 Advance 结束。区域内部的取样按相同规则直接索引。
+        const auto Lookup = [&](const FVoxelHydrologyRegionKey& Key)
+        {
+            return Tiles[(Key.Coordinate.Y - First.Y) * Width + (Key.Coordinate.X - First.X)];
+        };
         FIntPoint WorldPosition;
-        return FVoxelHydrologyMacroInput::Read(InConfig->Recipe->Settings, InCell, InLookup,
-            InRequestTile, OutSample, WorldPosition, InError);
+        return FVoxelHydrologyMacroInput::Read(Settings, InCell, Lookup, InRequestTile, OutSample, WorldPosition, InError);
     };
     return AdvanceHydrologyGraph(InKey, InConfig, ReadCell, OutGraph, OutError, InCancel);
 }
@@ -2205,7 +2258,11 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyGraph(const FVoxelHydrologyRegio
 	FPlanShard& Shard = *PlanShards[PlanShardIndex(InKey)];
 	TSharedPtr<FBuildGate, ESPMode::ThreadSafe> Gate;
 	{
-		FWriteScopeLock Scope(Shard.Lock);
+		TOptional<FWriteScopeLock> Scope;
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyGraphAcquireShard);
+			Scope.Emplace(Shard.Lock);
+		}
 		if (Generation != HydrologyGeneration.Load() || bHydrologyResetting.Load())
 		{
 			OutError = TEXT("Canceled");
@@ -2338,7 +2395,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyGraph(const FVoxelHydrologyRegio
 	}
 	if (!Owner->bReady)
 	{
-		const auto Step = Owner->Build->Advance(Generation, InReadCell, 512, OutError, &Owner->bCanceled);
+		const auto Step = Owner->Build->Advance(Generation, InReadCell, 4096, OutError, &Owner->bCanceled);
 		if ((InCancel && InCancel->Load()) || Owner->bCanceled.Load() || Generation != HydrologyGeneration.Load())
 		{
 			return Stop(TEXT("Canceled"));
@@ -2396,7 +2453,8 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyFact(const KeyType& InKey,
     THydrologyFactStorage<ResultType, KeyType> FPlanShard::* InStorage,
     TFunctionRef<bool(THydrologyFactOwner<BuildType, ResultType>&, FString&)> InInitialize,
     TFunctionRef<EVoxelHydrologyRegionStep(THydrologyFactOwner<BuildType, ResultType>&, FString&)> InAdvance,
-    TSharedPtr<const ResultType, ESPMode::ThreadSafe>& OutResult, FString& OutError, const TAtomic<bool>* InCancel)
+    TSharedPtr<const ResultType, ESPMode::ThreadSafe>& OutResult, FString& OutError, const TAtomic<bool>* InCancel,
+    const double InBatchDeadline)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyMacroFact);
 	OutError.Reset();
@@ -2637,8 +2695,32 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyFact(const KeyType& InKey,
             else
             {
                 static_assert(std::is_same_v<BuildType, FVoxelHydrologyComponentBuild>);
-                TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyFactComponent);
-                Step = InAdvance(*Owner, OutError);
+                TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_HydrologyComponentOwnerBatch, InBatchDeadline > 0.0);
+                for (int32 Iteration = 0; ; ++Iteration)
+                {
+                    {
+                        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyFactComponent);
+                        Step = InAdvance(*Owner, OutError);
+                    }
+                    if (Step != EVoxelHydrologyRegionStep::Yielded || InBatchDeadline <= 0.0 ||
+                        !OutError.StartsWith(TEXT("YieldedImmediate:"))) break;
+                    if (FVoxelHydrologyWaitScope::HasBlockedProducer())
+                    {
+                        OutError = TEXT("Yielded: hydrology component awaits a shared producer");
+                        break;
+                    }
+                    if (Iteration >= 31 || !FVoxelGenerationPlanningReadScope::CanPublish() ||
+                        FPlatformTime::Seconds() >= InBatchDeadline) break;
+
+                    // Each original slice drops its temporary readers and checks both real byte grants.
+                    // The key's producer stays reserved across consecutive runnable slices; the shard lock is free.
+                    Owner->ReleaseSliceDependencies();
+                    if ((InCancel && InCancel->Load()) || Owner->bCanceled.Load() || Generation != HydrologyGeneration.Load() ||
+                        bHydrologyResetting.Load() || (Resources && Resources->GetControlConsumer().IsValid() &&
+                            Resources->GetControlConsumer().WorldEpoch != Owner->Consumer.WorldEpoch)) return Stop(TEXT("Canceled"));
+                    if (!Allocation.ValidateRetainedBytes(Owner->GetAllocatedBytes(), OutError)) return Stop(OutError);
+                    OutError.Reset();
+                }
             }
         }
         Owner->ReleaseSliceDependencies();
@@ -2678,8 +2760,11 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyFact(const KeyType& InKey,
 		if constexpr (std::is_same_v<BuildType, FVoxelHydrologyComponentBuild>)
 		{
 			const uint64 BeforeTakeResult = Owner->GetAllocatedBytes();
-			Owner->Result = Owner->Build->TakeResult();
-			Owner->Build.Reset();
+			if (Owner->Build.IsSet())
+			{
+				Owner->Result = Owner->Build->TakeResult();
+				Owner->Build.Reset();
+			}
 			Allocation.ReleaseRetainedBytes(BeforeTakeResult - Owner->GetAllocatedBytes());
 			if (!Allocation.ValidateRetainedBytes(Owner->GetAllocatedBytes(), OutError)) return Stop(OutError);
 			UE_LOG(LogTemp, Display, TEXT("Voxel component lifecycle: event=Ready epoch=%llu region=(%d,%d) lease=%llu fingerprint=%llu bytes=%llu"),
@@ -3186,7 +3271,8 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyComponent(const FVoxelHydrologyR
     TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
     FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
     TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutResult,
-    FString& OutError, const TAtomic<bool>* InCancel, const EVoxelHydrologyChannelDetail InDetail)
+    FString& OutError, const TAtomic<bool>* InCancel, const EVoxelHydrologyChannelDetail InDetail,
+    const double InBatchDeadline)
 {
     if (!FVoxelHydrologyMacroInput::IsRegion(InKey, InConfig->Recipe->Settings))
     {
@@ -3208,7 +3294,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyComponent(const FVoxelHydrologyR
         return true;
     };
     // 合法 halo 不大于一个区域边长，单次读取最多触达 3×3 个拓扑所有者。
-    TArray<FVoxelHydrologyRegionKey, TFixedAllocator<9>> RequestedTiles;
+    TArray<FVoxelHydrologyRegionKey, TFixedAllocator<FVoxelHydrologyMacroInput::MaximumRegionInputTiles>> RequestedTiles;
     const auto Advance = [&](FOwner& InOwner, FString& InError)
     {
         const auto Step = InOwner.Build->Advance(InLookup, 256, InError, &InOwner.bCanceled);
@@ -3242,7 +3328,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyComponent(const FVoxelHydrologyR
     };
     const uint64 RequestedGeneration = HydrologyGeneration.Load();
     const bool bReady = AdvanceHydrologyFact<FVoxelHydrologyComponentBuild, FVoxelHydrologyRiverComponent>(FVoxelHydrologyChannelKey{InKey.Coordinate, InDetail}, InConfig,
-        &FPlanShard::RiverComponents, Initialize, Advance, OutResult, OutError, InCancel);
+        &FPlanShard::RiverComponents, Initialize, Advance, OutResult, OutError, InCancel, InBatchDeadline);
     // 缺输入回到调用者作用域后请求，不能把覆盖区数组的扩展记入共享组件正文。
     if (!bReady && !RequestedTiles.IsEmpty() && OutError.StartsWith(TEXT("Yielded")))
     {
@@ -3329,11 +3415,130 @@ bool FVoxelGenerationPlanCache::BindHydrologyRecipe(uint64 InRecipeHash, uint32 
 	return true;
 }
 
+bool FVoxelGenerationPlanCache::GetCoverageTopologyRange(const FVoxelHydrologyRegionKey& InKey,
+	const FVoxelGenerationSettings& InSettings, FIntPoint& OutFirst, FIntPoint& OutLast, int32& OutCount)
+{
+	const int64 Side = VoxelHydrology::CoverageSide;
+	const int64 X = int64(InKey.Coordinate.X) * Side, Y = int64(InKey.Coordinate.Y) * Side;
+	const int64 MinX = FMath::Max<int64>(VoxelGeneration::WorldCellMin, X);
+	const int64 MinY = FMath::Max<int64>(VoxelGeneration::WorldCellMin, Y);
+	const int64 MaxX = FMath::Min<int64>(VoxelGeneration::WorldCellMaxExclusive, X + Side);
+	const int64 MaxY = FMath::Min<int64>(VoxelGeneration::WorldCellMaxExclusive, Y + Side);
+	OutCount = 0;
+	if (MinX >= MaxX || MinY >= MaxY) return false;
+	OutFirst = FVoxelGenerationQuery::HydrologyTopologyKeyForVoxel(int32(MinX), int32(MinY), InSettings).Coordinate;
+	OutLast = FVoxelGenerationQuery::HydrologyTopologyKeyForVoxel(int32(MaxX - 1), int32(MaxY - 1), InSettings).Coordinate;
+	const int64 Width = int64(OutLast.X) - OutFirst.X + 1, Height = int64(OutLast.Y) - OutFirst.Y + 1;
+	if (Width <= 0 || Height <= 0 || Width > MAX_int32 / Height) return false;
+	OutCount = int32(Width * Height);
+	return true;
+}
+
+namespace
+{
+	bool FinishHydrologyCoverage(FVoxelHydrologyPlan& Plan, const FVoxelGenerationRecipe& Recipe,
+		const TAtomic<bool>* Cancel, FString& Error, const TAtomic<bool>* BatchCancel = nullptr)
+	{
+		const auto IsCanceled = [Cancel, BatchCancel]
+		{
+			return (Cancel && Cancel->Load()) || (BatchCancel && BatchCancel->Load());
+		};
+		Plan.RiverComponents.Sort([](const auto& Left, const auto& Right)
+		{
+			return Left->Key.X != Right->Key.X ? Left->Key.X < Right->Key.X : Left->Key.Y < Right->Key.Y;
+		});
+		const auto OwnsFall = [&](const FVoxelWaterfallSemantic& Fall)
+		{
+			return FVoxelGenerationQuery::HydrologyKeyForVoxel(Fall.Upstream.X, Fall.Upstream.Y,
+				Recipe.Settings, Recipe.AlgorithmVersion) == Plan.Key;
+		};
+		int64 Count = 0;
+		for (const auto& Component : Plan.RiverComponents)
+		{
+			for (int32 Index = 0; Index < Component->Plan.Waterfalls.Num(); ++Index)
+			{
+				if ((Index & 127) == 0 && IsCanceled()) { Error = TEXT("Canceled"); return false; }
+				Count += OwnsFall(Component->Plan.Waterfalls[Index]) ? 1 : 0;
+			}
+		}
+		if (Count > MAX_int32) { Error = TEXT("Oversized: hydrology region waterfall semantics"); return false; }
+		if (!VoxelGenerationAllocation::RetainArray(Plan.Waterfalls, int32(Count), Error)) return false;
+		Plan.Waterfalls.Reset();
+		for (const auto& Component : Plan.RiverComponents)
+		{
+			for (int32 Index = 0; Index < Component->Plan.Waterfalls.Num(); ++Index)
+			{
+				if ((Index & 127) == 0 && IsCanceled()) { Error = TEXT("Canceled"); return false; }
+				const auto& Fall = Component->Plan.Waterfalls[Index];
+				if (OwnsFall(Fall)) Plan.Waterfalls.Add(Fall);
+			}
+		}
+		return true;
+	}
+}
+
+bool FVoxelGenerationPlanCache::TryPublishReadyHydrologyCoverage(const FVoxelHydrologyRegionKey& InKey,
+	const FVoxelGenerationRuntimeConfig& InConfig, const uint64 InGeneration, const TAtomic<bool>& InCancel,
+	const TAtomic<bool>& InBatchCancel)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyCoverageFromPublishedInputs);
+	// Passive tools may synchronously wait on a producer. A batch only assembles immutable dependencies.
+	if (bAllowWorkerWait || IsInGameThread() || !InConfig.Recipe || InCancel.Load() || InBatchCancel.Load() ||
+		bHydrologyResetting.Load() || InGeneration != HydrologyGeneration.Load()) return false;
+	const auto& Recipe = *InConfig.Recipe;
+	FString Error;
+	if (!BindHydrologyRecipe(Recipe.RecipeHash, Recipe.AlgorithmVersion, Error, InGeneration)) return false;
+	FIntPoint FirstTile, LastTile, FirstRegion, LastRegion;
+	int32 TileCount = 0;
+	if (!GetCoverageTopologyRange(InKey, Recipe.Settings, FirstTile, LastTile, TileCount) ||
+		!FVoxelHydrologyComponentBuild::GetCoverageRegionRange(InKey, Recipe.Settings, FirstRegion, LastRegion, Error)) return false;
+	// Very large custom recipes keep their cursor and release the worker between steps.
+	constexpr int32 MaximumInputs = 16;
+	const int64 Width = int64(LastRegion.X) - FirstRegion.X + 1, Height = int64(LastRegion.Y) - FirstRegion.Y + 1;
+	if (TileCount > MaximumInputs || Width <= 0 || Height <= 0 || Width > MaximumInputs / Height) return false;
+	FVoxelHydrologyPlanPtr Published;
+	const bool bPublished = GetOrBuildHydrology(InKey, [&](FVoxelHydrologyPlan& Plan, FString& BuildError)
+	{
+		if (InCancel.Load() || InBatchCancel.Load() || bHydrologyResetting.Load() || InGeneration != HydrologyGeneration.Load())
+		{ BuildError = TEXT("Canceled"); return false; }
+		Plan.Key = InKey;
+		FVoxelGenerationRequiredSourceScope Inputs(Resources.Get(), &Plan,
+			[](const void* Context, FVoxelGenerationRequiredSourceScope::FVisit Visit)
+			{
+				static_cast<const FVoxelHydrologyPlan*>(Context)->VisitHydrologyLeases([&](const FVoxelTerrainResourceLease* Lease)
+				{
+					FVoxelGenerationRequiredSourceScope::VisitLease(Lease, Visit);
+				});
+			});
+		if (!VoxelGenerationAllocation::RetainArray(Plan.TopologyPlans, TileCount, BuildError) ||
+			!VoxelGenerationAllocation::RetainArray(Plan.RiverComponents, int32(Width * Height), BuildError)) return false;
+		for (int64 Y = FirstTile.Y; Y <= LastTile.Y; ++Y)
+			for (int64 X = FirstTile.X; X <= LastTile.X; ++X)
+			{
+				FVoxelHydrologyPlanPtr Tile;
+				if (!FindHydrologyTopology({FIntPoint(int32(X), int32(Y))}, Tile))
+				{ BuildError = TEXT("DependencyNotReady: hydrology topology"); return false; }
+				Plan.TopologyPlans.Add(MoveTemp(Tile));
+			}
+		Plan.TopologyPlan = Plan.TopologyPlans[0];
+		for (int64 X = FirstRegion.X; X <= LastRegion.X; ++X)
+			for (int64 Y = FirstRegion.Y; Y <= LastRegion.Y; ++Y)
+			{
+				TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Component;
+				if (!FindHydrologyComponent({FIntPoint(int32(X), int32(Y))}, EVoxelHydrologyChannelDetail::WaterProfile, Component))
+				{ BuildError = TEXT("DependencyNotReady: hydrology water profile"); return false; }
+				Plan.RiverComponents.Add(MoveTemp(Component));
+			}
+		return FinishHydrologyCoverage(Plan, Recipe, &InCancel, BuildError, &InBatchCancel);
+	}, Published, Error, &InCancel, &InBatchCancel);
+	return bPublished && !InCancel.Load() && !InBatchCancel.Load() && !bHydrologyResetting.Load() && InGeneration == HydrologyGeneration.Load();
+}
+
 bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegionKey& InKey,
 	TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 	TSharedRef<const FVoxelClimateGenerator, ESPMode::ThreadSafe> InClimate,
 	TSharedRef<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> InTerrain,
-	FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel, bool bInScheduleTopology)
+	FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel, bool bInScheduleHydrologyDependencies)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyCoverage);
 	if (InCancel && InCancel->Load())
@@ -3398,7 +3603,11 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 	FPlanShard& Shard = *PlanShards[PlanShardIndex(InKey)];
 	TSharedPtr<FBuildGate, ESPMode::ThreadSafe> Gate;
 	{
-		FWriteScopeLock Scope(Shard.Lock);
+		TOptional<FWriteScopeLock> Scope;
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyCoverageAcquireShard);
+			Scope.Emplace(Shard.Lock);
+		}
 		if (Generation != HydrologyGeneration.Load() || bHydrologyResetting.Load())
 		{
 			OutError = TEXT("Canceled");
@@ -3415,7 +3624,9 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 			Gate = *Existing;
 			if (!Gate->HydrologyOwner)
 			{
-				OutError = TEXT("InvalidRecipe: legacy hydrology build occupies the new-version key");
+				FVoxelHydrologyWaitScope::Observe(
+					TSharedPtr<const TAtomic<uint64>, ESPMode::ThreadSafe>(Gate, &Gate->HydrologyAvailability));
+				OutError = TEXT("Yielded: hydrology coverage is being assembled");
 				return false;
 			}
 			if (Gate->bAdvancingHydrology)
@@ -3551,7 +3762,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 				}
 				FVoxelHydrologyPlanPtr Tile;
 				bool bAttempted = false;
-				if (bInScheduleTopology && !Owner->bTopologyReady)
+				if (bInScheduleHydrologyDependencies)
 				{
 					if (!FindHydrologyTopology(Missing, Tile))
 					{
@@ -3560,7 +3771,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 						return Stop(TEXT("DependencyNotReady: hydrology topology"));
 					}
 				}
-				// 动态拓扑由先到达的 worker 发布一次，其余任务等待同一生产者。
+				// 同步查询没有外部调度器，直接完成请求的拓扑。
 				else if (!GetOrBuildHydrologyTopology(Missing,
 					[&](FVoxelHydrologyPlan& InPlan, FString& InError)
 					{
@@ -3568,7 +3779,10 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 						const FVoxelHydrologyGenerator Generator(Owner->Config->Recipe.ToSharedRef(), Owner->Terrain.ToSharedRef());
 						bAttempted = true;
 						++Owner->TopologyAttempts;
-						return Generator.BuildTopology(Missing, InPlan, InError, InCancel);
+						const auto Lookup = [&](const FVoxelHydrologyRegionKey& Key, FVoxelHydrologyPlanPtr& Out)
+							{ return FindHydrologyTopology(Key, Out, Owner->Generation); };
+						const FVoxelHydrologyGenerator::FFindHeightSource FindHeights(Lookup);
+						return Generator.BuildTopology(Missing, InPlan, InError, InCancel, Owner->Consumer.WorldEpoch, Owner->Generation, &FindHeights);
 					}, Tile, OutError, InCancel))
 				{
 					if (OutError.StartsWith(TEXT("DependencyNotReady"))) OutError = TEXT("Yielded: hydrology topology tile is building");
@@ -3611,22 +3825,27 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 #endif
 			return Topology;
 		};
+		if (!Owner->bRegionRangeReady)
+		{
+			FIntPoint Max;
+			if (!FVoxelHydrologyComponentBuild::GetCoverageRegionRange(InKey, Owner->Config->Recipe->Settings,
+				Owner->FirstRegion, Max, OutError)) return Stop(OutError);
+			const FIntPoint Min = Owner->FirstRegion;
+			const int64 Rows = int64(Max.Y) - Min.Y + 1;
+			const int64 Columns = int64(Max.X) - Min.X + 1;
+			if (Rows <= 0 || Columns <= 0 || Columns > MAX_int32 / Rows)
+				return Stop(TEXT("Oversized: hydrology coverage region count"));
+			Owner->RegionRows = int32(Rows);
+			Owner->RegionCount = int32(Rows * Columns);
+			Owner->bRegionRangeReady = true;
+		}
 		if (!Owner->bTopologyReady)
 		{
-
-
+			bool bWaitingForTopology = false;
 			const auto& Settings = Owner->Config->Recipe->Settings;
-			const int64 Side = FVoxelGenerationQuery::HydrologyKeySide(Settings, Owner->Config->Recipe->AlgorithmVersion);
-			const int64 X = int64(InKey.Coordinate.X) * Side, Y = int64(InKey.Coordinate.Y) * Side;
-			const int64 MinX = FMath::Max<int64>(VoxelGeneration::WorldCellMin, X);
-			const int64 MinY = FMath::Max<int64>(VoxelGeneration::WorldCellMin, Y);
-			const int64 MaxX = FMath::Min<int64>(VoxelGeneration::WorldCellMaxExclusive, X + Side);
-			const int64 MaxY = FMath::Min<int64>(VoxelGeneration::WorldCellMaxExclusive, Y + Side);
-			if (MinX >= MaxX || MinY >= MaxY) return Stop(TEXT("Invalid hydrology coverage outside world cell domain"));
-			const auto First = FVoxelGenerationQuery::HydrologyTopologyKeyForVoxel(int32(MinX), int32(MinY), Settings).Coordinate;
-			const auto Last = FVoxelGenerationQuery::HydrologyTopologyKeyForVoxel(int32(MaxX - 1), int32(MaxY - 1), Settings).Coordinate;
-			const int64 Count = (int64(Last.X) - First.X + 1) * (int64(Last.Y) - First.Y + 1);
-			if (Count <= 0 || Count > MAX_int32) return Stop(TEXT("Oversized: hydrology coverage topology count"));
+			FIntPoint First, Last;
+			int32 Count = 0;
+			if (!GetCoverageTopologyRange(InKey, Settings, First, Last, Count)) return Stop(TEXT("Invalid hydrology coverage topology range"));
 			Owner->MissingTiles.Reset();
 			Owner->MissingIndex = 0;
 			for (int64 TY = First.Y; TY <= Last.Y; ++TY)
@@ -3641,8 +3860,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 					}
 					Owner->MissingTiles.Add(TopologyKey);
 				}
-			bool bWaitingForTopology = false;
-			if (bInScheduleTopology)
+			if (bInScheduleHydrologyDependencies)
 			{
 				for (const auto& TopologyKey : Owner->MissingTiles)
 				{
@@ -3666,61 +3884,39 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 			Owner->Plan.TopologyPlan = Owner->Plan.TopologyPlans[0];
 			Owner->bTopologyReady = true;
 		}
-		if (!Owner->bRegionRangeReady)
-		{
-			Owner->MissingTiles.Reset();
-			Owner->MissingIndex = 0;
-			FIntPoint Max;
-			if (!FVoxelHydrologyComponentBuild::GetCoverageRegionRange(InKey, Owner->Config->Recipe->Settings,
-				Owner->FirstRegion, Max, OutError)) return Stop(OutError);
-			const FIntPoint Min = Owner->FirstRegion;
-			const int64 Rows = int64(Max.Y) - Min.Y + 1;
-			const int64 Columns = int64(Max.X) - Min.X + 1;
-			if (Rows <= 0 || Columns <= 0 || Columns > MAX_int32 / Rows)
-				return Stop(TEXT("Oversized: hydrology coverage region count"));
-			Owner->RegionRows = int32(Rows);
-			Owner->RegionCount = int32(Rows * Columns);
-			Owner->bRegionRangeReady = true;
-			if (bInScheduleTopology)
-			{
-				bool bMissing = false;
-				for (int64 Y = Min.Y; Y <= Max.Y; ++Y)
-				{
-					for (int64 X = Min.X; X <= Max.X; ++X)
-					{
-						const FVoxelHydrologyRegionKey Key{FIntPoint(int32(X), int32(Y))};
-						FVoxelHydrologyPlanPtr Topology;
-						if (Owner->Tiles.Contains(Key) || FindHydrologyTopology(Key, Topology)) continue;
-						FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyTopology,
-							FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
-						bMissing = true;
-					}
-				}
-				if (bMissing) return Stop(TEXT("DependencyNotReady: hydrology seed topology"));
-			}
-			return Stop(TEXT("YieldedImmediate: hydrology coverage seeds collected"));
-		}
 		if (Owner->RegionIndex < Owner->RegionCount)
 		{
 			const FVoxelHydrologyRegionKey ComponentKey{Owner->FirstRegion +
 				FIntPoint(Owner->RegionIndex / Owner->RegionRows, Owner->RegionIndex % Owner->RegionRows)};
-			if (!VoxelGenerationAllocation::RetainArray(Owner->MissingTiles, 9, OutError)) return Stop(OutError);
-			const auto RequestTile = [&](const FVoxelHydrologyRegionKey& InTile, FString&)
-			{
-				Owner->MissingTiles.Add(InTile);
-				return true;
-			};
 			TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> SharedComponent;
-			Owner->MissingTiles.Reset();
-			Owner->MissingIndex = 0;
-			Owner->BeginTileReads();
-			if (!AdvanceHydrologyComponent(ComponentKey, Owner->Config.ToSharedRef(), Lookup, RequestTile,
-				SharedComponent, OutError, InCancel))
+			if (bInScheduleHydrologyDependencies)
 			{
-				if (Owner->MissingIndex >= Owner->MissingTiles.Num()) Owner->ReleaseUnusedTiles();
-				return Stop(OutError);
+				if (!FindHydrologyComponent(ComponentKey, EVoxelHydrologyChannelDetail::WaterProfile, SharedComponent))
+				{
+					FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyWaterProfile,
+						FIntVector(ComponentKey.Coordinate.X, ComponentKey.Coordinate.Y, 0));
+					return Stop(TEXT("DependencyNotReady: hydrology water profile"));
+				}
 			}
-			Owner->ReleaseUnusedTiles();
+			else
+			{
+				if (!VoxelGenerationAllocation::RetainArray(Owner->MissingTiles, FVoxelHydrologyMacroInput::MaximumRegionInputTiles, OutError)) return Stop(OutError);
+				Owner->MissingTiles.Reset();
+				Owner->MissingIndex = 0;
+				Owner->BeginTileReads();
+				const auto RequestTile = [&](const FVoxelHydrologyRegionKey& InTile, FString&)
+				{
+					Owner->MissingTiles.Add(InTile);
+					return true;
+				};
+				if (!AdvanceHydrologyComponent(ComponentKey, Owner->Config.ToSharedRef(), Lookup, RequestTile,
+					SharedComponent, OutError, InCancel))
+				{
+					if (Owner->MissingIndex >= Owner->MissingTiles.Num()) Owner->ReleaseUnusedTiles();
+					return Stop(OutError);
+				}
+				Owner->ReleaseUnusedTiles();
+			}
 			if (Owner->bCanceled.Load() || Owner->Generation != HydrologyGeneration.Load() ||
 				(InCancel && InCancel->Load())) return Stop(TEXT("Canceled"));
 			FVoxelGenerationRequiredSourceScope ComponentSource(Resources.Get(), SharedComponent->ResourceLease.Get());
@@ -3733,32 +3929,7 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 
 		if (!Owner->bReady)
 		{
-			Owner->Plan.RiverComponents.Sort([](const auto& Left, const auto& Right)
-			{
-				return Left->Key.X != Right->Key.X ? Left->Key.X < Right->Key.X : Left->Key.Y < Right->Key.Y;
-			});
-
-			const auto& Settings = Owner->Config->Recipe->Settings;
-			auto OwnsFall = [&](const FVoxelWaterfallSemantic& Fall)
-			{
-				return FVoxelGenerationQuery::HydrologyKeyForVoxel(Fall.Upstream.X, Fall.Upstream.Y,
-					Settings, Owner->Config->Recipe->AlgorithmVersion) == InKey;
-			};
-			int64 FallCount = 0;
-			for (const auto& Component : Owner->Plan.RiverComponents)
-			{
-				if (InCancel && InCancel->Load()) return Stop(TEXT("Canceled"));
-				for (const auto& Fall : Component->Plan.Waterfalls) FallCount += OwnsFall(Fall) ? 1 : 0;
-			}
-			if (FallCount > MAX_int32) return Stop(TEXT("Oversized: hydrology region waterfall semantics"));
-			if (!VoxelGenerationAllocation::RetainArray(Owner->Plan.Waterfalls, int32(FallCount), OutError)) return Stop(OutError);
-			Owner->Plan.Waterfalls.Reset();
-			for (const auto& Component : Owner->Plan.RiverComponents)
-			{
-				if (InCancel && InCancel->Load()) return Stop(TEXT("Canceled"));
-				for (const auto& Fall : Component->Plan.Waterfalls)
-					if (OwnsFall(Fall)) Owner->Plan.Waterfalls.Add(Fall);
-			}
+			if (!FinishHydrologyCoverage(Owner->Plan, *Owner->Config->Recipe, InCancel, OutError)) return Stop(OutError);
 			VoxelGenerationAllocation::FreeRetainedArray(Owner->MissingTiles);
 			VoxelGenerationAllocation::FreeRetainedMap(Owner->Tiles);
 			Owner->Config.Reset();
@@ -3819,50 +3990,70 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 void FVoxelGenerationPlanCache::CancelHydrologyDependencies(uint64 InWorldEpoch, const FGuid& InOwnerId,
     uint64 InOwnerIncarnation, uint64 InAttemptId)
 {
-    for (auto& Shard : PlanShards)
-    {
-        const auto Cancel = [&](auto& InBuilds, auto InOwner, const bool bRunoff = false)
-        {
-            bool bMore = true;
-            while (bMore)
-            {
-                TArray<TSharedPtr<FBuildGate, ESPMode::ThreadSafe>, TFixedAllocator<16>> Retired;
-                bMore = false;
-                {
-                    FWriteScopeLock Scope(Shard->Lock);
-                    for (auto It = InBuilds.CreateIterator(); It; ++It)
-                    {
-                        const auto Owner = InOwner(*It.Value());
-                        if (!Owner) continue;
-                        const auto& Consumer = Owner->Consumer;
-                        if (Consumer.WorldEpoch != InWorldEpoch || Consumer.OwnerId != InOwnerId ||
-                            Consumer.OwnerIncarnation != InOwnerIncarnation || Consumer.RequestSerial != InAttemptId) continue;
+	constexpr int32 MaximumRetiredPerBatch = 16;
+	for (auto& Shard : PlanShards)
+	{
+		for (;;)
+		{
+			TArray<TSharedPtr<FBuildGate, ESPMode::ThreadSafe>, TFixedAllocator<MaximumRetiredPerBatch>> Retired;
+			{
+				FWriteScopeLock Scope(Shard->Lock);
+				const auto Cancel = [&](auto& InBuilds, auto InOwner, const bool bRunoff = false)
+				{
+					for (auto It = InBuilds.CreateIterator(); It && Retired.Num() < MaximumRetiredPerBatch; ++It)
+					{
+						const auto& Owner = InOwner(*It.Value());
+						if (!Owner) continue;
+						const auto& Consumer = Owner->Consumer;
+						if (Consumer.WorldEpoch != InWorldEpoch || Consumer.OwnerId != InOwnerId ||
+							Consumer.OwnerIncarnation != InOwnerIncarnation || Consumer.RequestSerial != InAttemptId) continue;
 						if (bRunoff)
 							UE_LOG(LogTemp, Display, TEXT("Voxel runoff lifecycle: event=ConsumerCanceled generation=%llu lease=%llu attempt=%llu advancing=%d"),
 								Owner->Generation, Owner->BodyLease ? Owner->BodyLease->Serial() : 0, Consumer.RequestSerial, int32(It.Value()->bAdvancingHydrology));
-                        Owner->bCanceled.Store(true);
-                        CompleteBuildGate(*It.Value(), nullptr, TEXT("Canceled"));
-                        Retired.Add(It.Value());
-                        It.RemoveCurrent();
-                        if (Retired.Num() == 16) { bMore = true; break; }
-                    }
-                }
-            }
-        };
-        Cancel(Shard->HydrologyGraphBuilds, [](FBuildGate& InGate) { return InGate.HydrologyGraphOwner; });
-        Cancel(Shard->HydrologyControls.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; });
-        Cancel(Shard->HydrologyRunoff.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; }, true);
-        Cancel(Shard->HydrologySourceBucket.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; });
-        Cancel(Shard->HydrologySources.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; });
-        Cancel(Shard->HydrologyChannels.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; });
-        Cancel(Shard->RiverComponents.Builds, [](FBuildGate& InGate) { return InGate.HydrologyFactOwner; });
-    }
+						Owner->bCanceled.Store(true);
+						CompleteBuildGate(*It.Value(), nullptr, TEXT("Canceled"));
+						Retired.Add(It.Value());
+						It.RemoveCurrent();
+					}
+				};
+				const auto FactOwner = [](FBuildGate& Gate) -> const auto& { return Gate.HydrologyFactOwner; };
+				Cancel(Shard->HydrologyGraphBuilds, [](FBuildGate& Gate) -> const auto& { return Gate.HydrologyGraphOwner; });
+				Cancel(Shard->HydrologyControls.Builds, FactOwner);
+				Cancel(Shard->HydrologyRunoff.Builds, FactOwner, true);
+				Cancel(Shard->HydrologySourceBucket.Builds, FactOwner);
+				Cancel(Shard->HydrologySources.Builds, FactOwner);
+				Cancel(Shard->HydrologyChannels.Builds, FactOwner);
+				Cancel(Shard->RiverComponents.Builds, FactOwner);
+			}
+			if (Retired.Num() < MaximumRetiredPerBatch) break;
+		}
+	}
 }
 
 void FVoxelGenerationPlanCache::CancelHydrologyBuild(const FVoxelHydrologyRegionKey& InKey,
 	uint64 InWorldEpoch, const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId)
 {
-    CancelHydrologyDependencies(InWorldEpoch, InOwnerId, InOwnerIncarnation, InAttemptId);
+	CancelHydrologyDependencies(InWorldEpoch, InOwnerId, InOwnerIncarnation, InAttemptId);
+	CancelHydrologyCoverageBuild(InKey, InWorldEpoch, InOwnerId, InOwnerIncarnation, InAttemptId);
+}
+
+void FVoxelGenerationPlanCache::CancelScheduledHydrologyBuild(EVoxelGenerationPlanKind InKind,
+	const FVoxelHydrologyRegionKey& InKey, uint64 InWorldEpoch, const FGuid& InOwnerId,
+	uint64 InOwnerIncarnation, uint64 InAttemptId)
+{
+	if (InKind == EVoxelGenerationPlanKind::Hydrology)
+	{
+		// 调度覆盖只读取由独立请求发布的宏观组件；本次编号只可能拥有对应覆盖键。
+		CancelHydrologyCoverageBuild(InKey, InWorldEpoch, InOwnerId, InOwnerIncarnation, InAttemptId);
+		return;
+	}
+	check(InKind == EVoxelGenerationPlanKind::HydrologyPath || InKind == EVoxelGenerationPlanKind::HydrologyWaterProfile);
+	CancelHydrologyDependencies(InWorldEpoch, InOwnerId, InOwnerIncarnation, InAttemptId);
+}
+
+void FVoxelGenerationPlanCache::CancelHydrologyCoverageBuild(const FVoxelHydrologyRegionKey& InKey,
+	uint64 InWorldEpoch, const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId)
+{
 	FPlanShard& Shard = *PlanShards[PlanShardIndex(InKey)];
 	TSharedPtr<FBuildGate, ESPMode::ThreadSafe> Retired;
 	{
@@ -4663,7 +4854,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.BaseColumnKeys,
 			Shard.BaseColumnCursor,
 			BaseColumnBudget,
-			RetiredBaseColumns,
+			RetiredBaseColumns, nullptr,
 			[this](
 				const FIntPoint& InKey)
 			{
@@ -4677,7 +4868,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.NaturalColumnKeys,
 			Shard.NaturalColumnCursor,
 			NaturalColumnBudget,
-			RetiredNaturalColumns,
+			RetiredNaturalColumns, nullptr,
 			[this](
 				const FIntPoint& InKey)
 			{
@@ -4702,7 +4893,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.HydrologyKeys,
 			Shard.HydrologyCursor,
 			HydrologyBudget,
-			RetiredHydrology,
+			RetiredHydrology, &PlanAvailabilityRevision,
 			[this](
 				const FVoxelHydrologyRegionKey& InKey)
 			{
@@ -4720,7 +4911,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 
         bRetirementLimited |= !TrimMapBudgeted(
             Shard.HydrologyTopology, Shard.HydrologyTopologyKeys, Shard.HydrologyTopologyCursor,
-            TopologyBudget, RetiredTopology,
+            TopologyBudget, RetiredTopology, &PlanAvailabilityRevision,
             [this, &Shard, bHydrologyCapacityPressure, bActiveHydrologyBuild](const FVoxelHydrologyRegionKey& Key)
             {
                 const auto* Cached = Shard.HydrologyTopology.Find(Key);
@@ -4756,7 +4947,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 
 		bRetirementLimited |= !TrimMapBudgeted(
 			Shard.HydrologyGraphs, Shard.HydrologyGraphKeys, Shard.HydrologyGraphCursor,
-			GraphBudget, RetiredGraphs,
+			GraphBudget, RetiredGraphs, &PlanAvailabilityRevision,
 			[this, &Shard, bHydrologyCapacityPressure, bActiveHydrologyBuild](const FVoxelHydrologyRegionKey& InKey)
 			{
 				const auto* Cached = Shard.HydrologyGraphs.Find(InKey);
@@ -4805,7 +4996,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			});
 
         bRetirementLimited |= !TrimMapBudgeted(Shard.HydrologyControls.Values, Shard.HydrologyControls.Keys,
-            Shard.HydrologyControls.Cursor, ControlsBudget, RetiredControls,
+            Shard.HydrologyControls.Cursor, ControlsBudget, RetiredControls, &PlanAvailabilityRevision,
             [this, &Shard, &IsMacroRegionRetained, bActiveHydrologyBuild, bHydrologyCapacityPressure](const FVoxelHydrologyNetworkKey& InKey)
             {
                 const auto* Cached = Shard.HydrologyControls.Values.Find(InKey);
@@ -4815,7 +5006,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 						VoxelGeneration::FloorDivide(InKey.Seed.X, Side), VoxelGeneration::FloorDivide(InKey.Seed.Y, Side)))))));
             }, bHydrologyCapacityPressure);
         bRetirementLimited |= !TrimMapBudgeted(Shard.HydrologyRunoff.Values, Shard.HydrologyRunoff.Keys,
-            Shard.HydrologyRunoff.Cursor, RunoffBudget, RetiredRunoff,
+            Shard.HydrologyRunoff.Cursor, RunoffBudget, RetiredRunoff, &PlanAvailabilityRevision,
             [&Shard, &IsMacroRegionRetained, bActiveHydrologyBuild, bHydrologyCapacityPressure](const FVoxelHydrologyRegionKey& InKey)
             {
                 const auto* Cached = Shard.HydrologyRunoff.Values.Find(InKey);
@@ -4823,14 +5014,14 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 					(bActiveHydrologyBuild || IsMacroRegionRetained(InKey.Coordinate))));
             }, bHydrologyCapacityPressure);
         bRetirementLimited |= !TrimMapBudgeted(Shard.HydrologySourceBucket.Values, Shard.HydrologySourceBucket.Keys,
-            Shard.HydrologySourceBucket.Cursor, SourceBucketBudget, RetiredSourceBucket,
+            Shard.HydrologySourceBucket.Cursor, SourceBucketBudget, RetiredSourceBucket, &PlanAvailabilityRevision,
             [&Shard, bActiveHydrologyBuild](const FVoxelHydrologyRegionKey& InKey)
             {
                 const auto* Cached = Shard.HydrologySourceBucket.Values.Find(InKey);
                 return Cached && (!Cached->IsUnique() || bActiveHydrologyBuild);
             }, bHydrologyCapacityPressure);
         bRetirementLimited |= !TrimMapBudgeted(Shard.HydrologySources.Values, Shard.HydrologySources.Keys,
-            Shard.HydrologySources.Cursor, SourcesBudget, RetiredSources,
+            Shard.HydrologySources.Cursor, SourcesBudget, RetiredSources, &PlanAvailabilityRevision,
             [&Shard, &IsMacroRegionRetained, bActiveHydrologyBuild, bHydrologyCapacityPressure](const FVoxelHydrologyRegionKey& InKey)
             {
                 const auto* Cached = Shard.HydrologySources.Values.Find(InKey);
@@ -4838,7 +5029,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 					(bActiveHydrologyBuild || IsMacroRegionRetained(InKey.Coordinate))));
             }, bHydrologyCapacityPressure);
         bRetirementLimited |= !TrimMapBudgeted(Shard.HydrologyChannels.Values, Shard.HydrologyChannels.Keys,
-            Shard.HydrologyChannels.Cursor, ChannelsBudget, RetiredChannels,
+            Shard.HydrologyChannels.Cursor, ChannelsBudget, RetiredChannels, &PlanAvailabilityRevision,
             [&Shard, &IsMacroRegionRetained, bActiveHydrologyBuild, bHydrologyCapacityPressure](const FVoxelHydrologyChannelKey& InKey)
             {
                 const auto* Cached = Shard.HydrologyChannels.Values.Find(InKey);
@@ -4849,19 +5040,17 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 		const int32 FirstRetiredComponent = RetiredComponents.Num();
 		bRetirementLimited |= !TrimMapBudgeted(
 			Shard.RiverComponents.Values, Shard.RiverComponents.Keys, Shard.RiverComponents.Cursor,
-			ComponentBudget, RetiredComponents,
+			ComponentBudget, RetiredComponents, &PlanAvailabilityRevision,
 			[&Shard, &IsMacroRegionRetained](const FVoxelHydrologyChannelKey& Key)
 			{
 				const auto& Component = Shard.RiverComponents.Values.FindChecked(Key);
 				if (!Component.IsUnique()) return true;
-				return Key.Detail == EVoxelHydrologyChannelDetail::Connectivity && IsMacroRegionRetained(Key.Coordinate);
+				return IsMacroRegionRetained(Key.Coordinate);
 			});
-		for (int32 Index = FirstRetiredComponent; Index < RetiredComponents.Num(); ++Index)
+		if (RetiredComponents.Num() != FirstRetiredComponent)
 		{
-			if (RetiredComponents[Index]->Detail != EVoxelHydrologyChannelDetail::Connectivity) continue;
 			check(HydrologyRetirementRevision.Load() != MAX_uint64);
 			++HydrologyRetirementRevision;
-			break;
 		}
 
 		bRetirementLimited |= !TrimMapBudgeted(
@@ -4869,7 +5058,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.CaveKeys,
 			Shard.CaveCursor,
 			CaveBudget,
-			RetiredCaves,
+			RetiredCaves, &PlanAvailabilityRevision,
 			[this](
 				const FVoxelGenerationTileKey& InKey)
 			{
@@ -4884,7 +5073,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.EcologyKeys,
 			Shard.EcologyCursor,
 			EcologyBudget,
-			RetiredEcology,
+			RetiredEcology, &PlanAvailabilityRevision,
 			[this](const FVoxelEcologyTileKey& InKey)
 			{
 				FInt64Vector2 Center;
@@ -4899,7 +5088,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.FeatureKeys,
 			Shard.FeatureCursor,
 			FeatureBudget,
-			RetiredFeatures,
+			RetiredFeatures, &PlanAvailabilityRevision,
 			[this](
 				const FVoxelGenerationTileKey& InKey)
 			{
@@ -4914,7 +5103,7 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 			Shard.StructureKeys,
 			Shard.StructureCursor,
 			StructureBudget,
-			RetiredStructures,
+			RetiredStructures, &PlanAvailabilityRevision,
 			[this](
 				const FVoxelGenerationTileKey& InKey)
 			{
@@ -5013,6 +5202,8 @@ void FVoxelGenerationPlanCache::TickMaintenance(
 void FVoxelGenerationPlanCache::Reset()
 {
 	bHydrologyResetting.Store(true);
+	check(PlanAvailabilityRevision.Load() != MAX_uint64);
+	++PlanAvailabilityRevision;
 	check(HydrologyRetirementRevision.Load() != MAX_uint64);
 	++HydrologyRetirementRevision;
 	check(HydrologyGeneration.Load() != MAX_uint64);

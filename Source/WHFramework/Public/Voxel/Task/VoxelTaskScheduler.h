@@ -8,6 +8,7 @@
 #include "Voxel/Rendering/VoxelViewTypes.h"
 #include "Voxel/Rendering/VoxelStreamingGeometry.h"
 #include "Voxel/Runtime/VoxelBlockState.h"
+#include "Voxel/Runtime/VoxelNaturalSectionSummary.h"
 #include "Voxel/Rendering/VoxelTerrainStatistics.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 
@@ -183,6 +184,8 @@ struct WHFRAMEWORK_API FVoxelTaskResult
 
 	TArray<FVoxelBlockState> BaseBlocks;
 	TOptional<uint64> PlainNaturalCustomRegionMask;
+	FVoxelNaturalSectionSummary NaturalSummary;
+	bool bFineEmptyProofRejectedByOverlay = false;
 	TArray<uint8> Payload;
 
 	TSharedPtr<FVoxelSectionCollisionResult, ESPMode::ThreadSafe> Collision;

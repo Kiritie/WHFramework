@@ -104,6 +104,7 @@ public:
 	FVoxelGenerationCacheRetentionLease& operator=(const FVoxelGenerationCacheRetentionLease&) = delete;
 
 	static uint64 GetRequiredAllocationBytes();
+	bool IsOwnedBy(const FVoxelGenerationPlanCache& InCache) const { return &Cache.Get() == &InCache; }
 	const TSharedRef<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& GetResourceLease() const
 	{
 		return ResourceLease;
@@ -232,6 +233,14 @@ public:
 		const FVoxelHydrologyRegionKey& InKey,
 		FVoxelHydrologyPlanPtr& OutPlan) const;
 
+	// Assemble a requested coverage key exclusively from published inputs, on its original worker consumer.
+	bool TryPublishReadyHydrologyCoverage(const FVoxelHydrologyRegionKey& InKey,
+		const FVoxelGenerationRuntimeConfig& InConfig, uint64 InGeneration,
+		const TAtomic<bool>& InCancel, const TAtomic<bool>& InBatchCancel);
+
+	static bool GetCoverageTopologyRange(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings,
+		FIntPoint& OutFirst, FIntPoint& OutLast, int32& OutCount);
+
 	/** 各 Store* 同 key 首个 immutable 胜出；bound cache 拒收无法证明原租约的外来新正文，旧夹具先授予控制存储。 */
 	bool StoreHydrology(
 		const FVoxelHydrologyRegionKey& InKey,
@@ -245,11 +254,17 @@ public:
 			FString&)> InBuild,
 		FVoxelHydrologyPlanPtr& OutPlan,
 		FString& OutError,
-		const TAtomic<bool>* InCancel = nullptr);
+		const TAtomic<bool>* InCancel = nullptr,
+		const TAtomic<bool>* InBatchCancel = nullptr);
 
 	bool BindHydrologyRecipe(uint64 InRecipeHash, uint32 InAlgorithmVersion, FString& OutError, uint64 InExpectedGeneration = 0);
 	uint64 GetHydrologyGeneration() const { return HydrologyGeneration.Load(); }
 	uint64 GetHydrologyRetirementRevision() const { return HydrologyRetirementRevision.Load(); }
+	uint64 GetPlanAvailabilityRevision() const
+	{
+		const uint64 Revision = PlanAvailabilityRevision.Load();
+		return !bHydrologyResetting.Load() && Revision == PlanAvailabilityRevision.Load() ? Revision : 0;
+	}
 
 	// 单次只推进一个有界批次；未 Ready 保持原 owner 和容量，不发布 Region。
 	bool AdvanceHydrologyPlan(const FVoxelHydrologyRegionKey& InKey,
@@ -257,14 +272,18 @@ public:
 		TSharedRef<const FVoxelClimateGenerator, ESPMode::ThreadSafe> InClimate,
 		TSharedRef<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> InTerrain,
 		FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel = nullptr,
-		bool bInScheduleTopology = false);
+		bool bInScheduleHydrologyDependencies = false);
 
 	void CancelHydrologyBuild(const FVoxelHydrologyRegionKey& InKey, uint64 InWorldEpoch,
 		const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId);
 
+	void CancelScheduledHydrologyBuild(EVoxelGenerationPlanKind InKind, const FVoxelHydrologyRegionKey& InKey,
+		uint64 InWorldEpoch, const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId);
+
 	// 宏观拓扑输入与正式覆盖计划分别存储，由原 owner 续跑并发布。
-	bool FindHydrologyPath(const FVoxelHydrologyRegionKey& InKey, TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutPath) const;
-	bool FindHydrologyTopology(const FVoxelHydrologyRegionKey& InKey, FVoxelHydrologyPlanPtr& OutPlan) const;
+	bool FindHydrologyComponent(const FVoxelHydrologyRegionKey& InKey, EVoxelHydrologyChannelDetail InDetail,
+		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutComponent) const;
+	bool FindHydrologyTopology(const FVoxelHydrologyRegionKey& InKey, FVoxelHydrologyPlanPtr& OutPlan, uint64 InExpectedGeneration = 0) const;
 	bool GetOrBuildHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
 		TFunctionRef<bool(FVoxelHydrologyPlan&, FString&)> InBuild,
 		FVoxelHydrologyPlanPtr& OutPlan, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
@@ -316,7 +335,8 @@ public:
 		FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
 		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutResult,
 		FString& OutError, const TAtomic<bool>* InCancel = nullptr,
-		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile);
+		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile,
+		double InBatchDeadline = 0.0);
 
 	bool FindCave(
 		const FVoxelGenerationTileKey& InKey,
@@ -535,10 +555,14 @@ private:
 		THydrologyFactStorage<ResultType, KeyType> FPlanShard::* InStorage,
 		TFunctionRef<bool(THydrologyFactOwner<BuildType, ResultType>&, FString&)> InInitialize,
 		TFunctionRef<EVoxelHydrologyRegionStep(THydrologyFactOwner<BuildType, ResultType>&, FString&)> InAdvance,
-		TSharedPtr<const ResultType, ESPMode::ThreadSafe>& OutResult, FString& OutError, const TAtomic<bool>* InCancel);
+		TSharedPtr<const ResultType, ESPMode::ThreadSafe>& OutResult, FString& OutError, const TAtomic<bool>* InCancel,
+		double InBatchDeadline = 0.0);
 
     void CancelHydrologyDependencies(uint64 InWorldEpoch, const FGuid& InOwnerId,
         uint64 InOwnerIncarnation, uint64 InAttemptId);
+
+	void CancelHydrologyCoverageBuild(const FVoxelHydrologyRegionKey& InKey, uint64 InWorldEpoch,
+		const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId);
 
 	int32 NaturalShardIndex(const FIntPoint& InKey) const;
 
@@ -592,6 +616,7 @@ private:
 
 	TAtomic<uint64> HydrologyGeneration{1};
 	TAtomic<uint64> HydrologyRetirementRevision{1};
+	TAtomic<uint64> PlanAvailabilityRevision{1};
 	TAtomic<uint64> HydrologyControlPublicationRevision{0};
 	TAtomic<bool> bHydrologyResetting{false};
 	uint64 HydrologyRecipeHash = 0;

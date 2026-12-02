@@ -11,6 +11,7 @@ struct WHFRAMEWORK_API FVoxelHydrologyLocalCell
 	bool bHasParent = false;
 	int32 ChannelWaterZ = MAX_int32;
 	int32 ReceiverFloorZ = MIN_int32;
+	int64 StepsToReceiver = 0;
 };
 
 struct WHFRAMEWORK_API FVoxelHydrologyLocalRunoff
@@ -43,7 +44,7 @@ public:
 	~FVoxelHydrologyLocalRunoffBuild();
 	FVoxelHydrologyLocalRunoffBuild(const FVoxelHydrologyLocalRunoffBuild&) = delete;
 	FVoxelHydrologyLocalRunoffBuild& operator=(const FVoxelHydrologyLocalRunoffBuild&) = delete;
-	bool Initialize(const FVoxelHydrologyRegionGraph& InGraph, FString& OutError);
+	bool Initialize(const FVoxelHydrologyRegionGraph& InGraph, FString& OutError, bool bInKeepFlowOrder = false);
 	EVoxelHydrologyRegionStep Advance(const FVoxelHydrologyRegionGraph& InGraph,
 		FVoxelHydrologyRegionGraphBuild::FReadCell InReadCell, FReadBoundary InReadBoundary,
 		int32 InWorkBudget, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
@@ -51,7 +52,7 @@ public:
 		const FVoxelHydrologyNetworkRunoff& InRunoff, FVoxelHydrologyRegionGraphBuild::FReadCell InReadCell,
 		int32 InWorkBudget, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
 	const FVoxelHydrologyLocalRunoff& GetResult() const;
-	FVoxelHydrologyLocalRunoff TakeResult();
+	FVoxelHydrologyLocalRunoff TakeResult(TArray<int32>* OutFlowOrder = nullptr);
 	uint64 GetAllocatedBytes() const;
 
 private:
@@ -94,7 +95,6 @@ private:
 
 	FIntPoint Position(int32 InIndex) const;
 	int32 IndexOf(const FIntPoint& InCell) const;
-	bool IsBoundary(int32 InIndex) const;
 	bool EventLess(const FEvent& InFirst, const FEvent& InSecond) const;
 	bool Push(const FEvent& InEvent, FString& OutError);
 	FEvent Pop();
@@ -108,6 +108,7 @@ private:
 	TArray<int32> Queue;
 	FEvent ActiveEvent;
 	EStage Stage = EStage::None;
+	bool bKeepFlowOrder = false;
 	uint64 InputFingerprint = 0;
 	uint64 CapturedInputFingerprint = 0;
 	int32 CellCount = 0;

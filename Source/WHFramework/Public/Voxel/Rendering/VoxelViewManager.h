@@ -32,6 +32,7 @@ struct FVoxelCoverageBox;
 struct FVoxelCoverageRect;
 struct FVoxelRepresentationInvalidate;
 struct FVoxelRepresentationReply;
+struct FVoxelRemoteCoarseInput;
 struct FVoxelSectionMeshResult;
 struct FVoxelSectionSnapshot;
 struct FVoxelSectionStamp;
@@ -78,6 +79,7 @@ struct WHFRAMEWORK_API FVoxelTerrainTargetReadiness
 	uint64 MeshBytes = 0;
 	bool bMeshMetricsAvailable = false;
 	uint64 NativeTriangles = 0;
+	uint64 RetainedCoarseTriangles = 0;
 	bool bNativeGeometryReady = false;
 	bool bNativeKnownEmpty = false;
 	bool bDataReady = false;
@@ -164,6 +166,7 @@ public:
 
 	bool ApplyRemoteRepresentation(
 		const FVoxelRepresentationReply& InReply,
+		const FVoxelTerrainGeometry& InExpected,
 		FString& OutError);
 
 	bool InvalidateRemoteRepresentations(const FVoxelRepresentationInvalidate& InInvalidate,
@@ -271,6 +274,7 @@ private:
 		FVoxelGenerationBounds ExternalModelOwners;
 		uint64 ExternalModelWindowSignature = 0;
 		uint64 ExternalModelInterestRevision = 0;
+		uint64 RejectedNaturalProofMeshRevision = 0;
 		TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 		FVoxelGenerationConsumerKey Consumer;
 		FVoxelTaskStamp SubmittedStamp;
@@ -286,9 +290,12 @@ private:
 		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> SamplesReady;
 		TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> RenderGeometry;
 		TSharedPtr<const FVoxelFineShardEvidence, ESPMode::ThreadSafe> RenderEvidence;
-		// 合法 Fine Shard 最大 64 cells，最多 4^3 个 16-cell Atom；容量随 Slot 一次授予。
-		TArray<TSharedPtr<FVoxelTerrainRenderAtom, ESPMode::ThreadSafe>, TInlineAllocator<64>> RenderAtoms;
-		FGuid RenderTransactions[64] = {};
+		// 发布分片最大 64 cells，按实际区段边长为每个成员预留引用和事务号。
+		static constexpr int32 MaximumAtomsPerAxis = 64 / VoxelBlock::Size;
+		static constexpr int32 MaximumAtoms = MaximumAtomsPerAxis * MaximumAtomsPerAxis * MaximumAtomsPerAxis;
+		static_assert(MaximumAtoms > 0 && MaximumAtoms <= 64 && 64 % VoxelBlock::Size == 0);
+		TArray<TSharedPtr<FVoxelTerrainRenderAtom, ESPMode::ThreadSafe>, TInlineAllocator<MaximumAtoms>> RenderAtoms;
+		FGuid RenderTransactions[MaximumAtoms] = {};
 		EVoxelTerrainResourceAdmission RenderAdmission = EVoxelTerrainResourceAdmission::Granted;
 		uint64 RenderCapacityVersion = 0;
 		bool bWaitingRenderBootstrap = false;
@@ -303,6 +310,14 @@ private:
 		bool bRenderPrepared = false;
 		bool bPresentationComplete = false;
 		bool bCycleNeedsPresentation = false;
+		enum class EBatchPublication : uint8
+		{
+			Eligible,
+			Queued,
+			Batched,
+			RetryIndividually
+		};
+		EBatchPublication BatchPublication = EBatchPublication::Eligible;
 		double PresentationQueuedAt = 0.0;
 		int32 PresentationQueueIndex = INDEX_NONE;
 		uint8 PresentationQueueBand = 0;
@@ -310,6 +325,9 @@ private:
 		uint64 QueueSequence = 0;
 		bool bSubmitted = false;
 		bool bDependencyWake = true;
+		int32 AdmissionQueueIndex = INDEX_NONE;
+		uint8 AdmissionQueueBand = 0;
+		uint64 LastAdmissionScan = 0;
 		int32 OrderIndex = INDEX_NONE;
 	};
 	void RefreshExternalModelWindows(const FVoxelFineShardKey& InKey, FFineShardSlot& InOutSlot);
@@ -327,19 +345,57 @@ private:
 	FGuid FineShardOwnerId = FGuid::NewGuid();
 	uint64 NextFineShardIncarnation = 0;
 	uint64 NextFineShardSequence = 0;
-	int32 FineShardAdmissionCursor = 0;
-	int32 CriticalFineShardAdmissionCursor = 0;
-	TOptional<FVoxelFineShardKey> FineShardAdmissionContinuation;
+	struct FFineShardAdmissionLane
+	{
+		static constexpr int32 MaximumPending = 32;
+		int32 DiscoveryCursor = 0;
+		int32 PendingCursor = 0;
+		int32 RefreshCursor = 0;
+		TArray<FVoxelFineShardKey, TFixedAllocator<MaximumPending>> Pending;
+	};
+	TWeakPtr<const FVoxelTerrainPublicationInputs, ESPMode::ThreadSafe> FineShardAdmissionInputs;
+	FFineShardAdmissionLane CriticalFineShardAdmissions;
+	FFineShardAdmissionLane BackgroundFineShardAdmissions;
+	struct FFineShardWorkQueue
+	{
+		TArray<int32> Slots;
+		int32 Cursor = 0;
+	};
+	// 0 为等待外部容量释放的槽，其余队列按真实服务带分组；每个槽至多占一个位置。
+	FFineShardWorkQueue FineShardWorkQueues[int32(EVoxelTerrainServiceBand::Count)];
+	int32 FineShardReadyCount = 0;
+	int32 NextFineAdmissionBand = 1;
+	uint64 FineShardScanSerial = 0;
 	uint64 FineShardAdmissionScans = 0;
 	uint64 FineShardAdmissionAttempts = 0;
-	uint64 FineShardAdmissionContinuationAttempts = 0;
+	uint64 FineAirProofAccepted = 0;
+	uint64 FineEnclosedProofAccepted = 0;
+	uint64 FineShardReadyAttempts = 0;
 	int32 FineShardPresentationCursor = 0;
 	FVoxelTerrainWorkSelection FineShardAdmissionSelection;
 	FVoxelTerrainWorkSelection FineShardPresentationSelection;
 	double FineShardAdmissionCostMicroseconds = 50.0;
 	double FineShardPresentationCostMicroseconds = 25.0;
 	void ProcessFineShardAdmissions(double InDeadline);
-	void PrepareFineShardPresentations(double InDeadline = MAX_dbl);
+	void SetFineShardWorkQueue(FFineShardSlot& InSlot, int32 InBand);
+	void RefreshFineShardWorkQueue(const FVoxelFineShardKey& InKey);
+	void WakeFineShardNaturalProofs(const FIntVector& InSection);
+	bool IsFineShardWantedByAnyWindow(const FVoxelFineShardKey& InKey, bool bRenderOnly = false) const;
+	struct FFinePresentationBatch
+	{
+		TArray<TSharedPtr<const FVoxelTerrainRenderAtom, ESPMode::ThreadSafe>, TFixedAllocator<8>> Atoms;
+		FVoxelTerrainServicePriority Priority;
+		double FirstQueued = 0.0;
+		bool bRequiresCollision = false;
+	};
+	struct FFinePresentationBatches
+	{
+		FFinePresentationBatch Lanes[int32(EVoxelTerrainServiceBand::Count)][2];
+		int32 ConsecutiveMovementPreparations = 0;
+	};
+	bool PrepareFineShardPresentations(double InDeadline = MAX_dbl, FFinePresentationBatches* InBatches = nullptr);
+	void FlushFinePresentations(FFinePresentationBatch& InBatch);
+	bool IsFinePresentationInputCurrent(const FIntVector& InSection, const FVoxelFineOwnerEvidence& InEvidence) const;
 	const FVoxelTerrainServicePriority* FindFineShardServicePriority(const FVoxelFineShardKey& InKey) const;
 	void EnqueueFinePresentation(const FVoxelFineShardKey& InKey);
 	void ReleasePresentedFineGeometry(const FVoxelFineShardKey& InKey, FFineShardSlot& InSlot);
@@ -513,13 +569,13 @@ private:
 	{
 		bool bScoped = false;
 		TArray<FBox> ScopeBoxes;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> FineBoxes;
-		TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> HeightfieldBoxes;
 		TArray<FVoxelCoverageRect> RecheckCoverageRects;
 	};
 	bool NeedsInitialPublication(const FVoxelPublishGroupKey& InKey, FVoxelViewSourceId InSource, bool bInVisible) const;
 	FVoxelGameThreadContinuation PublishInitialSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
 	FVoxelGameThreadContinuation PublishDynamicSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
+	FVoxelGameThreadContinuation GatherPresentedCoarseSpansSteps(const FVoxelCoverageRect& Rect, const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys,
+		const TSet<FVoxelMacroTileKey>& LocalMacroKeys, TArray<FBox>& Spans) const;
 	FVoxelGameThreadContinuation UpdatePublicationCoverageSteps(const FPublicationSources& InSources, const FGuid& InGroup, FVoxelViewSourceId InSource,
 		TArray<FBox> InBoxes, TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommon = nullptr, bool bInRetainPresented = false,
 		bool bInKeepRetainedLocal = true);
@@ -593,6 +649,9 @@ private:
 		FName DataAdmissionGate;
 	};
 	mutable TMap<FVoxelTerrainSpatialKey, FRepresentationAttempt> RepresentationAttempts;
+	TMap<FVoxelTerrainSpatialKey, TSharedPtr<FVoxelRemoteCoarseInput, ESPMode::ThreadSafe>> RemoteCoarseInputs;
+	TSharedPtr<const FVoxelRemoteCoarseInput, ESPMode::ThreadSafe> GetRemoteCoarseInput(
+		const FVoxelTerrainGeometry& InGeometry, uint64 InRequiredRevision);
 	uint64 AppliedInterestRevision = 0;
 	bool bTerrainBuildStageDirty = true;
 	bool bTaskPrioritiesDirty = false;
@@ -608,6 +667,7 @@ private:
 	bool bConsumingPublicationInputs = false;
 	const FVoxelInterestSet& GetViewInterest() const;
 	const FVoxelInterestSet& GetFineBuildInterest(const FVoxelFineShardKey& InKey) const;
+	const FVoxelFineShardDemand* FindFineDemand(const FVoxelInterestSet& InInterest, const FVoxelFineShardKey& InKey) const;
 	uint64 PendingInterestRevision = 0;
 	int32 InterestInputPhase = 0;
 	int32 InterestInputCursor = 0;

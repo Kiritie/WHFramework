@@ -702,7 +702,7 @@ bool UVoxelSceneRegion::RestoreActors(
 	}
 	// Validate the whole actor cut before project restoration can publish side effects.
 	if (!RestoreProjectData(ProjectData, OutError)) return false;
-	for (auto& Record : Records) PendingActors.Add(Record.Id, MoveTemp(Record.Data));
+	for (auto& Record : Records) if (ShouldKeepRestoredActor(Record.Id)) PendingActors.Add(Record.Id, MoveTemp(Record.Data));
 
 	bSceneReady = true;
 	bSceneLoading = false;

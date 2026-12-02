@@ -1,12 +1,23 @@
 #include "Voxel/Generation/Hydrology/VoxelHydrology.h"
 
+#include "Algo/AnyOf.h"
+#include "ProfilingDebugging/CountersTrace.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Voxel/Task/VoxelTerrainParallel.h"
 #include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationRecipe.h"
 
+#include <atomic>
+
 namespace
 {
+    TRACE_DECLARE_ATOMIC_INT_COUNTER(HydrologyHeightNoiseSamples, TEXT("Voxel/Hydrology/Height Noise Samples"));
+    TRACE_DECLARE_ATOMIC_INT_COUNTER(HydrologyHeightNoiseLatticeLoads, TEXT("Voxel/Hydrology/Height Noise Lattice Loads"));
+    TRACE_DECLARE_ATOMIC_INT_COUNTER(HydrologyHeightReusedCells, TEXT("Voxel/Hydrology/Height Reused Cells"));
+
     int32 NextHydrologyCapacity(const int32 InRequired, const int32 InCapacity)
     {
         return int32(FMath::Min<int64>(MAX_int32,
@@ -166,155 +177,31 @@ namespace
     {
         int32 SpillPlane = 0;
         uint32 Index = 0;
-        FIntPoint WorldCell = FIntPoint::ZeroValue;
+        bool operator<(const FHydrologyHeapEntry& Other) const
+        {
+            // The grid origin is fixed. Row-major index orders valid cells by world Y and then world X.
+            return SpillPlane != Other.SpillPlane ? SpillPlane < Other.SpillPlane : Index < Other.Index;
+        }
     };
 
-    FIntPoint ResolveWorldCell(
-        const FVoxelDrainageInput& InInput,
-        uint32 InIndex)
+    struct FHydrologyDrainageView
     {
-        return InInput.WorldMinCell +
-            FIntPoint(
-                static_cast<int32>(
-                    InIndex %
-                    static_cast<uint32>(
-                        InInput.Width)),
-                static_cast<int32>(
-                    InIndex /
-                    static_cast<uint32>(
-                        InInput.Width)));
-    }
+        FIntPoint WorldMinCell;
+        int32 Width;
+        int32 Height;
+        TConstArrayView<int32> GroundPlane;
+        TConstArrayView<uint32> RainWeight;
+        TConstArrayView<uint8> Allowed;
+        const TMap<uint32, int32>& Outlets;
+    };
 
-    bool IsWorldCellLess(
-        const FIntPoint& InA,
-        const FIntPoint& InB)
+    bool IsOwnedLakeSink(const FVoxelHydrologyGrid& InGrid, const uint32 InSink, const int32 RegionSide,
+        const FVoxelHydrologyRegionKey& InOwner)
     {
-        if (InA.Y != InB.Y)
-        {
-            return InA.Y < InB.Y;
-        }
-
-        return InA.X < InB.X;
-    }
-
-    bool HydrologyHeapLess(
-        const FHydrologyHeapEntry& InA,
-        const FHydrologyHeapEntry& InB)
-    {
-        if (InA.SpillPlane !=
-            InB.SpillPlane)
-        {
-            return InA.SpillPlane <
-                InB.SpillPlane;
-        }
-
-        return IsWorldCellLess(
-            InA.WorldCell,
-            InB.WorldCell);
-    }
-
-    bool HydrologyHeapPush(
-        TArray<FHydrologyHeapEntry>& InOutHeap,
-        const FHydrologyHeapEntry& InEntry,
-        FVoxelGenerationWorkspace& InWorkspace,
-        FString& OutError)
-    {
-        if (InOutHeap.Num() == InOutHeap.Max() && !InWorkspace.ReserveArray(InOutHeap,
-            NextHydrologyCapacity(InOutHeap.Num() + 1, InOutHeap.Max()), OutError))
-        {
-            return false;
-        }
-        int32 Child =
-            InOutHeap.Add(InEntry);
-
-        while (Child > 0)
-        {
-            const int32 Parent =
-                (Child - 1) / 2;
-
-            if (!HydrologyHeapLess(
-                InOutHeap[Child],
-                InOutHeap[Parent]))
-            {
-                break;
-            }
-
-            Swap(
-                InOutHeap[Child],
-                InOutHeap[Parent]);
-
-            Child = Parent;
-        }
-        return true;
-    }
-
-    bool HydrologyHeapPop(
-        TArray<FHydrologyHeapEntry>& InOutHeap,
-        FHydrologyHeapEntry& OutEntry)
-    {
-        if (InOutHeap.IsEmpty())
-        {
-            return false;
-        }
-
-        OutEntry =
-            InOutHeap[0];
-
-        if (InOutHeap.Num() == 1)
-        {
-            InOutHeap.Reset();
-            return true;
-        }
-
-        InOutHeap[0] =
-            InOutHeap.Last();
-
-        InOutHeap.SetNum(
-            InOutHeap.Num() - 1,
-            EAllowShrinking::No);
-
-        int32 Parent = 0;
-
-        while (true)
-        {
-            const int32 Left =
-                Parent * 2 + 1;
-
-            if (Left >=
-                InOutHeap.Num())
-            {
-                break;
-            }
-
-            const int32 Right =
-                Left + 1;
-
-            int32 Best = Left;
-
-            if (Right <
-                    InOutHeap.Num() &&
-                HydrologyHeapLess(
-                    InOutHeap[Right],
-                    InOutHeap[Left]))
-            {
-                Best = Right;
-            }
-
-            if (!HydrologyHeapLess(
-                InOutHeap[Best],
-                InOutHeap[Parent]))
-            {
-                break;
-            }
-
-            Swap(
-                InOutHeap[Best],
-                InOutHeap[Parent]);
-
-            Parent = Best;
-        }
-
-        return true;
+        if (InGrid.OceanOutlets.Contains(InSink)) return false;
+        const FIntPoint Cell = InGrid.ToWorldHydrologyCell(InSink);
+        return VoxelGeneration::FloorDivide(Cell.X, RegionSide) == InOwner.Coordinate.X &&
+            VoxelGeneration::FloorDivide(Cell.Y, RegionSide) == InOwner.Coordinate.Y;
     }
 
     int32 SmoothQ16(
@@ -340,8 +227,9 @@ namespace
     }
 }
 
-bool VoxelHydrology::BuildDrainage(
-    const FVoxelDrainageInput& InInput,
+template<bool bCollectRunoff>
+static bool BuildHydrologyDrainage(
+    const FHydrologyDrainageView& InInput,
     FVoxelDrainageResult& OutResult,
     FString& OutError,
     const TAtomic<bool>* InCancel)
@@ -371,236 +259,132 @@ bool VoxelHydrology::BuildDrainage(
         return false;
     }
 
-    for (int32 Index = 0;
-        Index < Count;
-        ++Index)
+    constexpr int32 MaximumRanges = 16;
+    constexpr int32 CellsPerRange = 16384;
+    const int32 RangeCount = FMath::Min(MaximumRanges, FMath::DivideAndRoundUp(Count, CellsPerRange));
+    int32 AllowedByRange[MaximumRanges]{};
+    VoxelTerrainParallel::ForRanges(RangeCount, 1, [&](int32 First, int32 Last)
     {
-        if (InInput.GroundPlane[Index] <
-                HydrologyMinPlane ||
-            InInput.GroundPlane[Index] >
-                HydrologyMaxPlane ||
-            InInput.RainWeight[Index] >
-                10000 ||
-            InInput.Allowed[Index] > 1)
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyDrainageValidateRanges);
+        for (int32 Range = First; Range < Last; ++Range)
         {
-            OutError =
-                TEXT("Drainage value outside bounds");
-
-            return false;
+            const int32 Begin = int32(int64(Count) * Range / RangeCount);
+            const int32 End = int32(int64(Count) * (Range + 1) / RangeCount);
+            int32 Allowed = 0;
+            for (int32 Index = Begin; Index < End; ++Index)
+            {
+                if ((Index & 1023) == 0 && IsCanceled(InCancel)) return;
+                if (InInput.GroundPlane[Index] < HydrologyMinPlane || InInput.GroundPlane[Index] > HydrologyMaxPlane ||
+                    InInput.RainWeight[Index] > 10000 || InInput.Allowed[Index] > 1)
+                {
+                    Allowed = INDEX_NONE;
+                    break;
+                }
+                Allowed += InInput.Allowed[Index];
+            }
+            AllowedByRange[Range] = Allowed;
         }
+    });
+    if (IsCanceled(InCancel)) { OutError = TEXT("Canceled"); return false; }
+    int32 AllowedCount = 0;
+    for (int32 Range = 0; Range < RangeCount; ++Range)
+    {
+        if (AllowedByRange[Range] == INDEX_NONE) { OutError = TEXT("Drainage value outside bounds"); return false; }
+        AllowedCount += AllowedByRange[Range];
     }
 
     FVoxelDrainageResult Result;
-    if (!VoxelGenerationAllocation::RetainArray(Result.SpillPlane, Count, OutError) ||
-        !VoxelGenerationAllocation::RetainArray(Result.Parent, Count, OutError) ||
-        !VoxelGenerationAllocation::RetainArray(Result.Accumulation, Count, OutError) ||
-        !VoxelGenerationAllocation::RetainArray(Result.SettledOrder, Count, OutError))
+    ON_SCOPE_EXIT
     {
-        return false;
+        VoxelGenerationAllocation::FreeRetainedArray(Result.SpillPlane);
+        VoxelGenerationAllocation::FreeRetainedArray(Result.Parent);
+        VoxelGenerationAllocation::FreeRetainedArray(Result.Accumulation);
+        VoxelGenerationAllocation::FreeRetainedArray(Result.SettledOrder);
+    };
+    if (!VoxelGenerationAllocation::RetainArray(Result.Parent, Count, OutError)) return false;
+    constexpr int32 Unreached = -2;
+    Result.Parent.Init(Unreached, Count);
+    if constexpr (bCollectRunoff)
+    {
+        if (!VoxelGenerationAllocation::RetainArray(Result.SpillPlane, Count, OutError) ||
+            !VoxelGenerationAllocation::RetainArray(Result.Accumulation, Count, OutError) ||
+            !VoxelGenerationAllocation::RetainArray(Result.SettledOrder, Count, OutError)) return false;
+        Result.SpillPlane.Init(MAX_int32, Count);
+        Result.Accumulation.Init(0, Count);
     }
-
-    Result.SpillPlane.Init(
-        MAX_int32,
-        Count);
-
-    Result.Parent.Init(
-        -2,
-        Count);
-
-    Result.Accumulation.Init(
-        0,
-        Count);
 
     FVoxelGenerationWorkspace Workspace;
-    TArray<uint8> Settled;
-    TArray<uint8> Terminal;
     TArray<FHydrologyHeapEntry> Heap;
-    TArray<uint32> SortedOutletIndices;
-    if (!Workspace.ReserveArray(Settled, Count, OutError) ||
-        !Workspace.ReserveArray(Terminal, Count, OutError) ||
-        !Workspace.ReserveArray(Heap, InInput.Outlets.Num(), OutError) ||
-        !Workspace.ReserveArray(SortedOutletIndices, InInput.Outlets.Num(), OutError))
+    if (!Workspace.ReserveArray(Heap, InInput.Outlets.Num(), OutError)) return false;
+    for (const auto& Outlet : InInput.Outlets)
     {
+        if ((Heap.Num() & 1023) == 0 && IsCanceled(InCancel)) { OutError = TEXT("Canceled"); return false; }
+        const uint32 Index = Outlet.Key;
+        if (Index >= uint32(Count) || !InInput.Allowed[Index] || Outlet.Value < HydrologyMinPlane || Outlet.Value > HydrologyMaxPlane)
+        {
+            OutError = TEXT("Invalid outlet");
+            return false;
+        }
+        const int32 Plane = FMath::Max(InInput.GroundPlane[Index], Outlet.Value);
+        Result.Parent[Index] = INDEX_NONE;
+        if constexpr (bCollectRunoff) Result.SpillPlane[Index] = Plane;
+        Heap.Add({Plane, Index});
+    }
+    // All outlets are unique and enter together. The heap has a total ordering independently of map iteration.
+    Heap.Heapify();
+
+    int32 Reached = Heap.Num();
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyDrainageFlood);
+        const uint32 Width = uint32(InInput.Width);
+        const bool bAllAllowed = AllowedCount == Count;
+        while (!Heap.IsEmpty())
+        {
+            if (IsCanceled(InCancel)) { OutError = TEXT("Canceled"); return false; }
+            FHydrologyHeapEntry Entry;
+            Heap.HeapPop(Entry, EAllowShrinking::No);
+            const uint32 Index = Entry.Index;
+            if constexpr (bCollectRunoff)
+            {
+                Result.SettledOrder.Add(Index);
+                Result.Accumulation[Index] = InInput.RainWeight[Index];
+            }
+            const uint32 X = Index % Width;
+            uint32 Neighbors[4];
+            int32 Length = 0;
+            if (X + 1 < Width) Neighbors[Length++] = Index + 1;
+            if (X > 0) Neighbors[Length++] = Index - 1;
+            if (Index < uint32(Count) - Width) Neighbors[Length++] = Index + Width;
+            if (Index >= Width) Neighbors[Length++] = Index - Width;
+            for (int32 Face = 0; Face < Length; ++Face)
+            {
+                const uint32 Next = Neighbors[Face];
+                if (Result.Parent[Next] != Unreached || (!bAllAllowed && !InInput.Allowed[Next])) continue;
+                // Popped planes never decrease, and entry into this cell costs max(plane, the same ground).
+                // Its first predecessor already minimizes that value and is the original equal-plane winner.
+                const int32 Plane = FMath::Max(Entry.SpillPlane, InInput.GroundPlane[Next]);
+                if (Heap.Num() == Heap.Max() && !Workspace.ReserveArray(Heap,
+                    NextHydrologyCapacity(Heap.Num() + 1, Heap.Max()), OutError)) return false;
+                Heap.HeapPush(FHydrologyHeapEntry{Plane, Next});
+                Result.Parent[Next] = int32(Index);
+                if constexpr (bCollectRunoff) Result.SpillPlane[Next] = Plane;
+                ++Reached;
+            }
+        }
+    }
+    if (Reached != AllowedCount)
+    {
+        OutError = TEXT("Allowed drainage component has no certified outlet");
         return false;
     }
-    Settled.Init(
-        0,
-        Count);
 
-    Terminal.Init(
-        0,
-        Count);
-
-    for (const auto& Pair : InInput.Outlets)
+    if constexpr (bCollectRunoff)
     {
-        SortedOutletIndices.Add(Pair.Key);
-    }
-
-    SortedOutletIndices.Sort();
-
-    for (uint32 Index :
-        SortedOutletIndices)
-    {
-        const int32* WaterPlane =
-            InInput.Outlets.Find(Index);
-
-        if (!WaterPlane ||
-            Index >=
-                static_cast<uint32>(Count) ||
-            InInput.Allowed[Index] == 0 ||
-            *WaterPlane <
-                HydrologyMinPlane ||
-            *WaterPlane >
-                HydrologyMaxPlane)
+        for (int32 OrderIndex = Result.SettledOrder.Num() - 1; OrderIndex >= 0; --OrderIndex)
         {
-            OutError =
-                TEXT("Invalid outlet");
-
-            return false;
-        }
-
-        Terminal[Index] = 1;
-
-        Result.SpillPlane[Index] =
-            FMath::Max(
-                InInput.GroundPlane[Index],
-                *WaterPlane);
-
-        Result.Parent[Index] = -1;
-
-        if (!HydrologyHeapPush(
-            Heap,
-            {
-                Result.SpillPlane[Index],
-                Index,
-                ResolveWorldCell(
-                    InInput,
-                    Index)
-            }, Workspace, OutError))
-        {
-            return false;
-        }
-    }
-
-    FHydrologyHeapEntry Entry;
-
-    while (HydrologyHeapPop(
-        Heap,
-        Entry))
-    {
-        if (IsCanceled(InCancel))
-        {
-            OutError = TEXT("Canceled");
-            return false;
-        }
-
-        const uint32 Index =
-            Entry.Index;
-
-        if (Settled[Index] != 0 ||
-            Entry.SpillPlane !=
-                Result.SpillPlane[Index])
-        {
-            continue;
-        }
-
-        Settled[Index] = 1;
-
-        Result.SettledOrder.Add(
-            Index);
-
-        Result.Accumulation[Index] =
-            InInput.RainWeight[Index];
-
-        for (uint8 Face = 0;
-            Face < 4;
-            ++Face)
-        {
-            uint32 Neighbor = 0;
-
-            if (!TryGetNeighbor(
-                    Index,
-                    Face,
-                    InInput.Width,
-                    InInput.Height,
-                    Neighbor) ||
-                InInput.Allowed[Neighbor] == 0 ||
-                Settled[Neighbor] != 0 ||
-                Terminal[Neighbor] != 0)
-            {
-                continue;
-            }
-
-            const int32 Candidate =
-                FMath::Max(
-                    Entry.SpillPlane,
-                    InInput.GroundPlane[Neighbor]);
-
-            if (Candidate <
-                Result.SpillPlane[Neighbor])
-            {
-                Result.SpillPlane[Neighbor] =
-                    Candidate;
-
-                Result.Parent[Neighbor] =
-                    static_cast<int32>(Index);
-
-                if (!HydrologyHeapPush(
-                    Heap,
-                    {
-                        Candidate,
-                        Neighbor,
-                        ResolveWorldCell(
-                            InInput,
-                            Neighbor)
-                    }, Workspace, OutError))
-                {
-                    return false;
-                }
-            }
-
-            /**
-             * Equal Candidate 不改 Parent。
-             *
-             * 因为 Heap tie-break 固定为
-             * (SpillPlane, Index)，
-             * 首个 settled predecessor
-             * 是稳定且无环的。
-             */
-        }
-    }
-
-    for (int32 Index = 0;
-        Index < Count;
-        ++Index)
-    {
-        if (InInput.Allowed[Index] != 0 &&
-            Settled[Index] == 0)
-        {
-            OutError =
-                TEXT(
-                    "Allowed drainage component "
-                    "has no certified outlet");
-
-            return false;
-        }
-    }
-
-    for (int32 OrderIndex =
-            Result.SettledOrder.Num() - 1;
-        OrderIndex >= 0;
-        --OrderIndex)
-    {
-        const uint32 Index =
-            Result.SettledOrder[OrderIndex];
-
-        const int32 Parent =
-            Result.Parent[Index];
-
-        if (Parent >= 0)
-        {
-            Result.Accumulation[Parent] +=
-                Result.Accumulation[Index];
+            const uint32 Index = Result.SettledOrder[OrderIndex];
+            const int32 Parent = Result.Parent[Index];
+            if (Parent >= 0) Result.Accumulation[Parent] += Result.Accumulation[Index];
         }
     }
 
@@ -613,6 +397,14 @@ bool VoxelHydrology::BuildDrainage(
 
     OutError.Reset();
     return true;
+}
+
+bool VoxelHydrology::BuildDrainage(const FVoxelDrainageInput& InInput, FVoxelDrainageResult& OutResult,
+    FString& OutError, const TAtomic<bool>* InCancel)
+{
+    const FHydrologyDrainageView View{InInput.WorldMinCell, InInput.Width, InInput.Height,
+        InInput.GroundPlane, InInput.RainWeight, InInput.Allowed, InInput.Outlets};
+    return BuildHydrologyDrainage<true>(View, OutResult, OutError, InCancel);
 }
 
 bool VoxelHydrology::TraceDrainage(
@@ -1162,15 +954,9 @@ FVoxelHydrologyGenerator::FVoxelHydrologyGenerator(
 {
 }
 
-bool FVoxelHydrologyGenerator::BuildHeightGrid(
-    const FVoxelHydrologyRegionKey& InKey,
-    FVoxelHydrologyGrid& OutGrid,
-    FString& OutError,
-    const TAtomic<bool>* InCancel) const
+bool FVoxelHydrologyGenerator::DescribeTopology(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& Settings,
+    FVoxelHydrologyGrid& Grid, FIntPoint& OutCoreMin, FIntPoint& OutCoreMax, FString& OutError)
 {
-    const FVoxelGenerationSettings& Settings =
-        Recipe->Settings;
-
     const int32 RegionSide =
         Settings.HydrologyRegionSide;
 
@@ -1192,7 +978,11 @@ bool FVoxelHydrologyGenerator::BuildHeightGrid(
     const int64 DomainMax = VoxelGeneration::FloorDivideWide(VoxelGeneration::WorldCellMaxExclusive - 1, Settings.HydrologyCellSize) + 1;
     const FInt64Vector2 GridMin(FMath::Max(CoreMin.X - Halo, DomainMin), FMath::Max(CoreMin.Y - Halo, DomainMin));
     const FInt64Vector2 GridMax(FMath::Min(CoreMax.X + Halo, DomainMax), FMath::Min(CoreMax.Y + Halo, DomainMax));
-    FVoxelHydrologyGrid Grid;
+    const int64 CellSize = Settings.HydrologyCellSize;
+    OutCoreMin = FIntPoint(int32(FMath::Max(CoreMin.X * CellSize, VoxelGeneration::WorldCellMin)),
+        int32(FMath::Max(CoreMin.Y * CellSize, VoxelGeneration::WorldCellMin)));
+    OutCoreMax = FIntPoint(int32(FMath::Min(CoreMax.X * CellSize, VoxelGeneration::WorldCellMaxExclusive)),
+        int32(FMath::Min(CoreMax.Y * CellSize, VoxelGeneration::WorldCellMaxExclusive)));
 
     Grid.WorldMinCell =
         FIntPoint(int32(GridMin.X), int32(GridMin.Y));
@@ -1205,6 +995,21 @@ bool FVoxelHydrologyGenerator::BuildHeightGrid(
 
     Grid.CellSize =
         Settings.HydrologyCellSize;
+
+    return true;
+}
+
+bool FVoxelHydrologyGenerator::BuildHeightGrid(
+    const FVoxelHydrologyRegionKey& InKey,
+    FVoxelHydrologyGrid& OutGrid, FIntPoint& OutCoreMin, FIntPoint& OutCoreMax,
+    FString& OutError,
+    const TAtomic<bool>* InCancel, const FFindHeightSource* InFindHeights) const
+{
+    const FVoxelGenerationSettings& Settings =
+        Recipe->Settings;
+
+    FVoxelHydrologyGrid Grid;
+    if (!DescribeTopology(InKey, Settings, Grid, OutCoreMin, OutCoreMax, OutError)) return false;
 
     const int32 Count =
         Grid.Width *
@@ -1226,64 +1031,110 @@ bool FVoxelHydrologyGenerator::BuildHeightGrid(
         1,
         Count);
 
-    for (int32 LocalY = 0;
-        LocalY < Grid.Height;
-        ++LocalY)
+    FIntPoint FirstWorld, LastWorld;
+    if (!Grid.TryToWorldVoxelXY(0, FirstWorld) || !Grid.TryToWorldVoxelXY(Count - 1, LastWorld))
     {
-        if (InCancel &&
-            InCancel->Load())
+        OutError = TEXT("Invalid hydrology grid cell outside world domain");
+        return false;
+    }
+    struct FHeightOverlap
+    {
+        TSharedPtr<const FVoxelHydrologyPlan, ESPMode::ThreadSafe> Source;
+        FIntRect Bounds;
+        FIntPoint SourceMin;
+    };
+    TArray<FHeightOverlap, TInlineAllocator<4>> Overlaps;
+    if (InFindHeights && Settings.HydrologyHaloCells > 0)
+    {
+        const FIntPoint Directions[] = { {-1, 0}, {1, 0}, {0, -1}, {0, 1} };
+        for (const FIntPoint& Direction : Directions)
         {
-            OutError = TEXT("Canceled");
-            return false;
+            const int64 X = int64(InKey.Coordinate.X) + Direction.X;
+            const int64 Y = int64(InKey.Coordinate.Y) + Direction.Y;
+            if (X < MIN_int32 || X > MAX_int32 || Y < MIN_int32 || Y > MAX_int32) continue;
+            TSharedPtr<const FVoxelHydrologyPlan, ESPMode::ThreadSafe> Source;
+            if (!(*InFindHeights)({FIntPoint(int32(X), int32(Y))}, Source) || !Source) continue;
+            const auto& Other = Source->Grid;
+            if (Other.CellSize != Grid.CellSize || Other.Width <= 0 || Other.Height <= 0 ||
+                int64(Other.Width) * Other.Height != Other.GroundPlane.Num() || Other.RainWeight.Num() != Other.GroundPlane.Num()) continue;
+            const int64 DX = int64(Other.WorldMinCell.X) - Grid.WorldMinCell.X;
+            const int64 DY = int64(Other.WorldMinCell.Y) - Grid.WorldMinCell.Y;
+            const FIntRect Bounds(int32(FMath::Clamp<int64>(DX, 0, Grid.Width)), int32(FMath::Clamp<int64>(DY, 0, Grid.Height)),
+                int32(FMath::Clamp<int64>(DX + Other.Width, 0, Grid.Width)), int32(FMath::Clamp<int64>(DY + Other.Height, 0, Grid.Height)));
+            if (Bounds.Min.X < Bounds.Max.X && Bounds.Min.Y < Bounds.Max.Y)
+                Overlaps.Add({MoveTemp(Source), Bounds, FIntPoint(int32(Bounds.Min.X - DX), int32(Bounds.Min.Y - DY))});
         }
-
-        for (int32 LocalX = 0;
-            LocalX < Grid.Width;
-            ++LocalX)
+    }
+    std::atomic<int32> LatticeLoads{0};
+    std::atomic<int32> ReusedCells{0};
+    const int32 RainPeriod = FMath::Max(8, Settings.ClimatePeriod / FMath::Max(1, Settings.HydrologyCellSize));
+    VoxelTerrainParallel::ForRanges(Grid.Height, 8, [&](int32 Begin, int32 End)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologySampleHeightRows);
+        FVoxelTerrainNoiseBatch Noise;
+        int32 Reused = 0;
+        ON_SCOPE_EXIT
         {
-            const uint32 Index =
-                Grid.ToIndex(
-                    LocalX,
-                    LocalY);
-
-            const FIntPoint HydroCell = Grid.ToWorldHydrologyCell(Index);
-            FIntPoint World;
-            if (!Grid.TryToWorldVoxelXY(Index, World))
+            LatticeLoads.fetch_add(Noise.GetLatticeLoads(), std::memory_order_relaxed);
+            ReusedCells.fetch_add(Reused, std::memory_order_relaxed);
+        };
+        for (int32 LocalY = Begin;
+            LocalY < End;
+            ++LocalY)
+        {
+            if (InCancel &&
+                InCancel->Load())
             {
-                OutError = TEXT("Invalid hydrology grid cell outside world domain");
-                return false;
+                return;
             }
-
-            Grid.GroundPlane[Index] =
-                Terrain->SampleSurfaceHeight(World.X, World.Y);
-
-            const int32 RainNoise =
-                VoxelGeneration::Noise2D(
-                    Settings.Seed,
-                    HydroCell.X,
-                    HydroCell.Y,
-                    FMath::Max(
-                        8,
-                        Settings.ClimatePeriod /
-                        FMath::Max(
-                            1,
-                            Settings.HydrologyCellSize)),
-                    0x485944524F524149ull);
-
-            /**
-             * 1..8。
-             * 不允许 0，否则大片区域不参与 accumulation。
-             */
-            Grid.RainWeight[Index] =
-                static_cast<uint32>(
-                    1 +
-                    FMath::Clamp(
-                        (RainNoise + 32768) *
-                        7 /
-                        65536,
-                        0,
-                        7));
+            const int32 HydroY = Grid.WorldMinCell.Y + LocalY;
+            const int32 WorldY = int32(FMath::Max(int64(HydroY) * Grid.CellSize, VoxelGeneration::WorldCellMin));
+            const int32 Row = LocalY * Grid.Width;
+            for (int32 LocalX = 0; LocalX < Grid.Width;)
+            {
+                int32 NextSampleEnd = Grid.Width;
+                const FHeightOverlap* Available = nullptr;
+                for (const FHeightOverlap& Overlap : Overlaps)
+                {
+                    if (LocalY < Overlap.Bounds.Min.Y || LocalY >= Overlap.Bounds.Max.Y || LocalX >= Overlap.Bounds.Max.X) continue;
+                    if (LocalX < Overlap.Bounds.Min.X) NextSampleEnd = FMath::Min(NextSampleEnd, Overlap.Bounds.Min.X);
+                    else if (!Available || Overlap.Bounds.Max.X > Available->Bounds.Max.X) Available = &Overlap;
+                }
+                if (Available)
+                {
+                    const auto& Other = Available->Source->Grid;
+                    const int32 Offset = (LocalY - Available->Bounds.Min.Y + Available->SourceMin.Y) * Other.Width +
+                        LocalX - Available->Bounds.Min.X + Available->SourceMin.X;
+                    const int32 Length = Available->Bounds.Max.X - LocalX;
+                    FMemory::Memcpy(Grid.GroundPlane.GetData() + Row + LocalX, Other.GroundPlane.GetData() + Offset, SIZE_T(Length) * sizeof(int32));
+                    FMemory::Memcpy(Grid.RainWeight.GetData() + Row + LocalX, Other.RainWeight.GetData() + Offset, SIZE_T(Length) * sizeof(uint32));
+                    LocalX += Length;
+                    Reused += Length;
+                    continue;
+                }
+                for (; LocalX < NextSampleEnd; ++LocalX)
+                {
+                    const int32 HydroX = Grid.WorldMinCell.X + LocalX;
+                    const int32 WorldX = int32(FMath::Max(int64(HydroX) * Grid.CellSize, VoxelGeneration::WorldCellMin));
+                    Grid.GroundPlane[Row + LocalX] = Terrain->SampleSurfaceHeight(WorldX, WorldY, Noise);
+                    const int32 Rain = Noise.Sample(EVoxelTerrainNoiseChannel::Rain, Settings.Seed, HydroX, HydroY, RainPeriod, 0x485944524F524149ull);
+                    Grid.RainWeight[Row + LocalX] = uint32(1 + FMath::Clamp((Rain + 32768) * 7 / 65536, 0, 7));
+                }
+            }
         }
+    });
+    Overlaps.Reset();
+    if (InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
+    const int32 Reused = ReusedCells.load(std::memory_order_relaxed);
+    const int64 NoiseSamples = int64(Count - Reused) * static_cast<uint8>(EVoxelTerrainNoiseChannel::Count);
+    const int32 GridLatticeLoads = LatticeLoads.load(std::memory_order_relaxed);
+    TRACE_COUNTER_ADD(HydrologyHeightNoiseSamples, NoiseSamples);
+    TRACE_COUNTER_ADD(HydrologyHeightNoiseLatticeLoads, GridLatticeLoads);
+    TRACE_COUNTER_ADD(HydrologyHeightReusedCells, Reused);
+    if (InKey.Coordinate == FIntPoint::ZeroValue)
+    {
+        UE_LOG(LogTemp, Display, TEXT("Voxel hydrology height noise: region=(0,0) cells=%d samples=%lld latticeLoads=%d reusedCells=%d"),
+            Count, NoiseSamples, GridLatticeLoads, Reused);
     }
 
     if (!AddOceanOutlets(Grid, OutError) || !AddCanonicalSinkOutlets(Grid, OutError))
@@ -1483,8 +1334,9 @@ bool FVoxelHydrologyGenerator::BuildTopology(
     const FVoxelHydrologyRegionKey& InKey,
     FVoxelHydrologyPlan& OutPlan,
     FString& OutError,
-    const TAtomic<bool>* InCancel) const
+    const TAtomic<bool>* InCancel, uint64 Epoch, uint64 Generation, const FFindHeightSource* InFindHeights) const
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyBuildTopology);
     const auto* Allocation = FVoxelGenerationAllocationScope::Get();
     if (!(Allocation ? Allocation->Check(OutError) : FVoxelGenerationAllocationScope::AllowPassive(OutError)))
     {
@@ -1493,23 +1345,11 @@ bool FVoxelHydrologyGenerator::BuildTopology(
     FVoxelHydrologyPlan Plan;
     Plan.Key = InKey;
 
-    FInt64Vector2 CoreMin, CoreMax;
-    if (!GetWorldHydrologyCore(InKey, Recipe->Settings, CoreMin, CoreMax))
-    {
-        OutError = TEXT("Invalid hydrology core outside world domain");
-        return false;
-    }
-    const int64 CellSize = Recipe->Settings.HydrologyCellSize;
-    Plan.CoreMin = FIntPoint(int32(FMath::Max(CoreMin.X * CellSize, VoxelGeneration::WorldCellMin)),
-        int32(FMath::Max(CoreMin.Y * CellSize, VoxelGeneration::WorldCellMin)));
-    Plan.CoreMax = FIntPoint(int32(FMath::Min(CoreMax.X * CellSize, VoxelGeneration::WorldCellMaxExclusive)),
-        int32(FMath::Min(CoreMax.Y * CellSize, VoxelGeneration::WorldCellMaxExclusive)));
-
     if (!BuildHeightGrid(
             InKey,
-            Plan.Grid,
+            Plan.Grid, Plan.CoreMin, Plan.CoreMax,
             OutError,
-            InCancel))
+            InCancel, InFindHeights))
     {
         return false;
     }
@@ -1519,58 +1359,29 @@ bool FVoxelHydrologyGenerator::BuildTopology(
     ON_SCOPE_EXIT
     {
         VoxelGenerationAllocation::FreeRetainedArray(Drainage.Parent);
-        VoxelGenerationAllocation::FreeRetainedArray(Drainage.SpillPlane);
-        VoxelGenerationAllocation::FreeRetainedArray(Drainage.SettledOrder);
-        VoxelGenerationAllocation::FreeRetainedArray(Drainage.Accumulation);
     };
-    FVoxelDrainageInput DrainageInput;
-    DrainageInput.WorldMinCell =
-        Plan.Grid.WorldMinCell;
-    DrainageInput.Width =
-        Plan.Grid.Width;
-    DrainageInput.Height =
-        Plan.Grid.Height;
-    if (!Workspace.ReserveArray(DrainageInput.GroundPlane, Plan.Grid.GroundPlane.Num(), OutError) ||
-        !Workspace.ReserveArray(DrainageInput.RainWeight, Plan.Grid.RainWeight.Num(), OutError) ||
-        !Workspace.ReserveArray(DrainageInput.Allowed, Plan.Grid.Allowed.Num(), OutError) ||
-        !Workspace.ReserveMap(DrainageInput.Outlets,
-            Plan.Grid.OceanOutlets.Num() + Plan.Grid.CanonicalSinkOutlets.Num(), OutError))
+    const bool bHasOwnedSink = Algo::AnyOf(Plan.Grid.CanonicalSinkOutlets, [&](const TPair<uint32, int32>& Pair)
+    {
+        return IsOwnedLakeSink(Plan.Grid, Pair.Key, Recipe->Settings.HydrologyRegionSide, InKey);
+    });
+    if (bHasOwnedSink)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyTopologyDrainage);
+        TMap<uint32, int32> Outlets;
+        if (!Workspace.ReserveMap(Outlets, Plan.Grid.OceanOutlets.Num() + Plan.Grid.CanonicalSinkOutlets.Num(), OutError))
+            return false;
+        for (const auto& Pair : Plan.Grid.OceanOutlets) Outlets.Add(Pair.Key, Pair.Value);
+        for (const auto& Pair : Plan.Grid.CanonicalSinkOutlets) Outlets.Add(Pair.Key, Pair.Value);
+        const FHydrologyDrainageView View{Plan.Grid.WorldMinCell, Plan.Grid.Width, Plan.Grid.Height,
+            Plan.Grid.GroundPlane, Plan.Grid.RainWeight, Plan.Grid.Allowed, Outlets};
+        if (!BuildHydrologyDrainage<false>(View, Drainage, OutError, InCancel)) return false;
+        Workspace.FreeMap(Outlets);
+    }
+
+    if (bHasOwnedSink && !BuildLakes(Plan.Grid, Drainage.Parent, InKey, Plan.Lakes, OutError, InCancel))
     {
         return false;
     }
-    DrainageInput.GroundPlane.Append(Plan.Grid.GroundPlane);
-    DrainageInput.RainWeight.Append(Plan.Grid.RainWeight);
-    DrainageInput.Allowed.Append(Plan.Grid.Allowed);
-    for (const auto& Pair : Plan.Grid.OceanOutlets)
-    {
-        DrainageInput.Outlets.Add(Pair.Key, Pair.Value);
-    }
-
-    for (const TPair<uint32, int32>& Pair :
-        Plan.Grid.CanonicalSinkOutlets)
-    {
-        DrainageInput.Outlets.Add(
-            Pair.Key,
-            Pair.Value);
-    }
-
-    if (!VoxelHydrology::BuildDrainage(
-            DrainageInput,
-            Drainage,
-            OutError,
-            InCancel))
-    {
-        return false;
-    }
-
-    if (!BuildLakes(Plan.Grid, DrainageInput, Drainage, InKey, Plan.Lakes, OutError, InCancel))
-    {
-        return false;
-    }
-    Workspace.FreeArray(DrainageInput.GroundPlane);
-    Workspace.FreeArray(DrainageInput.RainWeight);
-    Workspace.FreeArray(DrainageInput.Allowed);
-    Workspace.FreeMap(DrainageInput.Outlets);
     VoxelGenerationAllocation::FreeRetainedArray(Plan.Grid.Allowed);
     VoxelGenerationAllocation::FreeRetainedMap(Plan.Grid.CanonicalSinkOutlets);
     Plan.Lakes.Sort([](const FVoxelLakePlan& InFirst, const FVoxelLakePlan& InSecond)
@@ -1603,21 +1414,9 @@ bool FVoxelHydrologyGenerator::BuildPlan(
     Plan.RiverMaxMeanderAngle = Recipe->Settings.RiverMaxMeanderAngle;
     Plan.Key = InKey;
 
-    FInt64Vector2 CoreMin, CoreMax;
-    if (!GetWorldHydrologyCore(InKey, Recipe->Settings, CoreMin, CoreMax))
-    {
-        OutError = TEXT("Invalid hydrology core outside world domain");
-        return false;
-    }
-    const int64 CellSize = Recipe->Settings.HydrologyCellSize;
-    Plan.CoreMin = FIntPoint(int32(FMath::Max(CoreMin.X * CellSize, VoxelGeneration::WorldCellMin)),
-        int32(FMath::Max(CoreMin.Y * CellSize, VoxelGeneration::WorldCellMin)));
-    Plan.CoreMax = FIntPoint(int32(FMath::Min(CoreMax.X * CellSize, VoxelGeneration::WorldCellMaxExclusive)),
-        int32(FMath::Min(CoreMax.Y * CellSize, VoxelGeneration::WorldCellMaxExclusive)));
-
     if (!BuildHeightGrid(
             InKey,
-            Plan.Grid,
+            Plan.Grid, Plan.CoreMin, Plan.CoreMax,
             OutError,
             InCancel))
     {
@@ -1726,8 +1525,7 @@ bool FVoxelHydrologyGenerator::BuildPlan(
 
     if (!BuildLakes(
             Plan.Grid,
-            DrainageInput,
-            Plan.Drainage,
+            Plan.Drainage.Parent,
             InKey,
             Plan.Lakes,
             OutError,
@@ -2126,364 +1924,230 @@ bool FVoxelHydrologyGenerator::TraceRiver(
     return true;
 }
 
-bool FVoxelHydrologyGenerator::BuildLakes(
-    const FVoxelHydrologyGrid& InGrid,
-    const FVoxelDrainageInput& InInput,
-    const FVoxelDrainageResult& InDrainage,
-    const FVoxelHydrologyRegionKey& InOwnerRegion,
-    TArray<FVoxelLakePlan>& OutLakes,
-    FString& OutError,
+bool FVoxelHydrologyGenerator::BuildLakes(const FVoxelHydrologyGrid& InGrid, TConstArrayView<int32> InParents,
+    const FVoxelHydrologyRegionKey& InOwnerRegion, TArray<FVoxelLakePlan>& OutLakes, FString& OutError,
     const TAtomic<bool>* InCancel) const
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyBuildLakes);
     OutLakes.Reset();
+    OutError.Reset();
+    const auto Canceled = [&]()
+    {
+        if (!IsCanceled(InCancel)) return false;
+        OutError = TEXT("Canceled");
+        return true;
+    };
+    if (Canceled()) return false;
 
-    const int32 Count =
-        InGrid.GroundPlane.Num();
-
+    struct FOwnedBasin
+    {
+        uint32 Sink = 0;
+        int32 WaterZ = MAX_int32;
+        int32 WaterCells = 0;
+        int32 FirstWet = INDEX_NONE;
+        int32 QueueStart = 0;
+        int32 OutputIndex = INDEX_NONE;
+        FVoxelBasinCertificate Certificate;
+    };
     FVoxelGenerationWorkspace Workspace;
-    TArray<int32> Root;
-    if (!Workspace.ReserveArray(Root, Count, OutError))
-    {
-        return false;
-    }
-    Root.Init(
-        INDEX_NONE,
-        Count);
-
-    auto ResolveRoot =
-        [&InDrainage, &Root, Count](
-            int32 InStart) -> int32
-        {
-            int32 Current =
-                InStart;
-
-            while (Current >= 0 &&
-                Current < Count)
-            {
-                if (Root[Current] !=
-                    INDEX_NONE)
-                {
-                    Current =
-                        Root[Current];
-                    break;
-                }
-
-                const int32 Parent =
-                    InDrainage.Parent[Current];
-
-                if (Parent == -1)
-                {
-                    break;
-                }
-
-                Current =
-                    Parent;
-            }
-
-            const int32 Resolved =
-                Current;
-
-            Current = InStart;
-            while (Current >= 0 && Current < Count && Root[Current] == INDEX_NONE)
-            {
-                const int32 Parent = InDrainage.Parent[Current];
-                Root[Current] = Resolved;
-                if (Parent == -1)
-                {
-                    break;
-                }
-                Current = Parent;
-            }
-
-            return Resolved;
-        };
-
-    for (int32 Index = 0;
-        Index < Count;
-        ++Index)
-    {
-        if (InCancel &&
-            InCancel->Load())
-        {
-            OutError = TEXT("Canceled");
-            return false;
-        }
-
-        ResolveRoot(Index);
-    }
-
-    TMap<int32, int32> MinimumSaddle;
-    int32 SaddleCapacity = 0;
-
-    for (int32 Index = 0;
-        Index < Count;
-        ++Index)
-    {
-        for (uint8 Face = 0;
-            Face < 4;
-            ++Face)
-        {
-            uint32 Neighbor = 0;
-
-            if (!TryGetNeighbor(
-                    static_cast<uint32>(Index),
-                    Face,
-                    InGrid.Width,
-                    InGrid.Height,
-                    Neighbor))
-            {
-                continue;
-            }
-
-            const int32 RootA =
-                Root[Index];
-
-            const int32 RootB =
-                Root[Neighbor];
-
-            if (RootA == RootB)
-            {
-                continue;
-            }
-
-            const int32 Saddle =
-                FMath::Max(
-                    InGrid.GroundPlane[Index],
-                    InGrid.GroundPlane[Neighbor]);
-
-            int32* Existing =
-                MinimumSaddle.Find(
-                    RootA);
-
-            if (!Existing ||
-                Saddle < *Existing)
-            {
-                if (!Existing && MinimumSaddle.Num() == SaddleCapacity)
-                {
-                    const int32 Capacity = NextHydrologyCapacity(SaddleCapacity + 1, SaddleCapacity);
-                    if (!Workspace.ReserveMap(MinimumSaddle, Capacity, OutError))
-                    {
-                        return false;
-                    }
-                    SaddleCapacity = Capacity;
-                }
-                MinimumSaddle.FindOrAdd(RootA) = Saddle;
-            }
-        }
-    }
-
-    TArray<uint32> SinkIndices;
-    if (!Workspace.ReserveArray(SinkIndices, InGrid.CanonicalSinkOutlets.Num(), OutError))
-    {
-        return false;
-    }
+    TArray<FOwnedBasin> Basins;
+    if (!Workspace.ReserveArray(Basins, InGrid.CanonicalSinkOutlets.Num(), OutError)) return false;
+    const int32 RegionSide = Recipe->Settings.HydrologyRegionSide;
     for (const auto& Pair : InGrid.CanonicalSinkOutlets)
     {
-        SinkIndices.Add(Pair.Key);
+        const uint32 Sink = Pair.Key;
+        if (InParents[Sink] == -1 && IsOwnedLakeSink(InGrid, Sink, RegionSide, InOwnerRegion))
+            Basins.AddDefaulted_GetRef().Sink = Sink;
     }
+    if (Basins.IsEmpty()) return true;
+    Basins.Sort([](const FOwnedBasin& A, const FOwnedBasin& B) { return A.Sink < B.Sink; });
 
-    SinkIndices.Sort();
-
-    for (uint32 SinkIndex :
-        SinkIndices)
+    const int32 Count = InGrid.GroundPlane.Num();
+    TArray<int32> CellBasins;
+    if (!Workspace.ReserveArray(CellBasins, Count, OutError)) return false;
     {
-        if (InGrid.OceanOutlets.Contains(
-                SinkIndex))
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeCatchments);
+        constexpr int32 Unresolved = -2;
+        CellBasins.Init(Unresolved, Count);
+        for (int32 Basin = 0; Basin < Basins.Num(); ++Basin) CellBasins[Basins[Basin].Sink] = Basin;
+        // 只区分本区汇点。非本区的根共用 INDEX_NONE，仍然参与与本区之间的鞍部计算。
+        for (int32 Index = 0; Index < Count; ++Index)
         {
-            continue;
-        }
-
-        const int32 SinkRoot =
-            Root[SinkIndex];
-
-        if (SinkRoot !=
-            static_cast<int32>(SinkIndex))
-        {
-            /**
-             * 该 Canonical Sink 被更低/海洋 Outlet 捕获。
-             */
-            continue;
-        }
-
-        const int32* Saddle =
-            MinimumSaddle.Find(
-                SinkRoot);
-
-        if (!Saddle)
-        {
-            continue;
-        }
-
-        const int32 WaterPlane =
-            *Saddle;
-
-        if (WaterPlane <=
-            InGrid.GroundPlane[SinkIndex])
-        {
-            continue;
-        }
-
-        FVoxelGenerationWorkspace LakeWorkspace;
-        TArray<uint8> WaterMask;
-        if (!LakeWorkspace.ReserveArray(WaterMask, Count, OutError))
-        {
-            return false;
-        }
-        WaterMask.Init(
-            0,
-            Count);
-
-        int32 WaterCellCount = 0;
-
-        for (int32 Index = 0;
-            Index < Count;
-            ++Index)
-        {
-            if (Root[Index] ==
-                    SinkRoot &&
-                InGrid.GroundPlane[Index] <
-                    WaterPlane)
+            if ((Index & 1023) == 0 && Canceled()) return false;
+            if (CellBasins[Index] != Unresolved) continue;
+            int32 Current = Index;
+            while (Current >= 0 && CellBasins[Current] == Unresolved) Current = InParents[Current];
+            const int32 Basin = Current >= 0 ? CellBasins[Current] : INDEX_NONE;
+            Current = Index;
+            while (Current >= 0 && CellBasins[Current] == Unresolved)
             {
-                WaterMask[Index] = 1;
-                ++WaterCellCount;
+                CellBasins[Current] = Basin;
+                Current = InParents[Current];
             }
         }
-
-        if (WaterCellCount <= 0 ||
-            WaterCellCount >
-                Recipe->Settings.LakeMaxCells)
-        {
-            continue;
-        }
-
-        const FIntPoint SinkWorldCell =
-            InGrid.ToWorldHydrologyCell(
-                SinkIndex);
-
-        const FVoxelHydrologyRegionKey
-            StableOwner
-            {
-                FIntPoint(
-                    VoxelGeneration::FloorDivide(
-                        SinkWorldCell.X,
-                        Recipe->Settings.
-                            HydrologyRegionSide),
-                    VoxelGeneration::FloorDivide(
-                        SinkWorldCell.Y,
-                        Recipe->Settings.
-                            HydrologyRegionSide))
-            };
-
-        if (!(StableOwner ==
-            InOwnerRegion))
-        {
-            continue;
-        }
-
-        FVoxelBasinInput BasinInput;
-        BasinInput.Width =
-            InGrid.Width;
-        BasinInput.Height =
-            InGrid.Height;
-        BasinInput.WaterPlane =
-            WaterPlane;
-        if (!LakeWorkspace.ReserveArray(BasinInput.GroundPlane, Count, OutError) ||
-            !LakeWorkspace.ReserveArray(BasinInput.Known, Count, OutError) ||
-            !LakeWorkspace.ReserveArray(BasinInput.WaterMask, Count, OutError))
-        {
-            return false;
-        }
-        BasinInput.GroundPlane.Append(InGrid.GroundPlane);
-        BasinInput.Known.Init(
-            1,
-            Count);
-        BasinInput.WaterMask.Append(WaterMask);
-
-        /**
-         * 当前 Grid+Halo 已经完整包含候选 footprint。
-         * 这里只认证 Grid 内完整 Shore。
-         * 如果未来允许跨 Hydrology Plan Lake，
-         * 必须由上层先提供已经认证的 ConnectorPlanes；
-         * 不能在这里把 Grid 边缘当 Connector。
-         */
-
-        FVoxelBasinCertificate Certificate;
-
-        FString BasinError;
-
-        if (!VoxelHydrology::ValidateBasin(
-                BasinInput,
-                Certificate,
-                BasinError,
-                InCancel))
-        {
-            const auto* Allocation = FVoxelGenerationAllocationScope::Get();
-            if (Allocation && !Allocation->Check(OutError))
-            {
-                return false;
-            }
-            if (BasinError == TEXT("Canceled") || BasinError.StartsWith(TEXT("InvalidAllocationScope")) ||
-                BasinError.StartsWith(TEXT("CapacityBlocked")) || BasinError.StartsWith(TEXT("Oversized")))
-            {
-                OutError = MoveTemp(BasinError);
-                return false;
-            }
-            /**
-             * 候选 Lake 不成立不是整个 Hydrology Plan 失败；
-             * 它可能只是开放谷地/河谷。
-             */
-            continue;
-        }
-
-        FVoxelLakePlan Lake;
-        Lake.OwnerRegion =
-            StableOwner;
-        Lake.WaterZ =
-            WaterPlane;
-        Lake.Certificate =
-            Certificate;
-
-        Lake.Id =
-            VoxelGeneration::MakeStableId(
-                Recipe->Settings.Seed,
-                FIntVector(
-                    SinkWorldCell.X,
-                    SinkWorldCell.Y,
-                    WaterPlane),
-                0x4C414B45504C414Eull,
-                0);
-
-        if (!VoxelGenerationAllocation::RetainArray(Lake.Cells, WaterCellCount, OutError))
-        {
-            return false;
-        }
-
-        for (uint32 Index = 0;
-            Index <
-                static_cast<uint32>(Count);
-            ++Index)
-        {
-            if (WaterMask[Index] != 0)
-            {
-                FIntPoint WorldPoint;
-                if (!InGrid.TryToWorldVoxelXY(Index, WorldPoint))
-                {
-                    OutError = TEXT("Invalid lake cell outside world domain");
-                    return false;
-                }
-                Lake.Cells.Add(WorldPoint);
-            }
-        }
-
-        if (OutLakes.Num() == OutLakes.Max() && !VoxelGenerationAllocation::RetainArray(
-            OutLakes, NextHydrologyCapacity(OutLakes.Num() + 1, OutLakes.Max()), OutError))
-        {
-            return false;
-        }
-        OutLakes.Add(
-            MoveTemp(Lake));
     }
 
-    OutError.Reset();
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeSaddles);
+        const int32 BatchCount = FMath::Clamp(FMath::Min(Count / Basins.Num(),
+            FMath::DivideAndRoundUp(Count, 8192)), 1, 16);
+        TArray<int32> Saddles;
+        if (!Workspace.ReserveArray(Saddles, BatchCount * Basins.Num(), OutError)) return false;
+        Saddles.Init(MAX_int32, BatchCount * Basins.Num());
+        VoxelTerrainParallel::ForRanges(BatchCount, 1, [&](int32 Begin, int32 End)
+        {
+            TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeSaddleRows);
+            for (int32 Batch = Begin; Batch < End; ++Batch)
+            {
+                int32* Saddle = Saddles.GetData() + Batch * Basins.Num();
+                const int32 First = int32(int64(Count) * Batch / BatchCount);
+                const int32 Last = int32(int64(Count) * (Batch + 1) / BatchCount);
+                for (int32 Cell = First; Cell < Last; ++Cell)
+                {
+                    if ((Cell & 1023) == 0 && IsCanceled(InCancel)) return;
+                    const int32 Basin = CellBasins[Cell];
+                    if (Basin == INDEX_NONE) continue;
+                    for (uint8 Face = 0; Face < 4; ++Face)
+                    {
+                        uint32 Neighbor = 0;
+                        if (!TryGetNeighbor(Cell, Face, InGrid.Width, InGrid.Height, Neighbor) ||
+                            CellBasins[Neighbor] == Basin) continue;
+                        Saddle[Basin] = FMath::Min(Saddle[Basin],
+                            FMath::Max(InGrid.GroundPlane[Cell], InGrid.GroundPlane[Neighbor]));
+                    }
+                }
+            }
+        });
+        if (Canceled()) return false;
+        for (int32 Batch = 0; Batch < BatchCount; ++Batch)
+            for (int32 Basin = 0; Basin < Basins.Num(); ++Basin)
+                Basins[Basin].WaterZ = FMath::Min(Basins[Basin].WaterZ, Saddles[Batch * Basins.Num() + Basin]);
+        Workspace.FreeArray(Saddles);
+    }
+
+    TArray<int32> Active;
+    int32 TotalWet = 0;
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeFootprints);
+        for (int32 Index = 0; Index < Count; ++Index)
+        {
+            if ((Index & 1023) == 0 && Canceled()) return false;
+            int32& Owner = CellBasins[Index];
+            if (Owner == INDEX_NONE) continue;
+            FOwnedBasin& Basin = Basins[Owner];
+            if (Basin.WaterZ == MAX_int32 || Basin.WaterZ <= InGrid.GroundPlane[Basin.Sink] ||
+                InGrid.GroundPlane[Index] >= Basin.WaterZ)
+            {
+                Owner = INDEX_NONE;
+                continue;
+            }
+            if (Basin.WaterCells == 0) Basin.FirstWet = Index;
+            ++Basin.WaterCells;
+        }
+        if (!Workspace.ReserveArray(Active, Basins.Num(), OutError)) return false;
+        for (int32 Index = 0; Index < Basins.Num(); ++Index)
+        {
+            FOwnedBasin& Basin = Basins[Index];
+            if (Basin.WaterCells <= 0 || Basin.WaterCells > Recipe->Settings.LakeMaxCells) continue;
+            Basin.QueueStart = TotalWet;
+            TotalWet += Basin.WaterCells;
+            Active.Add(Index);
+        }
+    }
+    if (Active.IsEmpty()) return true;
+
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeCertificates);
+        TArray<uint8> Visited;
+        TArray<uint32> Queue;
+        if (!Workspace.ReserveArray(Visited, Count, OutError) || !Workspace.ReserveArray(Queue, TotalWet, OutError))
+            return false;
+        Visited.Init(0, Count);
+        Queue.SetNumUninitialized(TotalWet);
+        const int32 Lanes = FMath::Clamp(TotalWet / 2048, 1, Active.Num());
+        VoxelTerrainParallel::ForRanges(Active.Num(), FMath::DivideAndRoundUp(Active.Num(), Lanes), [&](int32 Begin, int32 End)
+        {
+            TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyLakeCertifyBatch);
+            for (int32 ActiveIndex = Begin; ActiveIndex < End; ++ActiveIndex)
+            {
+                const int32 Owner = Active[ActiveIndex];
+                FOwnedBasin& Basin = Basins[Owner];
+                uint32* Cells = Queue.GetData() + Basin.QueueStart;
+                Cells[0] = Basin.FirstWet;
+                Visited[Basin.FirstWet] = 1;
+                int32 Found = 1;
+                uint32 ClosedEdges = 0;
+                bool bClosed = true;
+                // 生成网格已知且无跨域连接。每一条湿边必须邻接同一湖或有足够高的干岸。
+                for (int32 Head = 0; Head < Found && bClosed; ++Head)
+                {
+                    if ((Head & 255) == 0 && IsCanceled(InCancel)) return;
+                    for (uint8 Face = 0; Face < 4; ++Face)
+                    {
+                        uint32 Neighbor = 0;
+                        if (!TryGetNeighbor(Cells[Head], Face, InGrid.Width, InGrid.Height, Neighbor))
+                        {
+                            bClosed = false;
+                            break;
+                        }
+                        if (CellBasins[Neighbor] == Owner)
+                        {
+                            if (!Visited[Neighbor])
+                            {
+                                Visited[Neighbor] = 1;
+                                Cells[Found++] = Neighbor;
+                            }
+                        }
+                        else if (InGrid.GroundPlane[Neighbor] >= Basin.WaterZ) ++ClosedEdges;
+                        else
+                        {
+                            bClosed = false;
+                            break;
+                        }
+                    }
+                }
+                if (bClosed && Found == Basin.WaterCells)
+                {
+                    Basin.Certificate.WaterCells = Found;
+                    Basin.Certificate.ClosedEdges = ClosedEdges;
+                }
+            }
+        });
+        if (Canceled()) return false;
+        Workspace.FreeArray(Visited);
+        Workspace.FreeArray(Queue);
+    }
+
+    for (int32 Index : Active)
+    {
+        FOwnedBasin& Basin = Basins[Index];
+        if (!Basin.Certificate.WaterCells) continue;
+        if (OutLakes.Num() == OutLakes.Max() && !VoxelGenerationAllocation::RetainArray(
+            OutLakes, NextHydrologyCapacity(OutLakes.Num() + 1, OutLakes.Max()), OutError)) return false;
+        Basin.OutputIndex = OutLakes.Num();
+        FVoxelLakePlan& Lake = OutLakes.AddDefaulted_GetRef();
+        const FIntPoint SinkCell = InGrid.ToWorldHydrologyCell(Basin.Sink);
+        Lake.OwnerRegion = InOwnerRegion;
+        Lake.WaterZ = Basin.WaterZ;
+        Lake.Certificate = Basin.Certificate;
+        Lake.Id = VoxelGeneration::MakeStableId(Recipe->Settings.Seed, FIntVector(SinkCell.X, SinkCell.Y, Basin.WaterZ),
+            0x4C414B45504C414Eull, 0);
+        if (!VoxelGenerationAllocation::RetainArray(Lake.Cells, Basin.WaterCells, OutError)) return false;
+    }
+    if (OutLakes.IsEmpty()) return true;
+    // 单次行序扫描维持原有的湖格顺序及空间索引指纹。
+    for (int32 Index = 0; Index < Count; ++Index)
+    {
+        if ((Index & 1023) == 0 && Canceled()) return false;
+        const int32 Basin = CellBasins[Index];
+        if (Basin == INDEX_NONE || Basins[Basin].OutputIndex == INDEX_NONE) continue;
+        FIntPoint Point;
+        if (!InGrid.TryToWorldVoxelXY(Index, Point))
+        {
+            OutError = TEXT("Invalid lake cell outside world domain");
+            return false;
+        }
+        OutLakes[Basins[Basin].OutputIndex].Cells.Add(Point);
+    }
     return true;
 }

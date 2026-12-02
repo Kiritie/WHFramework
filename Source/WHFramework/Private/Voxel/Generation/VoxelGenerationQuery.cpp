@@ -9,15 +9,18 @@
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Generation/Ecology/VoxelNaturalDecoration.h"
 #include "Voxel/Generation/Hydrology/VoxelHydrology.h"
+#include "Voxel/Generation/Hydrology/VoxelHydrologyComponent.h"
 #include "Voxel/Generation/Hydrology/VoxelHydrologyPlanner.h"
 #include "Voxel/Generation/Surface/VoxelSurfaceGenerator.h"
 #include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 #include "Voxel/Generation/VoxelFeature.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
 #include "Voxel/Generation/VoxelStructure.h"
 #include "Voxel/Task/VoxelBoundedAllocation.h"
+#include "Voxel/Task/VoxelTerrainParallel.h"
 #include "Voxel/Task/VoxelTerrainResources.h"
 
 namespace
@@ -33,15 +36,32 @@ namespace
 		EVoxelGenerationStage::FluidFeatures, EVoxelGenerationStage::Vegetation,
 		EVoxelGenerationStage::SurfaceDecoration, EVoxelGenerationStage::TopLayer
 	};
-	constexpr EVoxelGenerationStage BaseTerrainStages[] =
-	{
-		EVoxelGenerationStage::TerrainDensity, EVoxelGenerationStage::Aquifer,
-		EVoxelGenerationStage::Surface, EVoxelGenerationStage::HydrologyRaster
-	};
 
 	void EnumerateQueryRequiredSources(const void* InContext, FVoxelGenerationRequiredSourceScope::FVisit InVisit)
 	{
 		static_cast<const FVoxelGenerationQuery*>(InContext)->VisitRequiredSources(InVisit);
+	}
+
+	FVoxelCaveCellSample SampleCaveCells(TConstArrayView<FVoxelCavePlanPtr> InPlans, const FIntVector& InPosition)
+	{
+		FVoxelCaveCellSample Sample;
+		for (const FVoxelCavePlanPtr& Plan : InPlans)
+		{
+			if (Plan) Plan->SampleCell(InPosition, Sample);
+		}
+		return Sample;
+	}
+
+	void ApplyPublishedWater(FVoxelTerrainResources* Resources, const FVoxelHydrologyPlan& Plan,
+		int32 X, int32 Y, FVoxelColumnSample& Column)
+	{
+		FVoxelGenerationRequiredSourceScope Source(Resources, Plan.ResourceLease.Get());
+		FVoxelHydrologyInfluence Influence;
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyPlanSample);
+			if (!Plan.Sample(X, Y, Column.SurfaceZ, Influence)) return;
+		}
+		VoxelHydrology::ApplyInfluenceToColumn(Influence, Column);
 	}
 
 	FVoxelGenerationRequiredCapacity MeasureQueryOwnedSources(const FVoxelGenerationQuery& InQuery)
@@ -85,6 +105,39 @@ namespace
 	}
 }
 
+TStaticArray<uint64, FVoxelGenerationSamplers::Count> FVoxelGenerationSamplers::AllocationSizes()
+{
+	return {
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelClimateGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelTerrainGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelBiomeGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelCaveGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelAquiferGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelSurfaceGenerator>(),
+		VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelEcologyGenerator>()
+	};
+}
+
+uint64 FVoxelGenerationSamplers::AllocationBytes()
+{
+	uint64 Total = 0;
+	for (const uint64 Bytes : AllocationSizes()) Total += Bytes;
+	return Total;
+}
+
+void FVoxelGenerationSamplers::Initialize(TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> InRecipe,
+	const FLeases& InLeases)
+{
+	Climate = MakeQueryGenerator<FVoxelClimateGenerator>(InLeases[0], InRecipe);
+	Terrain = MakeQueryGenerator<FVoxelTerrainGenerator>(InLeases[1], InRecipe, Climate.ToSharedRef());
+	Biome = MakeQueryGenerator<FVoxelBiomeGenerator>(InLeases[2], InRecipe);
+	Cave = MakeQueryGenerator<FVoxelCaveGenerator>(InLeases[3], InRecipe);
+	Aquifer = MakeQueryGenerator<FVoxelAquiferGenerator>(InLeases[4], InRecipe);
+	Surface = MakeQueryGenerator<FVoxelSurfaceGenerator>(InLeases[5], InRecipe);
+	Ecology = MakeQueryGenerator<FVoxelEcologyGenerator>(InLeases[6], InRecipe);
+	BoundRecipe = &InRecipe.Get();
+}
+
 FVoxelGenerationQuery::FPreparedState::FPreparedState()
 {
 }
@@ -109,6 +162,7 @@ FVoxelGenerationQuery::FPreparedState& FVoxelGenerationQuery::FPreparedState::op
 		Ecology = MoveTemp(InOther.Ecology);
 		Features = MoveTemp(InOther.Features);
 		Structures = MoveTemp(InOther.Structures);
+		ActiveStages = MoveTemp(InOther.ActiveStages);
 		Bounds = InOther.Bounds;
 		Cancel = InOther.Cancel;
 		bColumnsPrepared = InOther.bColumnsPrepared;
@@ -126,6 +180,7 @@ void FVoxelGenerationQuery::FPreparedState::Reset()
 	Ecology.Empty();
 	Features.Empty();
 	Structures.Empty();
+	ActiveStages.Reset();
 	HydrologyRetention.Reset();
 	Lease.Reset();
 	Cancel = nullptr;
@@ -250,14 +305,17 @@ void FVoxelGenerationQuery::VisitRequiredSources(FVoxelGenerationRequiredSourceS
 				VoxelBoundedAllocation::WorkerSharedBytes<const FGenerator>()});
 		}
 	};
-	VisitGenerator(Climate);
-	VisitGenerator(Terrain);
-	VisitGenerator(Biome);
-	VisitGenerator(Hydrology);
-	VisitGenerator(Cave);
-	VisitGenerator(Aquifer);
-	VisitGenerator(Surface);
-	VisitGenerator(Ecology);
+	// The frozen configuration's input lease already covers its immutable samplers.
+	if (Config && !Config->InputLease)
+	{
+		VisitGenerator(Samplers.Climate);
+		VisitGenerator(Samplers.Terrain);
+		VisitGenerator(Samplers.Biome);
+		VisitGenerator(Samplers.Cave);
+		VisitGenerator(Samplers.Aquifer);
+		VisitGenerator(Samplers.Surface);
+		VisitGenerator(Samplers.Ecology);
+	}
 	const auto VisitPrepared = [this, &InVisit](const FPreparedState& InState)
 	{
 		FVoxelGenerationRequiredSourceScope::VisitLease(InState.Lease.Get(), InVisit);
@@ -299,21 +357,12 @@ FVoxelGenerationQuery& FVoxelGenerationQuery::operator=(FVoxelGenerationQuery&& 
 		CacheGeneration = InOther.CacheGeneration;
 		Resources = MoveTemp(InOther.Resources);
 		Consumer = InOther.Consumer;
-		GeneratorInputBytes = InOther.GeneratorInputBytes;
-		InOther.GeneratorInputBytes = 0;
 		RequiredOutputInputBytes = InOther.RequiredOutputInputBytes;
 		RequiredOutputLeaseCount = InOther.RequiredOutputLeaseCount;
 		RequiredOutputSource = InOther.RequiredOutputSource;
 		InOther.RequiredOutputInputBytes = 0;
 		InOther.RequiredOutputLeaseCount = 0;
-		Climate = MoveTemp(InOther.Climate);
-		Terrain = MoveTemp(InOther.Terrain);
-		Biome = MoveTemp(InOther.Biome);
-		Hydrology = MoveTemp(InOther.Hydrology);
-		Cave = MoveTemp(InOther.Cave);
-		Aquifer = MoveTemp(InOther.Aquifer);
-		Surface = MoveTemp(InOther.Surface);
-		Ecology = MoveTemp(InOther.Ecology);
+		Samplers = MoveTemp(InOther.Samplers);
 		bUseColumnCache = InOther.bUseColumnCache;
 		bRequireReadyHydrology = InOther.bRequireReadyHydrology;
 		bRequireReadyPlans = InOther.bRequireReadyPlans;
@@ -575,7 +624,7 @@ bool FVoxelGenerationQuery::SamplePlanSymbol(
 {
 	FVoxelColumnSample Column;
 	if (!SamplePlanColumn(InPosition, Column, InCancel)) return false;
-	const int32 Density = Terrain->SampleDensityQ16(InPosition,
+	const int32 Density = Samplers.Terrain->SampleDensityQ16(InPosition,
 		{ Column.SurfaceZ, Column.DensityHeight, Column.SlopePermille });
 	OutSymbol = Density > 0 ? Config->Recipe->Palette.Stone : Config->Recipe->Palette.Air;
 	if (Density > 0 && InPosition.Z == Column.SurfaceZ)
@@ -589,7 +638,7 @@ bool FVoxelGenerationQuery::EnsureHydrologyPlan(
 	const FVoxelHydrologyRegionKey& InKey,
 	FVoxelHydrologyPlanPtr& OutPlan,
 	FString& OutError,
-	const TAtomic<bool>* InCancel, bool bInScheduleTopology) const
+	const TAtomic<bool>* InCancel, bool bInScheduleHydrologyDependencies) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_QueryHydrologyPlan);
 	{
@@ -631,14 +680,15 @@ bool FVoxelGenerationQuery::EnsureHydrologyPlan(
 		return false;
 	}
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyAdvancePlan);
-	return Cache->AdvanceHydrologyPlan(InKey, Config.ToSharedRef(), Climate.ToSharedRef(), Terrain.ToSharedRef(),
-		OutPlan, OutError, InCancel, bInScheduleTopology);
+	return Cache->AdvanceHydrologyPlan(InKey, Config.ToSharedRef(), Samplers.Climate.ToSharedRef(), Samplers.Terrain.ToSharedRef(),
+		OutPlan, OutError, InCancel, bInScheduleHydrologyDependencies);
 
 }
 
-bool FVoxelGenerationQuery::AdvanceHydrologyPath(const FVoxelHydrologyRegionKey& InKey,
-	FString& OutError, const TAtomic<bool>* InCancel) const
+bool FVoxelGenerationQuery::AdvanceHydrologyComponent(const FVoxelHydrologyRegionKey& InKey,
+	const EVoxelHydrologyChannelDetail InDetail, FString& OutError, const TAtomic<bool>* InCancel) const
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyComponentBatch);
 	if (!ValidateConsumer(OutError)) return false;
 	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
 	FVoxelGenerationPlanningReadScope ConsumerScope(nullptr, nullptr, InCancel, Resources ? &Consumer : nullptr);
@@ -663,11 +713,14 @@ bool FVoxelGenerationQuery::AdvanceHydrologyPath(const FVoxelHydrologyRegionKey&
 			FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
 		return true;
 	};
-	TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Path;
-	const bool bReady = Cache->AdvanceHydrologyComponent(InKey, Config.ToSharedRef(), Lookup, Request, Path,
-		OutError, InCancel, EVoxelHydrologyChannelDetail::Connectivity);
-	if (!bReady && bNeedsTopology && OutError.StartsWith(TEXT("Yielded"))) OutError = TEXT("DependencyNotReady: river path topology");
-	return bReady;
+	// 同一工作批次复用已固定的拓扑。真实输入缺失或共享事实被占用时立即归还执行槽。
+	const double Deadline = FPlatformTime::Seconds() + 0.002;
+	TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Component;
+	if (Cache->AdvanceHydrologyComponent(InKey, Config.ToSharedRef(), Lookup, Request, Component, OutError, InCancel, InDetail, Deadline))
+		return true;
+	if (bNeedsTopology && OutError.StartsWith(TEXT("Yielded")))
+		OutError = TEXT("DependencyNotReady: hydrology component topology");
+	return false;
 }
 
 bool FVoxelGenerationQuery::CrossesRiverPath(const FIntPoint& From, const FIntPoint& To, bool& OutCrosses, FString& OutError) const
@@ -698,7 +751,7 @@ bool FVoxelGenerationQuery::CrossesRiverPath(const FIntPoint& From, const FIntPo
 		{
 			const FVoxelHydrologyRegionKey Key{FIntPoint(int32(X), int32(Y))};
 			TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Path;
-			if (!Cache->FindHydrologyPath(Key, Path))
+			if (!Cache->FindHydrologyComponent(Key, EVoxelHydrologyChannelDetail::Connectivity, Path))
 			{
 				FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyPath, FIntVector(int32(X), int32(Y), 0));
 				bMissing = true;
@@ -756,11 +809,14 @@ bool FVoxelGenerationQuery::EnsureHydrologyTopology(const FVoxelHydrologyRegionK
 	}
 	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
 	FVoxelGenerationPlanningReadScope ConsumerScope(nullptr, nullptr, InCancel, Resources ? &Consumer : nullptr);
-	const FVoxelHydrologyGenerator Generator(Config->Recipe.ToSharedRef(), Terrain.ToSharedRef());
+	const FVoxelHydrologyGenerator Generator(Config->Recipe.ToSharedRef(), Samplers.Terrain.ToSharedRef());
 	return Cache->GetOrBuildHydrologyTopology(InKey,
 		[&](FVoxelHydrologyPlan& Plan, FString& Error)
 		{
-			return Generator.BuildTopology(InKey, Plan, Error, InCancel);
+			const auto Lookup = [&](const FVoxelHydrologyRegionKey& Key, FVoxelHydrologyPlanPtr& Out)
+				{ return Cache->FindHydrologyTopology(Key, Out, CacheGeneration); };
+			const FVoxelHydrologyGenerator::FFindHeightSource FindHeights(Lookup);
+			return Generator.BuildTopology(InKey, Plan, Error, InCancel, Cache->GetControlConsumer().WorldEpoch, CacheGeneration, &FindHeights);
 		}, OutPlan, OutError, InCancel);
 }
 
@@ -798,7 +854,7 @@ bool FVoxelGenerationQuery::EnsureCavePlan(
 			{
 				return SamplePlanColumn(Position, Column, InCancel);
 			};
-			const bool bBuilt = Cave->BuildPlan(Bounds, ColumnSampler, Plan, Error, InCancel);
+			const bool bBuilt = Samplers.Cave->BuildPlan(Bounds, ColumnSampler, Plan, Error, InCancel);
 			if (PlanSampleError[0] != 0) Error = PlanSampleError;
 			return bBuilt && (PlanSampleError[0] == 0);
 		}, OutPlan, OutError, InCancel);
@@ -914,7 +970,7 @@ bool FVoxelGenerationQuery::EnsureFeaturePlan(
 				// 自然列只取决于 XY；每个矿脉格仍用原坐标计算自身密度，不复用方块结果。
 				FVoxelColumnSample Column;
 				if (!ColumnSampler(Position, Column)) return false;
-				const int32 Density = Terrain->SampleDensityQ16(Position,
+				const int32 Density = Samplers.Terrain->SampleDensityQ16(Position,
 					{Column.SurfaceZ, Column.DensityHeight, Column.SlopePermille});
 				Symbol = Density > 0 ? Config->Recipe->Palette.Stone : Config->Recipe->Palette.Air;
 				return true;
@@ -971,12 +1027,53 @@ bool FVoxelGenerationQuery::EnsureEcologyPlan(
 			{
 				return SamplePlanSymbol(Position, Symbol, InCancel);
 			};
-			const bool bBuilt = Ecology->BuildPlan(Bounds, ColumnSampler, SymbolSampler,
+			const bool bBuilt = Samplers.Ecology->BuildPlan(Bounds, ColumnSampler, SymbolSampler,
 				Plan, Error, InCancel);
 			if (PlanSampleError[0] != 0) Error = PlanSampleError;
 			return bBuilt && (PlanSampleError[0] == 0);
 		}, OutPlan, OutError, InCancel);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+	bool FVoxelGenerationSamplers::CreateUnfrozen(TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> Recipe,
+		const TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe>& Resources,
+		const FVoxelGenerationConsumerKey& Consumer, FVoxelGenerationSamplers& OutSamplers, FString& OutError)
+	{
+		FVoxelGenerationSamplers::FLeases Leases;
+		if (Resources)
+		{
+			FVoxelGenerationRequiredCapacity Required;
+			if (!FVoxelGenerationRequiredSourceScope::Collect(*Resources, nullptr, Required, OutError)) return false;
+			const uint64 Existing = Required.Bytes[static_cast<int32>(EVoxelTerrainResourcePool::Input)];
+			const uint64 Bytes = FVoxelGenerationSamplers::AllocationBytes();
+			const uint64 Limit = Resources->Snapshot().Limits.InputBytes;
+			if (Existing > Limit || Bytes > Limit - Existing)
+			{
+				OutError = TEXT("Oversized: generation query native generator replacement");
+				return false;
+			}
+			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Root;
+			const auto Admission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input, Bytes, Root,
+				FVoxelGenerationSamplers::Count - 1, Existing, Required.LeaseCount);
+			if (Admission != EVoxelTerrainResourceAdmission::Granted)
+			{
+				OutError = Admission == EVoxelTerrainResourceAdmission::CapacityUnachievable ?
+					TEXT("CapacityUnachievable: generation query generators and required native input") :
+					TEXT("CapacityBlocked: generation query native generators");
+				return false;
+			}
+			const auto Sizes = FVoxelGenerationSamplers::AllocationSizes();
+			for (int32 Index = 0; Index < FVoxelGenerationSamplers::Count - 1; ++Index)
+			{
+				Leases[Index] = Root->Split(Sizes[Index]);
+				check(Leases[Index]);
+			}
+			Leases[FVoxelGenerationSamplers::Count - 1] = MoveTemp(Root);
+		}
+		OutSamplers.Initialize(Recipe, Leases);
+		return true;
+	}
+#endif
 
 bool FVoxelGenerationQuery::Create(
 	TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
@@ -1021,8 +1118,6 @@ bool FVoxelGenerationQuery::Create(
 			FVoxelGenerationRequiredSourceScope::VisitLease(Source.Output, InVisit);
 		});
 	FVoxelGenerationConsumerKey QueryConsumer;
-	uint64 NewGeneratorInputBytes = 0;
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> GeneratorLeases[8];
 	if (QueryResources)
 	{
 		if ((InConfig->InputLease && (!InConfig->InputLease->IsOwnedBy(*QueryResources) ||
@@ -1062,47 +1157,6 @@ bool FVoxelGenerationQuery::Create(
 			}
 			QueryConsumer = *OriginalConsumer;
 		}
-		if (!InCache->BindHydrologyRecipe(InConfig->Recipe->RecipeHash, InConfig->Recipe->AlgorithmVersion, OutError)) return false;
-		const uint64 GeneratorBytes[] = {
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelClimateGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelTerrainGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelBiomeGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelHydrologyPlanner>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelCaveGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelAquiferGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelSurfaceGenerator>(),
-			VoxelBoundedAllocation::WorkerSharedBytes<const FVoxelEcologyGenerator>()
-		};
-		for (const uint64 Bytes : GeneratorBytes)
-		{
-			NewGeneratorInputBytes += Bytes;
-		}
-		FVoxelGenerationRequiredCapacity Required;
-		if (!FVoxelGenerationRequiredSourceScope::Collect(*QueryResources, nullptr, Required, OutError)) return false;
-		const uint64 ExistingInputBytes = Required.Bytes[static_cast<int32>(EVoxelTerrainResourcePool::Input)];
-		const int32 RequiredLeaseCount = Required.LeaseCount;
-		const uint64 InputLimit = QueryResources->Snapshot().Limits.InputBytes;
-		if (ExistingInputBytes > InputLimit || NewGeneratorInputBytes > InputLimit - ExistingInputBytes)
-		{
-			OutError = TEXT("Oversized: generation query native generator replacement");
-			return false;
-		}
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> GeneratorsLease;
-		const auto Admission = QueryResources->TryAcquire(QueryConsumer, EVoxelTerrainResourcePool::Input,
-			NewGeneratorInputBytes, GeneratorsLease, 7, ExistingInputBytes, RequiredLeaseCount);
-		if (Admission != EVoxelTerrainResourceAdmission::Granted)
-		{
-			OutError = Admission == EVoxelTerrainResourceAdmission::CapacityUnachievable
-				? TEXT("CapacityUnachievable: generation query generators and required native input")
-				: TEXT("CapacityBlocked: generation query native generators");
-			return false;
-		}
-		for (int32 Index = 0; Index < UE_ARRAY_COUNT(GeneratorBytes) - 1; ++Index)
-		{
-			GeneratorLeases[Index] = GeneratorsLease->Split(GeneratorBytes[Index]);
-			check(GeneratorLeases[Index]);
-		}
-		GeneratorLeases[7] = MoveTemp(GeneratorsLease);
 	}
 #if !WITH_DEV_AUTOMATION_TESTS
 	else
@@ -1120,7 +1174,6 @@ bool FVoxelGenerationQuery::Create(
 	if (!InCache->BindHydrologyRecipe(InConfig->Recipe->RecipeHash, InConfig->Recipe->AlgorithmVersion, OutError, Query.CacheGeneration)) return false;
 	Query.Resources = QueryResources;
 	Query.Consumer = QueryConsumer;
-	Query.GeneratorInputBytes = NewGeneratorInputBytes;
 	if (QueryResources && InRequiredOutputLease && InRequiredOutputLease->IsOwnedBy(*QueryResources))
 	{
 		Query.RequiredOutputInputBytes = InRequiredOutputLease->GetPool() == EVoxelTerrainResourcePool::Input ? InRequiredOutputLease->Bytes() : 0;
@@ -1132,19 +1185,20 @@ bool FVoxelGenerationQuery::Create(
 	Query.bRequireReadyHydrology = bInRequireReadyHydrology || FVoxelGenerationPlanningReadScope::RequiresReadyPlans();
 	Query.bRequireReadyPlans = bInRequireReadyPlans || FVoxelGenerationPlanningReadScope::RequiresReadyPlans();
 
-	Query.Climate = MakeQueryGenerator<FVoxelClimateGenerator>(MoveTemp(GeneratorLeases[0]), InConfig->Recipe.ToSharedRef());
-	Query.Terrain = MakeQueryGenerator<FVoxelTerrainGenerator>(MoveTemp(GeneratorLeases[1]),
-		InConfig->Recipe.ToSharedRef(), Query.Climate.ToSharedRef());
-	Query.Biome = MakeQueryGenerator<FVoxelBiomeGenerator>(MoveTemp(GeneratorLeases[2]), InConfig->Recipe.ToSharedRef());
-	Query.Hydrology = MakeQueryGenerator<FVoxelHydrologyPlanner>(MoveTemp(GeneratorLeases[3]),
-		InConfig->Recipe.ToSharedRef(), Query.Terrain.ToSharedRef());
-	Query.Cave = MakeQueryGenerator<FVoxelCaveGenerator>(MoveTemp(GeneratorLeases[4]), InConfig->Recipe.ToSharedRef());
-	Query.Aquifer = MakeQueryGenerator<FVoxelAquiferGenerator>(MoveTemp(GeneratorLeases[5]), InConfig->Recipe.ToSharedRef());
-	Query.Surface = MakeQueryGenerator<FVoxelSurfaceGenerator>(MoveTemp(GeneratorLeases[6]), InConfig->Recipe.ToSharedRef());
-	Query.Ecology = MakeQueryGenerator<FVoxelEcologyGenerator>(MoveTemp(GeneratorLeases[7]), InConfig->Recipe.ToSharedRef());
+	if (InConfig->InputLease)
+	{
+		if (InConfig->Samplers.BoundRecipe != InConfig->Recipe.Get())
+		{
+			OutError = TEXT("InvalidResource: immutable terrain samplers belong to another recipe");
+			return false;
+		}
+		Query.Samplers = InConfig->Samplers;
+	}
+#if WITH_DEV_AUTOMATION_TESTS
+	else if (!FVoxelGenerationSamplers::CreateUnfrozen(InConfig->Recipe.ToSharedRef(), QueryResources, QueryConsumer, Query.Samplers, OutError)) return false;
+#endif
 
-	OutQuery =
-		MoveTemp(Query);
+	OutQuery = MoveTemp(Query);
 
 	OutError.Reset();
 	return true;
@@ -1346,6 +1400,33 @@ bool FVoxelGenerationQuery::Prepare(
 	Candidate.Ecology.RemoveAll([&InBounds](const FVoxelEcologyPlanPtr& Plan) { return !Plan || !Plan->AffectsBounds(InBounds); });
 	Candidate.Structures.RemoveAll([&InBounds](const FVoxelStructurePlanPtr& Plan) { return !Plan || !Plan->AffectsBounds(InBounds); });
 	Candidate.Features.RemoveAll([&InBounds](const FVoxelFeaturePlanPtr& Plan) { return !Plan || !Plan->AffectsBounds(InBounds); });
+	const auto CanWriteAtStage = [&](EVoxelGenerationStage Stage)
+	{
+		switch (Stage)
+		{
+			case EVoxelGenerationStage::TerrainDensity:
+			case EVoxelGenerationStage::Aquifer:
+			case EVoxelGenerationStage::Surface:
+			case EVoxelGenerationStage::HydrologyRaster:
+				return true;
+			case EVoxelGenerationStage::Carving:
+				return !Candidate.Caves.IsEmpty();
+			case EVoxelGenerationStage::BaseEcology:
+				return !Candidate.Ecology.IsEmpty();
+			case EVoxelGenerationStage::UndergroundStructures:
+			case EVoxelGenerationStage::SurfaceStructures:
+				return !Candidate.Structures.IsEmpty();
+			case EVoxelGenerationStage::UndergroundDecoration:
+				if (!Candidate.Caves.IsEmpty() && !Config->Recipe->Ecology.NaturalDecorations.IsEmpty()) return true;
+				break;
+			default:
+				break;
+		}
+		return Candidate.Features.ContainsByPredicate(
+			[Stage](const FVoxelFeaturePlanPtr& Plan) { return Plan->HasWritesAtStage(Stage); });
+	};
+	for (const auto Stage : SymbolStages)
+		if (CanWriteAtStage(Stage)) Candidate.ActiveStages.Add(Stage);
 	if (InCancel && InCancel->Load())
 	{
 		OutError = TEXT("Canceled");
@@ -1508,7 +1589,7 @@ bool FVoxelGenerationQuery::GetBaseColumn(
 bool FVoxelGenerationQuery::ComputeBaseColumn(
 	const int32 InX,
 	const int32 InY,
-	FVoxelColumnSample& OutColumn) const
+	FVoxelColumnSample& OutColumn, FVoxelTerrainHeightBatch* InHeights) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_ComputeBaseColumn);
 	if (Config->TerrainType == EVoxelTerrainType::Superflat)
@@ -1519,15 +1600,16 @@ bool FVoxelGenerationQuery::ComputeBaseColumn(
 	FVoxelColumnSample Column;
 
 	Column.Climate =
-		Climate->Sample(
+		Samplers.Climate->Sample(
 			InX,
 			InY);
 
 	const FVoxelMacroTerrainSample TerrainSample =
-		Terrain->SampleMacro(
+		Samplers.Terrain->SampleMacro(
 			InX,
 			InY,
-			Column.Climate);
+			Column.Climate, InHeights);
+	if (InHeights) InHeights->Remember(InX, InY, TerrainSample.SurfaceZ);
 
 	Column.SurfaceZ =
 		TerrainSample.SurfaceZ;
@@ -1542,7 +1624,7 @@ bool FVoxelGenerationQuery::ComputeBaseColumn(
 		TerrainSample.Landform;
 
 	Column.BiomeIndex =
-		Biome->Resolve(
+		Samplers.Biome->Resolve(
 			Column.Climate,
 			TerrainSample);
 
@@ -1573,10 +1655,9 @@ bool FVoxelGenerationQuery::ComputeBaseColumn(
 		{
 			FIntPoint Neighbor;
 			if (!VoxelGeneration::TryWorldPoint(FInt64Vector2(int64(InX) + Offset.X, int64(InY) + Offset.Y), Neighbor)) continue;
-			if (Terrain->SampleSurfaceHeight(
-				Neighbor.X,
-				Neighbor.Y) <=
-				SeaLevel)
+			const int32 Height = InHeights ? InHeights->Sample(Neighbor.X, Neighbor.Y) :
+				Samplers.Terrain->SampleSurfaceHeight(Neighbor.X, Neighbor.Y);
+			if (Height <= SeaLevel)
 			{
 				Column.bCoast = true;
 				break;
@@ -1643,12 +1724,175 @@ bool FVoxelGenerationQuery::SampleFilteredEnvironmentColumn(const int32 InX, con
 	return true;
 }
 
-bool FVoxelGenerationQuery::FinishNaturalColumn(const int32 InX, const int32 InY, FVoxelColumnSample& InOutColumn,
-	FString& OutError, const TAtomic<bool>* InCancel) const
+bool FVoxelGenerationQuery::TryFinishPublishedEnvironmentColumn(const int32 InX, const int32 InY,
+	FVoxelColumnSample& InOutBase, bool& bOutReady, FString& OutError) const
 {
-	if (!ApplyHydrology(InX, InY, InOutColumn, OutError, InCancel)) return false;
+	bOutReady = false;
+	if (!ValidateConsumer(OutError)) return false;
+	if (CacheGeneration != Cache->GetHydrologyGeneration())
+	{
+		OutError = TEXT("Canceled");
+		return false;
+	}
+	if (Config->TerrainType == EVoxelTerrainType::Superflat)
+	{
+		bOutReady = true;
+		OutError.Reset();
+		return true;
+	}
+	const auto Key = HydrologyKeyForVoxel(InX, InY, Config->Recipe->Settings, Config->Recipe->AlgorithmVersion);
+	FVoxelHydrologyPlanPtr Published;
+	if (Cache->FindHydrology(Key, Published))
+	{
+		FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
+		FVoxelColumnSample Finished = InOutBase;
+		if (!FinishNaturalColumn(InX, InY, Finished, OutError, nullptr, Published.Get())) return false;
+		if (CacheGeneration == Cache->GetHydrologyGeneration())
+		{
+			InOutBase = MoveTemp(Finished);
+			bOutReady = true;
+			return true;
+		}
+	}
+	if (CacheGeneration != Cache->GetHydrologyGeneration())
+	{
+		OutError = TEXT("Canceled");
+		return false;
+	}
+	OutError.Reset();
+	return true;
+}
+
+void FVoxelGenerationQuery::FPublishedHydrologyWindow::VisitRequiredSources(FVoxelGenerationRequiredSourceScope::FVisit Visit) const
+{
+	for (const auto& Plan : Plans)
+		if (Plan) Plan->VisitHydrologyLeases([&Visit](const FVoxelTerrainResourceLease* Lease)
+			{ FVoxelGenerationRequiredSourceScope::VisitLease(Lease, Visit); });
+}
+
+const FVoxelHydrologyPlan* FVoxelGenerationQuery::FPublishedHydrologyWindow::WaterAt(int32 X, int32 Y,
+	const FVoxelGenerationRecipe& Recipe) const
+{
+	const auto Tile = HydrologyKeyForVoxel(X, Y, Recipe.Settings, Recipe.AlgorithmVersion).Coordinate - First;
+	return Plans[Tile.Y * Width + Tile.X].Get();
+}
+
+bool FVoxelGenerationQuery::TryCapturePublishedHydrologyWindow(const FIntPoint& Min, const FIntPoint& Max,
+	FPublishedHydrologyWindow& Out, bool& bReady, FString& Error) const
+{
+	bReady = false;
+	Error.Reset();
+	if (!ValidateConsumer(Error)) return false;
+	if (Min.X > Max.X || Min.Y > Max.Y || !VoxelGeneration::IsWorldCell(Min.X) || !VoxelGeneration::IsWorldCell(Min.Y) ||
+		!VoxelGeneration::IsWorldCell(Max.X) || !VoxelGeneration::IsWorldCell(Max.Y)) return true;
+	if (CacheGeneration != Cache->GetHydrologyGeneration()) { Error = TEXT("Canceled"); return false; }
+	FPublishedHydrologyWindow Window;
+	Window.ConfigIdentity = Config;
+	Window.CacheIdentity = Cache;
+	Window.Consumer = Consumer;
+	Window.Generation = CacheGeneration;
+	Window.Min = Min;
+	Window.Max = Max;
+	if (Config->TerrainType != EVoxelTerrainType::Superflat)
+	{
+		const auto& Recipe = *Config->Recipe;
+		Window.First = HydrologyKeyForVoxel(Min.X, Min.Y, Recipe.Settings, Recipe.AlgorithmVersion).Coordinate;
+		const FIntPoint Last = HydrologyKeyForVoxel(Max.X, Max.Y, Recipe.Settings, Recipe.AlgorithmVersion).Coordinate;
+		const int64 Width = int64(Last.X) - Window.First.X + 1;
+		const int64 Height = int64(Last.Y) - Window.First.Y + 1;
+		if (Width > Window.MaxSide || Height > Window.MaxSide) return true;
+		Window.Width = int32(Width);
+		for (int32 Y = 0; Y < Height; ++Y)
+			for (int32 X = 0; X < Width; ++X)
+				if (!Cache->FindHydrology({Window.First + FIntPoint(X, Y)}, Window.Plans[Y * Window.Width + X])) return true;
+	}
+	if (!IsPublishedHydrologyWindowCurrent(Window)) { Error = TEXT("Canceled"); return false; }
+	Out = MoveTemp(Window);
+	bReady = true;
+	return true;
+}
+
+bool FVoxelGenerationQuery::IsPublishedHydrologyWindowCurrent(const FPublishedHydrologyWindow& Window) const
+{
+	return Config.IsValid() && Cache.IsValid() && Config == Window.ConfigIdentity && Cache == Window.CacheIdentity && Consumer == Window.Consumer &&
+		CacheGeneration == Window.Generation && CacheGeneration == Cache->GetHydrologyGeneration();
+}
+
+FVoxelTerrainHeightBatch FVoxelGenerationQuery::MakeTerrainHeightBatch() const
+{
+	return FVoxelTerrainHeightBatch(*Samplers.Terrain);
+}
+
+bool FVoxelGenerationQuery::SamplePublishedEnvironmentColumn(int32 X, int32 Y, const FPublishedHydrologyWindow& Window,
+	FVoxelColumnSample& Out, FVoxelTerrainHeightBatch* InHeights) const
+{
+	if (!Window.ConfigIdentity || Window.ConfigIdentity != Config || Window.CacheIdentity != Cache ||
+		X < Window.Min.X || Y < Window.Min.Y || X > Window.Max.X || Y > Window.Max.Y ||
+		(InHeights && &InHeights->Terrain != Samplers.Terrain.Get())) return false;
+	if (!ComputeBaseColumn(X, Y, Out, InHeights)) return false;
+	if (!Window.Width) return true;
+	FString Error;
+	return FinishNaturalColumn(X, Y, Out, Error, nullptr, Window.WaterAt(X, Y, *Config->Recipe));
+}
+
+bool FVoxelGenerationQuery::SamplePublishedGroundColumns(TConstArrayView<FIntPoint> Cells, TArrayView<FVoxelColumnSample> Out,
+	bool& bReady, FString& Error) const
+{
+	bReady = false;
+	if (Cells.Num() != Out.Num() || Cells.IsEmpty()) { Error = TEXT("Invalid published column batch"); return false; }
+	FIntPoint Min = Cells[0], Max = Min;
+	for (const FIntPoint& Cell : Cells)
+	{
+		Min.X = FMath::Min(Min.X, Cell.X); Min.Y = FMath::Min(Min.Y, Cell.Y);
+		Max.X = FMath::Max(Max.X, Cell.X); Max.Y = FMath::Max(Max.Y, Cell.Y);
+	}
+	FPublishedHydrologyWindow Window;
+	bool bCaptured = false;
+	if (!TryCapturePublishedHydrologyWindow(Min, Max, Window, bCaptured, Error)) return false;
+	if (!bCaptured) return true;
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PublishedGroundBatch);
+	const auto* Cancel = FVoxelGenerationPlanningReadScope::GetCancellation();
+	VoxelTerrainParallel::ForRanges(Cells.Num(), 8, [&](int32 Begin, int32 End)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PublishedGroundBatchLane);
+		for (int32 Index = Begin; Index < End; ++Index)
+		{
+			if (Cancel && Cancel->Load()) return;
+			if (!Window.Width)
+			{
+				Out[Index] = Config->MakeSuperflatColumn();
+				continue;
+			}
+			const auto& XY = Cells[Index];
+			const auto Terrain = Samplers.Terrain->SampleMacro(XY.X, XY.Y);
+			FVoxelColumnSample Ground;
+			Ground.SurfaceZ = Terrain.SurfaceZ;
+			Ground.SlopePermille = Terrain.SlopePermille;
+			if (Ground.SurfaceZ <= Config->Recipe->Settings.SeaLevel)
+			{
+				Ground.bOcean = true;
+				Ground.SurfaceWaterZ = Config->Recipe->Settings.SeaLevel;
+			}
+			ApplyPublishedWater(Resources.Get(), *Window.WaterAt(XY.X, XY.Y, *Config->Recipe), XY.X, XY.Y, Ground);
+			Out[Index] = Ground;
+		}
+	});
+	if ((Cancel && Cancel->Load()) || !IsPublishedHydrologyWindowCurrent(Window) || !FVoxelGenerationPlanningReadScope::CanPublish())
+	{
+		Error = FVoxelGenerationPlanningReadScope::CanPublish() ? TEXT("Canceled") : FVoxelGenerationPlanningReadScope::PublishBlockError();
+		return false;
+	}
+	bReady = true;
+	return true;
+}
+
+bool FVoxelGenerationQuery::FinishNaturalColumn(const int32 InX, const int32 InY, FVoxelColumnSample& InOutColumn,
+	FString& OutError, const TAtomic<bool>* InCancel, const FVoxelHydrologyPlan* InPublishedWater) const
+{
+	if (InPublishedWater) ApplyPublishedWater(Resources.Get(), *InPublishedWater, InX, InY, InOutColumn);
+	else if (!ApplyHydrology(InX, InY, InOutColumn, OutError, InCancel)) return false;
 	InOutColumn.DensityHeight = InOutColumn.SurfaceZ;
-	Surface->ResolveColumn(InX, InY, InOutColumn);
+	Samplers.Surface->ResolveColumn(InX, InY, InOutColumn);
 	OutError.Reset();
 	return true;
 }
@@ -1691,18 +1935,7 @@ bool FVoxelGenerationQuery::ApplyHydrology(
 		return false;
 	}
 
-	FVoxelGenerationRequiredSourceScope PlanSource(Resources.Get(), Plan->ResourceLease.Get());
-	FVoxelHydrologyInfluence Influence;
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyPlanSample);
-		if (!Plan->Sample(InX, InY, InOutColumn.SurfaceZ, Influence))
-		{
-			OutError.Reset();
-			return true;
-		}
-	}
-
-	VoxelHydrology::ApplyInfluenceToColumn(Influence, InOutColumn);
+	ApplyPublishedWater(Resources.Get(), *Plan, InX, InY, InOutColumn);
 	OutError.Reset();
 	return true;
 }
@@ -1836,7 +2069,7 @@ bool FVoxelGenerationQuery::SampleColumn(
 	}
 
 	const FVoxelAquiferSample Sample =
-		Aquifer->Sample(
+		Samplers.Aquifer->Sample(
 			FIntVector(
 				InX,
 				InY,
@@ -1908,14 +2141,13 @@ bool FVoxelGenerationQuery::SampleEcologyOwner(const FIntVector& InPosition, uin
 	if (Config->TerrainType == EVoxelTerrainType::Superflat)
 		return ResolveSymbol(InPosition, Column, OutValue, OutError);
 
+	const FVoxelCaveCellSample Cave = SampleCaveCells(Prepared.Caves, InPosition);
 	uint32 Value = Config->Recipe->Palette.Air;
 	for (const EVoxelGenerationStage Stage : SymbolStages)
 	{
 		if (Stage == EVoxelGenerationStage::BaseEcology && uint16(Value) == Config->Recipe->Palette.Air)
 		{
-			const bool bCarved = Prepared.Caves.ContainsByPredicate([&](const FVoxelCavePlanPtr& Plan)
-				{ return Plan && Plan->Carves(InPosition); });
-			if (!bCarved)
+			if (!Cave.IsCarved())
 			{
 				for (const FVoxelEcologyPlanPtr& Plan : Prepared.Ecology)
 				{
@@ -1956,7 +2188,7 @@ bool FVoxelGenerationQuery::SampleEcologyOwner(const FIntVector& InPosition, uin
 		}
 		const uint32 Previous = Value;
 		bool bNaturalDecoration = false;
-		if (!ApplyStage(Stage, InPosition, Column, Value, OutError, &bNaturalDecoration)) return false;
+		if (!ApplyStage(Stage, InPosition, Column, Cave, Value, OutError, &bNaturalDecoration)) return false;
 		if (bOwned && Stage > EVoxelGenerationStage::BaseEcology && Value != Previous) bOwned = false;
 		if (bNaturalDecoration && uint16(Previous) == Config->Recipe->Palette.Air)
 		{
@@ -2003,7 +2235,6 @@ bool FVoxelGenerationQuery::SampleColumnSymbols(
 		return false;
 	}
 	const bool bNoPlannedWrites = Prepared.Ecology.IsEmpty() && Prepared.Structures.IsEmpty() && Prepared.Features.IsEmpty();
-	const bool bOnlyBaseTerrain = bNoPlannedWrites && Prepared.Caves.IsEmpty() && Config->TerrainType != EVoxelTerrainType::Superflat;
 	int32 SampleCount = InCount;
 	if (bNoPlannedWrites)
 	{
@@ -2021,14 +2252,13 @@ bool FVoxelGenerationQuery::SampleColumnSymbols(
 			return false;
 		}
 		const FIntVector Position(InColumn.X, InColumn.Y, InMinZ + Index);
-		if (bOnlyBaseTerrain)
+		if (Config->TerrainType != EVoxelTerrainType::Superflat)
 		{
-			// 没有洞穴时，天然地下装饰也没有可替换的位置。沿用与完整路径相同的基础阶段。
-			FVoxelColumnSample CellColumn = Column;
+			const FVoxelCaveCellSample Cave = SampleCaveCells(Prepared.Caves, Position);
 			uint32 Value = Config->Recipe->Palette.Air;
-			for (const EVoxelGenerationStage Stage : BaseTerrainStages)
+			for (const EVoxelGenerationStage Stage : Prepared.ActiveStages)
 			{
-				if (!ApplyStage(Stage, Position, CellColumn, Value, OutError)) return false;
+				if (!ApplyStage(Stage, Position, Column, Cave, Value, OutError)) return false;
 			}
 			OutValues[Index] = Value;
 		}
@@ -2045,10 +2275,11 @@ bool FVoxelGenerationQuery::SampleColumnSymbols(
 	}
 #if !UE_BUILD_SHIPPING
 	static const bool bValidateColumnFastPath = FParse::Param(FCommandLine::Get(), TEXT("ValidateVoxelAirColumns"));
-	if (bValidateColumnFastPath && (bOnlyBaseTerrain || SampleCount < InCount) &&
+	const bool bReducedStages = Config->TerrainType != EVoxelTerrainType::Superflat && Prepared.ActiveStages.Num() < UE_ARRAY_COUNT(SymbolStages);
+	if (bValidateColumnFastPath && (bReducedStages || SampleCount < InCount) &&
 		(GetTypeHash(FIntVector(InColumn.X, InColumn.Y, InMinZ)) & 2047u) == 0)
 	{
-		for (int32 Index = bOnlyBaseTerrain ? 0 : SampleCount; Index < InCount; ++Index)
+		for (int32 Index = bReducedStages ? 0 : SampleCount; Index < InCount; ++Index)
 		{
 			uint32 Reference = 0;
 			if (!ResolveSymbol(FIntVector(InColumn.X, InColumn.Y, InMinZ + Index), Column, Reference, OutError)) return false;
@@ -2096,7 +2327,7 @@ bool FVoxelGenerationQuery::SampleColumnSymbols(const FIntPoint& InColumn, const
 }
 #endif
 
-bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, FVoxelColumnSample Column,
+bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, const FVoxelColumnSample& Column,
 	uint32& OutValue, FString& OutError) const
 {
 	if (Config->TerrainType == EVoxelTerrainType::Superflat)
@@ -2106,6 +2337,7 @@ bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, FVoxelCo
 		OutError.Reset();
 		return true;
 	}
+	const FVoxelCaveCellSample Cave = SampleCaveCells(Prepared.Caves, InPosition);
 	uint32 Value =
 		Config->Recipe->
 			Palette.Air;
@@ -2117,6 +2349,7 @@ bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, FVoxelCo
 			Stage,
 			InPosition,
 			Column,
+			Cave,
 			Value,
 			OutError))
 		{
@@ -2134,7 +2367,8 @@ bool FVoxelGenerationQuery::ResolveSymbol(const FIntVector& InPosition, FVoxelCo
 bool FVoxelGenerationQuery::ApplyStage(
 	const EVoxelGenerationStage InStage,
 	const FIntVector& InPosition,
-	FVoxelColumnSample& InOutColumn,
+	const FVoxelColumnSample& InColumn,
+	const FVoxelCaveCellSample& InCave,
 	uint32& InOutValue,
 	FString& OutError,
 	bool* OutNaturalDecoration) const
@@ -2146,16 +2380,11 @@ bool FVoxelGenerationQuery::ApplyStage(
 	{
 		auto Cavity = [&](const FIntVector& Position)
 		{
-			for (const FVoxelCavePlanPtr& Plan : Prepared.Caves) if (Plan && Plan->Carves(Position)) return true;
-			return false;
+			return Position == InPosition ? InCave.IsCarved() : SampleCaveCells(Prepared.Caves, Position).IsCarved();
 		};
 		auto Protected = [&](const FIntVector& Position)
 		{
-			for (const FVoxelCavePlanPtr& Plan : Prepared.Caves)
-			{
-				if (!Plan) continue;
-				for (const FVoxelGenerationBounds& Bounds : Plan->ClearVolumes) if (Bounds.Contains(Position)) return true;
-			}
+			if (Position == InPosition ? InCave.IsProtected() : SampleCaveCells(Prepared.Caves, Position).IsProtected()) return true;
 			for (const FVoxelStructurePlanPtr& Plan : Prepared.Structures)
 			{
 				if (Plan && (Plan->IsCleared(Position, EVoxelGenerationStage::UndergroundStructures) || Plan->IsCleared(Position, EVoxelGenerationStage::SurfaceStructures))) return true;
@@ -2163,7 +2392,7 @@ bool FVoxelGenerationQuery::ApplyStage(
 			return false;
 		};
 		const uint32 Previous = InOutValue;
-		InOutValue = FVoxelNaturalDecoration::Resolve(*Config->Recipe, InOutColumn, InPosition, InOutValue, Cavity, Protected);
+		InOutValue = FVoxelNaturalDecoration::Resolve(*Config->Recipe, InColumn, InPosition, InOutValue, Cavity, Protected);
 		if (OutNaturalDecoration) *OutNaturalDecoration = InOutValue != Previous;
 	}
 
@@ -2172,13 +2401,13 @@ bool FVoxelGenerationQuery::ApplyStage(
 	case EVoxelGenerationStage::TerrainDensity:
 	{
 		const FVoxelMacroTerrainSample Macro {
-			InOutColumn.SurfaceZ,
-			InOutColumn.DensityHeight,
-			InOutColumn.SlopePermille
+			InColumn.SurfaceZ,
+			InColumn.DensityHeight,
+			InColumn.SlopePermille
 		};
 
 		InOutValue =
-			Terrain->SampleDensityQ16(
+			Samplers.Terrain->SampleDensityQ16(
 				InPosition,
 				Macro) > 0
 				? Palette.Stone
@@ -2192,9 +2421,9 @@ bool FVoxelGenerationQuery::ApplyStage(
 			Palette.Air)
 		{
 			const FVoxelAquiferSample Sample =
-				Aquifer->Sample(
+				Samplers.Aquifer->Sample(
 					InPosition,
-					InOutColumn,
+					InColumn,
 					-1);
 
 			if (Sample.Fluid ==
@@ -2217,47 +2446,44 @@ bool FVoxelGenerationQuery::ApplyStage(
 		if ((InOutValue & 0xffffu) !=
 				Palette.Air &&
 			InPosition.Z <=
-				InOutColumn.SurfaceZ)
+				InColumn.SurfaceZ)
 		{
 			InOutValue =
-				Surface->ResolveSymbol(
+				Samplers.Surface->ResolveSymbol(
 					InPosition,
-					InOutColumn,
-					int64(InOutColumn.SurfaceZ) -
+					InColumn,
+					int64(InColumn.SurfaceZ) -
 						InPosition.Z);
 		}
 		break;
 
 	case EVoxelGenerationStage::Carving:
-		for (const FVoxelCavePlanPtr& Plan :
-			Prepared.Caves)
+	{
+		if (InCave.IsCarved())
 		{
-			if (Plan &&
-				Plan->Carves(
-					InPosition))
+			InOutValue = Palette.Air;
+			if (InCave.Kind == EVoxelCaveCell::NaturalCavity)
 			{
-				InOutValue =
-					Palette.Air;
-				const bool bProtectedEntrance = Plan->ClearVolumes.ContainsByPredicate([&](const FVoxelGenerationBounds& Bounds) { return Bounds.Contains(InPosition); });
-				if (!bProtectedEntrance)
-				{
-					const FVoxelAquiferSample Fluid = Aquifer->Sample(InPosition, InOutColumn, -1);
-					if (Fluid.Fluid == EVoxelFluidKind::Water) InOutValue = Palette.Water;
-					else if (Fluid.Fluid == EVoxelFluidKind::Lava) InOutValue = Palette.Lava;
-				}
-
-				break;
+				const FVoxelAquiferSample Fluid = Samplers.Aquifer->Sample(InPosition, InColumn, -1);
+				if (Fluid.Fluid == EVoxelFluidKind::Water) InOutValue = Palette.Water;
+				else if (Fluid.Fluid == EVoxelFluidKind::Lava) InOutValue = Palette.Lava;
 			}
 		}
+		else if (InCave.Kind == EVoxelCaveCell::PassageFloor && InPosition.Z <= InColumn.SurfaceZ)
+		{
+			const uint16 Symbol = uint16(InOutValue);
+			if (Symbol == Palette.Air || Symbol == Palette.Water || Symbol == Palette.Lava) InOutValue = Palette.Stone;
+		}
 		break;
+	}
 
 	case EVoxelGenerationStage::HydrologyRaster:
-		if (InOutColumn.SurfaceWaterZ !=
+		if (InColumn.SurfaceWaterZ !=
 				MIN_int32 &&
 			InPosition.Z >
-				InOutColumn.SurfaceZ &&
+				InColumn.SurfaceZ &&
 			InPosition.Z <=
-				InOutColumn.SurfaceWaterZ)
+				InColumn.SurfaceWaterZ)
 		{
 			InOutValue =
 				Palette.Water;
@@ -2269,12 +2495,9 @@ bool FVoxelGenerationQuery::ApplyStage(
 		{
 			break;
 		}
-		for (const FVoxelCavePlanPtr& Plan : Prepared.Caves)
+		if (InCave.IsCarved())
 		{
-			if (Plan && Plan->Carves(InPosition))
-			{
-				return true;
-			}
+			return true;
 		}
 		for (const FVoxelEcologyPlanPtr& Plan : Prepared.Ecology)
 		{
@@ -2329,6 +2552,10 @@ bool FVoxelGenerationQuery::ApplyStage(
 					InPosition,
 					InStage,
 					PlannedValue))
+			{
+				continue;
+			}
+			if (InCave.IsProtected())
 			{
 				continue;
 			}

@@ -21,6 +21,8 @@ bool FVoxelFeaturePlan::Finalize(FString& OutError, const TAtomic<bool>* InCance
 		return false;
 	}
 	FBox NewInfluence(ForceInit);
+	static_assert(uint8(EVoxelGenerationStage::TopLayer) < 32);
+	uint32 NewWriteStages = 0;
 
 	for (const FVoxelFeaturePlanWrite& Write :
 		Writes)
@@ -37,6 +39,7 @@ bool FVoxelFeaturePlan::Finalize(FString& OutError, const TAtomic<bool>* InCance
 			continue;
 		}
 		NewInfluence += FVector(Write.Position);
+		if (uint8(Write.Stage) < 32) NewWriteStages |= 1u << uint8(Write.Stage);
 		NewInfluence += FVector(Write.Position) + FVector(1.0);
 		const FVoxelFeaturePlanKey Key {
 			Write.Position,
@@ -63,6 +66,7 @@ bool FVoxelFeaturePlan::Finalize(FString& OutError, const TAtomic<bool>* InCance
 	VoxelGenerationAllocation::FreeRetainedMap(ResolvedWrites);
 	ResolvedWrites = MoveTemp(NewResolved);
 	InfluenceBounds = NewInfluence;
+	WriteStages = NewWriteStages;
 	OutError.Reset();
 	return true;
 }
@@ -81,6 +85,7 @@ void FVoxelFeaturePlan::ReleaseBacking()
 	VoxelGenerationAllocation::FreeRetainedArray(Writes);
 	VoxelGenerationAllocation::FreeRetainedMap(ResolvedWrites);
 	InfluenceBounds.Init();
+	WriteStages = 0;
 }
 
 bool FVoxelFeaturePlan::Sample(

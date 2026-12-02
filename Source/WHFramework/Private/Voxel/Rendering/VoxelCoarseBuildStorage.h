@@ -324,6 +324,7 @@ private:
 		{
 			AddArray(InData.GroundZ);
 			AddArray(InData.WaterZ);
+			AddArray(InData.RiverWetMask);
 			AddArray(InData.SurfaceStates);
 			AddArray(InData.Biome);
 			AddArray(InData.Flags);
@@ -334,6 +335,7 @@ private:
 		{
 			AddArray(InData.GroundZ);
 			AddArray(InData.WaterZ);
+			AddArray(InData.RiverWetMask);
 			AddArray(InData.WaterKind);
 		}
 
@@ -341,6 +343,7 @@ private:
 		{
 			AddArray(InData.Height);
 			AddArray(InData.WaterHeight);
+			AddArray(InData.RiverWetMask);
 			AddArray(InData.WaterKind);
 			AddArray(InData.SurfaceStates);
 			AddArray(InData.ForestCoverage);

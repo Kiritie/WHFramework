@@ -1,4 +1,5 @@
 #include "Voxel/Generation/VoxelGenerationMath.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 
 namespace
 {
@@ -217,6 +218,63 @@ int32 VoxelGeneration::Noise2D(
 		FIntVector(InX, InY, 0),
 		InPeriod,
 		InSalt);
+}
+
+bool FVoxelTerrainNoiseBatch::FAxis::Update(const int32 Position, const int32 Period, const bool bReset)
+{
+	if (!bReset && Position == Coordinate) return false;
+	const int64 Offset = int64(Position) - Start;
+	const bool bChanged = bReset || Offset < 0 || Offset >= Period;
+	if (bChanged)
+	{
+		Cell = VoxelGeneration::FloorDivide(Position, Period);
+		Start = int64(Cell) * Period;
+	}
+	Coordinate = Position;
+	Alpha = VoxelGenerationSmoothFraction(Position, Cell, Period);
+	return bChanged;
+}
+
+int32 FVoxelTerrainNoiseBatch::Sample(const EVoxelTerrainNoiseChannel Channel, const int32 Seed,
+	const int32 X, const int32 Y, const int32 Period, const uint64 Salt)
+{
+	if (Period <= 0) return 0;
+	auto& Cache = Channels[static_cast<uint8>(Channel)];
+	const bool bReset = Cache.Seed != Seed || Cache.Period != Period || Cache.Salt != Salt;
+	const bool bNewX = Cache.X.Update(X, Period, bReset);
+	const bool bNewY = Cache.Y.Update(Y, Period, bReset);
+	if (bNewX)
+	{
+		Cache.Seed = Seed;
+		Cache.Period = Period;
+		Cache.Salt = Salt;
+		const uint64 SeedPrefix = VoxelGeneration::Mix(uint32(Seed));
+		const uint32 BaseX = uint32(Cache.X.Cell);
+		Cache.ColumnSeeds[0] = VoxelGeneration::Mix(SeedPrefix ^ BaseX);
+		Cache.ColumnSeeds[1] = VoxelGeneration::Mix(SeedPrefix ^ (BaseX + 1u));
+	}
+	if (bNewX || bNewY)
+	{
+		Cache.ValidCorners = 0;
+		++LatticeLoads;
+	}
+	const uint32 RowMask = Cache.X.Alpha == 0 ? 1u : 3u;
+	const uint32 Needed = Cache.Y.Alpha == 0 ? RowMask : RowMask | (RowMask << 2);
+	uint32 Missing = Needed & ~Cache.ValidCorners;
+	while (Missing)
+	{
+		const uint32 Index = FMath::CountTrailingZeros(Missing);
+		const uint32 CornerY = uint32(Cache.Y.Cell) + (Index >> 1);
+		const uint64 XY = VoxelGeneration::Mix(Cache.ColumnSeeds[Index & 1u] ^ CornerY);
+		// MakeSeed folds Z=0 after Y, then applies the channel salt. Keep both mixing steps.
+		Cache.Values[Index] = int32(VoxelGeneration::Mix(VoxelGeneration::Mix(XY) ^ Salt) & 65535ull) - 32768;
+		Missing &= Missing - 1u;
+	}
+	Cache.ValidCorners |= Needed;
+	const int64 Bottom = Cache.X.Alpha ? VoxelGenerationLerp(Cache.Values[0], Cache.Values[1], Cache.X.Alpha) : Cache.Values[0];
+	if (Cache.Y.Alpha == 0) return int32(Bottom);
+	const int64 Top = Cache.X.Alpha ? VoxelGenerationLerp(Cache.Values[2], Cache.Values[3], Cache.X.Alpha) : Cache.Values[2];
+	return int32(VoxelGenerationLerp(Bottom, Top, Cache.Y.Alpha));
 }
 
 int32 VoxelGeneration::Noise3D(

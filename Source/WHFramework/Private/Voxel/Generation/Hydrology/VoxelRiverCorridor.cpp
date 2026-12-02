@@ -39,7 +39,8 @@ bool VoxelHydrology::ProjectRiverSegment(const FVoxelRiverMeanderPoint& InA,
     };
 
     FVoxelRiverProjection Projection;
-    Projection.WaterPlane = Blend(InA.WaterZ, InB.WaterZ);
+    Projection.WaterPlane = InterpolateRiverWaterLevel(InA.GetSurfaceWaterZ(), InB.GetSurfaceWaterZ(), AlphaQ16, 65536);
+    Projection.DistanceSquared = DistanceX * DistanceX + DistanceY * DistanceY;
     Projection.DistanceCells = int32(FMath::Min(double(MAX_int32),
         FMath::Max(DistanceX, DistanceY) + FMath::Min(DistanceX, DistanceY) * 3.0 / 8.0));
     Projection.Shape.BedHalfWidth = Blend(InA.BedHalfWidth, InB.BedHalfWidth);
@@ -50,18 +51,29 @@ bool VoxelHydrology::ProjectRiverSegment(const FVoxelRiverMeanderPoint& InA,
     Projection.Shape.ShoreWidth = Blend(InA.ShoreWidth, InB.ShoreWidth);
     const int32 Curvature = AlphaQ16 < 32768 ? InA.Curvature : InB.Curvature;
     const double Side = double(SegmentX) * SampleY - double(SegmentY) * SampleX;
+    const int32 BankBias = Side >= 0.0 ? Blend(InA.LeftBankBias, InB.LeftBankBias) :
+        Blend(InA.RightBankBias, InB.RightBankBias);
+    if (BankBias != 0)
+    {
+        // 湿岸和干岸共享既有作用半径，使分区索引和河床裁切始终覆盖这条岸线。
+        auto& Shape = Projection.Shape;
+        const int32 WetShift = GetRiverSideWaterWidth(Shape.WaterHalfWidth, Shape.BankWidth, Shape.Depth, BankBias) - Shape.WaterHalfWidth;
+        Shape.WaterHalfWidth += WetShift;
+        Shape.BedHalfWidth = FMath::Max(1, Shape.BedHalfWidth + WetShift);
+        Shape.BankWidth -= WetShift;
+    }
     if (Curvature != 0 && Side != 0.0)
     {
         if ((Curvature > 0 && Side < 0.0) || (Curvature < 0 && Side > 0.0))
         {
-            const int32 Shift = FMath::Min(Projection.Shape.ShoreWidth - 1,
+            const int32 Shift = FMath::Min3(Projection.Shape.ShoreWidth - 1, 512 - Projection.Shape.BankWidth,
                 FMath::Max(1, Projection.Shape.BankWidth / 5));
             Projection.Shape.BankWidth += Shift;
             Projection.Shape.ShoreWidth -= Shift;
         }
         else
         {
-            const int32 Shift = FMath::Min(Projection.Shape.BankWidth - 1,
+            const int32 Shift = FMath::Min3(Projection.Shape.BankWidth - 1, 1024 - Projection.Shape.ShoreWidth,
                 FMath::Max(1, Projection.Shape.BankWidth / 10));
             Projection.Shape.BankWidth -= Shift;
             Projection.Shape.ShoreWidth += Shift;

@@ -31,6 +31,8 @@ struct WHFRAMEWORK_API FVoxelHydrologyRegionEdge
 	int32 ProfileCount = 0;
 	FIntPoint FirstStep = FIntPoint::ZeroValue;
 	FIntPoint LastStep = FIntPoint::ZeroValue;
+	uint32 LastBarrierFromFirst = MAX_uint32;
+	uint32 LastBarrierFromSecond = MAX_uint32;
 	bool operator==(const FVoxelHydrologyRegionEdge& InOther) const = default;
 };
 
@@ -171,7 +173,9 @@ private:
 		None,
 		Allocate,
 		Read,
-		Candidates,
+		CountBarrierEdges,
+		IndexBarrierEdges,
+		WriteBarrierEdges,
 		Sort,
 		Forest,
 		Anchors,
@@ -188,7 +192,9 @@ private:
 		CheckProfiles,
 		CheckEdges,
 		CheckAnchors,
-		SortPruned,
+		CountPruned,
+		IndexPruned,
+		WritePruned,
 		CheckPruned,
 		Ready,
 		Taken
@@ -231,7 +237,7 @@ private:
 	bool KeepNode(int32 InIndex) const;
 	bool CandidateLess(const FCandidate& InLeft, const FCandidate& InRight) const;
 	void Sift(int32 InRoot, int32 InEnd);
-	void SiftPruned(int32 InRoot, int32 InEnd);
+	void GroupBarrierEdges(int32 InBegin, int32 InEnd, bool bWrite);
 	int32 FindRoot(int32 InIndex);
 	void QueueLeaf(int32 InIndex);
 	void FreeScratch();
@@ -253,6 +259,11 @@ private:
 	int32 AnchorCount = 0;
 	int32 PreviousAnchor = MAX_int32;
 	int32 KeptEdges = 0;
+	int32 MinimumBarrier = MAX_int32;
+	int32 MaximumBarrier = MIN_int32;
+	int32 BarrierBins = 0;
+	int32 BarrierRanges = 0;
+	int32 GroupOffset = 0;
 	int32 SortRoot = INDEX_NONE;
 	int32 SortEnd = INDEX_NONE;
 	int32 LinkCursor = INDEX_NONE;

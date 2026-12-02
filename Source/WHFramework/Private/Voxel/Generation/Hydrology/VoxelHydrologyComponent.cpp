@@ -1,5 +1,6 @@
 #include "Voxel/Generation/Hydrology/VoxelHydrologyComponent.h"
 
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
 #include "Voxel/Generation/VoxelGenerationBinding.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
@@ -11,6 +12,19 @@ namespace
     bool HydrologyComponentCellLess(const FIntPoint& InFirst, const FIntPoint& InSecond)
     {
         return InFirst.X < InSecond.X || (InFirst.X == InSecond.X && InFirst.Y < InSecond.Y);
+    }
+
+    // Use only measured relief. A level reach stays level. Along a draining reach the upstream low,
+    // downstream spill and remaining path length all decrease, so this envelope cannot rise at a junction.
+    int32 GetSharedRiverLevel(const int32 UpstreamLowZ, const int32 DownstreamSpillZ, const int64 StepsToReceiver)
+    {
+        checkSlow(UpstreamLowZ <= DownstreamSpillZ && StepsToReceiver >= 0);
+        const int64 Relief = int64(DownstreamSpillZ) - UpstreamLowZ;
+        if (Relief == 0) return UpstreamLowZ;
+        // Low + floor(Relief * Steps / (Steps + Relief)), without multiplying by a world-scale path length.
+        const int64 ReliefSquared = Relief * Relief;
+        const int64 Denominator = Relief + FMath::Min(StepsToReceiver, ReliefSquared);
+        return DownstreamSpillZ - int32(1 + (ReliefSquared - 1) / Denominator);
     }
 }
 
@@ -53,7 +67,7 @@ EVoxelHydrologyComponentStep FVoxelHydrologyComponentBuild::Advance(FTileLookup 
 {
     OutError.Reset();
     MissingTiles.Reset();
-    TArray<FVoxelHydrologyRegionKey, TFixedAllocator<9>> RequestedTiles;
+    TArray<FVoxelHydrologyRegionKey, TFixedAllocator<FVoxelHydrologyMacroInput::MaximumRegionInputTiles>> RequestedTiles;
     const auto Request = [&](const FVoxelHydrologyRegionKey& InKey, FString&)
     {
         RequestedTiles.AddUnique(InKey);
@@ -89,7 +103,7 @@ EVoxelHydrologyComponentStep FVoxelHydrologyComponentBuild::Advance(FTileLookup 
         if (!LocalBuild.IsSet())
         {
             LocalBuild.Emplace();
-            if (!LocalBuild->Initialize(*Graph, OutError)) return Failure();
+            if (!LocalBuild->Initialize(*Graph, OutError, true)) return Failure();
         }
         const auto ReadCell = [&](const FIntPoint& InCell, FVoxelHydrologyRegionSample& OutSample, FString& InError)
         {
@@ -102,7 +116,7 @@ EVoxelHydrologyComponentStep FVoxelHydrologyComponentBuild::Advance(FTileLookup 
             if (Step == EVoxelHydrologyRegionStep::Yielded && OutError.IsEmpty()) OutError = TEXT("YieldedImmediate: local macro runoff");
             return Failure();
         }
-        Local = LocalBuild->TakeResult();
+        Local = LocalBuild->TakeResult(&PrepareQueue);
         LocalBuild.Reset();
         Result.TotalRainWeight = Local.LocalRainWeight;
         Result.IncomingRainWeight = Local.IncomingRainWeight;
@@ -142,7 +156,7 @@ const TArray<FVoxelHydrologyRegionKey>& FVoxelHydrologyComponentBuild::GetMissin
 uint64 FVoxelHydrologyComponentBuild::GetAllocatedBytes() const
 {
     return VoxelGenerationAllocation::AllocatedBytes(Nodes) + VoxelGenerationAllocation::AllocatedBytes(MissingTiles) +
-        VoxelGenerationAllocation::AllocatedBytes(PrepareChildren) + VoxelGenerationAllocation::AllocatedBytes(PrepareQueue) +
+        VoxelGenerationAllocation::AllocatedBytes(PrepareQueue) +
         VoxelGenerationAllocation::AllocatedBytes(PrepareRemap) + VoxelGenerationAllocation::AllocatedBytes(PrepareActive) +
         VoxelGenerationAllocation::AllocatedBytes(PrepareSelected) + VoxelGenerationAllocation::AllocatedBytes(ExteriorNodes) +
         Local.GetAllocatedBytes() + (LocalBuild.IsSet() ? LocalBuild->GetAllocatedBytes() : 0) + Result.GetAllocatedBytes();
@@ -215,7 +229,8 @@ bool FVoxelHydrologyComponentBuild::ReadExteriorNode(const FIntPoint& InCell, FT
         OutError = TEXT("HydrologyComponentConflict: exterior channel has no canonical water profile");
         return false;
     }
-    Node.ChannelWaterZ = Channel->WaterZ;
+    Node.ChannelWaterZ = Node.bReceiver ? Sample.WaterZ :
+        GetSharedRiverLevel(Channel->WaterZ, Control.Control.Potential.SpillZ, Control.Control.StepsToReceiver);
     Node.Accumulation = Control.Accumulation;
     Node.bHasParent = Control.Control.bHasParent;
     if (Node.bHasParent)
@@ -255,24 +270,25 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
         if (InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
         if (PrepareStage == 0)
         {
-            if (!VoxelGenerationAllocation::RetainArray(PrepareChildren, Count, OutError) ||
-                !VoxelGenerationAllocation::RetainArray(PrepareQueue, Count, OutError) ||
-                !VoxelGenerationAllocation::RetainArray(PrepareRemap, Count, OutError) ||
-                !VoxelGenerationAllocation::RetainArray(PrepareActive, Count, OutError) ||
-                (Result.Detail == EVoxelHydrologyChannelDetail::WaterProfile && !VoxelGenerationAllocation::RetainArray(Result.DrainageCells, Count, OutError))) return false;
-            PrepareStage = 1;
+            const bool bWaterProfile = Result.Detail == EVoxelHydrologyChannelDetail::WaterProfile;
+            if (!VoxelGenerationAllocation::RetainArray(PrepareActive, Count, OutError) ||
+                (bWaterProfile && (!VoxelGenerationAllocation::RetainArray(PrepareRemap, Count, OutError) ||
+                    !VoxelGenerationAllocation::RetainArray(Result.DrainageCells, Count, OutError)))) return false;
+            PrepareActive.SetNumZeroed(Count);
+            if (bWaterProfile) PrepareRemap.SetNumUninitialized(Count);
+            PrepareStage = bWaterProfile ? 1 : 2;
         }
         else if (PrepareStage == 1)
         {
             if (PrepareCursor == Count) { PrepareCursor = 0; PrepareStage = 2; continue; }
-            const int32 Index = PrepareCursor;
-            const auto& Cell = Local.Cells[Index];
-            PrepareChildren.Add(0);
-            PrepareActive.Add(0);
-            PrepareRemap.Add(Cell.bHasParent ? IndexOf(Cell.ParentCell) : INDEX_NONE);
             // 所有权按X/Y排序生成，不把区外端点列为已生成格。
-            if (Result.Detail == EVoxelHydrologyChannelDetail::WaterProfile) Result.DrainageCells.Add(Local.Minimum + FIntPoint(Index / Local.Height, Index % Local.Height));
-            ++PrepareCursor;
+            const int32 End = FMath::Min(Count, PrepareCursor + (Work + 1) * 16);
+            Work -= FMath::DivideAndRoundUp(End - PrepareCursor, 16) - 1;
+            for (; PrepareCursor < End; ++PrepareCursor)
+            {
+                if ((PrepareCursor & 255) == 0 && InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
+                Result.DrainageCells.Add(Local.Minimum + FIntPoint(PrepareCursor / Local.Height, PrepareCursor % Local.Height));
+            }
         }
         else if (PrepareStage == 2)
         {
@@ -285,46 +301,42 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
         else if (PrepareStage == 3)
         {
             if (!Channels && !Cache.AdvanceHydrologyChannels(Region, Config, InLookup, InRequestTile, Channels, OutError, InCancel, EVoxelHydrologyChannelDetail::Connectivity)) return false;
-            if (PrepareCursor == Count) { PrepareCursor = 0; PrepareStage = 4; continue; }
-            const int32 Index = PrepareCursor++;
-            if (PrepareRemap[Index] != INDEX_NONE) ++PrepareChildren[PrepareRemap[Index]];
-            const auto* Boundary = Channels->Find(CellAt(Index));
-            bNeedsBoundaryProfile |= Boundary && Boundary->bActive;
-            if (Boundary && Boundary->bIncomingActive) PrepareActive[Index] |= ActivePath | IncomingChannel;
-        }
-        else if (PrepareStage == 4)
-        {
-            if (PrepareCursor == Count) { PrepareCursor = 0; PrepareStage = 5; continue; }
-            if (PrepareChildren[PrepareCursor] == 0) PrepareQueue.Add(PrepareCursor);
-            ++PrepareCursor;
+            if (PrepareCursor == Channels->Cells.Num()) { PrepareCursor = 0; PrepareStage = 5; continue; }
+            TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologySparseChannelBoundaries);
+            const int32 End = FMath::Min(Channels->Cells.Num(), PrepareCursor + Work + 1);
+            Work -= End - PrepareCursor - 1;
+            for (; PrepareCursor < End; ++PrepareCursor)
+            {
+                const auto& Boundary = Channels->Cells[PrepareCursor];
+                const int32 Index = IndexOf(Boundary.Cell);
+                if (Index == INDEX_NONE) continue;
+                bNeedsBoundaryProfile |= Boundary.bActive;
+                if (Boundary.bIncomingActive) PrepareActive[Index] |= ActivePath | IncomingChannel;
+            }
         }
         else if (PrepareStage == 5)
         {
             if (PrepareCursor == PrepareQueue.Num())
             {
-                if (PrepareQueue.Num() != Count) { OutError = TEXT("HydrologyComponentConflict: local channel parent cycle"); return false; }
-                VoxelGenerationAllocation::FreeRetainedArray(PrepareChildren);
                 PrepareQueue.SetNum(PrepareActiveCount, EAllowShrinking::No);
                 Channels.Reset();
                 PrepareCursor = 0;
                 PrepareStage = Result.Detail == EVoxelHydrologyChannelDetail::Connectivity ? 14 : 12;
                 continue;
             }
-            const int32 Index = PrepareQueue[PrepareCursor++];
-            if (PrepareActive[Index] & ActivePath)
+            TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyReuseRunoffOrder);
+            const int32 End = FMath::Min(PrepareQueue.Num(), PrepareCursor + Work + 1);
+            Work -= End - PrepareCursor - 1;
+            for (; PrepareCursor < End; ++PrepareCursor)
             {
-                // Keep only channel cells, in upstream-to-downstream order.
+                const int32 Index = PrepareQueue[PrepareCursor];
+                if (!(PrepareActive[Index] & ActivePath)) continue;
+                // Local runoff validated this exact parent graph and retained its upstream-to-downstream order.
                 PrepareQueue[PrepareActiveCount++] = Index;
-            }
-            const int32 Parent = PrepareRemap[Index];
-            if (Parent != INDEX_NONE)
-            {
-                if (PrepareActive[Index] & ActivePath)
-                {
-                    PrepareActive[Parent] |= IncomingChannel;
-                }
-                PrepareActive[Parent] |= PrepareActive[Index] & ActivePath;
-                if (--PrepareChildren[Parent] == 0) PrepareQueue.Add(Parent);
+                const auto& Cell = Local.Cells[Index];
+                const int32 Parent = Cell.bHasParent ? IndexOf(Cell.ParentCell) : INDEX_NONE;
+                if (Result.Detail == EVoxelHydrologyChannelDetail::WaterProfile) PrepareRemap[Index] = Parent;
+                if (Parent != INDEX_NONE) PrepareActive[Parent] |= ActivePath | IncomingChannel;
             }
         }
         else if (PrepareStage == 14)
@@ -387,6 +399,12 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
                     return false;
                 }
                 Cell.ReceiverFloorZ = Floor;
+                if (Local.Cells[Parent].StepsToReceiver == MAX_int64)
+                {
+                    OutError = TEXT("Oversized: local hydrology downstream path");
+                    return false;
+                }
+                Cell.StepsToReceiver = Local.Cells[Parent].StepsToReceiver + 1;
             }
             if (Cell.ReceiverFloorZ == MIN_int32)
             {
@@ -399,14 +417,14 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
         {
             if (PrepareCursor == PrepareQueue.Num())
             {
-                VoxelGenerationAllocation::FreeRetainedArray(PrepareQueue);
                 Channels.Reset();
                 PrepareCursor = 0;
-                PrepareStage = 6;
+                PrepareQueue.Reset();
+                PrepareStage = 4;
                 continue;
             }
             const int32 Index = PrepareQueue[PrepareCursor++];
-            const auto& Cell = Local.Cells[Index];
+            auto& Cell = Local.Cells[Index];
             const auto* Boundary = Channels ? Channels->Find(CellAt(Index)) : nullptr;
             if ((Boundary && (!Boundary->bActive || Cell.ChannelWaterZ != Boundary->WaterZ)) ||
                 (Cell.Sample.IsReceiver() && Cell.ChannelWaterZ != Cell.Sample.WaterZ))
@@ -414,14 +432,29 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
                 OutError = TEXT("HydrologyComponentConflict: local river profile disagrees with canonical control");
                 return false;
             }
+            if (!Cell.Sample.IsReceiver())
+            {
+                Cell.ChannelWaterZ = GetSharedRiverLevel(Cell.ChannelWaterZ, Cell.Potential.SpillZ, Cell.StepsToReceiver);
+            }
+        }
+        else if (PrepareStage == 4)
+        {
+            // The published node and ghost order is row-major. Reuse the flow array for the sparse output pass.
+            if (PrepareCursor == Count) { PrepareCursor = 0; PrepareStage = 6; continue; }
+            const int32 End = FMath::Min(Count, PrepareCursor + (Work + 1) * 16);
+            Work -= FMath::DivideAndRoundUp(End - PrepareCursor, 16) - 1;
+            for (; PrepareCursor < End; ++PrepareCursor)
+            {
+                if ((PrepareCursor & 255) == 0 && InCancel && InCancel->Load()) { OutError = TEXT("Canceled"); return false; }
+                if (PrepareActive[PrepareCursor] & ActivePath) PrepareQueue.Add(PrepareCursor);
+            }
         }
         else if (PrepareStage == 6)
         {
             if (PrepareCursor == 0 && !VoxelGenerationAllocation::RetainArray(PrepareSelected,
                 PrepareActiveCount + 2 * (Local.Width + Local.Height), OutError)) return false;
-            if (PrepareCursor == Count) { PrepareCursor = 0; PrepareStage = 7; continue; }
-            const int32 Index = PrepareCursor;
-            if (!(PrepareActive[Index] & ActivePath)) { PrepareRemap[Index] = INDEX_NONE; ++PrepareCursor; continue; }
+            if (PrepareCursor == PrepareQueue.Num()) { PrepareCursor = 0; PrepareStage = 7; continue; }
+            const int32 Index = PrepareQueue[PrepareCursor];
             const auto& Cell = Local.Cells[Index];
             const FIntPoint Position = CellAt(Index);
             FVoxelHydrologyComponentNode Node;
@@ -458,14 +491,14 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
         }
         else if (PrepareStage == 7)
         {
-            if (PrepareCursor == Count) { PrepareStage = 8; continue; }
-            const int32 Index = PrepareCursor++;
+            if (PrepareCursor == PrepareQueue.Num()) { PrepareStage = 8; continue; }
+            const int32 Index = PrepareQueue[PrepareCursor++];
             const auto& Cell = Local.Cells[Index];
             const int32 OriginalParent = Cell.bHasParent ? IndexOf(Cell.ParentCell) : INDEX_NONE;
-            if (PrepareRemap[Index] != INDEX_NONE && OriginalParent != INDEX_NONE)
+            if (OriginalParent != INDEX_NONE)
             {
+                if (!(PrepareActive[OriginalParent] & ActivePath)) { OutError = TEXT("HydrologyComponentConflict: active channel lost its real downstream"); return false; }
                 const int32 Parent = PrepareRemap[OriginalParent];
-                if (Parent == INDEX_NONE) { OutError = TEXT("HydrologyComponentConflict: active channel lost its real downstream"); return false; }
                 PrepareSelected[PrepareRemap[Index]].Parent = Parent;
             }
         }
@@ -473,7 +506,6 @@ bool FVoxelHydrologyComponentBuild::PrepareRiverNodes(FTileLookup InLookup, FVox
         {
             VoxelGenerationAllocation::FreeRetainedArray(Nodes);
             Nodes = MoveTemp(PrepareSelected);
-            VoxelGenerationAllocation::FreeRetainedArray(PrepareChildren);
             VoxelGenerationAllocation::FreeRetainedArray(PrepareQueue);
             VoxelGenerationAllocation::FreeRetainedArray(PrepareRemap);
             VoxelGenerationAllocation::FreeRetainedArray(PrepareActive);
@@ -531,7 +563,8 @@ bool FVoxelHydrologyRiverComponent::HasEquivalentOutput(const FVoxelHydrologyRiv
             const auto& X = A.MeanderPoints[Point];
             const auto& Y = B.MeanderPoints[Point];
             if (!SamePoint(X, Y) || X.bAnchor != Y.bAnchor ||
-                X.MeanderOffset != Y.MeanderOffset || X.Curvature != Y.Curvature || X.bWalkableMargins != Y.bWalkableMargins) return false;
+                X.MeanderOffset != Y.MeanderOffset || X.Curvature != Y.Curvature || X.bWalkableMargins != Y.bWalkableMargins ||
+                X.LeftBankBias != Y.LeftBankBias || X.RightBankBias != Y.RightBankBias) return false;
         }
     }
     for (int32 Index = 0; Index < Plan.Waterfalls.Num(); ++Index)

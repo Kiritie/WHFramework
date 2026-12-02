@@ -283,6 +283,7 @@ FVoxelViewPublisher::ENativeUpdateWork FVoxelViewPublisher::GetNativeUpdateWork(
 	}
 	const bool bPresentedMatches = Entry->bPresented && !Entry->bHidden && Entry->NativeMesh &&
 		Entry->PresentedSource == InUpdate.Source && Entry->PresentedNativeStamp == InUpdate.NativeStamp &&
+		Entry->bPresentedFinalPartition == InUpdate.bFinalPartition &&
 		Entry->Exclusions == InUpdate.Exclusions &&
 		Entry->NativeMesh->Source == InUpdate.Source && Entry->NativeMesh->Stamp == InUpdate.NativeStamp &&
 		Entry->NativeMesh->WorldCellOrigin == InUpdate.Location / Module.BlockSize() &&
@@ -908,8 +909,11 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 			(RenderSource->FrozenMacro && !Retain(RenderSource->FrozenMacro->ResourceLease)) ||
 			(RenderSource->FrozenWater && !Retain(RenderSource->FrozenWater->ResourceLease))) return false;
 		const TArray<FBox>& CoverageExclusions = bRemove ? Entry->Exclusions : Update.Exclusions;
+		const bool bFinalPartition = bRemove ? Entry->bPresentedFinalPartition : Update.bFinalPartition;
+		const TArray<FBox>& StageExclusions = bRemove ? Entry->LocalWorldBoxes : Update.LocalWorldBoxes;
 		const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderCoarse>() +
 			VoxelBoundedAllocation::ArrayBytes<FBox>(CoverageExclusions.Num()) +
+			(bFinalPartition ? VoxelBoundedAllocation::ArrayBytes<FBox>(StageExclusions.Num()) : 0) +
 			VoxelBoundedAllocation::ArrayBytes<TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe>>(RenderSource->Batches.Num());
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 		const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
@@ -937,7 +941,12 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		auto Item = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderCoarse>(Lease);
 		Item->MetadataLease = MoveTemp(Lease);
 		Item->SourceId = Update.SourceId.Value;
-		Item->bFinalPartition = InPublication->bInitialLayout;
+		Item->bFinalPartition = bFinalPartition;
+		if (bFinalPartition)
+		{
+			Item->InitialStageExclusions.Reserve(StageExclusions.Num());
+			Item->InitialStageExclusions.Append(StageExclusions);
+		}
 		Item->CoverageExclusions.Reserve(CoverageExclusions.Num());
 		for (const FBox& Box : CoverageExclusions)
 			Item->CoverageExclusions.Add(FBox(RenderGeometry->WorldCellOrigin + Box.Min * RenderGeometry->CellScale,
@@ -945,6 +954,8 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		Item->Geometry = RenderGeometry;
 		Item->SourceChunks.Reserve(RenderSource->Batches.Num());
 		Item->SourceChunks.SetNum(RenderSource->Batches.Num());
+		if (!bRemove && TerrainRenderer->ReusePresentedSourceChunks(*Item))
+			InGroup.NativeBatchCursor = RenderSource->Batches.Num();
 		const auto& Input = RenderStamp;
 		Item->OwnershipBounds = OwnershipBounds;
 		const auto Kind = Input.GeometryIdentity.Key.Representation;
@@ -970,7 +981,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 			const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
 			EVoxelTerrainResourceAdmission Admission = EVoxelTerrainResourceAdmission::InvalidRequest;
 			auto Chunk = TerrainRenderer->PrepareChunk(Consumer, Update.Source, Batch, Update.Location, Update.Scale,
-				InPublication->bInitialLayout, InGroup.NativeTriangleCursor, Count, &Admission);
+				Update.bFinalPartition, InGroup.NativeTriangleCursor, Count, &Admission);
 			if (!Chunk)
 			{
 				RejectNativeAdmission(Admission, Consumer, BeforeAdmission,

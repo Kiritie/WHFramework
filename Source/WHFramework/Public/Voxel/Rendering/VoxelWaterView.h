@@ -21,6 +21,7 @@ struct WHFRAMEWORK_API FVoxelWaterSurfaceTileData
 	int32 Step = 0;
 	TArray<int32> GroundZ;
 	TArray<int32> WaterZ;
+	TArray<uint64> RiverWetMask;
 	TArray<uint8> WaterKind;
 };
 

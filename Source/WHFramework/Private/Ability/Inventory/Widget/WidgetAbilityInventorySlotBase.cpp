@@ -331,8 +331,9 @@ FReply UWidgetAbilityInventorySlotBase::NativeOnMouseButtonDoubleClick(const FGe
 void UWidgetAbilityInventorySlotBase::NativeOnDragDetected(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent, UDragDropOperation*& OutOperation)
 {
     OutOperation = nullptr;
-    const FInventorySlotState* View = Panel.IsValid() ? Panel->FindSlot(InventoryId, Slot) : nullptr;
     UInventoryNetworkComponent* Network = Panel.IsValid() ? Panel->GetNetwork() : nullptr;
+    const FInventorySnapshot* Snapshot = Network ? Network->FindView(InventoryId) : nullptr;
+    const FInventorySlotState* View = Snapshot ? Snapshot->FindSlot(Slot) : nullptr;
     if (!Network || !Network->GetWorldEpoch().IsValid() || !Network->GetSessionId(InventoryId).IsValid() ||
         !View || View->Item.IsEmpty() || View->bLocked || bPending)
     {
@@ -342,6 +343,7 @@ void UWidgetAbilityInventorySlotBase::NativeOnDragDetected(const FGeometry& InGe
     Drag->Payload = Panel.Get();
     Drag->WorldEpoch = Network->GetWorldEpoch();
     Drag->SourceSessionId = Network->GetSessionId(InventoryId);
+    Drag->SourceRevision = Snapshot->Revision;
     Drag->InventoryId = InventoryId;
     Drag->Slot = Slot;
     Drag->Signature = View->Item.Signature();

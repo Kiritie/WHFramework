@@ -36,6 +36,7 @@ public:
 	virtual bool CaptureProjectDataForActors(TConstArrayView<FVoxelSavedSceneActor> InActors, FParameter& OutData) const;
 	virtual EVoxelSceneCaptureStep AdvanceProjectSaveCapture(FVoxelSceneColumnCaptureCursor& InCursor, FString& OutError) const;
 	virtual bool RestoreProjectData(const FParameter& InData, FString& OutError);
+	virtual bool ShouldKeepRestoredActor(const FGuid& InId) const { return true; }
 	virtual bool ShouldPersistActor(AActor* InActor) const;
 
 	bool CaptureActors(TArray<uint8>& OutBytes, FString& OutError) const;
@@ -64,6 +65,8 @@ public:
 protected:
 	const FGuid& GetSceneInstanceId() const { return SceneInstanceId; }
 	uint64 GetSceneRevision() const { return SceneRevision; }
+	void MarkSceneChanged();
+	void DiscardStoredActor(const FGuid& InId) { if (PendingActors.Remove(InId)) MarkSceneChanged(); }
 
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> PendingActorStorageLease;
 
@@ -119,7 +122,6 @@ private:
 		const TFunctionRef<bool(TConstArrayView<FGuid>)>* InBeforeCommit = nullptr,
 		bool* OutWaitingForScene = nullptr);
 	bool RestorePendingActor(const FGuid& InId, const FParameter& InData);
-	void MarkSceneChanged();
 	float ResidencyRefreshSeconds = 0.0f;
 	int32 PendingActorCursor = 0;
 };

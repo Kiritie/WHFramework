@@ -1,6 +1,7 @@
 ﻿#include "Voxel/Network/VoxelModuleNetworkComponent.h"
 
 #include "VoxelModuleNetworkOverlayState.h"
+#include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Network/VoxelNetworkCodec.h"
 #include "Voxel/Generation/VoxelManifestCodec.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
@@ -9,6 +10,8 @@
 #include "Misc/Crc.h"
 #include "Voxel/VoxelModule.h"
 #include "GameFramework/PlayerController.h"
+#include "Engine/NetDriver.h"
+#include "Engine/World.h"
 #include "Async/Async.h"
 
 namespace
@@ -100,6 +103,83 @@ namespace
 		State.EncoderFactoryAdmission = FVoxelOverlayControlAdmission();
 		State.bEncoderDeltaCommitPending = false;
 	}
+	struct FAuthorizedOverlayRanges
+	{
+		TArray<FBox, TInlineAllocator<4>> Bounds;
+
+		FAuthorizedOverlayRanges(const UVoxelModule& Module, const AActor* Observer, const APlayerController* Controller)
+		{
+			if (!Observer || !Controller) return;
+			const auto Add = [this, &Module](const FVector& Center, const FVoxelStreamingSourceView& View)
+			{
+				const auto Window = Module.GetViewSettings().Fine.WindowSettings(View);
+				const double Horizontal = double(Window.RadiusCells) + Window.ShiftStepCells + VoxelBlock::Size;
+				const FVector Extent(Horizontal, Horizontal, double(Window.VerticalHalfExtentCells) + Window.VerticalShiftStepCells + VoxelBlock::Size);
+				Bounds.Emplace(Center - Extent, Center + Extent);
+			};
+			Add(Observer->GetActorLocation() / Module.BlockSize(), Module.GetViewSettings().DefaultSourceView);
+			TArray<FVoxelStreamingSource> Sources;
+			Module.CollectStreamingSourcesForOwner(Controller, Sources);
+			for (const auto& Source : Sources) Add(FVector(Source.Center), Source.View);
+		}
+
+		bool Contains(const FIntVector& Min, const FIntVector& Max) const
+		{
+			const FBox Region{FVector(Min), FVector(Max)};
+			return Bounds.ContainsByPredicate([&](const FBox& View)
+			{
+				return Region.Min.X < View.Max.X && Region.Max.X > View.Min.X &&
+					Region.Min.Y < View.Max.Y && Region.Max.Y > View.Min.Y &&
+					Region.Min.Z < View.Max.Z && Region.Max.Z > View.Min.Z;
+			});
+		}
+
+		bool ContainsAll(TConstArrayView<FIntVector> Regions) const
+		{
+			for (const auto& Region : Regions)
+			{
+				FIntVector Min, Max;
+				if (!VoxelCoord::TryRegionCellBounds(Region, Min, Max) || !Contains(Min, Max)) return false;
+			}
+			return !Regions.IsEmpty();
+		}
+	};
+
+	void RetireServerOverlayTicket(FVoxelOverlayNetworkState& State, UVoxelModule* WorldModule)
+	{
+		if (State.bBuild) WorldModule->CancelTerrainNetworkTask(State.BuildStamp);
+		if (State.bEncode) WorldModule->CancelTerrainNetworkTask(State.EncodeStamp);
+		State.BuildStamp = {};
+		State.EncodeStamp = {};
+		State.BuildAdmission.Reset();
+		State.EncodeAdmission.Reset();
+		State.SnapshotBuildHead.Reset();
+		State.DeltaBuildHead.Reset();
+		State.DeltaBuildBasis.Reset();
+		State.SnapshotFactoryAdmission = FVoxelOverlayControlAdmission();
+		State.DeltaFactoryAdmission = FVoxelOverlayControlAdmission();
+		State.DeltaFactoryTransaction.Invalidate();
+		State.EncodeHead.Reset();
+		++State.BuildSerial;
+		State.bBuild = State.bEncode = false;
+		State.AuthorityRoot.Reset();
+		State.SnapshotEncoder.Reset();
+		State.DeltaEncoder.Reset();
+		State.Snapshot.Reset();
+		State.EncodingDelta.Reset();
+		ClearEncoderFactory(State);
+		State.OutboundFactoryAdmission = FVoxelOverlayControlAdmission();
+		State.Outbound.Reset();
+		State.Regions.Reset();
+		State.Edits.Reset();
+		State.Replay.Reset();
+		State.ReplayBytes = 0;
+		State.Acknowledged.Reset();
+		State.Identity.Ticket.Invalidate();
+		State.bNeedsSnapshot = false;
+		State.bSnapshotTerminalFailure = false;
+	}
+
 	void SetEncoderFactory(FVoxelOverlayNetworkState& State, const FVoxelGenerationConsumerKey& Consumer,
 		const FVoxelOverlayAuthorityIdentity& Identity, const EVoxelMessage Kind)
 	{
@@ -489,7 +569,7 @@ void UVoxelModuleNetworkComponent::AdvanceTerrainNetwork(FVoxelTerrainFrameConte
 	}
 }
 
-bool UVoxelModuleNetworkComponent::SendOverlayControl(const EVoxelMessage Kind, TConstArrayView<FIntVector> Regions)
+bool UVoxelModuleNetworkComponent::SendOverlayControl(const EVoxelMessage Kind, TConstArrayView<FIntVector> Regions, const FVoxelOverlayWindowReceipt* Window)
 {
 	if (!OverlayNetwork || Regions.IsEmpty() || Regions.Num() > FVoxelOverlayRegionCodec::MaximumRegions) return false;
 	const auto* WorldModule = Module.Get();
@@ -518,22 +598,46 @@ bool UVoxelModuleNetworkComponent::SendOverlayControl(const EVoxelMessage Kind, 
 	if (!ResumeControl(*State.Resources, Attempt)) return false;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Scratch;
 	auto Message = ControlMessage(Identity);
-	Message.Region = Regions[0];
+	Message.Region = Window ? Window->Region : Regions[0];
+	if (Window)
+	{
+		if (Kind != EVoxelMessage::RegionAck || !Window->Window.IsSet() || !Window->Window.IsValid()) return false;
+		Message.SnapshotId = Window->Snapshot;
+		Message.AuthorityCut = Window->Cut;
+		Message.Window = Window->Window;
+	}
+	if (Kind == EVoxelMessage::ResyncRequest)
+	{
+		if (const auto* Replica = WorldModule->GetOverlayReplica())
+		{
+			const FGuid SnapshotId = Replica->GetReceivingSnapshotId(Identity.Ticket);
+			const bool bFailedSnapshot = SnapshotId.IsValid() && Regions.ContainsByPredicate([Replica](const FIntVector& Region)
+				{ return Replica->GetState(Region) == EVoxelOverlayReplicaState::ResyncRequired; });
+			if (State.bIngressResyncPending || bFailedSnapshot)
+			{
+				// 明确丢过包或拒绝过本快照。普通进度轮询不能作废仍在传输的窗口。
+				Message.AuthorityTransaction = Identity.Ticket;
+				Message.SnapshotId = SnapshotId;
+			}
+		}
+	}
+	const int32 HeadCount = Window ? 0 : Regions.Num();
 	int32 EncodedBytes = 0;
-	if (!FVoxelOverlayRegionCodec::EncodedByteCount(Message, EncodedBytes, Regions.Num()))
+	if (!FVoxelOverlayRegionCodec::EncodedByteCount(Message, EncodedBytes, HeadCount))
 	{
 		Attempt.Admission = EVoxelTerrainResourceAdmission::InvalidRequest;
 		return false;
 	}
-	const uint64 Bytes = VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelOverlayRegionHead, FDefaultAllocator>(Regions.Num()) +
+	const uint64 Bytes = VoxelGenerationAllocation::Private::ArrayReserveBytes<FVoxelOverlayRegionHead, FDefaultAllocator>(HeadCount) +
 		VoxelGenerationAllocation::Private::ArrayReserveBytes<uint8, FDefaultAllocator>(EncodedBytes);
 	FVoxelGenerationRequiredSourceScope StateSource(State.Resources.Get(), State.ResourceLease.Get());
 	FVoxelGenerationRequiredSourceScope TransferSource(State.Resources.Get(), Transfer.GetMetadataLease().Get());
 	if (!GrantControlScratch(*State.Resources, Attempt, Bytes, Scratch)) return false;
 	FVoxelGenerationRequiredSourceScope ScratchSource(State.Resources.Get(), Scratch.Get());
-	Message.Heads.Reserve(Regions.Num());
-	for (const auto& Key : Regions)
+	Message.Heads.Reserve(HeadCount);
+	for (int32 Index = 0; Index < HeadCount; ++Index)
 	{
+		const FIntVector& Key = Regions[Index];
 		FVoxelOverlayRegionHead Head;
 		Head.Region = Key;
 		if (const auto* Replica = WorldModule->GetOverlayReplica()) Replica->GetTicketHead(Identity.Ticket, Key, Head);
@@ -624,8 +728,11 @@ void UVoxelModuleNetworkComponent::RefreshOverlaySubscription(const double Now)
 	Scope.Reserve(FVoxelOverlayRegionCodec::MaximumRegions);
 	const auto AddBounds = [&Scope, Bytes, &Attempt](FVoxelGenerationBounds Bounds)
 	{
-		Bounds.Min -= FIntVector(16);
-		Bounds.Max += FIntVector(16);
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			Bounds.Min[Axis] = int32(FMath::Max<int64>(-VoxelBlock::MaxAbsCoordinate, int64(Bounds.Min[Axis]) - VoxelBlock::Size));
+			Bounds.Max[Axis] = int32(FMath::Min<int64>(VoxelBlock::MaxAbsCoordinate, int64(Bounds.Max[Axis]) + VoxelBlock::Size));
+		}
 		TArray<FIntVector> Keys;
 		Keys.Reserve(FVoxelOverlayRegionCodec::MaximumRegions);
 		if (VoxelGenerationAllocation::AllocatedBytes(Scope) + VoxelGenerationAllocation::AllocatedBytes(Keys) != Bytes)
@@ -697,7 +804,7 @@ void UVoxelModuleNetworkComponent::RefreshOverlaySubscription(const double Now)
 		FString ExpectError;
 		// 使用原 subscription Consumer，且在实际 grant 之前冻结外部释放版本。
 		Attempt.CapacityVersion = State.Resources->ReleaseVersionExcludingOwner(Attempt.Consumer);
-		Attempt.Admission = Replica->TryExpectTicket(Attempt.Identity.Subscription, Attempt.Identity.Ticket, Scope, Attempt.Consumer, ExpectError);
+		Attempt.Admission = Replica->TryExpectTicket(Attempt.Identity.Subscription, Attempt.Identity.Ticket, Scope, Attempt.Consumer, ExpectError, true);
 		if (Attempt.Admission != EVoxelTerrainResourceAdmission::Granted) return;
 		State.bSubscriptionExpected = true;
 	}
@@ -712,9 +819,16 @@ void UVoxelModuleNetworkComponent::RefreshOverlaySubscription(const double Now)
 		return;
 	}
 	// 只有真实发送接纳后才交接；旧 Ticket/Regions 始终服务容量等待。
-	if (State.RetiringTicket.IsValid()) Replica->CancelTicket(State.RetiringTicket);
-	State.RetiringTicket = State.Identity.Ticket;
-	State.RetiringRegions = State.Regions;
+	if (State.Identity.Ticket.IsValid())
+	{
+		if (Replica->FreezeTicketForHandoff(State.Identity.Ticket))
+		{
+			if (State.RetiringTicket.IsValid()) Replica->CancelTicket(State.RetiringTicket);
+			State.RetiringTicket = State.Identity.Ticket;
+			State.RetiringRegions = State.Regions;
+		}
+		else Replica->CancelTicket(State.Identity.Ticket);
+	}
 	State.Identity = AcceptedIdentity;
 	State.Regions = MoveTemp(Scope);
 	State.bSubscriptionAttempt = State.bSubscriptionExpected = false;
@@ -801,55 +915,25 @@ void UVoxelModuleNetworkComponent::HandleOverlayMessage(const EVoxelMessage Kind
 			for (const auto& Region : State.Regions)
 				if (!Message.Heads.ContainsByPredicate([&Region](const auto& Head) { return Head.Region == Region; })) return;
 			// 同 Ticket 的可靠重传复用在途切点；客户端重试间隔不能取消合法长任务。
-			if (State.bNeedsSnapshot || State.bBuild || State.bEncode || State.SnapshotBuildHead || State.DeltaBuildHead ||
-				State.Snapshot || State.EncodingDelta || State.SnapshotEncoder || State.DeltaEncoder || State.Outbound) return;
+			const bool bRestartDamagedSnapshot = Kind == EVoxelMessage::ResyncRequest && Message.AuthorityTransaction == State.Identity.Ticket &&
+				State.SnapshotEncoder && (!Message.SnapshotId.IsValid() || Message.SnapshotId == State.SnapshotEncoder->GetSnapshotId());
+			if (!bRestartDamagedSnapshot && (State.bNeedsSnapshot || State.bBuild || State.bEncode || State.SnapshotBuildHead || State.DeltaBuildHead ||
+				State.Snapshot || State.EncodingDelta || State.SnapshotEncoder || State.DeltaEncoder || State.Outbound)) return;
 		}
-		const FVector ObserverCell = GetAuthorizedObserver()->GetActorLocation() / WorldModule->BlockSize();
-		TArray<FVoxelStreamingSource> Authorized;
-		WorldModule->CollectStreamingSourcesForOwner(Controller(), Authorized);
-		const auto HalfExtentFor = [WorldModule](const FVoxelStreamingSourceView& View)
-		{
-			const auto Window = WorldModule->GetViewSettings().Fine.WindowSettings(View);
-			return FVector(double(Window.RadiusCells) + Window.ShiftStepCells + 128 + 16,
-				double(Window.RadiusCells) + Window.ShiftStepCells + 128 + 16,
-				double(Window.VerticalHalfExtentCells) + Window.VerticalShiftStepCells + 128 + 16);
-		};
-		const FVector HalfExtent = HalfExtentFor(WorldModule->GetViewSettings().DefaultSourceView);
+		const FAuthorizedOverlayRanges Authorized(*WorldModule, GetAuthorizedObserver(), Controller());
 		for (const auto& Head : Message.Heads)
 		{
-			const FBox Bounds(FVector(Head.Region * 128), FVector((Head.Region + FIntVector(1)) * 128));
-			bool bAllowed = Bounds.Intersect(FBox(ObserverCell - HalfExtent, ObserverCell + HalfExtent));
-			for (const auto& Source : Authorized)
+			FIntVector Min, Max;
+			if (!VoxelCoord::TryRegionCellBounds(Head.Region, Min, Max))
 			{
-				const FVector SourceExtent = HalfExtentFor(Source.View);
-				bAllowed |= Bounds.Intersect(FBox(FVector(Source.Center) - SourceExtent, FVector(Source.Center) + SourceExtent));
+				Fail(TEXT("Overlay subscription contains an invalid region address"));
+				return;
 			}
-			if (!bAllowed) { Fail(TEXT("Overlay 订阅超出已授权 Source 的当前或预热范围")); return; }
+			if (!Authorized.Contains(Min, Max)) return;
 		}
+		RetireServerOverlayTicket(State, WorldModule);
 		State.Identity.Subscription = Message.SubscriptionId;
 		State.Identity.Ticket = Message.CoverageTicket;
-		if (State.bBuild) WorldModule->CancelTerrainNetworkTask(State.BuildStamp);
-		if (State.bEncode) WorldModule->CancelTerrainNetworkTask(State.EncodeStamp);
-		State.BuildAdmission.Reset();
-		State.EncodeAdmission.Reset();
-		State.SnapshotBuildHead.Reset();
-		State.DeltaBuildHead.Reset();
-		State.DeltaBuildBasis.Reset();
-		State.SnapshotFactoryAdmission = FVoxelOverlayControlAdmission();
-		State.DeltaFactoryAdmission = FVoxelOverlayControlAdmission();
-		State.DeltaFactoryTransaction.Invalidate();
-		State.EncodeHead.Reset();
-		++State.BuildSerial;
-		State.bBuild = State.bEncode = false;
-		State.AuthorityRoot.Reset();
-		State.SnapshotEncoder.Reset();
-		State.DeltaEncoder.Reset();
-		State.Snapshot.Reset();
-		State.EncodingDelta.Reset();
-		ClearEncoderFactory(State);
-		State.OutboundFactoryAdmission = FVoxelOverlayControlAdmission();
-		State.Outbound.Reset();
-		State.Regions.Reset();
 		for (const auto& Head : Message.Heads) State.Regions.Add(Head.Region);
 		State.Regions.Sort(LessRegion);
 		State.bNeedsSnapshot = true;
@@ -858,6 +942,12 @@ void UVoxelModuleNetworkComponent::HandleOverlayMessage(const EVoxelMessage Kind
 	if (Message.SubscriptionId != State.Identity.Subscription || Message.CoverageTicket != State.Identity.Ticket) return;
 	if (Kind == EVoxelMessage::RegionAck)
 	{
+		if (Message.Window.IsSet())
+		{
+			if (!State.bEncode && State.SnapshotEncoder && Message.Heads.IsEmpty())
+				State.SnapshotEncoder->AcknowledgeWindow({Message.SnapshotId, Message.Region, Message.AuthorityCut, Message.Window});
+			return;
+		}
 		for (const auto& Head : Message.Heads)
 		{
 			const auto* Directory = State.AuthorityRoot ? State.AuthorityRoot->Regions.Find(Head.Region) : nullptr;
@@ -975,7 +1065,13 @@ void UVoxelModuleNetworkComponent::BeginOverlaySnapshot()
 			Capture.Head.Region = Key;
 			Capture.Head.Sequence = WorldModule->GetRuntime()->GetOverlayRegionSequence(Key);
 			FString Error;
-			if (!WorldModule->CaptureFineOverlays({Key * 128, (Key + FIntVector(1)) * 128}, Capture.Capture, Error, &Consumer))
+			FVoxelGenerationBounds Bounds;
+			if (!VoxelCoord::TryRegionCellBounds(Key, Bounds.Min, Bounds.Max))
+			{
+				Fail(TEXT("Invalid region in authoritative overlay snapshot"));
+				return;
+			}
+			if (!WorldModule->CaptureFineOverlays(Bounds, Capture.Capture, Error, &Consumer))
 			{
 				Attempt.Admission = OverlayAdmissionFromError(Error);
 				Attempt.CapacityVersion = BeforeCapture;
@@ -1101,11 +1197,11 @@ void UVoxelModuleNetworkComponent::CaptureOverlayCommit(const FVoxelEditBatch& B
 	if (!OverlayNetwork || !WorldModule || !WorldModule->IsAuthority() || !OverlayNetwork->Identity.Ticket.IsValid()) return;
 	auto& State = *OverlayNetwork;
 	if ((State.bNeedsSnapshot && !State.SnapshotBuildHead) || Batch.Sections.IsEmpty()) return;
-	if (State.Edits.Num() >= 256) { State.bNeedsSnapshot = true; return; }
 	int32 Count = 0;
 	for (const auto& Patch : Batch.Sections)
 		if (State.Regions.Contains(FVoxelOverlayRegionCodec::RegionOf(Patch.Section))) ++Count;
 	if (Count == 0) return;
+	if (State.Edits.Num() >= 256 || NextTaskSerial == MAX_uint64) { State.bNeedsSnapshot = true; return; }
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	const uint64 Bytes = VoxelBoundedAllocation::ArrayBytes<TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe>>(Count) +
 		VoxelBoundedAllocation::ArrayBytes<FVoxelOverlayRegionHead>(FMath::Min(Count, State.Regions.Num()));
@@ -1235,6 +1331,13 @@ void UVoxelModuleNetworkComponent::AdvanceOverlayProtocol(const double Now, cons
 	{
 		auto* Replica = WorldModule->GetOverlayReplica();
 		if (!Replica || State.Regions.IsEmpty()) return;
+		FVoxelOverlayWindowReceipt Window;
+		if (Replica->GetWindowReceipt(State.Identity.Ticket, Window))
+		{
+			if (SendOverlayControl(EVoxelMessage::RegionAck, State.Regions, &Window))
+				Replica->MarkWindowReceiptSent(State.Identity.Ticket, Window);
+			return;
+		}
 		bool bIngressRetryReady = true;
 		if (State.bIngressWaitingCapacity)
 		{
@@ -1249,7 +1352,8 @@ void UVoxelModuleNetworkComponent::AdvanceOverlayProtocol(const double Now, cons
 		for (const auto& Key : State.Regions)
 		{
 			const auto RegionState = Replica->GetState(Key);
-			bComplete &= RegionState == EVoxelOverlayReplicaState::Complete;
+			const auto* Published = Replica->FindRegion(Key);
+			bComplete &= RegionState == EVoxelOverlayReplicaState::Complete && Published && Published->InitialCoverageTicket == State.Identity.Ticket;
 			bGap |= RegionState == EVoxelOverlayReplicaState::Gap || RegionState == EVoxelOverlayReplicaState::CatchingUp;
 			FVoxelOverlayRegionHead Head;
 			Replica->GetTicketHead(State.Identity.Ticket, Key, Head);
@@ -1287,6 +1391,13 @@ void UVoxelModuleNetworkComponent::AdvanceOverlayProtocol(const double Now, cons
 		}
 		return;
 	}
+	// Authority may move or release a pawn while a snapshot or delta is built on a worker.
+	if ((State.Outbound || State.bNeedsSnapshot) && !State.Regions.IsEmpty() &&
+		!FAuthorizedOverlayRanges(*WorldModule, GetAuthorizedObserver(), Controller()).ContainsAll(State.Regions))
+	{
+		RetireServerOverlayTicket(State, WorldModule);
+		return;
+	}
 	if (!State.bBuild && !CreatePendingOverlayEncoder(State, *WorldModule)) return;
 	if (State.bNeedsSnapshot && !State.bBuild)
 	{
@@ -1322,6 +1433,14 @@ void UVoxelModuleNetworkComponent::AdvanceOverlayProtocol(const double Now, cons
 	}
 	if (!State.bEncode && (State.SnapshotEncoder || State.DeltaEncoder))
 	{
+		// 仅在上一 Worker 完成且已提交线包后访问编码游标。接收端验证并释放本批原始正文后再发下一批。
+		if (State.SnapshotEncoder && State.SnapshotEncoder->IsWaitingForWindowReceipt())
+		{
+			const UNetDriver* Driver = GetWorld()->GetNetDriver();
+			if (Driver && State.SnapshotEncoder->HasWindowReceiptTimedOut(Now, Driver->ConnectionTimeout, Transfer.QueuedBytes() == 0))
+				RetireServerOverlayTicket(State, WorldModule);
+			return;
+		}
 		if (!State.EncodeHead)
 		{
 			const auto EncoderConsumer = State.SnapshotEncoder ? State.SnapshotEncoder->GetConsumer() : State.DeltaEncoder->GetConsumer();

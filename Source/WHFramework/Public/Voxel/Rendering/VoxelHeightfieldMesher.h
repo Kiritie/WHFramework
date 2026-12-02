@@ -93,7 +93,7 @@ public:
 
 	static bool BuildWaterGrid(int32 InSide, int32 InStep,
 		TConstArrayView<int32> InGroundZ, TConstArrayView<int32> InWaterZ,
-		TConstArrayView<uint8> InWaterKind, const FVoxelRegistrySnapshot& InRegistry,
+		TConstArrayView<uint8> InWaterKind, TConstArrayView<uint64> InRiverWetMask, const FVoxelRegistrySnapshot& InRegistry,
 		FVoxelSectionMeshResult& OutMesh, FString& OutError,
 		const TAtomic<bool>* InCancel, double InMaximumTextureStretchCells,
 		const FIntRect& InWindow);

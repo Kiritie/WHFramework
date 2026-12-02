@@ -121,6 +121,9 @@ private:
 private:
     TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> Config;
     TSharedRef<const FVoxelGenerationRecipe, ESPMode::ThreadSafe> Recipe;
+#if WITH_DEV_AUTOMATION_TESTS
+    TSharedPtr<const FVoxelTerrainGenerator, ESPMode::ThreadSafe> UnfrozenTerrain;
+#endif
     FVoxelGenerationPlanCache& Cache;
     FIntPoint SeedCell = FIntPoint::ZeroValue;
     FVoxelHydrologyRegionKey Region;
@@ -143,7 +146,6 @@ private:
     uint64 CertifiedHash = 0;
     TArray<FVoxelHydrologyComponentNode> Nodes;
     TArray<FVoxelHydrologyRegionKey> MissingTiles;
-    TArray<int32> PrepareChildren;
     TArray<int32> PrepareQueue;
     TArray<int32> PrepareRemap;
     TArray<uint8> PrepareActive;

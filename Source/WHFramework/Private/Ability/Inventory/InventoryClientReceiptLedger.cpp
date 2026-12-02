@@ -34,3 +34,19 @@ TArray<FInventoryClientRequestReceipt> FInventoryClientReceiptLedger::GetReceipt
 		for (const auto& Entry : Connection.Value) Result.Add(Entry.Value);
 	return Result;
 }
+
+bool FInventoryClientReceiptLedger::HasUnconfirmedSlotRequest(const FGuid& InStoreId, const FGuid& InCurrentConnection) const
+{
+	check(IsInGameThread());
+	for (const auto& Connection : Receipts)
+	{
+		if (Connection.Key == InCurrentConnection) continue;
+		for (const auto& Entry : Connection.Value)
+		{
+			const FInventoryClientRequestReceipt& Receipt = Entry.Value;
+			if (Receipt.StoreId == InStoreId && Receipt.DomainAction.IsNone() &&
+				Receipt.Result.Code == EInventoryResultCode::ConfirmationPending) return true;
+		}
+	}
+	return false;
+}

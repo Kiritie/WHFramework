@@ -121,6 +121,8 @@ private:
 	{
 		FVoxelGenerationConsumerKey Consumer;
 		FVoxelGenerationPlanDependencyCapture Dependencies;
+		FVoxelGenerationBoundsPlanRanges NaturalPlanRanges;
+		FVoxelRetainedBoundsReadiness NaturalReadyProof;
 		TSharedPtr<FVoxelGenerationCacheRetentionLease, ESPMode::ThreadSafe> Retention;
 		FVoxelSectionStamp Stamp;
 		double BlockedSinceSeconds = 0.0;
@@ -262,6 +264,9 @@ private:
 		TOptional<FVoxelTerrainServicePriority> ContinuationPriority;
 		TOptional<FVoxelTerrainServicePriority> NaturalWaitPriority;
 		uint64 NaturalWaitWakeSerial = 0;
+		bool bRetainedNaturalReady = false;
+		FVoxelRetainedBoundsReadiness NaturalReadyProof;
+		TOptional<FVoxelGenerationBoundsPlanRanges> NaturalPlanRanges;
 		uint64 NaturalChangeSerial = 0;
 		uint64 WakeSerial = 0;
 		uint64 NaturalWakeSerial = 0;

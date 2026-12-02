@@ -30,7 +30,7 @@ struct FVoxelServerRepresentationBuild
 	FGuid Session;
 	TAtomic<bool> bWaitingCapacity{false};
 	TAtomic<uint64> CapacityVersion{0};
-	uint64 CompletionBytes = 0;
+	// EncodedData remains pinned across transient envelope admission waits.
 
 	FVoxelServerRepresentationBuild(TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources,
 		const FVoxelGenerationConsumerKey& InConsumer)
@@ -43,18 +43,7 @@ struct FVoxelServerRepresentationBuild
 			InReply.Key != Input.Request.Key || InReply.Serial != Input.Request.Serial)
 		{ Error = TEXT("Invalid original server representation reply identity"); return false; }
 		Reply = InReply; Session = InSession;
-		if (!Page.Initialize(MoveTemp(Input), Error)) return false;
-		const uint64 MaximumWireBytes = Page.MaximumWireBytes();
-		if (MaximumWireBytes == 0)
-		{ Error = TEXT("Oversized: server representation has no valid wire bound"); return false; }
-		// 在生成前接纳实际空间/采样推导的线上上界；完成不会被其它输入挤出 Staged。
-		CompletionBytes = Page.RawCapacityBytes() +
-			VoxelBoundedAllocation::ArrayBytes<uint8>(int32(MaximumWireBytes) + 35) +
-			VoxelBoundedAllocation::ArrayBytes<uint8>(int32(MaximumWireBytes) + 64) +
-			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelServerRepresentationResult>();
-		if (CompletionBytes > Resources->Snapshot().Limits.StagedBytes)
-		{ Error = TEXT("Oversized: server representation completion"); return false; }
-		return true;
+		return Page.Initialize(MoveTemp(Input), Error);
 	}
 
 	EVoxelTaskBlockReason BlockReason() const
@@ -69,22 +58,18 @@ struct FVoxelServerRepresentationBuild
 	{
 		FVoxelTaskResult Result;
 		if (Cancel.Load()) { Result.bCanceled = true; return Result; }
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Working;
+		const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
 		const auto Block = [&]
 		{
-			Working.Reset();
-			CapacityVersion.Store(Resources->ReleaseVersionExcludingOwner(Consumer)); bWaitingCapacity.Store(true);
-			Result.Error.Reset(); Result.bSuccess = Result.bContinue = true;
+			CapacityVersion.Store(BeforeAdmission);
+			bWaitingCapacity.Store(true);
+			Result.Error.Reset();
+			Result.bSuccess = Result.bContinue = true;
 		};
-		if (!CompletionLease && !Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Staged, CompletionBytes, CompletionLease))
-		{ Block(); return Result; }
 		bWaitingCapacity.Store(false);
 		if (EncodedData.Bytes.IsEmpty())
 		{
-			// 原生成窗口的保留模型；网络 codec 的正文和 native zlib 均单独按真实大小授予。
-			if (Page.NeedsGeneration() &&
-				!Resources->Acquire(Consumer, EVoxelTerrainResourcePool::Working, 24ull * 1024 * 1024, Working))
-			{ Block(); return Result; }
+			// Capture reads and compression each reserve their actual working memory.
 			bool Complete = false;
 			if (!Page.Advance(EncodedData, Complete, Result.Error, &Cancel))
 			{
@@ -94,12 +79,26 @@ struct FVoxelServerRepresentationBuild
 			}
 			if (!Complete) { Result.bSuccess = Result.bContinue = true; return Result; }
 		}
-		Working.Reset();
-		const uint64 EncodingBytes = VoxelBoundedAllocation::ArrayBytes<uint8>(EncodedData.Bytes.Num() + 35) +
-			VoxelBoundedAllocation::ArrayBytes<uint8>(EncodedData.Bytes.Num() + 64) +
+		const uint64 EncodingBytes = VoxelBoundedAllocation::ArrayBytes<uint8>(EncodedData.Bytes.Num() + 40) +
+			VoxelBoundedAllocation::ArrayBytes<uint8>(EncodedData.Bytes.Num() + 69) +
 			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelServerRepresentationResult>();
-		check(EncodingBytes <= CompletionLease->Bytes());
-		Reply.Kind = EVoxelRepresentationReplyKind::Data; Reply.Data = MoveTemp(EncodedData.Bytes);
+		const FVoxelGenerationRequiredSourceScope EncodedSource(&Resources.Get(), EncodedData.ResourceLease.Get());
+		FVoxelGenerationRequiredCapacity Sources;
+		if (!FVoxelGenerationRequiredSourceScope::Collect(*Resources, nullptr, Sources, Result.Error)) return Result;
+		const auto Limit = Resources->Snapshot().Limits.StagedBytes;
+		if (EncodingBytes > Limit || Sources.Bytes[int32(EVoxelTerrainResourcePool::Staged)] > Limit - EncodingBytes)
+		{ Result.Error = TEXT("Oversized: original sparse body and final reply exceed staging capacity"); return Result; }
+		const auto Admission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Staged, EncodingBytes,
+			CompletionLease, 0, Sources.Bytes[int32(EVoxelTerrainResourcePool::Input)], Sources.LeaseCount);
+		if (Admission != EVoxelTerrainResourceAdmission::Granted)
+		{
+			if (Admission == EVoxelTerrainResourceAdmission::CapacityBlocked) Block();
+			else Result.Error = TEXT("Oversized: sparse representation reply envelope");
+			return Result;
+		}
+		Reply.Kind = EVoxelRepresentationReplyKind::Data;
+		Reply.bLastPart = Page.IsLastPart();
+		Reply.Data = MoveTemp(EncodedData.Bytes);
 		TArray<uint8> Payload;
 		if (!FVoxelNetworkCodec::EncodeRepresentationReply(Reply, Payload, Result.Error)) return Result;
 		auto Output = VoxelBoundedAllocation::MakeWorkerShared<FVoxelServerRepresentationResult>(CompletionLease);

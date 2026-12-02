@@ -197,7 +197,7 @@ int32 UVoxelPrefabImportCommandlet::Main(const FString& Params)
         Entry.Asset->Modify();
         Entry.Asset->Data = MoveTemp(Entry.Data);
         Entry.Asset->PackedPalette.Reset();
-        Entry.Asset->PackedCells.Reset();
+        Entry.Asset->PackedCells.Bytes.Reset();
         if (Entry.bSetCenterOffset) Entry.Asset->CenterOffset = FVector(Entry.CenterOffset);
         if (Entry.bSetDisplayName) Entry.Asset->DisplayName = Entry.DisplayName;
         if (!FVoxelEditorAssetIO::Save(Entry.Asset.Get(), Error))

@@ -51,6 +51,25 @@ uint64 FVoxelTerrainStageCache::GetOutputVersion() const
 	return Root ? Root->OutputVersion : 0;
 }
 
+FVoxelTerrainStageOutputCounts FVoxelTerrainStageCache::GetOutputCounts() const
+{
+	return CountStageOutput(Root.Get());
+}
+
+const FVoxelTerrainGeometry* FVoxelTerrainStageCache::FindPageAt(const EVoxelTerrainRepresentation Representation, const FIntVector& Cell) const
+{
+	const auto* Page = Root ? FindStagePageAt(*Root, Representation, Cell) : nullptr;
+	return Page ? &Page->Geometry : nullptr;
+}
+
+bool FVoxelTerrainStageCache::VisitPages(TFunctionRef<bool(const FVoxelTerrainGeometry&, bool)> Visitor) const
+{
+	return VisitStageOutput(Root.Get(), [&](const FVoxelTerrainStageCacheNode& Page)
+	{
+		return Visitor(Page.Geometry, Page.bFloor);
+	});
+}
+
 bool FVoxelTerrainStageCache::HasPendingWork() const
 {
 	return Work && !Work->bTerminal;
@@ -395,7 +414,7 @@ bool FVoxelTerrainStagePlanner::Build(const EVoxelTerrainRepresentation InRepres
 bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentation Representation, const uint8 MaximumLevel,
 	const int32 MaximumSamples, const int32 MinZ, const int32 MaxZ, const double Pixels, const uint64 Generator,
 	const uint64 Material, FVoxelTerrainStagePlan& OutPlan, FString& Error, const FVoxelCoverageIndex* Predecessor,
-	const FVoxelTerrainPageCostLimits& Limits, FVoxelTerrainStageCache& Cache, const int32 RootBudget, const bool bExportUnchangedOutput)
+	const FVoxelTerrainPageCostLimits& Limits, FVoxelTerrainStageCache& Cache, const int32 RootBudget, const EVoxelTerrainStageExport Export)
 {
 	if (!Cache.SourceInputs || RootBudget <= 0)
 	{
@@ -502,12 +521,6 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 			Previous.Work ? Previous.Work->Candidate->Sources.Get() : nullptr, Cache.SourceInputs.Get()};
 		int64 RangeCapacity = int64(Cache.SourceInputs->Values.Num());
 		for (int32 I = 0; I < 2; ++I) if (Batches[I]) RangeCapacity += Batches[I]->Values.Num();
-		int32 ChangedRecords = 0;
-		InputCoverage.VisitChangedRecords(Previous.Root ? Previous.Root->Predecessor : EmptyCoverage,
-			[&](const auto* Now, const auto* Old) { ChangedRecords += int32(Now != nullptr) + int32(Old != nullptr); });
-		RangeCapacity += ChangedRecords;
-		if (Previous.Work) InputCoverage.VisitChangedRecords(Previous.Work->Candidate->Predecessor,
-			[&](const auto* Now, const auto* Old) { RangeCapacity += int32(Now != nullptr) + int32(Old != nullptr); });
 		if (RangeCapacity > (1 << 20)) { Error = TEXT("CapacityUnachievable: coarse source delta ranges"); return false; }
 		// 先发布操作引用以纳入下一次 grant 的真实强持聚合；accepted Root 仍保持旧值。
 		Cache.Work = Work; Cache.bCapacityBlocked = false; Cache.RebuiltNodes = Cache.ReusedNodes = Cache.FailedRoots = 0;
@@ -534,28 +547,63 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 				const bool SamePending = !Batches[1] || (Pending && Now && SameStageInfluence(*Pending, *Now));
 				if (!PolicyChanged && SameAccepted && SamePending) continue;
 				FVoxelTerrainStageRootRange Range;
-				if (StageSourceRootRange(Source, true, MaximumLevel, MinZ, MaxZ, Range)) Work->Ranges.Add(Range);
+				if (StageSourceRootRange(Source, true, MaximumLevel, MinZ, MaxZ, Range) &&
+					(Work->Ranges.IsEmpty() || Work->Ranges.Last().Min != Range.Min || Work->Ranges.Last().Max != Range.Max))
+				{
+					Work->Ranges.Add(Range);
+				}
 			}
 		}
+		const int32 SourceRanges = Work->Ranges.Num();
+		const auto AddChangedRange = [&](const FVoxelCoverageRecord& Record) -> bool
+		{
+			FIntVector Min, Max;
+			GetStageInputBounds(Record.Min, Record.Max, Min, Max);
+			FVoxelTerrainStageRootRange Range;
+			if (!StageRangeForBounds(Min, Max, true, MaximumLevel, Range)) return true;
+			for (int32 I = 0; I < SourceRanges; ++I)
+			{
+				const auto& Source = Work->Ranges[I];
+				if (Range.Min.X >= Source.Min.X && Range.Min.Y >= Source.Min.Y &&
+					Range.Max.X <= Source.Max.X && Range.Max.Y <= Source.Max.Y) return true;
+			}
+			// A fine predecessor and its one-cell border normally touch at most four coarse roots.
+			if (int64(Range.Max.X) - Range.Min.X <= 2 && int64(Range.Max.Y) - Range.Min.Y <= 2)
+			{
+				for (int32 Y = Range.Min.Y; Y <= Range.Max.Y; ++Y)
+				{
+					for (int32 X = Range.Min.X; X <= Range.Max.X; ++X)
+						if (!EnqueueStageRoot(*Work, {Representation, FIntVector(X, Y, 0), MaximumLevel}, MAX_uint8, Plan, Error)) return false;
+				}
+				return true;
+			}
+			if (Work->Ranges.Num() > SourceRanges && Work->Ranges.Last().Min == Range.Min && Work->Ranges.Last().Max == Range.Max) return true;
+			if (Work->Ranges.Num() == Work->Ranges.Max())
+			{
+				const int32 Capacity = FMath::Max(Work->Ranges.Num() + 1, FMath::Min(1 << 20, FMath::Max(4, Work->Ranges.Max() * 2)));
+				if (!ReserveStageWork(*Work, Capacity, Work->Queue.Num(), Work->Membership.Num(), Plan, Error)) return false;
+			}
+			Work->Ranges.Add(Range);
+			return true;
+		};
 		const auto AddPredecessorChanges = [&](const FVoxelCoverageIndex& Old)
 		{
+			bool bReady = true;
 			InputCoverage.VisitChangedRecords(Old, [&](const auto* Now, const auto* BeforeRecord)
 			{
-				for (const auto* Record : {Now, BeforeRecord})
-				{
-					if (!Record) continue;
-					FIntVector Min = Record->Min, Max = Record->Max;
-					for (int32 Axis = 0; Axis < 3; ++Axis)
-					{ Min[Axis] = int32(FMath::Max<int64>(MIN_int32, int64(Min[Axis]) - 1)); Max[Axis] = int32(FMath::Min<int64>(MAX_int32, int64(Max[Axis]) + 1)); }
-					FVoxelTerrainStageRootRange Range;
-					if (StageRangeForBounds(Min, Max, true, MaximumLevel, Range)) Work->Ranges.Add(Range);
-				}
+				if (!bReady) return;
+				if (Now) bReady = AddChangedRange(*Now);
+				if (bReady && BeforeRecord && (!Now || Now->Min != BeforeRecord->Min || Now->Max != BeforeRecord->Max))
+					bReady = AddChangedRange(*BeforeRecord);
 			});
+			return bReady;
 		};
 		if (!RetryFailedRoots)
 		{
-			AddPredecessorChanges(Previous.Root ? Previous.Root->Predecessor : EmptyCoverage);
-			if (Previous.Work) AddPredecessorChanges(Previous.Work->Candidate->Predecessor);
+			const auto& AcceptedCoverage = Previous.Root ? Previous.Root->Predecessor : EmptyCoverage;
+			if (!AddPredecessorChanges(AcceptedCoverage)) return false;
+			if (Previous.Work && !Previous.Work->Candidate->Predecessor.SharesRootWith(AcceptedCoverage) &&
+				!AddPredecessorChanges(Previous.Work->Candidate->Predecessor)) return false;
 		}
 		else
 		{
@@ -594,7 +642,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 			const auto PreviousNode = FindStageSpatialRoot(*Work.Candidate, Request.Key);
 			const auto* Entry = FindStageSpatialEntry(*Work.Candidate, Request.Key);
 			if (Entry && Entry->FailureInputs && Entry->FailureAdmission != EVoxelTerrainResourceAdmission::None &&
-				StageFailureInputsCurrent(*Entry->FailureInputs, Request.Key, Cache.SourceInputs->Values, Work.Candidate->Predecessor,
+				StageInputsCurrent(*Entry->FailureInputs, Request.Key, Cache.SourceInputs->Values, &Work.Candidate->Predecessor,
 					MaximumLevel, MaximumSamples, MinZ, MaxZ, Pixels, Generator, Material, Limits, Request.MaximumPageLevel, Cache.Resources.Get()))
 			{
 				uint64 Version = 0;
@@ -618,7 +666,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 				const auto Admission = Error.StartsWith(TEXT("CapacityBlocked")) ? EVoxelTerrainResourceAdmission::CapacityBlocked :
 					Error.StartsWith(TEXT("CapacityUnachievable")) ? EVoxelTerrainResourceAdmission::CapacityUnachievable : EVoxelTerrainResourceAdmission::InvalidRequest;
 				if (Work.bRetryOnly && Entry && Entry->FailureAdmission == Admission && Entry->FailureInputs &&
-					StageFailureInputsCurrent(*Entry->FailureInputs, Request.Key, Cache.SourceInputs->Values, Work.Candidate->Predecessor,
+					StageInputsCurrent(*Entry->FailureInputs, Request.Key, Cache.SourceInputs->Values, &Work.Candidate->Predecessor,
 						MaximumLevel, MaximumSamples, MinZ, MaxZ, Pixels, Generator, Material, Limits, Request.MaximumPageLevel, Cache.Resources.Get()))
 				{ ++Work.QueueCursor; ++Processed; Error.Reset(); continue; }
 				FStageNativeCapacityScope FailedInputScope(&Cache, Updated.Get(), Request.Key);
@@ -669,21 +717,24 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 	const bool NoProgressRetry = Cache.Work && Cache.Work->bRetryOnly && !Cache.Work->bOutputChanged;
 	if (NoProgressRetry) Cache.Work.Reset();
 	const bool ChangedOutput = Cache.Work.IsValid();
-	if (bExportUnchangedOutput || ChangedOutput)
+	const bool bExportPages = Export == EVoxelTerrainStageExport::Always || (ChangedOutput && Export == EVoxelTerrainStageExport::WhenChanged);
+	if (ChangedOutput || bExportPages)
 	{
 		const auto* Output = Cache.Work ? Cache.Work->Candidate.Get() : Cache.Root.Get();
-		if (Output)
+		const auto Counts = CountStageOutput(Output);
+		if (Counts.Pages > (1 << 20))
 		{
-			int64 Pages = 0; for (const auto& Slot : Output->Slots) if (Slot) { Pages += Slot->PageCount; Plan.FailedRootCount += Slot->FailedRootCount; }
-			if (Pages > (1 << 20) || !ReserveStagePlan(Plan, int32(Pages), Error)) return false;
-			const auto Replay = [&](auto&& Self, const FVoxelTerrainStageSpatialNode* Node) -> bool
+			Error = TEXT("CapacityUnachievable: coarse output page count");
+			return false;
+		}
+		if (bExportPages)
+		{
+			Plan.FailedRootCount = Counts.FailedRoots;
+			if (!ReserveStagePlan(Plan, int32(Counts.Pages), Error)) return false;
+			if (!VisitStageOutput(Output, [&](const FVoxelTerrainStageCacheNode& Page)
 			{
-				if (!Node) return true;
-				if (!ReplayStageCache(Node->Value, Plan, Error)) return false;
-				for (const auto& Child : Node->Children) if (!Self(Self, Child.Get())) return false;
-				return true;
-			};
-			for (const auto& Slot : Output->Slots) if (!Replay(Replay, Slot.Get())) return false;
+				return AppendStagePage(Plan, Page.Geometry, Page.Cost, Page.Priority, Page.bFloor, Error);
+			})) return false;
 		}
 	}
 	if (Cache.Work)
@@ -711,7 +762,7 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 		for (const auto& Slot : Cache.Root->Slots) MarkSpatial(MarkSpatial, Slot.Get());
 	}
 	Plan.CapacityCache = nullptr; Plan.RetainedInputBytes = Plan.RetainedWorkingBytes = 0; Plan.RetainedLeaseCount = 0;
-	if (bExportUnchangedOutput || ChangedOutput) OutPlan = MoveTemp(Plan);
+	if (bExportPages) OutPlan = MoveTemp(Plan);
 	Cache.bCapacityBlocked = false; Cache.FailedRoots = 0; Cache.RetryCapacityVersion = MAX_uint64;
 	if (Cache.Root) VisitStageFailedRoots(*Cache.Root, [&](const FVoxelTerrainStageSpatialNode& Node)
 	{
@@ -732,17 +783,13 @@ bool FVoxelTerrainStagePlanner::ExportCurrentPlan(FVoxelTerrainStageCache& Cache
 	Plan.Resources = Cache.Resources; Plan.Consumer = Cache.Consumer;
 	Plan.RetainedInputBytes = OutPlan.RetainedInputBytes; Plan.RetainedWorkingBytes = OutPlan.RetainedWorkingBytes;
 	Plan.RetainedLeaseCount = OutPlan.RetainedLeaseCount; Plan.CapacityCache = bInputAlreadyAccounted ? nullptr : &Cache;
-	int64 Count = 0;
-	if (Cache.Root) for (const auto& Slot : Cache.Root->Slots) if (Slot) { Count += Slot->PageCount; Plan.FailedRootCount += Slot->FailedRootCount; }
-	if (Count > (1 << 20) || !ReserveStagePlan(Plan, int32(Count), Error)) return false;
-	const auto Visit = [&](auto&& Self, const FVoxelTerrainStageSpatialNode* Node) -> bool
+	const auto Counts = Cache.GetOutputCounts();
+	Plan.FailedRootCount = Counts.FailedRoots;
+	if (Counts.Pages > (1 << 20) || !ReserveStagePlan(Plan, int32(Counts.Pages), Error)) return false;
+	if (!VisitStageOutput(Cache.Root.Get(), [&](const FVoxelTerrainStageCacheNode& Page)
 	{
-		if (!Node) return true;
-		if (!ReplayStageCache(Node->Value, Plan, Error)) return false;
-		for (const auto& Child : Node->Children) if (!Self(Self, Child.Get())) return false;
-		return true;
-	};
-	if (Cache.Root) for (const auto& Slot : Cache.Root->Slots) if (!Visit(Visit, Slot.Get())) return false;
+		return AppendStagePage(Plan, Page.Geometry, Page.Cost, Page.Priority, Page.bFloor, Error);
+	})) return false;
 	Plan.CapacityCache = nullptr; Plan.RetainedInputBytes = Plan.RetainedWorkingBytes = 0; Plan.RetainedLeaseCount = 0;
 	OutPlan = MoveTemp(Plan); Error.Reset(); return true;
 }
@@ -772,21 +819,30 @@ bool FVoxelTerrainStagePlanner::Visit(const FVoxelTerrainSpatialKey& InKey, TCon
 		return true;
 	}
 
+	if (!InSources.ContainsByPredicate([&](const FVoxelTerrainStageSource& Source) { return StageInfluences(InKey, Min, Max, Source); }))
+	{
+		if (OutCacheNode) OutCacheNode->Reset();
+		return true;
+	}
+
 	FVoxelCoverageRegion Required{Min, Max};
 	Required.Min.Z = FMath::Max(Required.Min.Z, InWorldMinZ);
 	Required.Max.Z = FMath::Min(Required.Max.Z, InWorldMaxZ);
 	TSharedPtr<FVoxelTerrainStageCacheNode, ESPMode::ThreadSafe> CacheNode;
 	if (InCache && OutCacheNode)
 	{
+		if (InPrevious && StageInputsCurrent(*InPrevious, InKey, InSources, InPredecessorCoverage, InMaximumLevel,
+			InMaximumSamplesPerAxis, InWorldMinZ, InWorldMaxZ, InTargetPixels, InGeneratorIdentity, InMaterialRevision,
+			InCostLimits, InMaximumPageLevel, InCache->Resources.Get()))
+		{
+			++InCache->ReusedNodes;
+			*OutCacheNode = InPrevious;
+			return ReplayStageCache(InPrevious, InOutPlan, OutError);
+		}
 		if (!PrepareStageCacheNode(InKey, Min, Max, InSources, InPredecessorCoverage, *InCache, InOutPlan, CacheNode, OutError)) return false;
 		CacheNode->MaximumPageLevel = InMaximumPageLevel; CacheNode->PolicyMaximumLevel = InMaximumLevel;
 		CacheNode->MaximumSamples = InMaximumSamplesPerAxis; CacheNode->TargetPixels = InTargetPixels; CacheNode->PolicyLimits = InCostLimits;
 		CacheNode->Geometry = {InKey, 1, InWorldMinZ, InWorldMaxZ, InGeneratorIdentity, InMaterialRevision};
-		if (InPrevious && SameStageCacheInputs(*InPrevious, *CacheNode))
-		{
-			++InCache->ReusedNodes; *OutCacheNode = InPrevious;
-			return ReplayStageCache(InPrevious, InOutPlan, OutError);
-		}
 		++InCache->RebuiltNodes; *OutCacheNode = CacheNode;
 	}
 
@@ -862,8 +918,8 @@ bool FVoxelTerrainStagePlanner::Visit(const FVoxelTerrainSpatialKey& InKey, TCon
 				continue;
 			}
 
-			Distance = FMath::Min(Distance,
-				FMath::Max(double(Entry.InnerRadiusCells), FVector(NearX - Source.Center.X, NearY - Source.Center.Y, NearZ - Source.Center.Z).Size()));
+			const double Nearest = InKey.IsColumn() ? Horizontal : FVector(NearX - Source.Center.X, NearY - Source.Center.Y, NearZ - Source.Center.Z).Size();
+			Distance = FMath::Min(Distance, FMath::Max(double(Entry.InnerRadiusCells), Nearest));
 		}
 
 		if (Distance == TNumericLimits<double>::Max())

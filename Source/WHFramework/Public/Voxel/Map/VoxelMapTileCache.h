@@ -116,6 +116,7 @@ private:
 		const FString& InError);
 	void CancelRequest(const FVoxelMapTileKey& InKey);
 	void ResetRequests();
+	const FSlateBrush* FindCachedParentBrush(const FVoxelMapTileKey& InKey, FVoxelMapTileKey& OutParent) const;
 	bool ReservePendingStorage(int32 InRequired, FString& OutError);
 	int32 SelectBatchRows(const FVoxelMapTileKey& InKey, const FIntPoint& InOrigin, int32 InStartRow) const;
 	void EvictOldest();

@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "CoreMinimal.h"
+#include "Hash/Blake3.h"
 #include "Main/Base/ModuleNetworkComponentBase.h"
 #include "Voxel/Network/VoxelNetworkTransfer.h"
 #include "Voxel/Network/VoxelNetworkTypes.h"
@@ -8,9 +9,12 @@
 
 class APlayerController;
 class UVoxelModule;
+class UVoxelEditReconciliation;
+class UInventoryNetworkComponent;
 struct FVoxelOverlayNetworkState;
 struct FVoxelRepresentationSubscriptionState;
 struct FVoxelOverlayRegionMessage;
+struct FVoxelOverlayWindowReceipt;
 struct FVoxelOverlayQueuedPacket;
 struct FVoxelTaskResult;
 class FVoxelNetworkEnvelopeDecode;
@@ -69,11 +73,12 @@ public:
 		FActorComponentTickFunction* InFunction) override;
 
 	uint64 AllocateRequestId();
+	bool CanSubmitEdit() const;
 	bool SubmitIntent(const FVoxelEditIntent& InIntent);
 	bool RequestRepresentation(
 		EVoxelRepresentationWireType InType,
 		const FVoxelRepresentationWireKey& InKey,
-		uint64 InKnownRevision);
+		uint64 InKnownRevision, uint32 InPart = 0, const FVoxelTerrainGeometry* InExpected = nullptr);
 	bool IsSessionReady() const;
 	FVoxelTerrainNetworkStatus GetTerrainNetworkStatus() const;
 	void AdvanceTerrainNetwork(FVoxelTerrainFrameContext& InFrame);
@@ -100,9 +105,12 @@ protected:
 
 private:
 	void BindModule();
-	static bool IsRepresentationInRange(const FVector& InObserverCell, EVoxelRepresentationWireType InType,
-		const FVoxelGenerationBounds& InBounds, const FVoxelViewSettings& InSettings);
+	bool MayServeRepresentation(EVoxelRepresentationWireType InType, const FVoxelGenerationBounds& InBounds) const;
 	void ResetProtocol();
+	FVoxelEditReply ExecuteAuthorizedIntent(const FVoxelEditIntent& InIntent, TConstArrayView<uint8> InWire);
+	void BindLocalEditReceipts();
+	void AdvanceEditConfirmations(double InNow);
+	void ReceiveEditReply(const FVoxelEditReply& InReply);
 	void Fail(const FString& InReason);
 	bool Send(EVoxelMessage InKind, TConstArrayView<uint8> InPayload, EVoxelTransferPriority InPriority,
 		const FVoxelGenerationConsumerKey* InConsumer = nullptr, FString* OutError = nullptr);
@@ -138,7 +146,7 @@ private:
 	void DecodeOverlayMessage(const FVoxelWireMessage& InMessage, bool bInServer);
 	void HandleOverlayMessage(EVoxelMessage InKind, FVoxelOverlayRegionMessage&& InMessage, bool bInServer);
 	void CaptureOverlayCommit(const FVoxelEditBatch& InBatch);
-	bool SendOverlayControl(EVoxelMessage InKind, TConstArrayView<FIntVector> InRegions);
+	bool SendOverlayControl(EVoxelMessage InKind, TConstArrayView<FIntVector> InRegions, const FVoxelOverlayWindowReceipt* InWindow = nullptr);
 	void OnCommit(const FVoxelEditBatch& InBatch);
 	APlayerController* Controller() const;
 
@@ -196,7 +204,18 @@ private:
 	bool bPendingReady = false;
 	bool bPendingReadyServer = false;
 	bool bPendingReadyWaitingCapacity = false;
-	uint64 LastInboundEditId = 0;
+	struct FEditReceipt
+	{
+		FBlake3Hash Fingerprint;
+		FVoxelEditReply Reply;
+	};
+	TArray<FEditReceipt> EditReceipts;
+	uint64 RetiredEditId = 0;
+	int32 NextEditReceipt = 0;
+	TWeakObjectPtr<UVoxelEditReconciliation> LocalEditReceipts;
+	TWeakObjectPtr<UInventoryNetworkComponent> LocalEditInventory;
+	FGuid EditConnectionId = FGuid::NewGuid();
+	double NextEditCheck = 0.0;
 	double LastHello = -10.0;
 	double LastInterest = -10.0;
 	double PacketWindow = 0.0;

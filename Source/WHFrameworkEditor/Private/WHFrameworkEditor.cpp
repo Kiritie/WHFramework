@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "WHFrameworkEditor.h"
+#include "Voxel/Task/VoxelTerrainWorkerProcess.h"
 #include "Common/CommonTypes.h"
 
 #include "AssetToolsModule.h"
@@ -80,6 +81,7 @@ void FWHFrameworkEditorModule::StartupModule()
 
 void FWHFrameworkEditorModule::ShutdownModule()
 {
+	FVoxelTerrainWorkerProcess::Stop();
 	UVoxelSceneEditorToolset::CloseAllSceneReads();
 	FCoreDelegates::OnAllModuleLoadingPhasesComplete.Remove(VoxelSceneToolsetRegistrationHandle);
 	if (UToolsetRegistry::IsAvailable())

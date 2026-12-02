@@ -26,6 +26,9 @@ public:
     FGuid SourceSessionId;
 
     UPROPERTY()
+    uint64 SourceRevision = 0;
+
+    UPROPERTY()
     FGuid InventoryId;
 
     UPROPERTY()

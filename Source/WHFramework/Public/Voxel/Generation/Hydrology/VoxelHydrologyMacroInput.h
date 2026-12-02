@@ -19,6 +19,7 @@ struct WHFRAMEWORK_API FVoxelHydrologyRegionSample
 class WHFRAMEWORK_API FVoxelHydrologyMacroInput
 {
 public:
+    static constexpr int32 MaximumRegionInputTiles = 9;
     using FTileLookup = TFunctionRef<const FVoxelHydrologyPlan*(const FVoxelHydrologyRegionKey&)>;
     using FRequestTile = TFunctionRef<bool(const FVoxelHydrologyRegionKey&, FString&)>;
 
@@ -26,6 +27,8 @@ public:
         FTileLookup InLookup, FRequestTile InRequestTile, FVoxelHydrologyRegionSample& OutSample,
         FIntPoint& OutWorldPosition, FString& OutError);
     static bool IsRegion(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings);
+    static bool GetRegionInputRange(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings,
+        FIntPoint& OutFirst, FIntPoint& OutLast);
 
 private:
     static bool IsCell(const FIntPoint& InCell, int32 InCellSize);

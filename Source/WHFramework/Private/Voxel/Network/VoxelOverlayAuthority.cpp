@@ -51,14 +51,14 @@ namespace
 		const FVoxelOverlaySnapshot& Overlay, TSharedRef<FVoxelTerrainResources, ESPMode::ThreadSafe> Resources,
 		const FVoxelGenerationConsumerKey& Consumer, FString& Error)
 	{
-		if (Overlay.Revision == 0 || Overlay.Blocks.Num() > 4096 || Overlay.Entities.Num() > 4096)
+		if (Overlay.Revision == 0 || Overlay.Blocks.Num() > VoxelBlock::Volume || Overlay.Entities.Num() > VoxelBlock::Volume)
 		{
 			Error = TEXT("InvalidResource: Overlay Section identity or cell count");
 			return nullptr;
 		}
 		uint64 EntityScratch = 0;
 		uint64 EntityWire = 0;
-		for (const auto& Pair : Overlay.Blocks) if (Pair.Key < 0 || Pair.Key >= 4096)
+		for (const auto& Pair : Overlay.Blocks) if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume)
 		{
 			Error = TEXT("InvalidResource: Overlay block cell index");
 			return nullptr;
@@ -67,7 +67,7 @@ namespace
 		{
 			const bool bInventory = FInventoryVoxelEntityCodec::IsInventory(Pair.Value);
 			const int32 PayloadBytes = bInventory ? FInventoryVoxelEntityCodec::GetPublicPayload().Num() : Pair.Value.Payload.Num();
-			if (Pair.Key < 0 || Pair.Key >= 4096 ||
+			if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume ||
 				(bInventory ? !FInventoryVoxelEntityCodec::Validate(Pair.Value) : PayloadBytes > 256 * 1024))
 			{
 				Error = TEXT("CapacityUnachievable: Overlay entity cell or payload limit");
@@ -77,7 +77,7 @@ namespace
 			EntityWire += PayloadBytes;
 		}
 		const bool bHasContent = !Overlay.Blocks.IsEmpty() || !Overlay.Entities.IsEmpty();
-		const uint64 WireBytes = bHasContent ? 24 + uint64(Overlay.Blocks.Num()) * 7 + uint64(Overlay.Entities.Num()) * 11 + EntityWire : 0;
+		const uint64 WireBytes = bHasContent ? 26 + uint64(Overlay.Blocks.Num()) * 6 + uint64(Overlay.Entities.Num()) * 11 + EntityWire : 0;
 		if (WireBytes > uint64(FVoxelNetworkCodec::MaxRepresentationBytes))
 		{
 			Error = TEXT("CapacityUnachievable: 单 Section Overlay 超过协议正文上限");
@@ -97,7 +97,7 @@ namespace
 		Body->ResourceLease = MoveTemp(BodyLease);
 		if (bHasContent && !FVoxelOverlayRegionCodec::EncodeOverlay(Overlay, Body->Bytes, Error)) return nullptr;
 		const uint64 Actual = VoxelBoundedAllocation::SharedBytes<FVoxelOverlayWirePayload>() + VoxelGenerationAllocation::AllocatedBytes(Body->Bytes);
-		if (Body->Bytes.Num() != int32(WireBytes) || Actual > Body->ResourceLease->Bytes()) { Error = TEXT("EstimateMismatch: Overlay 精确正文容量"); return nullptr; }
+		if (Body->Bytes.Num() > int32(WireBytes) || Actual > Body->ResourceLease->Bytes()) { Error = TEXT("EstimateMismatch: Overlay 精确正文容量"); return nullptr; }
 		Body->ResourceLease->Resize(Actual);
 		return Body;
 	}
@@ -293,12 +293,9 @@ struct FVoxelOverlayAuthoritySnapshotBuild::FState
 			}
 			Directory->Entries.Add(Entry);
 			auto& Body = Result->Bodies.Last();
+			// 512 个区段各自受编码上限约束。区域总量仅用于划分传输窗口，不申请整区线性正文。
+			static_assert(uint64(512) * FVoxelNetworkCodec::MaxRepresentationBytes <= MAX_uint32);
 			Body.TotalBytes += Entry.PayloadBytes;
-			if (Body.TotalBytes > FVoxelOverlayRegionCodec::MaximumSnapshotBytes)
-			{
-				Task.Error = TEXT("CapacityUnachievable: Region 快照超过协议上限");
-				return Task;
-			}
 			++SectionCursor;
 			Task.bSuccess = Task.bContinue = true;
 			return Task;
@@ -519,6 +516,43 @@ FVoxelOverlaySnapshotEncoder::FVoxelOverlaySnapshotEncoder(FConstructionKey,
 	: NativeLease(MoveTemp(InNativeLease)), HeadLease(MoveTemp(InHeadLease)), Snapshot(InSnapshot),
 	CatchupHeads(MoveTemp(InCatchupHeads)), Resources(InResources), Consumer(InConsumer)
 {
+	uint64 TransferBytes = 0;
+	for (const auto& Body : Snapshot->Bodies)
+	{
+		TransferBytes += Body.TotalBytes + uint64(Body.Directory->Entries.Num() + 2) * 512;
+	}
+	bWindowed = TransferBytes > FVoxelOverlayRegionCodec::MaximumSnapshotBytes;
+}
+
+void FVoxelOverlaySnapshotEncoder::AcknowledgeWindow(const FVoxelOverlayWindowReceipt& InReceipt)
+{
+	check(IsInGameThread());
+	if (!PendingWindow.Window.IsSet() || PendingWindow != InReceipt) return;
+	const uint16 Next = PendingWindow.Window.End;
+	if (Next == PendingWindow.Window.Total)
+	{
+		++RegionCursor;
+		PayloadCursor = 0;
+	}
+	else PayloadCursor = Next;
+	PendingWindow = {};
+	Window = {};
+	WindowBytes = 0;
+	WindowDrainedAt = 0.0;
+	DirectoryPage = PayloadPart = 0;
+	Phase = 1;
+}
+
+bool FVoxelOverlaySnapshotEncoder::HasWindowReceiptTimedOut(const double InNow, const double InTimeout, const bool bInTransportDrained)
+{
+	check(IsInGameThread());
+	if (!PendingWindow.Window.IsSet() || !bInTransportDrained || InTimeout <= 0.0)
+	{
+		WindowDrainedAt = 0.0;
+		return false;
+	}
+	if (WindowDrainedAt == 0.0) WindowDrainedAt = InNow;
+	return InNow - WindowDrainedAt >= InTimeout;
 }
 
 bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessage, bool& Complete, FString& Error)
@@ -539,10 +573,28 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	if (RegionCursor == Snapshot->Bodies.Num()) { Complete = true; Error.Reset(); return true; }
 	const auto& Body = Snapshot->Bodies[RegionCursor];
 	const auto& Directory = *Body.Directory;
+	if (PendingWindow.Window.IsSet()) { Error = TEXT("Snapshot window awaits replica acknowledgement"); return false; }
+	if (Phase == 1 && bWindowed && !Directory.Entries.IsEmpty() && !Window.IsSet())
+	{
+		Window.First = Window.End = uint16(PayloadCursor);
+		Window.Total = uint16(Directory.Entries.Num());
+		WindowBytes = 0;
+		static_assert(FVoxelNetworkCodec::MaxRepresentationBytes <= FVoxelOverlayRegionCodec::MaximumWindowPayloadBytes);
+		while (Window.End < Window.Total && Window.End - Window.First < FVoxelOverlayRegionCodec::MaximumPageEntries)
+		{
+			const uint32 Bytes = Directory.Entries[Window.End].PayloadBytes;
+			if (Bytes > FVoxelOverlayRegionCodec::MaximumWindowPayloadBytes - WindowBytes) break;
+			WindowBytes += Bytes;
+			++Window.End;
+		}
+		if (!Window.IsValid()) { Error = TEXT("InvalidResource: snapshot window bounds"); return false; }
+	}
+	const int32 FirstEntry = Window.IsSet() ? Window.First : 0;
+	const int32 EndEntry = Window.IsSet() ? Window.End : Directory.Entries.Num();
 	if (Phase == 3)
 	{
-		while (PayloadCursor < Directory.Entries.Num() && Directory.Entries[PayloadCursor].bTombstone) ++PayloadCursor;
-		if (PayloadCursor == Directory.Entries.Num()) Phase = 4;
+		while (PayloadCursor < EndEntry && Directory.Entries[PayloadCursor].bTombstone) ++PayloadCursor;
+		if (PayloadCursor == EndEntry) Phase = 4;
 	}
 	if (Phase == 3 && !ActivePayload)
 	{
@@ -567,7 +619,7 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Output;
 	const int32 HeadCount = Phase == 0 ? Snapshot->Bodies.Num() : 0;
 	const int32 EntryCount = Phase == 2 ? FMath::Min(FVoxelOverlayRegionCodec::MaximumPageEntries,
-		Directory.Entries.Num() - DirectoryPage * FVoxelOverlayRegionCodec::MaximumPageEntries) : 0;
+		EndEntry - FirstEntry - DirectoryPage * FVoxelOverlayRegionCodec::MaximumPageEntries) : 0;
 	const int32 PayloadCount = Phase == 3 ? FMath::Min(FVoxelOverlayRegionCodec::MaximumPartBytes,
 		ActivePayload->Bytes.Num() - PayloadPart * FVoxelOverlayRegionCodec::MaximumPartBytes) : 0;
 	// DirectoryHash 仍使用 native grow；两份最终 allocator 容量覆盖其真实旧新增长峰值。
@@ -579,14 +631,16 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	FVoxelGenerationRequiredSourceScope ScratchSource(&Resources.Get(), Scratch.Get());
 	auto Message = BaseMessage(Snapshot->Root->Identity);
 	Message.SnapshotId = SnapshotId;
+	Message.SnapshotOrder = Consumer.RequestSerial;
 	Message.Region = Directory.Head.Region;
 	Message.BaseSequence = Directory.Head.Sequence;
 	Message.TargetSequence = CatchupHeads[RegionCursor].Sequence;
 	Message.DirectoryRevision = Directory.Head.Sequence;
 	Message.DirectoryHash = Directory.Head.Hash;
 	Message.ContentHash = Directory.SnapshotHash;
+	Message.Window = Window;
 	EVoxelMessage Kind = EVoxelMessage::SnapshotBegin;
-	const int32 PageCount = FMath::DivideAndRoundUp(Directory.Entries.Num(), FVoxelOverlayRegionCodec::MaximumPageEntries);
+	const int32 PageCount = FMath::DivideAndRoundUp(EndEntry - FirstEntry, FVoxelOverlayRegionCodec::MaximumPageEntries);
 	uint8 NextPhase = Phase;
 	int32 NextPage = DirectoryPage;
 	int32 NextPayload = PayloadCursor;
@@ -603,8 +657,8 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	else if (Phase == 1)
 	{
 		Message.Count = PageCount;
-		Message.EntryCount = Directory.Entries.Num();
-		Message.TotalBytes = Body.TotalBytes;
+		Message.EntryCount = EndEntry - FirstEntry;
+		Message.TotalBytes = Window.IsSet() ? WindowBytes : Body.TotalBytes;
 		NextPhase = PageCount > 0 ? 2 : 4;
 	}
 	else if (Phase == 2)
@@ -612,8 +666,8 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 		Kind = EVoxelMessage::DirectoryPage;
 		Message.Index = DirectoryPage;
 		Message.Count = PageCount;
-		const int32 First = DirectoryPage * FVoxelOverlayRegionCodec::MaximumPageEntries;
-		const int32 Count = FMath::Min(FVoxelOverlayRegionCodec::MaximumPageEntries, Directory.Entries.Num() - First);
+		const int32 First = FirstEntry + DirectoryPage * FVoxelOverlayRegionCodec::MaximumPageEntries;
+		const int32 Count = FMath::Min(FVoxelOverlayRegionCodec::MaximumPageEntries, EndEntry - First);
 		Message.Entries.Reserve(Count);
 		Message.Entries.Append(Directory.Entries.GetData() + First, Count);
 		if (!FVoxelOverlayRegionCodec::DirectoryHash(Message.Entries, Message.ContentHash)) return false;
@@ -640,9 +694,10 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	else
 	{
 		Kind = EVoxelMessage::SnapshotEnd;
-		AdvanceRegion = true;
+		AdvanceRegion = !Window.IsSet();
 		NextPhase = 1;
-		NextPage = NextPayload = NextPart = 0;
+		NextPage = NextPart = 0;
+		if (AdvanceRegion) NextPayload = 0;
 	}
 	int32 EncodedBytes = 0;
 	if (!FVoxelOverlayRegionCodec::EncodedByteCount(Message, EncodedBytes)) { Error = TEXT("InvalidResource: Snapshot message encoded count"); return false; }
@@ -665,6 +720,8 @@ bool FVoxelOverlaySnapshotEncoder::Advance(FVoxelOverlayEncodedMessage& OutMessa
 	DirectoryPage = NextPage;
 	PayloadCursor = NextPayload;
 	PayloadPart = NextPart;
+	if (Kind == EVoxelMessage::SnapshotEnd && Window.IsSet())
+		PendingWindow = {SnapshotId, Directory.Head.Region, Snapshot->Root->Identity.Cut, Window};
 	if (AdvanceRegion) ++RegionCursor;
 	Error.Reset();
 	return true;

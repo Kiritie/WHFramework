@@ -7,6 +7,7 @@
 #include "Voxel/Generation/VoxelGenerationOverlay.h"
 
 class FVoxelGenerationWorkspace;
+class FVoxelGenerationQuery;
 class FVoxelGenerationPipeline;
 class FVoxelFineShardSampler;
 enum class EVoxelEcologySourceKind : uint8;
@@ -250,6 +251,11 @@ public:
 		const TAtomic<bool>* InCancel = nullptr) const;
 
 private:
+	bool SampleSectionColumns(const FVoxelGenerationQuery& InQuery, const FIntVector& InOrigin,
+		const FVoxelSectionWindow& InWindow, TArrayView<FVoxelBlockState> OutBlocks,
+		const FVoxelGenerationConsumerKey& InConsumer, FVoxelGenerationColumnScratch* InScratch,
+		const TAtomic<bool>* InCancel, bool bAllowPublishedRows, FString& OutError) const;
+
 	bool SampleColumnGrid(
 		const FIntPoint& InOrigin, int32 InWidth, int32 InHeight, int32 InStep,
 		TArrayView<FVoxelColumnSample> OutColumns, FString& OutError,
