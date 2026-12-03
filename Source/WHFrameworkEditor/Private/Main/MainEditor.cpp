@@ -44,7 +44,7 @@ void FMainEditorModule::ShutdownModule()
 void FMainEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 {
 	GModuleEditorIni = GConfig->GetDestIniFilename(TEXT("ModuleEditor"), *UGameplayStatics::GetPlatformName(), *FPaths::GeneratedConfigDir());
-	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(FName("Project"), FName("WHFramework"), FName("Module Editor"), FText::FromString(TEXT("Module Editor")), FText::FromString(TEXT("Configure the Module editor plugin")), GetMutableDefault<UModuleEditorSettings>());
+	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(TEXT("Project"), TEXT("Module"), TEXT("Module Editor"), FText::FromString(TEXT("Module Editor")), FText::FromString(TEXT("Configure the Module editor plugin")), GetMutableDefault<UModuleEditorSettings>());
 	if(SettingsSection.IsValid())
 	{
 		SettingsSection->OnModified().BindRaw(this, &FMainEditorModule::HandleSettingsSaved);
@@ -53,7 +53,7 @@ void FMainEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 
 void FMainEditorModule::UnRegisterSettings(ISettingsModule* SettingsModule)
 {
-	SettingsModule->UnregisterSettings(FName("Project"), FName("Plugins"), FName("Module Editor"));
+	SettingsModule->UnregisterSettings(TEXT("Project"), TEXT("Module"), TEXT("Module Editor"));
 }
 
 bool FMainEditorModule::HandleSettingsSaved()
@@ -73,7 +73,7 @@ void FMainEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comma
 
 void FMainEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
-	AddWindowMenu(FModuleEditorCommands::Get().OpenModuleEditorWindow, Commands);
+	AddWindowMenu(FModuleEditorCommands::Get().OpenModuleEditorWindow, Commands, TEXT("Modules"), NSLOCTEXT("FrameworkWindowMenu", "Modules", "Modules"));
 	
 	AddToolbarMenu(FModuleEditorCommands::Get().OpenModuleEditorWindow, Commands);
 }

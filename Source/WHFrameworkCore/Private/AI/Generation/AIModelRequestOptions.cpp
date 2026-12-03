@@ -17,17 +17,19 @@ void UAIModelRequestOptions::PostInitProperties()
 
 void UAIModelRequestOptions::LoadModelDefaults()
 {
-	const UAIModelSettings* Defaults = GetDefault<UAIModelSettings>();
-	Provider = Defaults->Provider;
-	Endpoint = Defaults->Endpoint;
-	Model = Defaults->Model;
-	KeyEnvironmentVariable = Defaults->KeyEnvironmentVariable;
-	TimeoutSeconds = Defaults->TimeoutSeconds;
-	MaxInputBytes = Defaults->MaxInputBytes;
-	MaxResponseBytes = Defaults->MaxResponseBytes;
-	MaxOutputTokens = Defaults->MaxOutputTokens;
-	MaxRequests = Defaults->MaxRequests;
-	SessionOutputTokenBudget = Defaults->SessionOutputTokenBudget;
+	const FAIModelProfile* Configured = GetDefault<UAIModelSettings>()->FindDefaultModel(EAIModelWorkload::Language);
+	const FAIModelProfile EmptyProfile;
+	const FAIModelProfile& Profile = Configured ? *Configured : EmptyProfile;
+	Provider = Profile.GetRequestAdapter();
+	Endpoint = Profile.Endpoint;
+	Model = Profile.Model;
+	KeyEnvironmentVariable = Profile.KeyEnvironmentVariable;
+	TimeoutSeconds = Profile.TimeoutSeconds;
+	MaxInputBytes = Profile.MaxInputBytes;
+	MaxResponseBytes = Profile.MaxResponseBytes;
+	MaxOutputTokens = Profile.MaxOutputTokens;
+	MaxRequests = Profile.MaxRequests;
+	SessionOutputTokenBudget = Profile.SessionOutputTokenBudget;
 }
 
 FAIRequestSettings UAIModelRequestOptions::GetRequestSettings() const
@@ -52,6 +54,10 @@ TArray<FString> UAIModelRequestOptions::GetProviders() const
 		{
 			Result.Add(Name.ToString());
 		}
+	}
+	if (!Provider.IsNone())
+	{
+		Result.AddUnique(Provider.ToString());
 	}
 	return Result;
 }

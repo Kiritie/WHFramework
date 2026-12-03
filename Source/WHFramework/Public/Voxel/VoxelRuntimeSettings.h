@@ -13,7 +13,7 @@ class WHFRAMEWORK_API UVoxelRuntimeSettings : public UDeveloperSettings
 public:
 	virtual FName GetCategoryName() const override
 	{
-		return TEXT("WHFramework");
+		return TEXT("Model");
 	}
 
 	/** Material set used when a voxel module does not specify its own. */

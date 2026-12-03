@@ -32,6 +32,8 @@ struct FVoxelPresentedSurfaceProbe
 	uint64 Epoch = 0;
 	FBox Bounds = FBox(ForceInit);
 	TArray<FBuffer> Buffers;
+	TArray<FString> CoarseSourceSurfaces;
+	TArray<FString> ColumnOwners;
 	int32 ScannedTriangles = 0;
 	int32 SpanCount = 0;
 	uint64 Bytes = 0;
@@ -77,6 +79,7 @@ struct FVoxelPresentedSurfaceProbe
 		Serial = Snapshot.PresentationSerial;
 		Epoch = Snapshot.WorldEpoch;
 		const FBox Cells(Bounds.Min / CellSize, Bounds.Max / CellSize);
+		const FVector Center = Cells.GetCenter();
 		int32 Steps = 0;
 		const auto Continue = [&]()
 		{
@@ -112,17 +115,60 @@ struct FVoxelPresentedSurfaceProbe
 			}
 			const auto& Geometry = *Item.Geometry;
 			const auto& Key = Geometry.Stamp.GeometryIdentity.Key;
+			const auto ContainsColumn = [&Center](const FBox& Box)
+			{
+				return Center.X >= Box.Min.X && Center.X < Box.Max.X && Center.Y >= Box.Min.Y && Center.Y < Box.Max.Y;
+			};
+			const bool bCenterOwner = ContainsColumn(Item.OwnershipBounds);
+			TOptional<double> NearestRawHeight;
 			const auto VisitRange = [&](auto&& Recurse, int32 Index, const FVoxelTerrainCoarseDrawNode* Patch) -> void
 			{
 				if (!Continue()) return;
 				const auto& Range = Geometry.Ranges[Index];
-				if (!Cells.Intersect(Range.WorldCellBounds)) return;
+				const bool bInProbe = Cells.Intersect(Range.WorldCellBounds);
+				const bool bAtCenter = Center.X >= Range.WorldCellBounds.Min.X && Center.X <= Range.WorldCellBounds.Max.X &&
+					Center.Y >= Range.WorldCellBounds.Min.Y && Center.Y <= Range.WorldCellBounds.Max.Y;
+				if (!bInProbe && !(bCenterOwner && bAtCenter)) return;
 				if (!Range.IsLeaf())
 				{
 					for (int32 Side = 0; Side < 2; ++Side)
 						Recurse(Recurse, Range.Children[Side], Patch ? Patch->Children[Side].Get() : nullptr);
 					return;
 				}
+				const auto& Batch = Geometry.Source->Batches[Range.Batch];
+				if (Batch.Group == EVoxelRenderGroup::Opaque && bAtCenter)
+				{
+					const auto& Mesh = Batch.Mesh;
+					for (int32 Triangle = Range.FirstTriangle; Triangle < Range.FirstTriangle + Range.TriangleCount; ++Triangle)
+					{
+						if (!Continue()) return;
+						const int32 Corner = Triangle * 3;
+						if (Mesh.Normals[Mesh.Triangles[Corner]].Z <= 0.0f) continue;
+						const FVector A = Geometry.WorldCellOrigin + Mesh.Vertices[Mesh.Triangles[Corner]] * Geometry.CellScale;
+						const FVector B = Geometry.WorldCellOrigin + Mesh.Vertices[Mesh.Triangles[Corner + 1]] * Geometry.CellScale;
+						const FVector C = Geometry.WorldCellOrigin + Mesh.Vertices[Mesh.Triangles[Corner + 2]] * Geometry.CellScale;
+						const FVector Normal = FVector::CrossProduct(B - A, C - A);
+						if (FMath::IsNearlyZero(Normal.Z)) continue;
+						const double WeightB = FVector::CrossProduct(Center - A, C - A).Z / Normal.Z;
+						const double WeightC = FVector::CrossProduct(B - A, Center - A).Z / Normal.Z;
+						if (WeightB < -UE_DOUBLE_SMALL_NUMBER || WeightC < -UE_DOUBLE_SMALL_NUMBER ||
+							WeightB + WeightC > 1.0 + UE_DOUBLE_SMALL_NUMBER) continue;
+						const double Height = A.Z + WeightB * (B.Z - A.Z) + WeightC * (C.Z - A.Z);
+						if (!NearestRawHeight.IsSet() || FMath::Abs(Height - Center.Z) < FMath::Abs(NearestRawHeight.GetValue() - Center.Z))
+							NearestRawHeight = Height;
+						if (Height < Cells.Min.Z || Height > Cells.Max.Z) continue;
+						if (CoarseSourceSurfaces.Num() >= 128)
+						{
+							Error = TEXT("Coarse source surface limit exceeded");
+							return;
+						}
+						CoarseSourceSurfaces.Add(FString::Printf(
+							TEXT("{\"owner\":[%d,%d,%d,%d,%d],\"height\":%.9f,\"sourceBatch\":%d,\"sourceTriangle\":%d,\"patched\":%s}"),
+							int32(Key.Representation), Key.Level, Key.Coordinate.X, Key.Coordinate.Y, Key.Coordinate.Z,
+							Height * CellSize, Range.Batch, Triangle, Patch ? TEXT("true") : TEXT("false")));
+					}
+				}
+				if (!bInProbe) return;
 				if (Patch)
 				{
 					for (auto* Piece = Patch->FirstPiece.Get(); Piece; Piece = Piece->Next.Get())
@@ -145,6 +191,21 @@ struct FVoxelPresentedSurfaceProbe
 			};
 			for (int32 Root = 0; Root < Geometry.Roots.Num(); ++Root)
 				VisitRange(VisitRange, Geometry.Roots[Root], Item.DrawRoots[Root].Get());
+			if (bCenterOwner && Error.IsEmpty())
+			{
+				if (ColumnOwners.Num() >= 128) { Error = TEXT("Column owner limit exceeded"); return; }
+				const auto& Cuts = Item.bFinalPartition ? Item.InitialStageExclusions : Item.CoverageExclusions;
+				const bool bExcluded = Cuts.ContainsByPredicate([&](const FBox& Cut)
+				{
+					return ContainsColumn(Cut) && Center.Z >= Cut.Min.Z && Center.Z < Cut.Max.Z;
+				});
+				const FString RawHeight = NearestRawHeight.IsSet() ? FString::Printf(TEXT("%.9f"), NearestRawHeight.GetValue() * CellSize) : TEXT("null");
+				ColumnOwners.Add(FString::Printf(
+					TEXT("{\"owner\":[%d,%d,%d,%d,%d],\"id\":\"%s\",\"final\":%s,\"terrain\":%s,\"excluded\":%s,\"rawHeight\":%s}"),
+					int32(Key.Representation), Key.Level, Key.Coordinate.X, Key.Coordinate.Y, Key.Coordinate.Z, *Item.SourceId.ToString(),
+					Item.bFinalPartition ? TEXT("true") : TEXT("false"), Item.bProvidesTerrainCoverage ? TEXT("true") : TEXT("false"),
+					bExcluded ? TEXT("true") : TEXT("false"), *RawHeight));
+			}
 		};
 		Coarse(Coarse, Snapshot.CoarseRoot.Get());
 	}
@@ -152,8 +213,8 @@ struct FVoxelPresentedSurfaceProbe
 	void Finish(const FString& Triangles = FString())
 	{
 		Result = Error.IsEmpty()
-			? FString::Printf(TEXT("{\"status\":\"complete\",\"epoch\":\"%llu\",\"serial\":\"%llu\",\"inputTriangles\":%d,\"readbackBytes\":%llu,\"triangles\":[%s]}"),
-				Epoch, Serial, ScannedTriangles, Bytes, *Triangles)
+			? FString::Printf(TEXT("{\"status\":\"complete\",\"epoch\":\"%llu\",\"serial\":\"%llu\",\"inputTriangles\":%d,\"readbackBytes\":%llu,\"coarseSourceSurfacesAtCenter\":[%s],\"columnOwnersAtCenter\":[%s],\"triangles\":[%s]}"),
+				Epoch, Serial, ScannedTriangles, Bytes, *FString::Join(CoarseSourceSurfaces, TEXT(",")), *FString::Join(ColumnOwners, TEXT(",")), *Triangles)
 			: FString::Printf(TEXT("{\"status\":\"incomplete\",\"reason\":\"%s\"}"), *Error);
 		Buffers.Empty();
 		bFinished.Store(true);

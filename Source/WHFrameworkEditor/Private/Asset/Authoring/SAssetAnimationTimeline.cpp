@@ -1,4 +1,4 @@
-#include "Voxel/Authoring/SVoxelAnimationTimeline.h"
+#include "Asset/Authoring/SAssetAnimationTimeline.h"
 #include "Animation/Authoring/AnimationAuthoring.h"
 #include "InputCoreTypes.h"
 #include "Rendering/DrawElements.h"
@@ -11,7 +11,7 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 #define LOCTEXT_NAMESPACE "VoxelAnimationTimeline"
-void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
+void SAssetAnimationTimeline::Construct(const FArguments& InArgs)
 {
 	ReadClip = InArgs._ReadClip;
 	ReadBone = InArgs._ReadBone;
@@ -48,7 +48,7 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 	{
 		return ChangeLayer(1);
 	}));
-	Button(Layers, LOCTEXT("AddLayer", "Add Layer"), FOnClicked::CreateSP(this, &SVoxelAnimationTimeline::AddLayer));
+	Button(Layers, LOCTEXT("AddLayer", "Add Layer"), FOnClicked::CreateSP(this, &SAssetAnimationTimeline::AddLayer));
 	Button(Layers, LOCTEXT("Mute", "Mute"), FOnClicked::CreateLambda([this]
 	{
 		return ToggleLayer(false);
@@ -57,7 +57,7 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 	{
 		return ToggleLayer(true);
 	}));
-	Button(Layers, LOCTEXT("Blend", "Override / Additive"), FOnClicked::CreateSP(this, &SVoxelAnimationTimeline::ToggleBlend));
+	Button(Layers, LOCTEXT("Blend", "Override / Additive"), FOnClicked::CreateSP(this, &SAssetAnimationTimeline::ToggleBlend));
 	Button(Layers, LOCTEXT("Up", "Move Up"), FOnClicked::CreateLambda([this]
 	{
 		return MoveLayer(-1);
@@ -152,7 +152,7 @@ void SVoxelAnimationTimeline::Construct(const FArguments& InArgs)
 	ChildSlot[SNew(SBox).MinDesiredHeight(340)[Body]];
 }
 
-FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(FAnimationAuthoringClip& InClip) const
+FAnimationAuthoringTrack* SAssetAnimationTimeline::Track(FAnimationAuthoringClip& InClip) const
 {
 	TArray<FAnimationAuthoringTrack>* Tracks = &InClip.Tracks;
 	if (ReadLayer().IsValid())
@@ -174,7 +174,7 @@ FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(FAnimationAuthoringClip
 	});
 }
 
-const FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(const FAnimationAuthoringClip& InClip) const
+const FAnimationAuthoringTrack* SAssetAnimationTimeline::Track(const FAnimationAuthoringClip& InClip) const
 {
 	const TArray<FAnimationAuthoringTrack>* Tracks = &InClip.Tracks;
 	if (ReadLayer().IsValid())
@@ -196,7 +196,7 @@ const FAnimationAuthoringTrack* SVoxelAnimationTimeline::Track(const FAnimationA
 	});
 }
 
-FReply SVoxelAnimationTimeline::ChangeLayer(int32 InDirection)
+FReply SAssetAnimationTimeline::ChangeLayer(int32 InDirection)
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet())
@@ -211,7 +211,7 @@ FReply SVoxelAnimationTimeline::ChangeLayer(int32 InDirection)
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::AddLayer()
+FReply SAssetAnimationTimeline::AddLayer()
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet() && !Clip->bLocked && ReadBone().IsValid())
@@ -239,7 +239,7 @@ FReply SVoxelAnimationTimeline::AddLayer()
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::ToggleLayer(bool bInSolo)
+FReply SAssetAnimationTimeline::ToggleLayer(bool bInSolo)
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet() && !Clip->bLocked)
@@ -264,7 +264,7 @@ FReply SVoxelAnimationTimeline::ToggleLayer(bool bInSolo)
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::MoveLayer(int32 InDirection)
+FReply SAssetAnimationTimeline::MoveLayer(int32 InDirection)
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet() && !Clip->bLocked)
@@ -282,7 +282,7 @@ FReply SVoxelAnimationTimeline::MoveLayer(int32 InDirection)
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::EditLayerWeight(float InWeight)
+FReply SAssetAnimationTimeline::EditLayerWeight(float InWeight)
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet() && !Clip->bLocked && FMath::IsFinite(InWeight))
@@ -300,7 +300,7 @@ FReply SVoxelAnimationTimeline::EditLayerWeight(float InWeight)
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::ToggleBlend()
+FReply SAssetAnimationTimeline::ToggleBlend()
 {
 	auto Clip = ReadClip();
 	if (Clip.IsSet() && !Clip->bLocked)
@@ -318,7 +318,7 @@ FReply SVoxelAnimationTimeline::ToggleBlend()
 	return FReply::Handled();
 }
 
-TOptional<int32> SVoxelAnimationTimeline::GetRangeFrame(bool bInStart) const
+TOptional<int32> SAssetAnimationTimeline::GetRangeFrame(bool bInStart) const
 {
 	const auto Clip = ReadClip();
 	if (!Clip.IsSet())
@@ -329,7 +329,7 @@ TOptional<int32> SVoxelAnimationTimeline::GetRangeFrame(bool bInStart) const
 		: (Clip->bUsePlaybackRange ? Clip->PlaybackEndFrame : Clip->NumFrames);
 }
 
-FReply SVoxelAnimationTimeline::SetRange(bool bInEnabled, bool bInStart, int32 InFrame)
+FReply SAssetAnimationTimeline::SetRange(bool bInEnabled, bool bInStart, int32 InFrame)
 {
 	auto Clip = ReadClip();
 	if (!Clip.IsSet() || (!bInEnabled && !Clip->bUsePlaybackRange))
@@ -352,7 +352,7 @@ FReply SVoxelAnimationTimeline::SetRange(bool bInEnabled, bool bInStart, int32 I
 	return FReply::Handled();
 }
 
-FText SVoxelAnimationTimeline::GetCaption() const
+FText SAssetAnimationTimeline::GetCaption() const
 {
 	static const TCHAR* Names[] =
 	{
@@ -373,7 +373,7 @@ FText SVoxelAnimationTimeline::GetCaption() const
 	return FText::FromString(FString::Printf(TEXT("%s · %s · Value / arrive tangent / leave tangent. Drag a key to edit; double-click to add; Esc cancels."), *LayerName, Names[Channel]));
 }
 
-double SVoxelAnimationTimeline::Value(const FAnimationAuthoringKey& InKey, int32 InChannel)
+double SAssetAnimationTimeline::Value(const FAnimationAuthoringKey& InKey, int32 InChannel)
 {
 	if (InChannel < 3)
 	{
@@ -387,7 +387,7 @@ double SVoxelAnimationTimeline::Value(const FAnimationAuthoringKey& InKey, int32
 	return InChannel == 3 ? Rotation.Roll : (InChannel == 4 ? Rotation.Pitch : Rotation.Yaw);
 }
 
-void SVoxelAnimationTimeline::SetValue(FAnimationAuthoringKey& InKey, int32 InChannel, double InValue)
+void SAssetAnimationTimeline::SetValue(FAnimationAuthoringKey& InKey, int32 InChannel, double InValue)
 {
 	if (InChannel < 3)
 	{
@@ -420,19 +420,19 @@ void SVoxelAnimationTimeline::SetValue(FAnimationAuthoringKey& InKey, int32 InCh
 	}
 }
 
-double SVoxelAnimationTimeline::Tangent(const FAnimationAuthoringKey& InKey, int32 InChannel, bool bInArrive)
+double SAssetAnimationTimeline::Tangent(const FAnimationAuthoringKey& InKey, int32 InChannel, bool bInArrive)
 {
 	const FVector& Components = InChannel < 3 ? (bInArrive ? InKey.ArriveTranslationTangent : InKey.LeaveTranslationTangent) : InChannel < 6 ? (bInArrive ? InKey.ArriveRotationTangent : InKey.LeaveRotationTangent) : (bInArrive ? InKey.ArriveScaleTangent : InKey.LeaveScaleTangent);
 	return Components[InChannel % 3];
 }
 
-void SVoxelAnimationTimeline::SetTangent(FAnimationAuthoringKey& InKey, int32 InChannel, bool bInArrive, double InValue)
+void SAssetAnimationTimeline::SetTangent(FAnimationAuthoringKey& InKey, int32 InChannel, bool bInArrive, double InValue)
 {
 	FVector& Components = InChannel < 3 ? (bInArrive ? InKey.ArriveTranslationTangent : InKey.LeaveTranslationTangent) : InChannel < 6 ? (bInArrive ? InKey.ArriveRotationTangent : InKey.LeaveRotationTangent) : (bInArrive ? InKey.ArriveScaleTangent : InKey.LeaveScaleTangent);
 	Components[InChannel % 3] = InValue;
 }
 
-TOptional<double> SVoxelAnimationTimeline::GetSelected(int32 InField) const
+TOptional<double> SAssetAnimationTimeline::GetSelected(int32 InField) const
 {
 	auto Clip = ReadClip();
 	const auto* CurrentTrack = Clip.IsSet() ? Track(Clip.GetValue()) : nullptr;
@@ -449,7 +449,7 @@ TOptional<double> SVoxelAnimationTimeline::GetSelected(int32 InField) const
 	return {};
 }
 
-FReply SVoxelAnimationTimeline::EditSelected(double InValue, int32 InField)
+FReply SAssetAnimationTimeline::EditSelected(double InValue, int32 InField)
 {
 	auto Clip = ReadClip();
 	if (!Clip.IsSet() || !CanEditTrack() || !FMath::IsFinite(InValue))
@@ -503,7 +503,7 @@ FReply SVoxelAnimationTimeline::EditSelected(double InValue, int32 InField)
 	return FReply::Handled();
 }
 
-void SVoxelAnimationTimeline::Bounds(const FAnimationAuthoringTrack& InTrack, double& OutMin, double& OutMax) const
+void SAssetAnimationTimeline::Bounds(const FAnimationAuthoringTrack& InTrack, double& OutMin, double& OutMax) const
 {
 	OutMin = 0;
 	OutMax = 0;
@@ -517,19 +517,19 @@ void SVoxelAnimationTimeline::Bounds(const FAnimationAuthoringTrack& InTrack, do
 	OutMax += Margin;
 }
 
-float SVoxelAnimationTimeline::GraphTop(const FGeometry& InGeometry) const
+float SAssetAnimationTimeline::GraphTop(const FGeometry& InGeometry) const
 {
 	return GraphArea.IsValid() ? InGeometry.AbsoluteToLocal(GraphArea->GetCachedGeometry().LocalToAbsolute(FVector2D::ZeroVector)).Y : 148.0f;
 }
 
-FVector2D SVoxelAnimationTimeline::Point(const FGeometry& InGeometry, int32 InFrame, double InValue, int32 InFrames, double InMin, double InMax) const
+FVector2D SAssetAnimationTimeline::Point(const FGeometry& InGeometry, int32 InFrame, double InValue, int32 InFrames, double InMin, double InMax) const
 {
 	const FVector2D Size = InGeometry.GetLocalSize();
 	const float Top = GraphTop(InGeometry);
 	return FVector2D(12 + (Size.X - 24) * InFrame / FMath::Max(InFrames, 1), Top + (Size.Y - Top - 12) * (1.0 - (InValue - InMin) / (InMax - InMin)));
 }
 
-int32 SVoxelAnimationTimeline::OnPaint(const FPaintArgs& InArgs, const FGeometry& InGeometry, const FSlateRect& InCullingRect, FSlateWindowElementList& OutElements, int32 InLayerId, const FWidgetStyle& InStyle, bool bInEnabled) const
+int32 SAssetAnimationTimeline::OnPaint(const FPaintArgs& InArgs, const FGeometry& InGeometry, const FSlateRect& InCullingRect, FSlateWindowElementList& OutElements, int32 InLayerId, const FWidgetStyle& InStyle, bool bInEnabled) const
 {
 	const int32 Layer = SCompoundWidget::OnPaint(InArgs, InGeometry, InCullingRect, OutElements, InLayerId, InStyle, bInEnabled) + 1;
 	auto Clip = bDragging ? DragClip : ReadClip();
@@ -574,7 +574,30 @@ int32 SVoxelAnimationTimeline::OnPaint(const FPaintArgs& InArgs, const FGeometry
 	return Layer + 1;
 }
 
-FReply SVoxelAnimationTimeline::OnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InEvent)
+FReply SAssetAnimationTimeline::OnMouseWheel(const FGeometry& InGeometry, const FPointerEvent& InEvent)
+{
+	const float WheelDelta = InEvent.GetWheelDelta();
+	const FVector2D Local = InGeometry.AbsoluteToLocal(InEvent.GetScreenSpacePosition());
+	if (bDragging || WheelDelta == 0.0f || Local.Y < GraphTop(InGeometry))
+	{
+		return FReply::Unhandled();
+	}
+
+	const TOptional<FAnimationAuthoringClip> Clip = ReadClip();
+	if (!Clip.IsSet())
+	{
+		return FReply::Unhandled();
+	}
+
+	const int32 Step = InEvent.IsShiftDown() ? 10 : 1;
+	const int32 Direction = WheelDelta > 0.0f ? 1 : -1;
+	const int32 Frame = FMath::Clamp(FMath::RoundToInt32(ReadFrame()) + Direction * Step, 0, Clip->NumFrames);
+	Scrub(Frame);
+	Invalidate(EInvalidateWidgetReason::Paint);
+	return FReply::Handled();
+}
+
+FReply SAssetAnimationTimeline::OnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InEvent)
 {
 	const FVector2D Local = InGeometry.AbsoluteToLocal(InEvent.GetScreenSpacePosition());
 	if (InEvent.GetEffectingButton() != EKeys::LeftMouseButton || Local.Y < GraphTop(InGeometry))
@@ -623,7 +646,7 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDown(const FGeometry& InGeometry, c
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeometry, const FPointerEvent& InEvent)
+FReply SAssetAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeometry, const FPointerEvent& InEvent)
 {
 	const FVector2D Local = InGeometry.AbsoluteToLocal(InEvent.GetScreenSpacePosition());
 	if (InEvent.GetEffectingButton() != EKeys::LeftMouseButton || Local.Y < GraphTop(InGeometry))
@@ -681,7 +704,7 @@ FReply SVoxelAnimationTimeline::OnMouseButtonDoubleClick(const FGeometry& InGeom
 	return FReply::Handled().ReleaseMouseCapture();
 }
 
-FReply SVoxelAnimationTimeline::OnMouseMove(const FGeometry& InGeometry, const FPointerEvent& InEvent)
+FReply SAssetAnimationTimeline::OnMouseMove(const FGeometry& InGeometry, const FPointerEvent& InEvent)
 {
 	if (!bDragging || !DragClip.IsSet())
 	{
@@ -710,7 +733,7 @@ FReply SVoxelAnimationTimeline::OnMouseMove(const FGeometry& InGeometry, const F
 	return FReply::Handled();
 }
 
-FReply SVoxelAnimationTimeline::OnMouseButtonUp(const FGeometry& InGeometry, const FPointerEvent& InEvent)
+FReply SAssetAnimationTimeline::OnMouseButtonUp(const FGeometry& InGeometry, const FPointerEvent& InEvent)
 {
 	if (!bDragging || InEvent.GetEffectingButton() != EKeys::LeftMouseButton)
 	{
@@ -733,20 +756,20 @@ FReply SVoxelAnimationTimeline::OnMouseButtonUp(const FGeometry& InGeometry, con
 	return FReply::Handled().ReleaseMouseCapture();
 }
 
-void SVoxelAnimationTimeline::CancelDrag()
+void SAssetAnimationTimeline::CancelDrag()
 {
 	bDragging = false;
 	DragClip.Reset();
 	DragKey = INDEX_NONE;
 }
 
-void SVoxelAnimationTimeline::OnMouseCaptureLost(const FCaptureLostEvent& InEvent)
+void SAssetAnimationTimeline::OnMouseCaptureLost(const FCaptureLostEvent& InEvent)
 {
 	CancelDrag();
 	SCompoundWidget::OnMouseCaptureLost(InEvent);
 }
 
-FReply SVoxelAnimationTimeline::OnKeyDown(const FGeometry& InGeometry, const FKeyEvent& InEvent)
+FReply SAssetAnimationTimeline::OnKeyDown(const FGeometry& InGeometry, const FKeyEvent& InEvent)
 {
 	if (InEvent.GetKey() == EKeys::Escape && bDragging)
 	{

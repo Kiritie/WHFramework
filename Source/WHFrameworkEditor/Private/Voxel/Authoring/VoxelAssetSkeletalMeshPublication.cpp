@@ -17,13 +17,16 @@
 
 namespace VoxelSkeletalMeshPublicationPrivate
 {
-	// Limit updates to the voxel baker's single authored LOD. Meshes with
-	// independently authored deformation data require the reimport workflow.
 	struct FSnapshot
 	{
-		TUniquePtr<FSkeletalMeshLODModel> Model;
-		FMeshDescription Description;
-		FSkeletalMeshLODInfo Info;
+		struct FLOD
+		{
+			TUniquePtr<FSkeletalMeshLODModel> Model;
+			TOptional<FMeshDescription> Description;
+			FSkeletalMeshLODInfo Info;
+		};
+
+		TArray<FLOD> LODs;
 		TArray<FInlineReductionCacheData> ReductionCache;
 		TArray<FSkeletalMaterial> Materials;
 		FReferenceSkeleton ReferenceSkeleton;
@@ -38,25 +41,35 @@ namespace VoxelSkeletalMeshPublicationPrivate
 	bool Capture(USkeletalMesh& Mesh, FSnapshot& Out, FString& Error)
 	{
 		FSkeletalMeshModel* Model = Mesh.GetImportedModel();
-		if (!Model || !Mesh.GetSkeleton() || Model->LODModels.Num() != 1 || Mesh.GetLODNum() != 1 || !Mesh.GetLODInfo(0) ||
+		if (!Model || !Mesh.GetSkeleton() || Mesh.GetLODNum() == 0 || Model->LODModels.Num() != Mesh.GetLODNum() || !Mesh.GetLODInfo(0) ||
 			!Mesh.GetMorphTargets().IsEmpty() || !Mesh.GetMeshClothingAssets().IsEmpty() || !Mesh.GetSkinWeightProfiles().IsEmpty() ||
 			Mesh.GetLODInfo(0)->bHasBeenSimplified || !Mesh.HasMeshDescription(0))
 		{
-			Error = TEXT("Skeletal mesh update requires a skeleton and one unsimplified editable LOD without morph targets, clothing or alternate skin weights.");
+			Error = TEXT("Skeletal mesh update requires a skeleton and an unsimplified editable base LOD without morph targets, clothing or alternate skin weights.");
 			return false;
 		}
-		if (!Mesh.CloneMeshDescription(0, Out.Description))
+		for (int32 Index = 0; Index < Mesh.GetLODNum(); ++Index)
 		{
-			Error = TEXT("Could not capture the skeletal mesh description.");
-			return false;
+			const FSkeletalMeshLODInfo* Info = Mesh.GetLODInfo(Index);
+			if (!Info || (Index > 0 && (!Info->bHasBeenSimplified || Info->ReductionSettings.BaseLOD != 0 || !Info->SourceImportFilename.IsEmpty())))
+			{
+				Error = FString::Printf(TEXT("Skeletal mesh update cannot replace independently authored LOD %d."), Index);
+				return false;
+			}
+			FSnapshot::FLOD& LOD = Out.LODs.AddDefaulted_GetRef();
+			LOD.Model.Reset(FSkeletalMeshLODModel::CreateCopy(&Model->LODModels[Index]));
+			if (!LOD.Model)
+			{
+				Error = FString::Printf(TEXT("Could not capture skeletal LOD %d."), Index);
+				return false;
+			}
+			if (Mesh.HasMeshDescription(Index) && !Mesh.CloneMeshDescription(Index, LOD.Description.Emplace()))
+			{
+				Error = FString::Printf(TEXT("Could not capture the mesh description for skeletal LOD %d."), Index);
+				return false;
+			}
+			LOD.Info = *Info;
 		}
-		Out.Model.Reset(FSkeletalMeshLODModel::CreateCopy(&Model->LODModels[0]));
-		if (!Out.Model)
-		{
-			Error = TEXT("Could not capture the skeletal mesh LOD.");
-			return false;
-		}
-		Out.Info = *Mesh.GetLODInfo(0);
 		Out.ReductionCache = Model->InlineReductionCacheDatas;
 		Out.Materials = Mesh.GetMaterials();
 		Out.ReferenceSkeleton = Mesh.GetRefSkeleton();
@@ -71,11 +84,16 @@ namespace VoxelSkeletalMeshPublicationPrivate
 
 	bool Apply(USkeletalMesh& Target, const FSnapshot& Snapshot, FString& Error)
 	{
-		TUniquePtr<FSkeletalMeshLODModel> Model(FSkeletalMeshLODModel::CreateCopy(Snapshot.Model.Get()));
-		if (!Model)
+		TArray<TUniquePtr<FSkeletalMeshLODModel>> Models;
+		Models.Reserve(Snapshot.LODs.Num());
+		for (const FSnapshot::FLOD& LOD : Snapshot.LODs)
 		{
-			Error = TEXT("Could not copy the skeletal LOD.");
-			return false;
+			TUniquePtr<FSkeletalMeshLODModel>& Model = Models.Emplace_GetRef(FSkeletalMeshLODModel::CreateCopy(LOD.Model.Get()));
+			if (!Model)
+			{
+				Error = TEXT("Could not copy the skeletal mesh LOD.");
+				return false;
+			}
 		}
 		TArray<TObjectPtr<USkeletalMeshSocket>> Sockets;
 		for (USkeletalMeshSocket* Socket : Snapshot.Sockets)
@@ -97,17 +115,42 @@ namespace VoxelSkeletalMeshPublicationPrivate
 		Target.PreEditChange(nullptr);
 		FSkeletalMeshModel* Imported = Target.GetImportedModel();
 		Imported->LODModels.Empty();
-		Imported->LODModels.Add(Model.Release());
+		for (TUniquePtr<FSkeletalMeshLODModel>& Model : Models)
+		{
+			Imported->LODModels.Add(Model.Release());
+		}
+		while (Target.GetLODNum() > Snapshot.LODs.Num())
+		{
+			Target.RemoveSourceModel(Target.GetLODNum() - 1);
+		}
+		for (int32 Index = 0; Index < Snapshot.LODs.Num(); ++Index)
+		{
+			const FSnapshot::FLOD& LOD = Snapshot.LODs[Index];
+			if (FSkeletalMeshLODInfo* Info = Target.GetLODInfo(Index))
+			{
+				*Info = LOD.Info;
+			}
+			else
+			{
+				Target.AddLODInfo(LOD.Info);
+			}
+			if (LOD.Description.IsSet())
+			{
+				FMeshDescription Description(LOD.Description.GetValue());
+				if (!Target.CreateMeshDescription(Index, MoveTemp(Description)) || !Target.CommitMeshDescription(Index))
+				{
+					Target.PostEditChange();
+					Error = FString::Printf(TEXT("Could not commit the mesh description for skeletal LOD %d."), Index);
+					return false;
+				}
+			}
+			else if (Target.HasMeshDescription(Index))
+			{
+				Target.ClearMeshDescriptionAndBulkData(Index);
+			}
+		}
 		Imported->InlineReductionCacheDatas = Snapshot.ReductionCache;
 		Imported->GenerateNewGUID();
-		*Target.GetLODInfo(0) = Snapshot.Info;
-		FMeshDescription Description(Snapshot.Description);
-		if (!Target.CreateMeshDescription(0, MoveTemp(Description)) || !Target.CommitMeshDescription(0))
-		{
-			Target.PostEditChange();
-			Error = TEXT("Could not commit the skeletal mesh description.");
-			return false;
-		}
 		Target.SetMaterials(Snapshot.Materials);
 		Target.SetSkeleton(Snapshot.Skeleton);
 		Target.SetRefSkeleton(Snapshot.ReferenceSkeleton);

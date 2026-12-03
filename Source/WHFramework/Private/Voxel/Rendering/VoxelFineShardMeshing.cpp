@@ -469,6 +469,7 @@ void FVoxelFineShardMeshing::VisitResourceSources(FVoxelGenerationRequiredSource
 	if (Geometry)
 	{
 		Visit(Geometry->MetadataLease.Get());
+		if (Geometry->FluidMask) Visit(Geometry->FluidMask->ResourceLease.Get());
 		Visit(Geometry->OverlayVersion ? Geometry->OverlayVersion->ResourceLease.Get() : nullptr);
 		for (const auto& Blocking : Geometry->BlockingGeometry)
 		{
@@ -744,7 +745,14 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 		{
 			static_cast<const FVoxelFineShardMeshing*>(InContext)->VisitResourceSources(InVisit);
 		});
-	if (Pending.IsEmpty()) return AdvanceBlockingGeometry(InCancel, OutError);
+	if (Pending.IsEmpty())
+	{
+		if (Samples->EmptyProof == EVoxelFineEmptyProof::None && FluidCellCursor < Samples->Snapshot.Blocks.Num())
+		{
+			return AdvanceFluidMask(OutError);
+		}
+		return AdvanceBlockingGeometry(InCancel, OutError);
+	}
 	const FVoxelFineShardKey Key = Pending.Last();
 	const FIntVector Offset = Key.Min - Samples->Attempt.Input.Shard.Min;
 	int32 Bound = 0;
@@ -1139,6 +1147,51 @@ EVoxelFineBuildProgress FVoxelFineShardMeshing::Advance(const TAtomic<bool>& InC
 	return State;
 }
 
+EVoxelFineBuildProgress FVoxelFineShardMeshing::AdvanceFluidMask(FString& OutError)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineFluidMask);
+	using namespace VoxelBoundedAllocation;
+	const auto& Cells = Samples->Snapshot.Blocks;
+	const int32 End = FMath::Min(Cells.Num(), FluidCellCursor + VoxelBlock::Volume);
+	for (; FluidCellCursor < End; ++FluidCellCursor)
+	{
+		const auto CellState = FVoxelBlockState::Unpack(Cells[FluidCellCursor]);
+		const auto* Definition = CellState.IsAir() ? nullptr : Registry->Find(CellState.TypeId);
+		if (!Definition || Definition->Shape != EVoxelShapeKind::Fluid) continue;
+		if (!BuildingFluidMask)
+		{
+			const int32 WordCount = FMath::DivideAndRoundUp(Cells.Num(), 32);
+			const uint64 Bytes = WorkerSharedBytes<FVoxelFineFluidMask>() + ArrayBytes<uint32>(WordCount);
+			if (Bytes > MaximumTotalGeometryBytes - GeometryBytes)
+			{
+				OutError = TEXT("CapacityUnachievable: Fine fluid mask exceeds the Shard hard limit");
+				return Block(EVoxelFineCapacityReason::CapacityUnachievable, 0, Bytes);
+			}
+			auto Lease = MoveTemp(CapacityResultLease);
+			if (!Lease)
+			{
+				const auto Admission = VoxelFineShardCapacity::TryReserve(Resources, Consumer,
+					EVoxelTerrainResourcePool::Staged, Bytes, Lease, OutError, CapacityVersion);
+				if (Admission != EVoxelTerrainResourceAdmission::Granted)
+				{
+					return Block(Admission == EVoxelTerrainResourceAdmission::CapacityBlocked
+						? EVoxelFineCapacityReason::ResultTokenUnavailable : EVoxelFineCapacityReason::CapacityUnachievable, 0, Bytes);
+				}
+			}
+			BuildingFluidMask = MakeWorkerShared<FVoxelFineFluidMask>(Lease);
+			BuildingFluidMask->ResourceLease = MoveTemp(Lease);
+			BuildingFluidMask->Words.Reserve(WordCount);
+			BuildingFluidMask->Words.SetNumZeroed(WordCount);
+			Geometry->FluidMask = BuildingFluidMask;
+			GeometryBytes = Geometry->GetAllocatedBytes();
+		}
+		BuildingFluidMask->Words[FluidCellCursor / 32] |= uint32(1) << (FluidCellCursor % 32);
+	}
+	if (FluidCellCursor == Cells.Num()) BuildingFluidMask.Reset();
+	OutError.Reset();
+	return State;
+}
+
 EVoxelFineBuildProgress FVoxelFineShardMeshing::AdvanceBlockingGeometry(
 	const TAtomic<bool>& InCancel, FString& OutError)
 {
@@ -1344,6 +1397,7 @@ TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FVoxelFineShardMe
 
 void FVoxelFineShardMeshing::Abort()
 {
+	BuildingFluidMask.Reset();
 	Geometry.Reset();
 	Pending.Empty();
 	PendingLease.Reset();
@@ -1352,6 +1406,7 @@ void FVoxelFineShardMeshing::Abort()
 	Samples.Reset();
 	GeometryBytes = 0;
 	CompletedVolume = 0;
+	FluidCellCursor = 0;
 	bCoverageValidated = false;
 }
 

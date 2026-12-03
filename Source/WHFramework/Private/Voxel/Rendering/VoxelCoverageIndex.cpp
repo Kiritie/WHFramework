@@ -612,13 +612,54 @@ bool FVoxelCoverageIndex::AccumulateRetainedInputs(const FVoxelTerrainResources&
 		AncestorCount = Before;
 		return true;
 	};
-	for (int32 Slot = 0; Slot < 12; ++Slot)
+	const auto VisitRoots = [&](TConstArrayView<const FVoxelCoverageIndex*> Indexes)
 	{
-		const FNode* Nodes[32];
-		int32 Count = 0;
-		for (const auto* Index : InIndexes)
-			if (Index && Index->Root) AddNode(Index->Root->Nodes[Slot].Get(), Nodes, Count);
-		if (!Visit(Visit, Nodes, Count)) return false;
+		for (int32 Slot = 0; Slot < 12; ++Slot)
+		{
+			const FNode* Nodes[32];
+			int32 Count = 0;
+			for (const auto* Index : Indexes)
+				if (Index && Index->Root) AddNode(Index->Root->Nodes[Slot].Get(), Nodes, Count);
+			if (!Visit(Visit, Nodes, Count)) return false;
+		}
+		return true;
+	};
+	TArray<const FVoxelCoverageIndex*, TFixedAllocator<32>> Roots;
+	bool bMultipleStorages = false;
+	for (const auto* Index : InIndexes)
+	{
+		if (!Index) continue;
+		if (Index->Resources.Get() != &InResources || Index->StorageLease) return VisitRoots(InIndexes);
+		if (!Index->Root) continue;
+		bMultipleStorages |= !Roots.IsEmpty() && Roots[0]->StorageId != Index->StorageId;
+		Roots.Add(Index);
+	}
+	if (!bMultipleStorages) return VisitRoots(InIndexes);
+	for (const auto* Index : Roots)
+	{
+		// 重绑账本时旧子树可与新子树并存，由原遍历逐项核对归属。
+		if (!Index->Root->Lease || !Index->Root->Lease->IsOwnedBy(InResources)) return VisitRoots(InIndexes);
+		for (const auto& Node : Index->Root->Nodes)
+			if (Node && Node->AggregateLedger != &InResources) return VisitRoots(InIndexes);
+	}
+	// 每次绑定资源的写入独立申请根并拆分节点和记录租约，只有同一 StorageId 的 COW 分支共享它们。
+	Roots.Sort([](const FVoxelCoverageIndex& A, const FVoxelCoverageIndex& B) { return A.StorageId < B.StorageId; });
+	const uint64 RootBytes = InOutBytes;
+	const int32 RootLeaseCount = InOutLeaseCount;
+	const int32 RootAncestorCount = AncestorCount;
+	for (int32 Begin = 0; Begin < Roots.Num();)
+	{
+		int32 End = Begin + 1;
+		while (End < Roots.Num() && Roots[End]->StorageId == Roots[Begin]->StorageId) ++End;
+		if (!VisitRoots(MakeArrayView(Roots.GetData() + Begin, End - Begin)))
+		{
+			// 溢出时沿原顺序返回失败位置及此前已经累加的部分。
+			InOutBytes = RootBytes;
+			InOutLeaseCount = RootLeaseCount;
+			AncestorCount = RootAncestorCount;
+			return VisitRoots(InIndexes);
+		}
+		Begin = End;
 	}
 	return true;
 }

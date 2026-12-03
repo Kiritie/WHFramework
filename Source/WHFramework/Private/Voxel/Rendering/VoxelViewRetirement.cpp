@@ -185,6 +185,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 		return Age >= RetireDelaySeconds && (bReplacementReady || (!bInsideDomain && Age >= OutsideDomainRetireDelaySeconds));
 	};
 	bool bInsideDomain = false, bReplacement = false;
+	const auto StillUnwanted = [this, Candidate] { return !IsRetirementWanted(Candidate); };
 	if (Candidate.Representation == 2 || Candidate.Representation == 3)
 	{
 		const bool bSurface = Candidate.Representation == 2;
@@ -193,8 +194,10 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			Candidate.Coordinate, Candidate.Level};
 		const FVoxelViewSourceId Source = bSurface ? SurfaceSources.FindRef({XY, Candidate.Level}) : MacroSources.FindRef({XY, Candidate.Level});
 		const FBox Area(FVector(RetirementBounds.Min.X, RetirementBounds.Min.Y, -1.e12), FVector(RetirementBounds.Max.X, RetirementBounds.Max.Y, 1.e12));
+		const auto Snapshot = Publisher->GetTerrainRenderer().CapturePresentedSnapshot();
+		if (!Snapshot || Snapshot->GetWorldEpoch() != WorldEpoch) co_return;
 		TArray<FBox> OldSpans, Needed;
-		Publisher->GetTerrainRenderer().AppendPresentedColumnFootprint(Spatial, Source.Value, Area, OldSpans);
+		Snapshot->AppendCoarseColumnFootprint(Spatial, Source.Value, Area, OldSpans);
 		if (!OldSpans.IsEmpty())
 		{
 			VoxelCoarseFootprint::FDisks Disks[2];
@@ -209,7 +212,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_await CaptureCoverageCandidateSteps(Fine, Surface, Macro, CandidateLease, bCaptured);
 			if (!bCaptured) co_return;
 			TArray<FBox> Replacements;
-			co_await GatherPresentedCoarseSpansSteps(RetirementBounds, Surface, Macro, Replacements);
+			co_await GatherPresentedCoarseSpansSteps(*Snapshot, RetirementBounds, Surface, Macro, Replacements);
 			TArray<FVoxelCoverageRect> Confirmed;
 			Confirmed.Reserve(Replacements.Num());
 			for (const auto& Span : Replacements)
@@ -284,8 +287,8 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (GetInputRoot().SurfaceWanted.Contains(Key) || !CanRetire(SurfaceLastWanted.FindRef(Key), bReplacement, bInsideDomain))
 			co_return;
-		if (!Publisher->Retire(SurfaceSources.FindRef(Key))) co_return;
-		if (!Publisher->Retire(WaterSources.FindRef(Key))) co_return;
+		if (!Publisher->Retire(SurfaceSources.FindRef(Key), StillUnwanted)) co_return;
+		if (!Publisher->Retire(WaterSources.FindRef(Key), StillUnwanted)) co_return;
 		while (!ReleaseRetirementGeometry({EVoxelTerrainRepresentation::Surface, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level}))
 		{
 			if (RetirementHierarchyAdmission != EVoxelTerrainResourceAdmission::CapacityBlocked) co_return;
@@ -326,7 +329,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			co_return;
 		if (GetInputRoot().MacroWanted.Contains(Key) || !CanRetire(MacroLastWanted.FindRef(Key), bReplacement, bInsideDomain))
 			co_return;
-		if (!Publisher->Retire(MacroSources.FindRef(Key))) co_return;
+		if (!Publisher->Retire(MacroSources.FindRef(Key), StillUnwanted)) co_return;
 		while (!ReleaseRetirementGeometry({EVoxelTerrainRepresentation::Macro, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level}))
 		{
 			if (RetirementHierarchyAdmission != EVoxelTerrainResourceAdmission::CapacityBlocked) co_return;

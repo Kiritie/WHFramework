@@ -1704,8 +1704,8 @@ void FVoxelViewManager::RebuildAdmissions(TConstArrayView<FVector> InObservers)
 {
 	Admissions = GetViewInterest().Admissions;
 	AdmissionPriorities = GetViewInterest().AdmissionPriorities;
-	// 接纳了新的空间排序后，旧数组位置不能继续代表距当前观察者最近的候选。
-	FMemory::Memzero(ServiceAdmissionScans);
+	// 优先级可以比有限预算下的扫描更频繁地刷新。保留轮转位置以免尾部任务一直无法进入候选集。
+	// 下一次扫描按当前队列长度取模，候选中的距离仍取当前优先级。
 }
 
 bool FVoxelViewManager::IsAdmissionMeshReady(const FVoxelViewAdmission& A) const
@@ -2815,6 +2815,7 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		BackgroundFineShardAdmissions = {};
 		check(FineShardReadyCount == 0);
 		NextFineAdmissionBand = 1;
+		FineMovementAdmissionCursor = 0;
 		FineShardScanSerial = 0;
 		FineShardAdmissionScans = 0;
 		FineShardAdmissionAttempts = 0;

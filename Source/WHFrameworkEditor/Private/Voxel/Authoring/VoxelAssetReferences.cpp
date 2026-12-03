@@ -1,28 +1,30 @@
 #include "Voxel/Authoring/VoxelAssetReferences.h"
 
+#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
+#include "Async/Async.h"
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
-#include "DetailWidgetRow.h"
-#include "Editor.h"
 #include "IDetailCustomization.h"
 #include "IDetailGroup.h"
 #include "IDetailsView.h"
-#include "Subsystems/AssetEditorSubsystem.h"
+#include "IDetailPropertyRow.h"
+#include "IStructureDataProvider.h"
+#include "PropertyHandle.h"
+#include "UObject/Package.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UnrealType.h"
 #include "Voxel/Authoring/VoxelAsset.h"
 #include "Voxel/Authoring/VoxelAssetBaker.h"
-#include "Widgets/Input/SButton.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/Text/STextBlock.h"
+#include "Voxel/Authoring/VoxelAssetEditing.h"
+#include "Voxel/Authoring/VoxelAssetSettingsFields.h"
 
 #define LOCTEXT_NAMESPACE "VoxelAssetReferences"
 
-FText FVoxelAssetReferences::GetProductName(const FVoxelAssetData& Data, const FVoxelAssetProduct& Product)
+FText FVoxelAssetReferences::GetProductName(const FVoxelAssetData& Data, const FVoxelAssetProduct& Product, bool bAllowAssetName)
 {
-	const auto Matches = [&Product](const auto& Entry) { return Entry.Id == Product.Source; };
-	if (const auto* Part = Data.Parts.FindByPredicate(Matches)) return FText::FromName(Part->Name);
-	if (const auto* Material = Data.Palette.FindByPredicate(Matches)) return FText::FromName(Material->Name);
-	if (const auto* Clip = Data.Clips.FindByPredicate(Matches)) return FText::FromName(Clip->Name);
-	return FText::FromName(Data.Name);
+	const FName Name = Product.SourceName.IsNone() ? FVoxelAssetBaker::GetProductSourceName(Data, Product) : Product.SourceName;
+	if (!Name.IsNone()) return FText::FromName(Name);
+	return bAllowAssetName ? FText::FromName(Data.Name) : FText::GetEmpty();
 }
 
 namespace
@@ -30,97 +32,108 @@ namespace
 	class FVoxelAssetDetailsCustomization : public IDetailCustomization
 	{
 	public:
-		FVoxelAssetDetailsCustomization(UVoxelAsset* InAsset, UStruct* InOptionsClass) : Asset(InAsset), OptionsClass(InOptionsClass) {}
+		FVoxelAssetDetailsCustomization(UVoxelAsset* InAsset, TDelegate<bool()> InCanEdit, TDelegate<void(const FText&)> InOnEdit)
+			: Asset(InAsset), CanEdit(MoveTemp(InCanEdit)), OnEdit(MoveTemp(InOnEdit)) {}
 
 		virtual void CustomizeDetails(IDetailLayoutBuilder& Builder) override
 		{
 			UVoxelAsset* Source = Asset.Get();
 			if (!Source) return;
+			const TSharedRef<IPropertyHandle> Data = Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UVoxelAsset, Data), UVoxelAsset::StaticClass());
+			const TSharedRef<FStructOnScope> Fields = MakeShared<FStructOnScope>(FVoxelAssetSettingsFields::StaticStruct());
+			auto& Values = *reinterpret_cast<FVoxelAssetSettingsFields*>(Fields->GetStructMemory());
+			Values.LOD = Source->Data.LOD;
+			Values.bStaticFoliageWind = Source->Data.bStaticFoliageWind;
+			const auto Provider = MakeShared<FStructOnScopeStructureDataProvider>(Fields);
+			const auto Revision = MakeShared<FGuid>(Source->Revision);
+			const auto Bind = [Owner = Asset, Editable = CanEdit, Edited = OnEdit, Fields, Revision](IDetailPropertyRow& Row, FName Field)
+			{
+				const TSharedPtr<IPropertyHandle> Handle = Row.GetPropertyHandle();
+				if (!Handle) return;
+				const auto Changed = TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda([Owner, Editable, Edited, Fields, Revision, Field](const FPropertyChangedEvent& Event)
+				{
+					if ((Event.ChangeType & EPropertyChangeType::Interactive) != 0) return;
+					AsyncTask(ENamedThreads::GameThread, [Owner, Editable, Edited, Fields, Revision, Field]
+					{
+						UVoxelAsset* Source = Owner.Get();
+						if (!Source || !Editable.IsBound() || !Editable.Execute() || Source->Revision != *Revision) return;
+						const auto& Values = *reinterpret_cast<const FVoxelAssetSettingsFields*>(Fields->GetStructMemory());
+						FVoxelAssetData Candidate = Source->Data;
+						if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD)) Candidate.LOD = Values.LOD;
+						else if (Candidate.Bones.IsEmpty()) Candidate.bStaticFoliageWind = Values.bStaticFoliageWind;
+						FString Error;
+						if (FVoxelAssetEditing::Commit(*Source, *Revision, Candidate, LOCTEXT("EditSettings", "Edit Voxel Asset Settings"), Error))
+						{
+							*Revision = Source->Revision;
+						}
+						Edited.ExecuteIfBound(FText::FromString(Error));
+					});
+				});
+				Handle->SetOnPropertyValueChangedWithData(Changed);
+				Handle->SetOnChildPropertyValueChangedWithData(Changed);
+			};
 			IDetailCategoryBuilder& Settings = Builder.EditCategory(TEXT("Asset"), LOCTEXT("Asset", "Asset"), ECategoryPriority::Important);
-			if (FindFProperty<FProperty>(OptionsClass.Get(), TEXT("AssetName")))
+			if (const TSharedPtr<IPropertyHandle> Id = Data->GetChildHandle(GET_MEMBER_NAME_CHECKED(FVoxelAssetData, Id)); Id && Id->IsValidHandle())
 			{
-				Settings.AddProperty(Builder.GetProperty(TEXT("AssetName")));
+				Settings.AddProperty(Id);
 			}
-			Settings.AddExternalObjectProperty({Source}, GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming));
-			IDetailGroup& Category = Settings.AddGroup(TEXT("References"), LOCTEXT("References", "References"));
-			Category.SetDisplayMode(EDetailGroupDisplayMode::Category);
-			const FVoxelAssetBuild& Build = Source->LastBuild;
-			if (!Build.bSaved || !Build.Id.IsValid() || Build.SourceId != Source->Data.Id)
+			if (const FProperty* AssetName = FindFProperty<FProperty>(Source->GetClass(), TEXT("AssetName")))
 			{
-				Category.AddWidgetRow().WholeRowContent()
-					[SNew(STextBlock).Text(LOCTEXT("BuildRequired", "Build the current source to view its products."))];
-				return;
+				Builder.HideProperty(AssetName->GetFName(), AssetName->GetOwnerStruct());
 			}
-			if (Build.SourceHash != FVoxelAssetBaker::SourceFingerprint(*Source))
+			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName), UAssetBase::StaticClass()));
+			for (const FName Internal : {
+				GET_MEMBER_NAME_CHECKED(UVoxelAsset, Data), GET_MEMBER_NAME_CHECKED(UVoxelAsset, Revision),
+				GET_MEMBER_NAME_CHECKED(UVoxelAsset, History), GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild)})
 			{
-				Category.AddWidgetRow().WholeRowContent()
-					[SNew(STextBlock).Text(LOCTEXT("BuildOutOfDate", "Showing the last build. Build again to update these references."))];
-			}
-			TMap<FName, TArray<const FVoxelAssetProduct*>> Groups;
-			for (const FVoxelAssetProduct& Product : Build.Products)
-			{
-				if (!Source->Data.Bones.IsEmpty() && Product.Kind == TEXT("PartMesh"))
+				if (const FProperty* Property = FindFProperty<FProperty>(Source->GetClass(), Internal))
 				{
-					continue;
-				}
-				Groups.FindOrAdd(Product.Kind).Add(&Product);
-			}
-			TArray<FName> Kinds;
-			Groups.GetKeys(Kinds);
-			Kinds.Sort(FNameLexicalLess());
-			const FName SkeletonKind(TEXT("Skeleton"));
-			const FName MeshKind(TEXT("SkeletalMesh"));
-			if (Kinds.Contains(SkeletonKind) && Kinds.Remove(MeshKind) > 0)
-			{
-				Kinds.Insert(MeshKind, Kinds.IndexOfByKey(SkeletonKind) + 1);
-			}
-			for (const FName Kind : Kinds)
-			{
-				const TArray<const FVoxelAssetProduct*>& Products = Groups.FindChecked(Kind);
-				const bool bArray = Products.Num() > 1 || Kind == TEXT("PartMesh") || Kind == TEXT("Material") || Kind == TEXT("Animation");
-				const FText Type = (Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("StaticMesh")) ? LOCTEXT("CombinedMesh", "Combined Mesh") :
-					FText::FromString(FName::NameToDisplayString(Kind.ToString(), false));
-				IDetailGroup* Array = bArray ? &Category.AddGroup(Kind, FText::Format(LOCTEXT("Array", "{0} [{1}]"), Type, FText::AsNumber(Products.Num()))) : nullptr;
-				int32 Index = 0;
-				for (const FVoxelAssetProduct* Product : Products)
-				{
-					const FSoftObjectPath Path = Product->Asset;
-					FDetailWidgetRow& Row = Array ? Array->AddWidgetRow() : Category.AddWidgetRow();
-					const FText Label = Array ? FText::Format(LOCTEXT("Index", "[{0}] {1}"), FText::AsNumber(Index++), FVoxelAssetReferences::GetProductName(Source->Data, *Product)) : Type;
-					Row.NameContent()[SNew(STextBlock).Text(Label)];
-					Row.ValueContent().MinDesiredWidth(200)
-					[
-						SNew(SHorizontalBox)
-						+ SHorizontalBox::Slot().FillWidth(1)
-						[SNew(SButton).HAlign(HAlign_Left).Text(FText::FromString(Path.GetAssetName())).ToolTipText(FText::FromString(Path.ToString()))
-							.OnClicked_Lambda([Path]()
-							{
-								if (UObject* Object = Path.TryLoad()) GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Object);
-								return FReply::Handled();
-							})]
-						+ SHorizontalBox::Slot().AutoWidth()
-						[SNew(SButton).Text(LOCTEXT("Browse", "Browse")).ToolTipText(LOCTEXT("BrowseHint", "Locate in Content Browser"))
-							.OnClicked_Lambda([Path]()
-							{
-								if (UObject* Object = Path.TryLoad()) GEditor->SyncBrowserToObjects(TArray<UObject*>{Object});
-								return FReply::Handled();
-							})]
-					];
+					Builder.HideProperty(Internal, Property->GetOwnerStruct());
 				}
 			}
+			Builder.EditCategory(TEXT("Icon"), LOCTEXT("Icon", "Icon"), ECategoryPriority::Important);
+			IDetailCategoryBuilder& Build = Builder.EditCategory(TEXT("Build"), LOCTEXT("Build", "Build"), ECategoryPriority::Important);
+			const FName LODField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD);
+			if (IDetailPropertyRow* LODRow = Build.AddExternalStructureProperty(Provider, LODField))
+			{
+				LODRow->Visibility(EVisibility::Collapsed);
+				Bind(*LODRow, LODField);
+				if (const TSharedPtr<IPropertyHandle> LOD = LODRow->GetPropertyHandle(); LOD && LOD->IsValidHandle())
+				{
+					SAssetAuthoringDetailsPanel::AddLODSettings(Builder, LOD.ToSharedRef(), &Build);
+				}
+			}
+			const FName WindField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, bStaticFoliageWind);
+			IDetailGroup& Foliage = Build.AddGroup(TEXT("Foliage"), LOCTEXT("Foliage", "Foliage"));
+			IDetailPropertyRow& Wind = Foliage.AddExternalStructureProperty(Provider, WindField, EPropertyLocation::Default, FAddPropertyParams());
+			Wind.DisplayName(LOCTEXT("FoliageWind", "Foliage Wind"))
+				.ToolTip(LOCTEXT("FoliageWindTip", "Bake height-weighted wind into the next static mesh Build. This setting is available for voxel assets without bones."))
+				.IsEnabled(TAttribute<bool>::CreateLambda([Owner = Asset, Editable = CanEdit]
+				{
+					const UVoxelAsset* Source = Owner.Get();
+					return Source && Source->Data.Bones.IsEmpty() && Editable.IsBound() && Editable.Execute();
+				}));
+			Bind(Wind, WindField);
+			SAssetAuthoringDetailsPanel::AddBuildReferences(Build, Source->LastBuild, Source->Data.Id,
+				[Source] { return !Source->GetOutermost()->IsDirty() && Source->LastBuild.SourceHash == FVoxelAssetBaker::SourceFingerprint(*Source); },
+				[Source](const FVoxelAssetProduct& Product) { return FVoxelAssetReferences::GetProductName(Source->Data, Product, false); },
+				!Source->Data.Bones.IsEmpty());
 		}
 
 	private:
 		TWeakObjectPtr<UVoxelAsset> Asset;
-		TWeakObjectPtr<UStruct> OptionsClass;
+		TDelegate<bool()> CanEdit;
+		TDelegate<void(const FText&)> OnEdit;
 	};
 }
 
-void FVoxelAssetReferences::Register(IDetailsView& Details, UStruct* OptionsClass, UVoxelAsset* Asset)
+void FVoxelAssetReferences::Register(IDetailsView& Details, UVoxelAsset* Asset, TDelegate<bool()> CanEdit,
+	TDelegate<void(const FText&)> OnEdit)
 {
-	Details.RegisterInstancedCustomPropertyLayout(OptionsClass, FOnGetDetailCustomizationInstance::CreateLambda([Source = TWeakObjectPtr<UVoxelAsset>(Asset), Options = TWeakObjectPtr<UStruct>(OptionsClass)]()
+	Details.RegisterInstancedCustomPropertyLayout(Asset->GetClass(), FOnGetDetailCustomizationInstance::CreateLambda(
+		[Source = TWeakObjectPtr<UVoxelAsset>(Asset), CanEdit = MoveTemp(CanEdit), OnEdit = MoveTemp(OnEdit)]
 	{
-		return MakeShared<FVoxelAssetDetailsCustomization>(Source.Get(), Options.Get());
+		return MakeShared<FVoxelAssetDetailsCustomization>(Source.Get(), CanEdit, OnEdit);
 	}));
 }
 

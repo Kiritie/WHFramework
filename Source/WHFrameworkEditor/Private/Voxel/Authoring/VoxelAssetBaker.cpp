@@ -1,6 +1,9 @@
 #include "Voxel/Authoring/VoxelAssetBaker.h"
+#include "Asset/Creator/AssetBuildFiles.h"
+#include "Asset/Authoring/AssetAuthoringMeshLOD.h"
 
 #include "Animation/Authoring/AnimationAuthoring.h"
+#include "Animation/Authoring/AnimationAuthoringImport.h"
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/AnimSequence.h"
@@ -11,8 +14,8 @@
 #include "AutoReimport/AutoReimportManager.h"
 #include "BoneWeights.h"
 #include "Camera/CameraTypes.h"
-#include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "EditorFramework/AssetImportData.h"
@@ -24,7 +27,6 @@
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
-#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -34,6 +36,7 @@
 #include "RigEditor/IKRigController.h"
 #include "Retargeter/IKRetargeter.h"
 #include "RetargetEditor/IKRetargeterController.h"
+#include "Asset/Authoring/AssetAuthoringRetarget.h"
 #include "JsonObjectConverter.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -60,7 +63,6 @@
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
-#include "RenderingThread.h"
 #include "Serialization/Archive.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -68,7 +70,6 @@
 #include "Viewports.h"
 #include "SkeletalMeshAttributes.h"
 #include "StaticMeshAttributes.h"
-#include "StaticMeshOperations.h"
 #include "StaticMeshResources.h"
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
 #include "StaticToSkeletalMeshConverter.h"
@@ -83,16 +84,23 @@
 
 #define LOCTEXT_NAMESPACE "VoxelAssetBaker"
 
+static bool UsesStaticFoliageWind(const FVoxelAssetData& Data)
+{
+	return Data.Bones.IsEmpty() && Data.bStaticFoliageWind;
+}
+
 class FVoxelAssetBuildJob
 {
 public:
 	FVoxelAssetBuildJob(const FVoxelAssetData& InData, const FString& InSourceHash, const FGuid& InBuildId,
-		TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError, EVoxelAssetRenderMode InRenderMode,
+		TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError,
 		const FVoxelAssetThumbnailFraming& InIconFraming);
 	bool Run();
+	UObject* BuildLODPreview();
 
 private:
 	bool Begin();
+	bool InitializeSourceGeometry();
 	bool Step(const FText& InLabel);
 	bool IsCancelled();
 	bool WriteReceipt();
@@ -105,9 +113,9 @@ private:
 	bool BuildMaterials();
 	bool GenerateMesh(FVoxelAssetMeshResult& OutMesh, const FGuid& InPart, bool bInIncludeSeparate);
 	bool Describe(const FVoxelAssetMeshResult& InMesh, FMeshDescription& OutDescription, TArray<UMaterialInterface*>& OutMaterials, TArray<FName>& OutSlotNames, bool bInSkinned);
-	bool BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, const FGuid& InSource, FName InName, FName InKind, const FGuid& InOnlyPart, UStaticMesh*& OutMesh);
-	bool BuildReferenceSkeleton();
-	bool BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh);
+	bool BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, const FGuid& InSource, FName InName, FName InKind, const FGuid& InOnlyPart, UStaticMesh*& OutMesh, bool bPreview = false);
+	bool BuildReferenceSkeleton(bool bPreview = false);
+	bool BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh, bool bPreview = false);
 	bool BuildRetargetAssets();
 	bool BuildRuntimeIKRig();
 	bool BuildPhysics();
@@ -120,7 +128,6 @@ private:
 
 	const FVoxelAssetData& Data;
 	const FString SourceHash;
-	const EVoxelAssetRenderMode RenderMode;
 	const FVoxelAssetThumbnailFraming IconFraming;
 	const FGuid BuildId;
 	TFunctionRef<bool()> Cancel;
@@ -142,11 +149,10 @@ private:
 };
 
 FVoxelAssetBuildJob::FVoxelAssetBuildJob(const FVoxelAssetData& InData, const FString& InSourceHash, const FGuid& InBuildId,
-	TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError, EVoxelAssetRenderMode InRenderMode,
+	TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError,
 	const FVoxelAssetThumbnailFraming& InIconFraming)
 	: Data(InData)
 	, SourceHash(InSourceHash)
-	, RenderMode(InRenderMode)
 	, IconFraming(InIconFraming)
 	, BuildId(InBuildId)
 	, Cancel(InIsCancelled)
@@ -156,6 +162,57 @@ FVoxelAssetBuildJob::FVoxelAssetBuildJob(const FVoxelAssetData& InData, const FS
 {
 }
 
+bool FVoxelAssetBuildJob::InitializeSourceGeometry()
+{
+	if (!FVoxelAssetMesh::PartTransforms(Data, PartTransforms, Error) || !FAnimationAuthoring::CompileRig(Data.Bones, Rig, Error))
+	{
+		return false;
+	}
+	TArray<FTransform> ReferenceLocal;
+	if (!FAnimationAuthoring::Evaluate(Rig, nullptr, 0.0, ReferenceLocal, ReferenceComponent, Error))
+	{
+		return false;
+	}
+	return true;
+}
+
+UObject* FVoxelAssetBuildJob::BuildLODPreview()
+{
+	if (!FVoxelAssetEditing::Validate(Data, Error) || !FVoxelAssetGeometryTools::ValidateLOD(Data.LOD, Error) ||
+		!InitializeSourceGeometry())
+	{
+		return nullptr;
+	}
+	Progress.MakeDialogDelayed(0.5f, true);
+	FVoxelAssetMeshResult Mesh;
+	if (!GenerateMesh(Mesh, FGuid(), true) || Mesh.ExposedFaces == 0)
+	{
+		if (Error.IsEmpty()) Error = TEXT("No geometry is available for the LOD preview.");
+		return nullptr;
+	}
+	for (const FVoxelAssetPalette& Palette : Data.Palette)
+	{
+		UMaterialInterface* Material = FVoxelAssetBaker::CreateMaterial(Palette, nullptr, NAME_None, false, Error, UsesStaticFoliageWind(Data));
+		if (!Material) return nullptr;
+		Materials.Add(Palette.Id, Material);
+		KeepAlive.Emplace(Material);
+	}
+	if (!Rig.Bones.IsEmpty())
+	{
+		return BuildReferenceSkeleton(true) && BuildSkeletalMesh(Mesh, true) ? SkeletalMesh : nullptr;
+	}
+	UStaticMesh* Static = nullptr;
+	return BuildStaticMesh(Mesh, Data.Id, Data.Name, TEXT("CombinedStaticMesh"), FGuid(), Static, true) ? Static : nullptr;
+}
+
+UObject* FVoxelAssetBaker::CreateLODPreview(const FVoxelAssetData& Data, FString& Error)
+{
+	FVoxelAssetBuild PreviewBuild;
+	const auto IsCancelled = [] { return false; };
+	FVoxelAssetBuildJob Job(Data, FString(), FGuid(), IsCancelled, PreviewBuild, Error, {});
+	return Job.BuildLODPreview();
+}
+
 bool FVoxelAssetBuildJob::Begin()
 {
 	if (!IsInGameThread())
@@ -163,8 +220,8 @@ bool FVoxelAssetBuildJob::Begin()
 		Error = TEXT("Asset creation must run on the editor game thread.");
 		return false;
 	}
-	if (!BuildId.IsValid() || SourceHash.IsEmpty() || !FVoxelAssetEditing::ValidateForMode(Data, RenderMode, Error) ||
-		SourceHash != FVoxelAssetBaker::SourceFingerprint(Data, RenderMode, IconFraming))
+	if (!BuildId.IsValid() || SourceHash.IsEmpty() || !FVoxelAssetEditing::Validate(Data, Error) ||
+		SourceHash != FVoxelAssetBaker::SourceFingerprint(Data, IconFraming))
 	{
 		if (Error.IsEmpty())
 		{
@@ -185,12 +242,7 @@ bool FVoxelAssetBuildJob::Begin()
 		Error = TEXT("Icon source directory must be a valid content mount path or a legacy relative Assets path.");
 		return false;
 	}
-	if (!FVoxelAssetMesh::PartTransforms(Data, PartTransforms, Error) || !FAnimationAuthoring::CompileRig(Data.Bones, Rig, Error))
-	{
-		return false;
-	}
-	TArray<FTransform> ReferenceLocal;
-	if (!FAnimationAuthoring::Evaluate(Rig, nullptr, 0.0, ReferenceLocal, ReferenceComponent, Error))
+	if (!InitializeSourceGeometry())
 	{
 		return false;
 	}
@@ -269,54 +321,18 @@ FString FVoxelAssetBuildJob::AssetPath(const FString& InRoot, const FString& InP
 
 FString FVoxelAssetBaker::FileHash(const FString& InFilename)
 {
-	TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*InFilename));
-	if (!Reader)
-	{
-		return FString();
-	}
-	TArray<uint8> Bytes;
-	Bytes.SetNumUninitialized(1024 * 1024);
-	FSHA1 Hasher;
-	while (Reader->Tell() < Reader->TotalSize())
-	{
-		const int64 Count = FMath::Min<int64>(Bytes.Num(), Reader->TotalSize() - Reader->Tell());
-		Reader->Serialize(Bytes.GetData(), Count);
-		if (Reader->IsError())
-		{
-			return FString();
-		}
-		Hasher.Update(Bytes.GetData(), Count);
-	}
-	return Hasher.Finalize().ToString();
+	return FAssetBuildFiles::FileHash(InFilename);
 }
 
 FString FVoxelAssetBaker::PackageHash(const FString& InPackageName)
 {
-	const FString Filename = FPackageName::LongPackageNameToFilename(InPackageName, FPackageName::GetAssetPackageExtension());
-	FString Fingerprint = FileHash(Filename);
-	if (Fingerprint.IsEmpty())
-	{
-		return FString();
-	}
-	for (const TCHAR* Extension : {TEXT("uexp"), TEXT("ubulk"), TEXT("uptnl"), TEXT("m.ubulk"), TEXT("upayload")})
-	{
-		const FString Sidecar = FPaths::ChangeExtension(Filename, Extension);
-		const bool bExists = IFileManager::Get().FileExists(*Sidecar);
-		const FString Hash = bExists ? FileHash(Sidecar) : TEXT("Absent");
-		if (Hash.IsEmpty())
-		{
-			return FString();
-		}
-		Fingerprint += FString(Extension) + TEXT(":") + Hash;
-	}
-	const FTCHARToUTF8 Bytes(*Fingerprint);
-	return FSHA1::HashBuffer(Bytes.Get(), Bytes.Length()).ToString();
+	return FAssetBuildFiles::PackageHash(InPackageName);
 }
 
 bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString& OutError, const UVoxelAsset* InOwner)
 {
 	OutError.Reset();
-	if (!IsInGameThread() || !InBuild.bSaved || !InBuild.Id.IsValid() || !InBuild.SourceId.IsValid() || InBuild.SourceHash.IsEmpty() || InBuild.Products.IsEmpty() || InBuild.Products.Num() > 4096 || InBuild.SourceFiles.IsEmpty() || InBuild.SourceFiles.Num() > 128 || InBuild.SourceHashes.Num() != InBuild.SourceFiles.Num())
+	if (!IsInGameThread() || !InBuild.IsSavedFor(InBuild.SourceId) || InBuild.Products.Num() > 4096 || InBuild.SourceFiles.IsEmpty() || InBuild.SourceFiles.Num() > 128 || InBuild.SourceHashes.Num() != InBuild.SourceFiles.Num())
 	{
 		OutError = TEXT("Product validation requires a completed, bounded build manifest on the editor game thread.");
 		return false;
@@ -372,7 +388,7 @@ bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString
 				return false;
 			}
 		}
-		else if (!bManagedPackage || (InOwner && FPaths::GetPath(PackageName) != ExpectedDirectory) || Product.PackageHash != PackageHash(PackageName))
+		else if (!bManagedPackage || (InOwner && FPaths::GetPath(PackageName) != ExpectedDirectory) || !FAssetBuildFiles::MatchesPackageHash(Product.Asset, Product.PackageHash))
 		{
 			OutError = TEXT("A generated product or its sidecar files changed after the build: ") + ObjectPath;
 			return false;
@@ -386,8 +402,8 @@ bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString
 			}
 			GeneratedObjects.Add(ObjectPath);
 		}
-		UObject* Asset = Product.Asset.TryLoad();
-		if (!Asset || !Asset->IsA(*ExpectedClass) || Asset->GetPathName() != ObjectPath || Asset->GetOutermost()->IsDirty())
+		UObject* Asset = FAssetBuildFiles::LoadUnmodifiedAsset(Product.Asset);
+		if (!Asset || !Asset->IsA(*ExpectedClass))
 		{
 			OutError = TEXT("A product could not be loaded, has changed identity/class, or contains unsaved edits: ") + ObjectPath;
 			return false;
@@ -478,6 +494,39 @@ bool FVoxelAssetBuildJob::WriteReceipt()
 	return true;
 }
 
+FName FVoxelAssetBaker::GetProductSourceName(const FVoxelAssetData& Data, const FVoxelAssetProduct& Product)
+{
+	const auto Matches = [&Product](const auto& Entry) { return Entry.Id == Product.Source; };
+	if (Product.Kind == TEXT("PartMesh"))
+	{
+		if (const FVoxelAssetPart* Part = Data.Parts.FindByPredicate(Matches)) return Part->Name;
+	}
+	else if (Product.Kind == TEXT("Material"))
+	{
+		if (const FVoxelAssetPalette* Palette = Data.Palette.FindByPredicate(Matches))
+		{
+			if (!Palette->Material.IsNull() && Palette->Material.ToSoftObjectPath() == Product.Asset)
+			{
+				return FName(*Product.Asset.GetAssetName());
+			}
+			return Palette->Name;
+		}
+	}
+	else if (Product.Kind == TEXT("Animation"))
+	{
+		if (const FAnimationAuthoringClip* Clip = Data.Clips.FindByPredicate(Matches)) return Clip->Name;
+	}
+	else if (Product.Source == Data.Id)
+	{
+		if (Product.Kind == TEXT("StaticMesh") || Product.Kind == TEXT("SkeletalMesh") || Product.Kind == TEXT("CombinedStaticMesh")) return Data.Name;
+		if (Product.Kind == TEXT("Skeleton") && !Data.Skeleton.IsNull() && Data.Skeleton.ToSoftObjectPath() == Product.Asset)
+		{
+			return FName(*Product.Asset.GetAssetName());
+		}
+	}
+	return NAME_None;
+}
+
 void FVoxelAssetBuildJob::AddProduct(UObject& InAsset, const FGuid& InSource, FName InKind, const FString& InPackageHash)
 {
 	FVoxelAssetProduct* Existing = Build.FindProduct(InSource, InKind);
@@ -488,6 +537,7 @@ void FVoxelAssetBuildJob::AddProduct(UObject& InAsset, const FGuid& InSource, FN
 	Existing->Source = InSource;
 	Existing->Kind = InKind;
 	Existing->Asset = FSoftObjectPath(&InAsset);
+	Existing->SourceName = FVoxelAssetBaker::GetProductSourceName(Data, *Existing);
 	Existing->PackageHash = InPackageHash;
 	KeepAlive.Emplace(&InAsset);
 }
@@ -515,7 +565,7 @@ bool FVoxelAssetBuildJob::SaveProduct(UObject& InAsset, const FGuid& InSource, F
 UObject* FVoxelAssetBuildJob::Reuse(UClass& InClass, const FString& InPackageName, const FGuid& InSource, FName InKind, bool& bOutFound)
 {
 	bOutFound = false;
-	const FVoxelAssetProduct* Product = Build.FindProduct(InSource, InKind);
+	FVoxelAssetProduct* Product = Build.FindProduct(InSource, InKind);
 	if (!Product)
 	{
 		return nullptr;
@@ -534,6 +584,7 @@ UObject* FVoxelAssetBuildJob::Reuse(UClass& InClass, const FString& InPackageNam
 		Error = TEXT("Previously saved product has a class conflict or unsaved edits: ") + ObjectPath;
 		return nullptr;
 	}
+	Product->SourceName = FVoxelAssetBaker::GetProductSourceName(Data, *Product);
 	KeepAlive.Emplace(Object);
 	return Object;
 }
@@ -665,10 +716,6 @@ bool FVoxelAssetBuildJob::BuildMaterials()
 	TSet<FGuid> UsedPalettes;
 	for (const FVoxelAssetPart& Part : Data.Parts)
 	{
-		if (!Part.PolygonSurface.Indices.IsEmpty())
-		{
-			UsedPalettes.Add(Part.PolygonSurface.Palette);
-		}
 		for (const FVoxelAssetCell& Cell : Part.Cells)
 		{
 			UsedPalettes.Add(Cell.Palette);
@@ -723,7 +770,7 @@ bool FVoxelAssetBuildJob::BuildMaterials()
 				Error = TEXT("A reused material needs skeletal mesh usage configured and saved explicitly before building.");
 				return false;
 			}
-			if (Data.bStaticFoliageWind &&
+			if (UsesStaticFoliageWind(Data) &&
 				(!Material->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes) ||
 				 !Material->GetMaterial()->GetEditorOnlyData()->WorldPositionOffset.Expression))
 			{
@@ -755,7 +802,7 @@ bool FVoxelAssetBuildJob::BuildMaterials()
 					return false;
 				}
 				Material = FVoxelAssetBaker::CreateMaterial(Palette, Package, *FPackageName::GetLongPackageAssetName(PackageName),
-					true, Error, Data.bStaticFoliageWind);
+					true, Error, UsesStaticFoliageWind(Data));
 				if (!Material)
 				{
 					return false;
@@ -784,10 +831,10 @@ bool FVoxelAssetBuildJob::GenerateMesh(FVoxelAssetMeshResult& OutMesh, const FGu
 	};
 	TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe> Cancellation = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
 	const FVoxelAssetData* Snapshot = &Data;
-	TFuture<FCalculation> Future = Async(EAsyncExecution::ThreadPool, [Snapshot, Cancellation, InPart, bInIncludeSeparate, Mode = RenderMode]()
+	TFuture<FCalculation> Future = Async(EAsyncExecution::ThreadPool, [Snapshot, Cancellation, InPart, bInIncludeSeparate]()
 	{
 		FCalculation Calculation;
-		Calculation.bSucceeded = FVoxelAssetMesh::Build(*Snapshot, Calculation.Mesh, Calculation.Error, &Cancellation.Get(), InPart, bInIncludeSeparate, Mode);
+		Calculation.bSucceeded = FVoxelAssetMesh::Build(*Snapshot, Calculation.Mesh, Calculation.Error, &Cancellation.Get(), InPart, bInIncludeSeparate);
 		return Calculation;
 	});
 	while (!Future.WaitFor(FTimespan::FromMilliseconds(10)))
@@ -835,7 +882,7 @@ bool FVoxelAssetBuildJob::Describe(const FVoxelAssetMeshResult& InMesh, FMeshDes
 	auto Signs = StaticAttributes.GetVertexInstanceBinormalSigns();
 	auto Colors = StaticAttributes.GetVertexInstanceColors();
 	auto UVs = StaticAttributes.GetVertexInstanceUVs();
-	const bool bBakeFoliageWind = Data.bStaticFoliageWind && !bInSkinned;
+	const bool bBakeFoliageWind = UsesStaticFoliageWind(Data) && !bInSkinned;
 	const double MeshHeight = InMesh.Bounds.Max.Z - InMesh.Bounds.Min.Z;
 	UVs.SetNumChannels(bBakeFoliageWind ? 3 : 1);
 	OutMaterials.Reset();
@@ -902,23 +949,18 @@ bool FVoxelAssetBuildJob::Describe(const FVoxelAssetMeshResult& InMesh, FMeshDes
 				Error = TEXT("Generated mesh index is outside the vertex array.");
 				return false;
 			}
-			FVector RawTangent = FVector::ZeroVector;
-			FVector RawBitangent = FVector::ZeroVector;
-			if (RenderMode == EVoxelAssetRenderMode::Pixel)
+			const FVector Edge1 = Section.Positions[Second] - Section.Positions[First];
+			const FVector Edge2 = Section.Positions[Third] - Section.Positions[First];
+			const FVector2D Delta1 = Section.UVs[Second] - Section.UVs[First];
+			const FVector2D Delta2 = Section.UVs[Third] - Section.UVs[First];
+			const double Determinant = Delta1.X * Delta2.Y - Delta1.Y * Delta2.X;
+			if (!FMath::IsFinite(Determinant) || FMath::Abs(Determinant) <= UE_SMALL_NUMBER)
 			{
-				const FVector Edge1 = Section.Positions[Second] - Section.Positions[First];
-				const FVector Edge2 = Section.Positions[Third] - Section.Positions[First];
-				const FVector2D Delta1 = Section.UVs[Second] - Section.UVs[First];
-				const FVector2D Delta2 = Section.UVs[Third] - Section.UVs[First];
-				const double Determinant = Delta1.X * Delta2.Y - Delta1.Y * Delta2.X;
-				if (!FMath::IsFinite(Determinant) || FMath::Abs(Determinant) <= UE_SMALL_NUMBER)
-				{
-					Error = TEXT("Generated mesh has degenerate surface UVs.");
-					return false;
-				}
-				RawTangent = (Edge1 * Delta2.Y - Edge2 * Delta1.Y) / Determinant;
-				RawBitangent = (Edge2 * Delta1.X - Edge1 * Delta2.X) / Determinant;
+				Error = TEXT("Generated mesh has degenerate surface UVs.");
+				return false;
 			}
+			const FVector RawTangent = (Edge1 * Delta2.Y - Edge2 * Delta1.Y) / Determinant;
+			const FVector RawBitangent = (Edge2 * Delta1.X - Edge1 * Delta2.X) / Determinant;
 			TArray<FVertexInstanceID> Corners;
 			for (int32 CornerIndex = 0; CornerIndex < 3; ++CornerIndex)
 			{
@@ -932,17 +974,14 @@ bool FVoxelAssetBuildJob::Describe(const FVoxelAssetMeshResult& InMesh, FMeshDes
 					return false;
 				}
 				Normals[Corner] = FVector3f(Normal);
-				if (RenderMode == EVoxelAssetRenderMode::Pixel)
+				const FVector Tangent = FVector::VectorPlaneProject(RawTangent, Normal).GetSafeNormal();
+				if (Tangent.IsNearlyZero() || Tangent.ContainsNaN())
 				{
-					const FVector Tangent = FVector::VectorPlaneProject(RawTangent, Normal).GetSafeNormal();
-					if (Tangent.IsNearlyZero() || Tangent.ContainsNaN())
-					{
-						Error = TEXT("Generated mesh has a degenerate tangent frame.");
-						return false;
-					}
-					Tangents[Corner] = FVector3f(Tangent);
-					Signs[Corner] = FVector::DotProduct(FVector::CrossProduct(Normal, Tangent), RawBitangent) < 0.0 ? -1.0f : 1.0f;
+					Error = TEXT("Generated mesh has a degenerate tangent frame.");
+					return false;
 				}
+				Tangents[Corner] = FVector3f(Tangent);
+				Signs[Corner] = FVector::DotProduct(FVector::CrossProduct(Normal, Tangent), RawBitangent) < 0.0 ? -1.0f : 1.0f;
 				// Static mesh building converts description colors to sRGB bytes. Preserve
 				// the linear vertex bytes used by the procedural authoring preview.
 				const FLinearColor Color = bInSkinned ? Section.Colors[Index] :
@@ -963,29 +1002,6 @@ bool FVoxelAssetBuildJob::Describe(const FVoxelAssetMeshResult& InMesh, FMeshDes
 	{
 		Error = TEXT("The selected content has no visible surface.");
 		return false;
-	}
-	if (RenderMode == EVoxelAssetRenderMode::LowPoly)
-	{
-		// Use the imported corner normals and a shared UV tangent frame on each smooth chart.
-		FStaticMeshOperations::ComputeMikktTangents(OutDescription, true);
-		for (const FVertexInstanceID Corner : OutDescription.VertexInstances().GetElementIDs())
-		{
-			const FVector3f Normal = Normals[Corner];
-			const FVector3f Tangent = FVector3f::VectorPlaneProject(Tangents[Corner], Normal).GetSafeNormal();
-			if (Tangent.IsNearlyZero() || Tangent.ContainsNaN() || !FMath::IsNearlyEqual(FMath::Abs(Signs[Corner]), 1.0f))
-			{
-				// Surfaces with missing or degenerate UVs still need a stable tangent frame.
-				FVector3f FallbackTangent;
-				FVector3f FallbackBitangent;
-				Normal.FindBestAxisVectors(FallbackTangent, FallbackBitangent);
-				Tangents[Corner] = FallbackTangent;
-				Signs[Corner] = 1.0f;
-			}
-			else
-			{
-				Tangents[Corner] = Tangent;
-			}
-		}
 	}
 	return true;
 }
@@ -1118,12 +1134,12 @@ bool FVoxelAssetBuildJob::SetStaticSockets(UStaticMesh& InMesh, const FGuid& InO
 	return true;
 }
 
-bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, const FGuid& InSource, FName InName, FName InKind, const FGuid& InOnlyPart, UStaticMesh*& OutMesh)
+bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, const FGuid& InSource, FName InName, FName InKind, const FGuid& InOnlyPart, UStaticMesh*& OutMesh, bool bPreview)
 {
 	OutMesh = nullptr;
 	const FString PackageName = AssetPath(Data.Paths.Meshes, TEXT("SM_"), InName, InSource);
 	bool bFound = false;
-	OutMesh = Cast<UStaticMesh>(Reuse(*UStaticMesh::StaticClass(), PackageName, InSource, InKind, bFound));
+	if (!bPreview) OutMesh = Cast<UStaticMesh>(Reuse(*UStaticMesh::StaticClass(), PackageName, InSource, InKind, bFound));
 	if (bFound)
 	{
 		return OutMesh != nullptr;
@@ -1135,7 +1151,8 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 	{
 		return false;
 	}
-	OutMesh = Cast<UStaticMesh>(Create(*UStaticMesh::StaticClass(), PackageName));
+	OutMesh = bPreview ? NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient)
+		: Cast<UStaticMesh>(Create(*UStaticMesh::StaticClass(), PackageName));
 	if (!OutMesh)
 	{
 		return false;
@@ -1144,14 +1161,10 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 	{
 		return false;
 	}
-	OutMesh->SetNumSourceModels(1 + Data.LOD.StaticTriangleRatios.Num());
+	OutMesh->SetNumSourceModels(1 + Data.LOD.Levels.Num());
 	FMeshBuildSettings& Settings = OutMesh->GetSourceModel(0).BuildSettings;
 	Settings.bRecomputeNormals = false;
 	Settings.bRecomputeTangents = false;
-	if (RenderMode == EVoxelAssetRenderMode::LowPoly)
-	{
-		Settings.bRemoveDegenerates = false;
-	}
 	Settings.bGenerateLightmapUVs = true;
 	Settings.SrcLightmapIndex = 0;
 	Settings.DstLightmapIndex = 1;
@@ -1170,8 +1183,9 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 		FStaticMeshSourceModel& Source = OutMesh->GetSourceModel(LODIndex);
 		Source.BuildSettings = Settings;
 		Source.ReductionSettings.BaseLODModel = 0;
-		Source.ReductionSettings.PercentTriangles = Data.LOD.StaticTriangleRatios[LODIndex - 1];
-		if (Data.bStaticFoliageWind && LODIndex == OutMesh->GetNumSourceModels() - 1 &&
+		const FAssetMeshLODLevel& Level = Data.LOD.Levels[LODIndex - 1];
+		Source.ReductionSettings.PercentTriangles = Level.TriangleRatio;
+		if (UsesStaticFoliageWind(Data) && LODIndex == OutMesh->GetNumSourceModels() - 1 &&
 			FMath::CeilToInt(BaseTriangleCount * Source.ReductionSettings.PercentTriangles) < 64)
 		{
 			// UE's triangle criterion clamps the target to 64. The farthest foliage LOD can
@@ -1179,10 +1193,11 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 			Source.ReductionSettings.TerminationCriterion = EStaticMeshReductionTerimationCriterion::Vertices;
 			Source.ReductionSettings.PercentVertices = Source.ReductionSettings.PercentTriangles;
 		}
-		Source.ScreenSize.Default = Data.LOD.StaticScreenSizes[LODIndex - 1];
+		Source.ScreenSize.Default = Level.ScreenSize;
 	}
+	KeepAlive.Emplace(OutMesh);
 	const bool bIncludeSeparate = InKind == TEXT("CombinedStaticMesh");
-	if (!SetStaticCollision(*OutMesh, InOnlyPart, bIncludeSeparate) || !SetStaticSockets(*OutMesh, InOnlyPart, bIncludeSeparate))
+	if (!bPreview && (!SetStaticCollision(*OutMesh, InOnlyPart, bIncludeSeparate) || !SetStaticSockets(*OutMesh, InOnlyPart, bIncludeSeparate)))
 	{
 		return false;
 	}
@@ -1193,6 +1208,8 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 		Error = BuildErrors[0].ToString();
 		return false;
 	}
+	const TArray<UObject*> MeshObjects{OutMesh};
+	FAssetCompilingManager::Get().FinishCompilationForObjects(MeshObjects);
 	const FStaticMeshRenderData* RenderData = OutMesh->GetRenderData();
 	if (!RenderData || RenderData->LODResources.Num() != OutMesh->GetNumSourceModels())
 	{
@@ -1209,17 +1226,17 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 		}
 		Build.Warnings.Add(FString::Printf(TEXT("%s LOD%d: %u triangles, %d sections."), *InName.ToString(), LODIndex, LOD.GetNumTriangles(), LOD.Sections.Num()));
 	}
-	return SaveProduct(*OutMesh, InSource, InKind);
+	return bPreview || SaveProduct(*OutMesh, InSource, InKind);
 }
 
-bool FVoxelAssetBuildJob::BuildReferenceSkeleton()
+bool FVoxelAssetBuildJob::BuildReferenceSkeleton(bool bPreview)
 {
 	if (Rig.Bones.IsEmpty())
 	{
 		Error = TEXT("Skeletal output requires a nonempty rig.");
 		return false;
 	}
-	if (!Data.Skeleton.IsNull())
+	if (!bPreview && !Data.Skeleton.IsNull())
 	{
 		Skeleton = Data.Skeleton.LoadSynchronous();
 		if (!Skeleton || Skeleton->GetOutermost()->IsDirty())
@@ -1254,19 +1271,21 @@ bool FVoxelAssetBuildJob::BuildReferenceSkeleton()
 	bOwnSkeleton = true;
 	const FString PackageName = AssetPath(Data.Paths.Meshes, TEXT("SKEL_"), Data.Name);
 	bool bFound = false;
-	Skeleton = Cast<USkeleton>(Reuse(*USkeleton::StaticClass(), PackageName, Data.Id, TEXT("Skeleton"), bFound));
+	if (!bPreview) Skeleton = Cast<USkeleton>(Reuse(*USkeleton::StaticClass(), PackageName, Data.Id, TEXT("Skeleton"), bFound));
 	if (bFound && !Skeleton)
 	{
 		return false;
 	}
 	if (!bFound)
 	{
-		Skeleton = Cast<USkeleton>(Create(*USkeleton::StaticClass(), PackageName));
+		Skeleton = bPreview ? NewObject<USkeleton>(GetTransientPackage(), NAME_None, RF_Transient)
+			: Cast<USkeleton>(Create(*USkeleton::StaticClass(), PackageName));
 		if (!Skeleton)
 		{
 			return false;
 		}
 	}
+	KeepAlive.Emplace(Skeleton);
 	FReferenceSkeletonModifier Modifier(ReferenceSkeleton, Skeleton);
 	for (const int32 BoneIndex : Rig.Order)
 	{
@@ -1393,7 +1412,7 @@ bool FVoxelAssetBuildJob::BuildPhysics()
 	return true;
 }
 
-bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh)
+bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh, bool bPreview)
 {
 	if (!BuildReferenceSkeleton() || !Step(LOCTEXT("Skeleton", "Build skinned mesh")))
 	{
@@ -1401,7 +1420,7 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh)
 	}
 	const FString PackageName = AssetPath(Data.Paths.Meshes, TEXT("SK_"), Data.Name);
 	bool bFound = false;
-	SkeletalMesh = Cast<USkeletalMesh>(Reuse(*USkeletalMesh::StaticClass(), PackageName, Data.Id, TEXT("SkeletalMesh"), bFound));
+	if (!bPreview) SkeletalMesh = Cast<USkeletalMesh>(Reuse(*USkeletalMesh::StaticClass(), PackageName, Data.Id, TEXT("SkeletalMesh"), bFound));
 	if (bFound)
 	{
 		if (!SkeletalMesh)
@@ -1418,6 +1437,11 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh)
 			}
 			return false;
 		}
+		if (!Data.LOD.Levels.IsEmpty() && SkeletalMesh->GetLODNum() != Data.LOD.Levels.Num() + 1)
+		{
+			Error = TEXT("The resumed skeletal build is missing the configured LOD levels.");
+			return false;
+		}
 		return true;
 	}
 	FMeshDescription Description;
@@ -1427,16 +1451,13 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh)
 	{
 		return false;
 	}
-	SkeletalMesh = Cast<USkeletalMesh>(Create(*USkeletalMesh::StaticClass(), PackageName));
+	SkeletalMesh = bPreview ? NewObject<USkeletalMesh>(GetTransientPackage(), NAME_None, RF_Transient)
+		: Cast<USkeletalMesh>(Create(*USkeletalMesh::StaticClass(), PackageName));
 	if (!SkeletalMesh)
 	{
 		return false;
 	}
-	if (RenderMode == EVoxelAssetRenderMode::LowPoly)
-	{
-		SkeletalMesh->SetHasVertexColors(true);
-		SkeletalMesh->SetVertexColorGuid(FGuid::NewGuid());
-	}
+	KeepAlive.Emplace(SkeletalMesh);
 	TArray<FSkeletalMaterial> SkeletalMaterials;
 	for (int32 Index = 0; Index < Interfaces.Num(); ++Index)
 	{
@@ -1462,34 +1483,51 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh)
 			Error = TEXT("Cannot populate the newly generated skeleton.");
 			return false;
 		}
-		Skeleton->RegisterSlotNode(TEXT("DefaultSlot"));
-		for (const FAnimationAuthoringClip& Clip : Data.Clips)
+		if (!bPreview)
 		{
-			if (!Clip.bIncludeInBuild)
+			Skeleton->RegisterSlotNode(TEXT("DefaultSlot"));
+			for (const FAnimationAuthoringClip& Clip : Data.Clips)
 			{
-				continue;
+				if (!Clip.bIncludeInBuild)
+				{
+					continue;
+				}
+				for (const FAnimationAuthoringMarker& Marker : Clip.Markers)
+				{
+					Skeleton->AddNewAnimationNotify(Marker.Name);
+				}
 			}
-			for (const FAnimationAuthoringMarker& Marker : Clip.Markers)
+			if (!SaveProduct(*Skeleton, Data.Id, TEXT("Skeleton")))
 			{
-				Skeleton->AddNewAnimationNotify(Marker.Name);
+				return false;
 			}
-		}
-		if (!SaveProduct(*Skeleton, Data.Id, TEXT("Skeleton")))
-		{
-			return false;
 		}
 	}
-	if (!SetSkeletalSockets() || !BuildPhysics())
+	if (!bPreview && (!SetSkeletalSockets() || !BuildPhysics()))
 	{
 		return false;
 	}
 	SkeletalMesh->PostEditChange();
+	if (!Data.LOD.Levels.IsEmpty())
+	{
+		FAssetMeshLODSettings Settings;
+		Settings.Levels = Data.LOD.Levels;
+		if (!AssetAuthoringMeshLOD::Apply(*SkeletalMesh, Settings, Error))
+		{
+			return false;
+		}
+	}
+	if (bPreview)
+	{
+		const TArray<UObject*> MeshObjects{SkeletalMesh};
+		FAssetCompilingManager::Get().FinishCompilationForObjects(MeshObjects);
+		return true;
+	}
 	return SaveProduct(*SkeletalMesh, Data.Id, TEXT("SkeletalMesh"));
 }
 
 bool FVoxelAssetBuildJob::BuildRuntimeIKRig()
 {
-	if (Data.RuntimeIKChains.IsEmpty()) return true;
 	const FString RigPath = AssetPath(Data.Paths.Animations, TEXT("IK_Runtime_"), Data.Name, Data.Id);
 	bool bFound = false;
 	UIKRigDefinition* RuntimeRig = Cast<UIKRigDefinition>(Reuse(*UIKRigDefinition::StaticClass(), RigPath, Data.Id, TEXT("RuntimeIKRig"), bFound));
@@ -1564,13 +1602,7 @@ bool FVoxelAssetBuildJob::BuildRetargetAssets()
 	{
 		IKRig = Cast<UIKRigDefinition>(Create(*UIKRigDefinition::StaticClass(), RigPath));
 		if (!IKRig) return false;
-		UIKRigController* Controller = UIKRigController::GetController(IKRig);
-		if (!Controller || !Controller->SetSkeletalMesh(SkeletalMesh))
-		{
-			Error = TEXT("Cannot bind the generated IK rig to its skeletal mesh.");
-			return false;
-		}
-		Controller->ApplyAutoGeneratedRetargetDefinition();
+		if (!AssetAuthoringRetarget::ConfigureRig(*IKRig, *SkeletalMesh, Error)) return false;
 		if (!SaveProduct(*IKRig, Data.Id, TEXT("IKRig"))) return false;
 	}
 	if (!BuildRuntimeIKRig()) return false;
@@ -1579,13 +1611,7 @@ bool FVoxelAssetBuildJob::BuildRetargetAssets()
 	if (bFound) return Retargeter != nullptr;
 	Retargeter = Cast<UIKRetargeter>(Create(*UIKRetargeter::StaticClass(), RetargeterPath));
 	if (!Retargeter) return false;
-	UIKRetargeterController* Controller = UIKRetargeterController::GetController(Retargeter);
-	if (!Controller)
-	{
-		Error = TEXT("Cannot initialize the generated retargeter.");
-		return false;
-	}
-	Controller->SetIKRig(ERetargetSourceOrTarget::Target, IKRig);
+	if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *IKRig, Error)) return false;
 	return SaveProduct(*Retargeter, Data.Id, TEXT("Retargeter"));
 }
 
@@ -1820,176 +1846,12 @@ bool FVoxelAssetBuildJob::BuildAnimation(const FAnimationAuthoringClip& InClip)
 
 bool FVoxelAssetBaker::ImportSkeleton(const USkeleton& InSkeleton, TArray<FAnimationAuthoringBone>& OutBones, FString& OutError)
 {
-	if (!IsInGameThread())
-	{
-		OutError = TEXT("Skeleton import must run on the editor game thread.");
-		return false;
-	}
-	const FReferenceSkeleton& Reference = InSkeleton.GetReferenceSkeleton();
-	if (Reference.GetRawBoneNum() < 1 || Reference.GetRawBoneNum() > 256)
-	{
-		OutError = TEXT("Imported skeleton must contain between one and 256 raw bones.");
-		return false;
-	}
-	TArray<FAnimationAuthoringBone> Candidate;
-	Candidate.Reserve(Reference.GetRawBoneNum());
-	for (int32 Index = 0; Index < Reference.GetRawBoneNum(); ++Index)
-	{
-		FAnimationAuthoringBone& Bone = Candidate.AddDefaulted_GetRef();
-		Bone.Name = Reference.GetBoneName(Index);
-		const FAnimationAuthoringBone* Existing = OutBones.FindByPredicate([&Bone](const FAnimationAuthoringBone& Entry) { return Entry.Name == Bone.Name; });
-		if (Existing)
-		{
-			Bone = *Existing;
-		}
-		else
-		{
-			Bone.Id = FGuid::NewGuid();
-		}
-		Bone.LocalTransform = Reference.GetRefBonePose()[Index];
-		const int32 Parent = Reference.GetParentIndex(Index);
-		if (Parent >= Index || Parent < INDEX_NONE)
-		{
-			OutError = TEXT("Skeleton raw hierarchy is not parent-first.");
-			return false;
-		}
-		Bone.Parent = Parent == INDEX_NONE ? FGuid() : Candidate[Parent].Id;
-	}
-	FAnimationAuthoringRig Rig;
-	if (!FAnimationAuthoring::CompileRig(Candidate, Rig, OutError))
-	{
-		return false;
-	}
-	OutBones = MoveTemp(Candidate);
-	return true;
+	return FAnimationAuthoringImport::ImportSkeleton(InSkeleton, OutBones, OutError);
 }
 
 bool FVoxelAssetBaker::ImportSequence(const UAnimSequence& InSequence, const TArray<FAnimationAuthoringBone>& InBones, FAnimationAuthoringClip& OutClip, FString& OutError)
 {
-	if (!IsInGameThread())
-	{
-		OutError = TEXT("Animation import must run on the editor game thread.");
-		return false;
-	}
-	FAnimationAuthoringRig Rig;
-	if (!FAnimationAuthoring::CompileRig(InBones, Rig, OutError) || InBones.IsEmpty())
-	{
-		if (OutError.IsEmpty())
-		{
-			OutError = TEXT("Import the target skeleton before importing an animation.");
-		}
-		return false;
-	}
-	const USkeleton* Skeleton = InSequence.GetSkeleton();
-	IAnimationDataModel* Model = const_cast<UAnimSequence&>(InSequence).GetDataModel();
-	if (!Skeleton || !Model || InSequence.AdditiveAnimType != AAT_None || !FMath::IsNearlyEqual(InSequence.RateScale, 1.0f) || (InSequence.Interpolation != EAnimInterpolationType::Step && InSequence.Interpolation != EAnimInterpolationType::Linear))
-	{
-		OutError = TEXT("Import requires a non-additive sequence with editable source data and RateScale=1.");
-		return false;
-	}
-	const FReferenceSkeleton& Reference = Skeleton->GetReferenceSkeleton();
-	if (Reference.GetRawBoneNum() != InBones.Num())
-	{
-		OutError = TEXT("Animation skeleton bone count differs; this operation does not retarget.");
-		return false;
-	}
-	TMap<FName, FGuid> BoneIds;
-	for (const FAnimationAuthoringBone& Bone : InBones)
-	{
-		const int32 Index = Reference.FindBoneIndex(Bone.Name);
-		const int32* Parent = Rig.Indices.Find(Bone.Parent);
-		const FName ExpectedParent = Parent ? InBones[*Parent].Name : NAME_None;
-		const int32 ParentIndex = Index == INDEX_NONE ? INDEX_NONE : Reference.GetParentIndex(Index);
-		const FName ActualParent = ParentIndex == INDEX_NONE ? NAME_None : Reference.GetBoneName(ParentIndex);
-		if (Index == INDEX_NONE || ExpectedParent != ActualParent || !Reference.GetRefBonePose()[Index].Equals(Bone.LocalTransform, 0.001))
-		{
-			OutError = TEXT("Animation reference skeleton is incompatible: ") + Bone.Name.ToString();
-			return false;
-		}
-		BoneIds.Add(Bone.Name, Bone.Id);
-	}
-	if (Model->GetNumberOfFloatCurves() != 0 || Model->GetNumberOfTransformCurves() != 0 || Model->GetNumberOfAttributes() != 0 || !InSequence.AuthoredSyncMarkers.IsEmpty())
-	{
-		OutError = TEXT("Sequence contains curves, attributes or sync markers outside this source format. Import a prepared bone-only copy; no data has been discarded.");
-		return false;
-	}
-	for (const FAnimNotifyEvent& Notify : InSequence.Notifies)
-	{
-		if (Notify.Notify || Notify.NotifyStateClass || Notify.NotifyName.IsNone() || Notify.GetDuration() > 0.0f)
-		{
-			OutError = TEXT("Only instantaneous named cosmetic notifies can be imported without loss.");
-			return false;
-		}
-	}
-	const FFrameRate Rate = Model->GetFrameRate();
-	const double ExactRate = Rate.AsDecimal();
-	if (!FMath::IsFinite(ExactRate) || ExactRate < 1.0 || ExactRate > 240.0)
-	{
-		OutError = TEXT("Imported frame rate is outside the supported range.");
-		return false;
-	}
-	const int32 FramesPerSecond = FMath::RoundToInt(ExactRate);
-	if (!FMath::IsNearlyEqual(ExactRate, static_cast<double>(FramesPerSecond), 0.000001) || FramesPerSecond < 1 || FramesPerSecond > 240 || Model->GetNumberOfFrames() < 1 || Model->GetNumberOfFrames() > 18000 || static_cast<int64>(Model->GetNumberOfKeys()) * InBones.Num() > 4000000)
-	{
-		OutError = TEXT("Imported frame rate, duration or sample budget is unsupported; resample an explicit copy first.");
-		return false;
-	}
-	FAnimationAuthoringClip Candidate;
-	Candidate.Id = OutClip.Id.IsValid() ? OutClip.Id : FGuid::NewGuid();
-	Candidate.Name = OutClip.Name.IsNone() ? InSequence.GetFName() : OutClip.Name;
-	Candidate.FrameRate = FramesPerSecond;
-	Candidate.NumFrames = Model->GetNumberOfFrames();
-	Candidate.bLoop = InSequence.bLoop;
-	Candidate.bRootMotion = InSequence.bEnableRootMotion;
-	TArray<FName> Names;
-	Model->GetBoneTrackNames(Names);
-	for (const FName Name : Names)
-	{
-		const FGuid* Bone = BoneIds.Find(Name);
-		if (!Bone)
-		{
-			OutError = TEXT("Animation has a track for a bone outside the source rig: ") + Name.ToString();
-			return false;
-		}
-		TArray<FTransform> Transforms;
-		Model->GetBoneTrackTransforms(Name, Transforms);
-		if (Transforms.Num() != Candidate.NumFrames + 1)
-		{
-			OutError = TEXT("Animation track sample count is inconsistent.");
-			return false;
-		}
-		FAnimationAuthoringTrack& Track = Candidate.Tracks.AddDefaulted_GetRef();
-		Track.Bone = *Bone;
-		for (int32 Frame = 0; Frame < Transforms.Num(); ++Frame)
-		{
-			FAnimationAuthoringKey& Key = Track.Keys.AddDefaulted_GetRef();
-			Key.Frame = Frame;
-			Key.LocalTransform = Transforms[Frame];
-			Key.LocalTransform.NormalizeRotation();
-			Key.Interpolation = InSequence.Interpolation == EAnimInterpolationType::Step ? EAnimationAuthoringInterpolation::Step : EAnimationAuthoringInterpolation::Linear;
-		}
-	}
-	for (const FAnimNotifyEvent& Notify : InSequence.Notifies)
-	{
-		const double ExactFrame = static_cast<double>(Notify.GetTime()) * FramesPerSecond;
-		if (!FMath::IsFinite(ExactFrame) || ExactFrame < -0.01 || ExactFrame > Candidate.NumFrames + 0.01 || FMath::Abs(ExactFrame - static_cast<double>(FMath::RoundToInt(ExactFrame))) > 0.01)
-		{
-			OutError = TEXT("A named notify is not on the integer frame grid. Prepare an explicitly resampled copy before importing.");
-			return false;
-		}
-		FAnimationAuthoringMarker& Marker = Candidate.Markers.AddDefaulted_GetRef();
-		Marker.Id = FGuid::NewGuid();
-		Marker.Name = Notify.NotifyName;
-		Marker.Frame = FMath::Clamp(FMath::RoundToInt(ExactFrame), 0, Candidate.NumFrames);
-	}
-	TArray<FAnimationAuthoringClip> Clips;
-	Clips.Add(Candidate);
-	if (!FAnimationAuthoring::Validate(InBones, Clips, OutError))
-	{
-		return false;
-	}
-	OutClip = MoveTemp(Candidate);
-	return true;
+	return FAnimationAuthoringImport::ImportSequence(InSequence, InBones, OutClip, OutError);
 }
 
 bool FVoxelAssetBuildJob::BuildIcon(UObject& InMesh)
@@ -2059,30 +1921,16 @@ bool FVoxelAssetBuildJob::BuildIcon(UObject& InMesh)
 			return false;
 		}
 		FPreviewScene Scene(FPreviewScene::ConstructionValues().SetCreatePhysicsScene(false));
-		TStrongObjectPtr<UTextureCube> Environment(FImageUtils::CreateCheckerboardCubeTexture(FColor(200, 200, 200), FColor(200, 200, 200), 16));
-		if (!Environment.IsValid())
+		TStrongObjectPtr<UTextureCube> Environment;
+		if (!AssetAuthoringPreviewScene::ConfigureIconScene(Scene, Environment, Error))
 		{
-			Error = TEXT("Cannot create the neutral icon lighting environment.");
 			return false;
 		}
-		TArray<UObject*> EnvironmentAssets;
-		EnvironmentAssets.Add(Environment.Get());
-		FAssetCompilingManager::Get().FinishCompilationForObjects(EnvironmentAssets);
-		Scene.SetSkyCubemap(Environment.Get());
-		Scene.SetLightDirection(FRotator(-45.0, -45.0, 0.0));
-		Scene.SetLightBrightness(2.0f);
-		Scene.SetSkyBrightness(1.0f);
 		TArray<UPrimitiveComponent*> Components;
 		FBox Bounds(ForceInit);
 		if (USkeletalMesh* Mesh = Cast<USkeletalMesh>(&InMesh))
 		{
-			USkeletalMeshComponent* Component = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-			Component->bForceRefpose = true;
-			Component->SetSkeletalMeshAsset(Mesh);
-			Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			Scene.AddComponent(Component, FTransform::Identity);
-			Component->RefreshBoneTransforms();
-			Component->UpdateBounds();
+			USkeletalMeshComponent* Component = AssetAuthoringPreviewScene::AddSkeletalIconSubject(Scene, *Mesh);
 			Bounds += Component->Bounds.GetBox();
 			Components.Add(Component);
 		}
@@ -2142,97 +1990,8 @@ bool FVoxelAssetBuildJob::BuildIcon(UObject& InMesh)
 				return false;
 			}
 		}
-		TStrongObjectPtr<UTextureRenderTarget2D> Target(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
-		Target->ClearColor = FLinearColor(0.0f, 0.0f, 0.0f, 1.0f);
-		Target->InitCustomFormat(Size, Size, PF_FloatRGBA, false);
-		Target->UpdateResourceImmediate(true);
-		USceneCaptureComponent2D* Capture = NewObject<USceneCaptureComponent2D>(GetTransientPackage(), NAME_None, RF_Transient);
-		Capture->TextureTarget = Target.Get();
-		Capture->CaptureSource = SCS_SceneColorHDR;
-		Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-		Capture->bCaptureEveryFrame = false;
-		Capture->bCaptureOnMovement = false;
-		Capture->ProjectionType = ECameraProjectionMode::Orthographic;
-		Capture->bAutoCalculateOrthoPlanes = true;
-		Capture->ShowFlags.SetAtmosphere(false);
-		Capture->ShowFlags.SetFog(false);
-		Capture->ShowFlags.SetTemporalAA(false);
-		Capture->ShowFlags.SetMotionBlur(false);
-		// Frame the same +Y-facing side shown by the editor's default perspective view.
-		if (!FMath::IsFinite(IconFraming.DistanceScale) || !FMath::IsFinite(IconFraming.PitchOffset) ||
-			!FMath::IsFinite(IconFraming.YawOffset) || (IconFraming.bUseCustomBounds &&
-			(IconFraming.Center.ContainsNaN() || IconFraming.HalfExtent.ContainsNaN() || IconFraming.HalfExtent.GetMin() <= 0.0)))
+		if (!AssetAuthoringPreviewScene::RenderIcon(Scene, Components, Bounds, IconFraming, Size, Pixels, Error))
 		{
-			Error = TEXT("Invalid icon framing settings.");
-			return false;
-		}
-		FRotator Rotation = EditorViewportDefs::DefaultPerspectiveViewRotation;
-		Rotation.Pitch = FMath::Clamp(Rotation.Pitch + IconFraming.PitchOffset, -89.9, 89.9);
-		Rotation.Yaw += IconFraming.YawOffset;
-		const FRotationMatrix Basis(Rotation);
-		const FVector Extent = IconFraming.bUseCustomBounds ? IconFraming.HalfExtent : Bounds.GetExtent();
-		const FVector Center = IconFraming.bUseCustomBounds ? IconFraming.Center : Bounds.GetCenter();
-		const FVector Right = Basis.GetScaledAxis(EAxis::Y).GetAbs();
-		const FVector Up = Basis.GetScaledAxis(EAxis::Z).GetAbs();
-		Capture->OrthoWidth = static_cast<float>(2.3 * FMath::Clamp(IconFraming.DistanceScale, 0.05f, 10.0f) * FMath::Max(FVector::DotProduct(Extent, Right), FVector::DotProduct(Extent, Up)));
-		Capture->OrthoWidth = FMath::Max(Capture->OrthoWidth, 1.0f);
-		const FVector Location = Center - Rotation.Vector() * (Bounds.GetExtent().Size() * 3.0 + 100.0);
-		Scene.AddComponent(Capture, FTransform(Rotation, Location));
-		for (UPrimitiveComponent* Component : Components)
-		{
-			for (int32 Index = 0; Index < Component->GetNumMaterials(); ++Index)
-			{
-				if (UMaterialInterface* Material = Component->GetMaterial(Index)) Material->EnsureIsComplete();
-			}
-			Capture->ShowOnlyComponent(Component);
-		}
-		Scene.UpdateCaptureContents();
-		Capture->CaptureScene();
-		FlushRenderingCommands();
-		TArray<FLinearColor> LinearPixels;
-		FReadSurfaceDataFlags ReadFlags(RCM_MinMax);
-		ReadFlags.SetLinearToGamma(false);
-		if (!Target->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(LinearPixels, ReadFlags, FIntRect(0, 0, Size, Size)) || LinearPixels.Num() != Size * Size)
-		{
-			Error = TEXT("Cannot read the icon capture.");
-			return false;
-		}
-		Pixels.Reserve(LinearPixels.Num());
-		int32 VisiblePixels = 0;
-		for (const FLinearColor& Linear : LinearPixels)
-		{
-			const float Opacity = FMath::Clamp(1.0f - Linear.A, 0.0f, 1.0f);
-			const FLinearColor StraightColor = Opacity > UE_SMALL_NUMBER ? Linear / Opacity : FLinearColor::Black;
-			FColor Pixel = StraightColor.ToFColorSRGB();
-			Pixel.A = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Opacity * 255.0f), 0, 255));
-			if (Pixel.A == 0)
-			{
-				Pixel.R = 0;
-				Pixel.G = 0;
-				Pixel.B = 0;
-			}
-			VisiblePixels += Pixel.A > 0 ? 1 : 0;
-			Pixels.Add(Pixel);
-		}
-		if (VisiblePixels == 0)
-		{
-			float MinAlpha = 1.f;
-			float MaxAlpha = 0.f;
-			float MaxColor = 0.f;
-			for (const FLinearColor& Pixel : LinearPixels)
-			{
-				MinAlpha = FMath::Min(MinAlpha, Pixel.A);
-				MaxAlpha = FMath::Max(MaxAlpha, Pixel.A);
-				MaxColor = FMath::Max(MaxColor, FMath::Max3(Pixel.R, Pixel.G, Pixel.B));
-			}
-			int32 RenderStates = 0;
-			int32 SceneProxies = 0;
-			for (const UPrimitiveComponent* Component : Components)
-			{
-				RenderStates += Component->IsRenderStateCreated() ? 1 : 0;
-				SceneProxies += Component->GetSceneProxy() ? 1 : 0;
-			}
-			Error = FString::Printf(TEXT("The icon capture is empty (alpha %.3f..%.3f, max RGB %.3f, render states %d/%d, proxies %d/%d, capture registered %d, visible %d, scene %d, rendering %d, frame %llu, feature level %d)."), MinAlpha, MaxAlpha, MaxColor, RenderStates, Components.Num(), SceneProxies, Components.Num(), Capture->IsRegistered() ? 1 : 0, Capture->IsVisible() ? 1 : 0, Capture->GetWorld() && Capture->GetWorld()->Scene ? 1 : 0, Capture->ShowFlags.Rendering ? 1 : 0, GFrameCounter, int32(Scene.GetWorld()->GetFeatureLevel()));
 			return false;
 		}
 		if (IsCancelled() || !IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true))
@@ -2273,12 +2032,7 @@ bool FVoxelAssetBuildJob::BuildIcon(UObject& InMesh)
 	{
 		return false;
 	}
-	Texture->Source.Init(Size, Size, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Pixels.GetData()));
-	Texture->SRGB = true;
-	Texture->LODGroup = TEXTUREGROUP_UI;
-	Texture->CompressionSettings = TC_Default;
-	Texture->MipGenSettings = TMGS_NoMipmaps;
-	Texture->NeverStream = true;
+	AssetAuthoringPreviewScene::InitializeIconTexture(*Texture, Size, Pixels);
 	if (!Texture->AssetImportData)
 	{
 		Texture->AssetImportData = NewObject<UAssetImportData>(Texture);
@@ -2299,7 +2053,7 @@ bool FVoxelAssetBuildJob::Run()
 	{
 		for (const FVoxelAssetPart& Part : Data.Parts)
 		{
-			if (!Step(FText::Format(LOCTEXT("Part", "Build part: {0}"), FText::FromName(Part.Name))))
+			if (!Step(FText::Format(LOCTEXT("Part", "Build mesh: {0}"), FText::FromName(Part.Name))))
 			{
 				return false;
 			}
@@ -2393,25 +2147,30 @@ bool FVoxelAssetBuildJob::Run()
 
 FString FVoxelAssetBaker::SourceFingerprint(const UVoxelAsset& InSource)
 {
-	return SourceFingerprint(InSource.Data, InSource.GetRenderMode(), InSource.ThumbnailFraming);
+	return SourceFingerprint(InSource.Data, InSource.ThumbnailFraming);
 }
 
-FString FVoxelAssetBaker::SourceFingerprint(const FVoxelAssetData& InData, EVoxelAssetRenderMode InRenderMode,
+FString FVoxelAssetBaker::SourceFingerprint(const FVoxelAssetData& InData,
 	const FVoxelAssetThumbnailFraming& InIconFraming)
 {
-	FString Hash = FVoxelAssetEditing::Fingerprint(InData);
+	const bool bFoliageWind = UsesStaticFoliageWind(InData);
+	FString Hash = FVoxelAssetEditing::Fingerprint(InData, false, bFoliageWind);
 	if (!InData.Bones.IsEmpty())
 	{
 		Hash = FMD5::HashAnsiString(*(Hash + TEXT(":SkeletalProducts-v2")));
-	}
-	if (InRenderMode == EVoxelAssetRenderMode::LowPoly)
-	{
-		Hash = FMD5::HashAnsiString(*(Hash + TEXT(":ImportedPolygonSurface-v1")));
+		if (InData.RuntimeIKChains.IsEmpty())
+		{
+			Hash += TEXT(":RuntimeIKRig-v1");
+		}
+		if (!InData.LOD.Levels.IsEmpty())
+		{
+			Hash += TEXT(":SkeletalLOD-v1");
+		}
 	}
 	FString FramingText;
 	FVoxelAssetThumbnailFraming::StaticStruct()->ExportText(FramingText, &InIconFraming, nullptr, nullptr, PPF_None, nullptr);
 	Hash += TEXT(":IconFraming=") + FramingText;
-	if (InData.bStaticFoliageWind)
+	if (bFoliageWind)
 	{
 		Hash += TEXT(":StaticFoliageLOD-v2:RestPoseShadow-v1");
 	}
@@ -2420,13 +2179,14 @@ FString FVoxelAssetBaker::SourceFingerprint(const FVoxelAssetData& InData, EVoxe
 }
 
 bool FVoxelAssetBaker::Build(const FVoxelAssetData& InData, const FString& InSourceHash, const FGuid& InBuildId,
-	TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError, EVoxelAssetRenderMode InRenderMode,
+	TFunctionRef<bool()> InIsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError,
 	const FVoxelAssetThumbnailFraming& InIconFraming)
 {
 	OutError.Reset();
 	OutBuild = FVoxelAssetBuild();
-	const FVoxelAssetData Snapshot = InData;
-	FVoxelAssetBuildJob Job(Snapshot, InSourceHash, InBuildId, InIsCancelled, OutBuild, OutError, InRenderMode, InIconFraming);
+	FVoxelAssetData Snapshot = InData;
+	Snapshot.References.RemoveAll([](const FVoxelAssetReference& Reference) { return Reference.EmbeddedTexture.HasPixels(); });
+	FVoxelAssetBuildJob Job(Snapshot, InSourceHash, InBuildId, InIsCancelled, OutBuild, OutError, InIconFraming);
 	return Job.Run();
 }
 

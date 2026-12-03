@@ -16,12 +16,13 @@
 #include "Voxel/Authoring/VoxelAssetCommands.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/Authoring/VoxelAssetEditorToolset.h"
-#include "Voxel/Authoring/VoxelAssetFactory.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
 #include "Voxel/Authoring/VoxelAssetThumbnailRenderer.h"
 #include "VoxelAssetIconSource.h"
 #include "Voxel/Authoring/SVoxelAssetAI.h"
-#include "Voxel/Authoring/SVoxelAssetPreset.h"
+#include "Voxel/Authoring/VoxelAssetPresetCreation.h"
+#include "ContentBrowserMenuContexts.h"
+#include "Misc/MessageDialog.h"
 
 #define LOCTEXT_NAMESPACE "VoxelAssetActions"
 
@@ -77,6 +78,11 @@ namespace VoxelAssetEditorRegistration
 	void AddOwnedAssetsToDelete(const TArray<UObject*>& InObjects, TSet<UObject*>& OutObjects)
 	{
 		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		TSet<FName> SelectedPackages;
+		for (const UObject* Object : InObjects)
+		{
+			if (Object) SelectedPackages.Add(Object->GetOutermost()->GetFName());
+		}
 		for (UObject* Object : InObjects)
 		{
 			UVoxelAsset* Source = Cast<UVoxelAsset>(Object);
@@ -95,8 +101,45 @@ namespace VoxelAssetEditorRegistration
 			// by the registry's background scan, not just assets already in memory.
 			TArray<FAssetData> Assets;
 			FindOwnedAssets(Registry, Directory, Assets);
+			TSet<FName> OwnedPackages;
 			for (const FAssetData& Asset : Assets)
 			{
+				OwnedPackages.Add(Asset.PackageName);
+			}
+			TSet<FName> Retained;
+			TArray<FName> DependenciesToKeep;
+			for (FName PackageName : OwnedPackages)
+			{
+				TArray<FName> Referencers;
+				Registry.GetReferencers(PackageName, Referencers, UE::AssetRegistry::EDependencyCategory::Package);
+				if (Referencers.ContainsByPredicate([&](FName Referencer)
+				{
+					return !SelectedPackages.Contains(Referencer) && !OwnedPackages.Contains(Referencer);
+				}))
+				{
+					Retained.Add(PackageName);
+					DependenciesToKeep.Add(PackageName);
+				}
+			}
+			for (int32 Index = 0; Index < DependenciesToKeep.Num(); ++Index)
+			{
+				TArray<FName> Dependencies;
+				Registry.GetDependencies(DependenciesToKeep[Index], Dependencies, UE::AssetRegistry::EDependencyCategory::Package);
+				for (FName Dependency : Dependencies)
+				{
+					if (OwnedPackages.Contains(Dependency) && !Retained.Contains(Dependency))
+					{
+						Retained.Add(Dependency);
+						DependenciesToKeep.Add(Dependency);
+					}
+				}
+			}
+			for (const FAssetData& Asset : Assets)
+			{
+				if (Retained.Contains(Asset.PackageName))
+				{
+					continue;
+				}
 				if (UObject* Owned = Asset.GetAsset())
 				{
 					OutObjects.Add(Owned);
@@ -144,15 +187,6 @@ namespace VoxelAssetEditorRegistration
 				OutResult.Set(false);
 				UE_LOG(LogTemp, Warning, TEXT("Voxel asset deletion stopped: an owned package is not present in the asset registry: %s"), *Directory);
 				return;
-			}
-			for (const FAssetData& Asset : Assets)
-			{
-				if (!Asset.GetAsset())
-				{
-					OutResult.Set(false);
-					UE_LOG(LogTemp, Warning, TEXT("Voxel asset deletion stopped: an owned asset could not be loaded: %s"), *Asset.GetObjectPathString());
-					return;
-				}
 			}
 		}
 	}
@@ -251,26 +285,7 @@ void FVoxelAssetActions::OpenAssetEditor(const TArray<UObject*>& InAssets, TShar
 		if (UVoxelAsset* Content = Cast<UVoxelAsset>(Object))
 		{
 			const TSharedRef<FVoxelAssetToolkit> Toolkit = MakeShared<FVoxelAssetToolkit>();
-			const TWeakPtr<FVoxelAssetToolkit> WeakToolkit = Toolkit;
-			const FSimpleDelegate Refresh = FSimpleDelegate::CreateLambda([WeakToolkit]()
-			{
-				if (const TSharedPtr<FVoxelAssetToolkit> Editor = WeakToolkit.Pin()) Editor->SourceChanged();
-			});
-			const FOnVoxelCandidatePreview PresetPreview = FOnVoxelCandidatePreview::CreateLambda([WeakToolkit](const FVoxelAssetData* Candidate)
-			{
-				if (const TSharedPtr<FVoxelAssetToolkit> Editor = WeakToolkit.Pin())
-				{
-					if (Candidate) Editor->PreviewCandidate(*Candidate, TEXT("Preset"));
-					else Editor->ClearCandidateIfOwnedBy(TEXT("Preset"));
-				}
-			});
-			const FCanExecuteAction CanEdit = FCanExecuteAction::CreateLambda([WeakToolkit]()
-			{
-				const TSharedPtr<FVoxelAssetToolkit> Editor = WeakToolkit.Pin();
-				return Editor.IsValid() && Editor->CanEditSettings();
-			});
-			Toolkit->Init(InHost ? EToolkitMode::WorldCentric : EToolkitMode::Standalone, InHost, Content,
-				SNew(SVoxelAssetPreset).Asset(Content).OnSourceChanged(Refresh).OnPreviewPreset(PresetPreview).CanEditAsset(CanEdit), CreateVoxelAssetAIExtension(Content, Toolkit));
+			Toolkit->Init(InHost ? EToolkitMode::WorldCentric : EToolkitMode::Standalone, InHost, Content, CreateVoxelAssetAIExtension(Content, Toolkit));
 		}
 	}
 }
@@ -294,13 +309,29 @@ void RegisterVoxelAssetEditor()
 	MenuHandle = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateLambda([]
 	{
 		FToolMenuOwnerScoped Owner(TEXT("VoxelAssetEditor"));
-		UToolMenu* Menu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Tools"));
-		FToolMenuSection& Section = Menu->FindOrAddSection(TEXT("VoxelAsset"));
-		Section.AddMenuEntry(TEXT("CreateVoxelAsset"), LOCTEXT("Create", "Create Voxel Asset"), LOCTEXT("CreateHelp", "Create an editable voxel source asset."), FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([]
-		{
-			UVoxelAssetFactory* Factory = NewObject<UVoxelAssetFactory>();
-			FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().CreateAssetWithDialog(UVoxelAsset::StaticClass(), Factory, TEXT("VoxelAssetEditor"));
-		})));
+		UToolMenu* AssetMenu = UToolMenus::Get()->ExtendMenu(TEXT("ContentBrowser.AssetContextMenu.VoxelAsset"));
+		AssetMenu->FindOrAddSection(TEXT("GetAssetActions")).AddDynamicEntry(TEXT("VoxelStartingTemplateActions"),
+			FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Assets)
+			{
+				const auto* Selection = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Assets);
+				if (!Selection || Selection->SelectedAssets.Num() != 1) return;
+				const FAssetData Source = Selection->SelectedAssets[0];
+				Assets.AddMenuEntry(TEXT("CreateVoxelStartingTemplate"), LOCTEXT("StartingTemplate", "Create Starting Template…"),
+					LOCTEXT("StartingTemplateHelp", "Use this saved voxel source as the model for a reusable starting template."),
+					FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([Source]
+					{
+						if (UVoxelAsset* Asset = Cast<UVoxelAsset>(Source.GetAsset()))
+						{
+							FString Message;
+							if (Asset->GetOutermost()->IsDirty() || !FPackageName::DoesPackageExist(Asset->GetOutermost()->GetName()))
+							{
+								FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("SaveTemplateSource", "Save the voxel source before creating a starting template."));
+								return;
+							}
+							FVoxelAssetPresetCreation::CreateWithDialog(*Asset, Message);
+						}
+					})));
+			}));
 	}));
 }
 

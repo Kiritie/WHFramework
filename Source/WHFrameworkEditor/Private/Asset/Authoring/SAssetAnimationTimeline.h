@@ -7,10 +7,10 @@
 class SBox;
 
 // 局部候选仅由本控件持有，提交方负责源版本、锁定和事务验证。
-class SVoxelAnimationTimeline final : public SCompoundWidget
+class SAssetAnimationTimeline final : public SCompoundWidget
 {
 public:
-	SLATE_BEGIN_ARGS(SVoxelAnimationTimeline) {}
+	SLATE_BEGIN_ARGS(SAssetAnimationTimeline) {}
 		SLATE_ARGUMENT(TFunction<TOptional<FAnimationAuthoringClip>()>, ReadClip)
 		SLATE_ARGUMENT(TFunction<FGuid()>, ReadBone)
 		SLATE_ARGUMENT(TFunction<double()>, ReadFrame)
@@ -27,6 +27,7 @@ public:
 	virtual int32 OnPaint(const FPaintArgs& InArgs, const FGeometry& InGeometry, const FSlateRect& InCullingRect, FSlateWindowElementList& OutElements, int32 InLayerId, const FWidgetStyle& InStyle, bool bInEnabled) const override;
 	virtual FReply OnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InEvent) override;
 	virtual FReply OnMouseButtonDoubleClick(const FGeometry& InGeometry, const FPointerEvent& InEvent) override;
+	virtual FReply OnMouseWheel(const FGeometry& InGeometry, const FPointerEvent& InEvent) override;
 	virtual FReply OnMouseMove(const FGeometry& InGeometry, const FPointerEvent& InEvent) override;
 	virtual FReply OnMouseButtonUp(const FGeometry& InGeometry, const FPointerEvent& InEvent) override;
 	virtual FReply OnKeyDown(const FGeometry& InGeometry, const FKeyEvent& InEvent) override;

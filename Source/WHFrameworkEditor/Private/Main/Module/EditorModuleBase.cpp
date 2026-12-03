@@ -57,11 +57,12 @@ void FEditorModuleBase::UnRegisterCustomization(FPropertyEditorModule& PropertyE
 {
 }
 
-void FEditorModuleBase::AddWindowMenu(const TSharedPtr<const FUICommandInfo>& Command, const TSharedPtr<const FUICommandList>& Commands)
+void FEditorModuleBase::AddWindowMenu(const TSharedPtr<const FUICommandInfo>& Command, const TSharedPtr<const FUICommandList>& Commands,
+	FName SectionName, const FText& SectionLabel)
 {
 	UToolMenu* ToolMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window.WHFramework");
 	{
-		FToolMenuSection& Section = ToolMenu->FindOrAddSection("WHFramework");
+		FToolMenuSection& Section = ToolMenu->FindOrAddSection(SectionName, SectionLabel);
 		{
 			Section.AddMenuEntryWithCommandList(Command, Commands);
 		}

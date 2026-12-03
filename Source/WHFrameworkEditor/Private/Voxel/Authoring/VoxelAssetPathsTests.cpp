@@ -13,12 +13,11 @@
 #include "Voxel/Authoring/VoxelAssetPreset.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
 #include "Asset/Creator/AssetCreator.h"
-#include "Voxel/Authoring/SVoxelPresetPartOptions.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetManagedPathsTest, "WHFramework.VoxelAsset.ManagedPaths", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryPathGuardTest, "WHFramework.VoxelAsset.Recovery.PathGuard", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryBackgroundTest, "WHFramework.VoxelAsset.Recovery.BackgroundLargePolygon", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryBackgroundTest, "WHFramework.VoxelAsset.Recovery.BackgroundGrid", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryToolkitQueueTest, "WHFramework.VoxelAsset.Recovery.ToolkitQueue", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPublicationPathTest, "WHFramework.VoxelAsset.Publication.SourceMount", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPublicationAdapterTest, "WHFramework.VoxelAsset.Publication.AdapterDispatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -26,33 +25,27 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRelocationPlanGuardTest, "WHFramewor
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPresetPartOptionsTest, "WHFramework.VoxelAsset.Preset.PartOptions", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetAutoBindBoneFilterTest, "WHFramework.VoxelAsset.AutoBind.BoneFilter", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetAutoBindBranchTest, "WHFramework.VoxelAsset.AutoBind.BranchSegments", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPolygonAutoBindTest, "WHFramework.VoxelAsset.AutoBind.PolygonPart", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelAssetRecoveryBackgroundTest::RunTest(const FString& Parameters)
 {
 	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	UPackage* Package = CreatePackage(*(TEXT("/Game/VoxelAssetRecoveryTests/Polygon_") + Id));
+	UPackage* Package = CreatePackage(*(TEXT("/Game/VoxelAssetRecoveryTests/Grid") + Id));
 	UVoxelAsset* Asset = NewObject<UVoxelAsset>(Package, TEXT("Source"), RF_Transactional);
-	Asset->InitializeNewAsset(EVoxelAssetRenderMode::LowPoly);
+	Asset->InitializeNewAsset();
 	const FString RecoveryFile = FPaths::ProjectSavedDir() / TEXT("Voxels") / Asset->Data.Id.ToString(EGuidFormats::Digits) / TEXT("Recovery.json");
 	ON_SCOPE_EXIT
 	{
 		IFileManager::Get().Delete(*RecoveryFile, false, true);
 		Package->SetDirtyFlag(false);
 	};
-	FVoxelAssetPolygonSurface& Surface = Asset->Data.Parts[0].PolygonSurface;
-	Surface.Palette = Asset->Data.Palette[0].Id;
 	constexpr int32 Side = 256;
 	for (int32 Row = 0; Row < Side; ++Row)
 	{
 		for (int32 Column = 0; Column < Side; ++Column)
 		{
-			Surface.Vertices.AddDefaulted_GetRef().PositionCm = FVector(Column, Row, 0.0);
-			if (Column > 0 && Row > 0)
-			{
-				const int32 End = Row * Side + Column;
-				Surface.Indices.Append({End - Side - 1, End - Side, End, End - Side - 1, End, End - 1});
-			}
+			FVoxelAssetCell& Cell = Asset->Data.Parts[0].Cells.AddDefaulted_GetRef();
+			Cell.Position = FIntVector(Column, Row, 0);
+			Cell.Palette = Asset->Data.Palette[0].Id;
 		}
 	}
 	FVoxelAssetEdit Rename;
@@ -62,7 +55,7 @@ bool FVoxelAssetRecoveryBackgroundTest::RunTest(const FString& Parameters)
 	FVoxelAssetData Candidate;
 	FString Error;
 	const double StageStart = FPlatformTime::Seconds();
-	if (!TestTrue(TEXT("Stage a rename on a dense polygon source"), FVoxelAssetEditing::Stage(Asset->Data, {Rename}, Candidate, Error)))
+	if (!TestTrue(TEXT("Stage a rename on a dense voxel source"), FVoxelAssetEditing::Stage(Asset->Data, {Rename}, Candidate, Error)))
 	{
 		AddError(Error);
 		return false;
@@ -89,7 +82,7 @@ bool FVoxelAssetRecoveryBackgroundTest::RunTest(const FString& Parameters)
 		return Writer(WriteError) ? FPlatformTime::Seconds() - WriteStart : -1.0;
 	});
 	const double SavedSeconds = SaveDuration.Get();
-	AddInfo(FString::Printf(TEXT("65536 vertices: stage %.1f ms, commit %.1f ms, capture %.1f ms, recovery serialization and write %.1f ms"),
+	AddInfo(FString::Printf(TEXT("65536 cells: stage %.1f ms, commit %.1f ms, capture %.1f ms, recovery serialization and write %.1f ms"),
 		(CommitStart - StageStart) * 1000.0, (CaptureStart - CommitStart) * 1000.0, (CaptureEnd - CaptureStart) * 1000.0, SavedSeconds * 1000.0));
 	if (!TestTrue(TEXT("The detached writer completes on a worker"), SavedSeconds >= 0.0) ||
 		!TestTrue(TEXT("The saved snapshot can be loaded"), FVoxelAssetEditing::LoadRecovery(*Asset, Error)))
@@ -98,7 +91,7 @@ bool FVoxelAssetRecoveryBackgroundTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	TestEqual(TEXT("Recovery writes the captured source state"), Asset->Data.Parts[0].Name, FName(TEXT("CapturedRevision")));
-	TestEqual(TEXT("Recovery retains the entire polygon topology"), FVoxelAssetEditing::Fingerprint(Asset->Data), FVoxelAssetEditing::Fingerprint(Candidate));
+	TestEqual(TEXT("Recovery retains the entire voxel geometry"), FVoxelAssetEditing::Fingerprint(Asset->Data), FVoxelAssetEditing::Fingerprint(Candidate));
 	Rename.Part.Name = TEXT("FastRename");
 	if (!TestTrue(TEXT("Stage the presentation-only change"), FVoxelAssetEditing::Stage(Asset->Data, {Rename}, Candidate, Error)))
 	{
@@ -113,13 +106,13 @@ bool FVoxelAssetRecoveryBackgroundTest::RunTest(const FString& Parameters)
 		AddError(Error);
 		return false;
 	}
-	AddInfo(FString::Printf(TEXT("65536 vertices: presentation property commit %.2f ms"), (FPlatformTime::Seconds() - PropertyStart) * 1000.0));
+	AddInfo(FString::Printf(TEXT("65536 cells: presentation property commit %.2f ms"), (FPlatformTime::Seconds() - PropertyStart) * 1000.0));
 	TestEqual(TEXT("Lightweight transaction applies the new part name"), Asset->Data.Parts[0].Name, FName(TEXT("FastRename")));
 	TestTrue(TEXT("The previous part name can be undone"), GEditor->UndoTransaction());
 	TestEqual(TEXT("Undo restores the prior name"), Asset->Data.Parts[0].Name, FName(TEXT("CapturedRevision")));
 	TestTrue(TEXT("The presentation transaction can be redone"), GEditor->RedoTransaction());
 	TestEqual(TEXT("Redo restores the edited name"), Asset->Data.Parts[0].Name, FName(TEXT("FastRename")));
-	TestEqual(TEXT("Undo and redo preserve polygon source"), FVoxelAssetEditing::Fingerprint(Asset->Data), FVoxelAssetEditing::Fingerprint(Candidate));
+	TestEqual(TEXT("Undo and redo preserve voxel source"), FVoxelAssetEditing::Fingerprint(Asset->Data), FVoxelAssetEditing::Fingerprint(Candidate));
 	return true;
 }
 
@@ -176,106 +169,6 @@ bool FVoxelAssetRecoveryToolkitQueueTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Only the latest name wins over the existing and earlier write"), First->Data.Parts[0].Name, FName(TEXT("LatestRequest")));
 	TestTrue(TEXT("Read the second flushed snapshot"), FVoxelAssetEditing::LoadRecovery(*Second, Error));
 	TestEqual(TEXT("The second asset had an independent queue"), Second->Data.Parts[0].Name, FName(TEXT("SeparateAssetRequest")));
-	return true;
-}
-
-bool FVoxelAssetPolygonAutoBindTest::RunTest(const FString& Parameters)
-{
-	UPackage* Package = CreatePackage(*(TEXT("/Game/VoxelAutoBindTests/Polygon_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	UVoxelAsset* Asset = NewObject<UVoxelAsset>(Package, TEXT("Source"));
-	Asset->InitializeNewAsset(EVoxelAssetRenderMode::LowPoly);
-	auto AddBone = [Asset](FName InName, const FGuid& InParent, const FVector& InTranslation)
-	{
-		FAnimationAuthoringBone& Bone = Asset->Data.Bones.AddDefaulted_GetRef();
-		Bone.Id = FGuid::NewGuid();
-		Bone.Name = InName;
-		Bone.Parent = InParent;
-		Bone.LocalTransform.SetTranslation(InTranslation);
-		return Bone.Id;
-	};
-	const FGuid Root = AddBone(TEXT("Root"), FGuid(), FVector::ZeroVector);
-	const FGuid Left = AddBone(TEXT("Left"), Root, FVector(-20, 0, 0));
-	const FGuid Tip = AddBone(TEXT("Tip"), Left, FVector(0, 0, 20));
-	const FGuid Right = AddBone(TEXT("Right"), Root, FVector(20, 0, 0));
-	const FGuid ParentId = Asset->Data.Parts[0].Id;
-	Asset->Data.Parts[0].LocalTransform.SetTranslation(FVector(-20, 0, 0));
-	auto AddSurface = [Asset](FName InName, const FGuid& InParent)
-	{
-		FVoxelAssetPart& Part = Asset->Data.Parts.AddDefaulted_GetRef();
-		Part.Id = FGuid::NewGuid();
-		Part.Name = InName;
-		Part.Parent = InParent;
-		Part.PolygonSurface.Palette = Asset->Data.Palette[0].Id;
-		Part.PolygonSurface.Indices = {0, 1, 2};
-		for (const FVector& Position : {FVector(0, 0, 10), FVector(1, 0, 10), FVector(0, 1, 10)})
-		{
-			Part.PolygonSurface.Vertices.AddDefaulted_GetRef().PositionCm = Position;
-		}
-		return Part.Id;
-	};
-	const FGuid Target = AddSurface(TEXT("Sleeve"), ParentId);
-	const FGuid Other = AddSurface(TEXT("Hair"), FGuid());
-	Asset->Data.Parts.Last().PolygonSurface.Vertices[0].Weights = {{Right, 1.0f}};
-	const FString Before = FVoxelAssetEditing::Fingerprint(Asset->Data);
-	FVoxelAssetEdit Edit;
-	Edit.Type = EVoxelAssetEdit::AutoBind;
-	Edit.Target = Target;
-	Edit.Count = 1;
-	Edit.InfluenceBones = {Left, Tip, Right};
-	FVoxelAssetData Candidate;
-	FString Error;
-	if (!TestTrue(TEXT("Low Poly shares the part automatic binding operation"), FVoxelAssetEditing::SupportsEdit(Asset->GetRenderMode(), Edit.Type)) ||
-		!TestTrue(TEXT("Bind vertices from the filtered reference segments"), FVoxelAssetEditing::Stage(Asset->Data, {Edit}, Candidate, Error)))
-	{
-		AddError(Error);
-		return false;
-	}
-	FVoxelAssetPart* Bound = Candidate.Parts.FindByPredicate([Target](const FVoxelAssetPart& Part) { return Part.Id == Target; });
-	const FVoxelAssetPart* Untouched = Candidate.Parts.FindByPredicate([Other](const FVoxelAssetPart& Part) { return Part.Id == Other; });
-	if (!TestNotNull(TEXT("Bound part remains present"), Bound) || !TestNotNull(TEXT("Other layer remains present"), Untouched))
-	{
-		return false;
-	}
-	for (FVoxelAssetSurfaceVertex& Vertex : Bound->PolygonSurface.Vertices)
-	{
-		if (TestEqual(TEXT("One influence per selected vertex"), Vertex.Weights.Num(), 1))
-		{
-			TestEqual(TEXT("The transformed vertex selects the segment spanning the limb"), Vertex.Weights[0].Bone, Left);
-			TestEqual(TEXT("The closest influence is normalized"), Vertex.Weights[0].Weight, 1.0f);
-		}
-		Vertex.Weights.Reset();
-	}
-	TestEqual(TEXT("Automatic binding writes only the target part's vertex weights"), FVoxelAssetEditing::Fingerprint(Candidate), Before);
-
-	Edit.Count = 4;
-	Edit.InfluenceBones = {Tip, Right};
-	if (!TestTrue(TEXT("Rebind with a narrower bone filter"), FVoxelAssetEditing::Stage(Asset->Data, {Edit}, Candidate, Error)))
-	{
-		AddError(Error);
-		return false;
-	}
-	const FVoxelAssetPart* Filtered = Candidate.Parts.FindByPredicate([Target](const FVoxelAssetPart& Part) { return Part.Id == Target; });
-	if (!TestNotNull(TEXT("Filtered part remains present"), Filtered))
-	{
-		return false;
-	}
-	for (const FVoxelAssetSurfaceVertex& Vertex : Filtered->PolygonSurface.Vertices)
-	{
-		if (TestEqual(TEXT("Influence count is capped by selected bones"), Vertex.Weights.Num(), 2))
-		{
-			TestTrue(TEXT("Only the explicitly selected bones can influence the part"), Vertex.Weights.ContainsByPredicate(
-				[Tip](const FVoxelAssetWeight& Weight) { return Weight.Bone == Tip; }) && Vertex.Weights.ContainsByPredicate(
-				[Right](const FVoxelAssetWeight& Weight) { return Weight.Bone == Right; }));
-			TestTrue(TEXT("Filtered weights are normalized"), FMath::IsNearlyEqual(Vertex.Weights[0].Weight + Vertex.Weights[1].Weight, 1.0f, 1.e-6f));
-		}
-	}
-	Edit.Selection = {FIntVector::ZeroValue};
-	TestFalse(TEXT("A polygon bind rejects an accidental grid selection"), FVoxelAssetEditing::Stage(Asset->Data, {Edit}, Candidate, Error));
-	Edit.Selection.Reset();
-	Asset->Data.Parts[1].bLocked = true;
-	TestFalse(TEXT("A locked polygon part cannot be rebound"), FVoxelAssetEditing::Stage(Asset->Data, {Edit}, Candidate, Error));
-	Asset->Data.Parts[1].bLocked = false;
-	TestEqual(TEXT("Staging does not mutate the original asset"), FVoxelAssetEditing::Fingerprint(Asset->Data), Before);
 	return true;
 }
 
@@ -434,31 +327,10 @@ bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Selected part is visible"), LongPart->bVisible);
 	TestEqual(TEXT("Hidden part retains its cells"), ShortPart->Cells.Num(), 1);
 	TestTrue(TEXT("The template remains unchanged"), Template->Data.Parts[1].bVisible && Template->Data.Parts[2].bVisible);
-	Target->Data = Candidate;
-	TSharedRef<SVoxelPresetPartOptions> PartOptions = SNew(SVoxelPresetPartOptions);
-	PartOptions->SetPreset(Preset, false, &Target->Data);
-	TestEqual(TEXT("The current part choice is selected"), PartOptions->GetChoices().FindRef(TEXT("Hair")), FName(TEXT("Long")));
-	Target->Data.Parts[1].bVisible = true;
-	PartOptions->SetPreset(Preset, false, &Target->Data);
-	TestTrue(TEXT("A custom combination keeps its current state"), PartOptions->GetChoices().FindRef(TEXT("Hair")).IsNone());
-	if (TestTrue(TEXT("Keeping a custom combination creates a candidate"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error, &PartOptions->GetChoices(), true)))
-	{
-		TestTrue(TEXT("The first custom part stays visible"), Candidate.Parts[1].bVisible);
-		TestTrue(TEXT("The second custom part stays visible"), Candidate.Parts[2].bVisible);
-	}
-	FVoxelAssetCell& HandEdit = Target->Data.Parts[0].Cells.AddDefaulted_GetRef();
-	HandEdit.Palette = Target->Data.Palette[0].Id;
-	HandEdit.Position = FIntVector(2, 3, 4);
-	Choices[TEXT("Hair")] = TEXT("Short");
-	if (TestTrue(TEXT("Parameters can be applied to the current model"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error, &Choices, true)))
-	{
-		if (TestEqual(TEXT("The hand-edited cell is retained"), Candidate.Parts[0].Cells.Num(), 1))
-		{
-			TestEqual(TEXT("The hand-edited position is retained"), Candidate.Parts[0].Cells[0].Position, FIntVector(2, 3, 4));
-		}
-		const FVoxelAssetPart* NewShort = Candidate.Parts.FindByPredicate([](const FVoxelAssetPart& Part) { return Part.Name == TEXT("HairShort"); });
-		if (TestNotNull(TEXT("Current model part remains"), NewShort)) TestTrue(TEXT("The new part choice is applied"), NewShort->bVisible);
-	}
+	TestEqual(TEXT("The new asset keeps its identity"), Candidate.Id, Target->Data.Id);
+	TestEqual(TEXT("The new asset uses its own managed directory"), Candidate.Paths.Meshes, Target->Data.Paths.Meshes);
+	Template->Data.Parts[1].Cells.Reset();
+	TestEqual(TEXT("Editing the template leaves the created source unchanged"), ShortPart->Cells.Num(), 1);
 	Choices[TEXT("Hair")] = TEXT("Missing");
 	TestFalse(TEXT("An unknown option is rejected"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error, &Choices));
 	if (TestTrue(TEXT("The configured default is accepted"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error)))
@@ -542,7 +414,7 @@ bool FVoxelAssetPublicationPathTest::RunTest(const FString& Parameters)
 	const FString PluginPath = FAssetCreator::GetTargetPackage(*Plugin);
 	TestTrue(TEXT("Project target uses project content"), Project->IsPublicationPath(ProjectPath));
 	TestTrue(TEXT("Plugin target uses plugin content"), Plugin->IsPublicationPath(PluginPath));
-	TestTrue(TEXT("Name, relative category and prefix are applied"), PluginPath.EndsWith(TEXT("/Weapon/Sword/Sword/DA_Sword")));
+	TestTrue(TEXT("The configured relative directory contains the prefixed asset name"), PluginPath.EndsWith(TEXT("/Weapon/Sword/DA_Sword")));
 	TestFalse(TEXT("Plugin target cannot be written to project content"), Plugin->IsPublicationPath(ProjectPath));
 	Plugin->GenericPublication.RelativePath = TEXT("../Invalid");
 	TestTrue(TEXT("Parent traversal is rejected"), FAssetCreator::GetTargetPackage(*Plugin).IsEmpty());

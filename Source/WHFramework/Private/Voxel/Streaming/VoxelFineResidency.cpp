@@ -358,11 +358,37 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 		Result.ResourceLease = MoveTemp(Capacity.Lease);
 	}
 	double FirstBlockDistance = MAX_dbl;
+	// 历史和连接分别按扫入位置及离确认点的距离排序，向已有调度队列一次提供一批缺失区段。
+	struct FHandoffCandidate
+	{
+		FIntVector Key;
+		EVoxelFineSafetyStage Stage;
+		double Distance;
+	};
+	constexpr int32 MaximumHandoffDemands = FVoxelFineMovementReceipt::MaximumHandoffDemands;
+	TArray<FHandoffCandidate, TFixedAllocator<MaximumHandoffDemands>> Candidates;
+	const auto Precedes = [](const FHandoffCandidate& A, const FHandoffCandidate& B)
+	{
+		if (A.Stage != B.Stage) return A.Stage < B.Stage;
+		if (A.Distance != B.Distance) return A.Distance < B.Distance;
+		return BeforeSection(A.Key, B.Key);
+	};
 	const auto Inspect = [&](const FIntVector& Key, const EVoxelFineSafetyStage Stage, const double Distance)
 	{
 		const auto Missing = MissingReceipts(InCommittedCoverage(Key), InSafetyContext);
 		if (Missing == EVoxelFineReceiptMissing::None) return true;
 		if (bInCollectMissing) Result.MissingSections.Add(Key);
+		if (bInTrackProgress && (Stage == EVoxelFineSafetyStage::History || Stage == EVoxelFineSafetyStage::Connection))
+		{
+			const FHandoffCandidate Candidate{Key, Stage, Distance};
+			if (Candidates.Num() < MaximumHandoffDemands || Precedes(Candidate, Candidates.Last()))
+			{
+				if (Candidates.Num() == MaximumHandoffDemands) Candidates.Pop(EAllowShrinking::No);
+				int32 Index = Candidates.Num();
+				while (Index > 0 && Precedes(Candidate, Candidates[Index - 1])) --Index;
+				Candidates.Insert(Candidate, Index);
+			}
+		}
 		auto& Block = Result.Movement.FirstBlock;
 		if (Block.Stage == EVoxelFineSafetyStage::None || Stage < Block.Stage ||
 			(Stage == Block.Stage && (Distance < FirstBlockDistance || (Distance == FirstBlockDistance && BeforeSection(Key, Block.Section)))))
@@ -375,11 +401,13 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 
 	double ConfirmedUntil = 1.0;
 	Result.bHistoryCovered = true;
+	Result.bConnectionCovered = true;
 	History.Visit([&](const FIntVector& Key, const double Entry)
 	{
 		if (!Inspect(Key, EVoxelFineSafetyStage::History, Entry))
 		{
 			Result.bHistoryCovered = false;
+			if (MovementCorridor && MovementCorridor->Contains(Key)) Result.bConnectionCovered = false;
 			ConfirmedUntil = FMath::Min(ConfirmedUntil, Entry);
 		}
 	});
@@ -401,7 +429,6 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 			if (bAll) Result.Movement.Confirmed = Cell;
 		}
 	}
-	Result.bConnectionCovered = true;
 	if (MovementCorridor)
 	{
 		for (const FIntVector& Key : *MovementCorridor)
@@ -410,7 +437,7 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 			Result.Movement.ProofBounds.Min = Result.Movement.ProofBounds.Min.ComponentMin(Key * VoxelBlock::Size);
 			Result.Movement.ProofBounds.Max = Result.Movement.ProofBounds.Max.ComponentMax((Key + FIntVector(1)) * VoxelBlock::Size);
 			double Entry;
-			if (Result.bHistoryCovered && History.FindEntry(Key, Entry)) continue;
+			if (History.FindEntry(Key, Entry)) continue;
 			Result.bConnectionCovered &= Inspect(Key, EVoxelFineSafetyStage::Connection, FVector::DistSquared(Center, Prev));
 		}
 	}
@@ -433,6 +460,7 @@ bool FVoxelFineResidency::EvaluateSafety(const FVoxelFineSafetyContext& InSafety
 		bForecastCovered &= Inspect(Key, EVoxelFineSafetyStage::Forecast, Entry);
 	});
 	Result.bWholeSweepCovered = Result.bHistoryCovered && Result.bConnectionCovered && bForecastCovered;
+	for (const FHandoffCandidate& Candidate : Candidates) Result.Movement.HandoffDemands.Add(Candidate.Key);
 	OutSafety = MoveTemp(Result);
 	OutError.Reset();
 	return true;

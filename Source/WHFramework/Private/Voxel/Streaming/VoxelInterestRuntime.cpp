@@ -333,6 +333,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		ActiveIds.Add(Source.Id);
 	}
 	bool bAnyChanged = false;
+	bool bSourceChanged = false;
 	bool bPlanChanged = bPolicyChanged || HasPlanningRetry();
 	TSharedPtr<FVoxelFineResidencyLeases, ESPMode::ThreadSafe> CandidateLeases;
 	TSharedPtr<FVoxelFinePageLayout, ESPMode::ThreadSafe> CandidateLayout;
@@ -411,7 +412,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			EVoxelSourceChange::CoarseTopology);
 		bool bRuntimeChanged = bPolicyChanged || EnumHasAnyFlags(Change, EVoxelSourceChange::RuntimeDemand);
 		const bool bCoarseChanged = bPolicyChanged || EnumHasAnyFlags(Change, EVoxelSourceChange::CoarseTopology);
-		bAnyChanged |= Change != EVoxelSourceChange::None;
+		bSourceChanged |= Change != EVoxelSourceChange::None;
 		bCoarsePlanChanged |= bCoarseChanged;
 		const bool bFine = Source.Has(EVoxelStreamingCapability::FineVisual);
 		if (bFine)
@@ -512,7 +513,8 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			bPlanChanged |= !PreviousSource || PreviousSource->bRequiresTravelBarrier != bTravelBarrier;
 			bAnyChanged |= !PreviousSource || PreviousSource->MovementReceipt.bValid != State.MovementReceipt.bValid ||
 				PreviousSource->MovementReceipt.Confirmed != State.MovementReceipt.Confirmed ||
-				PreviousSource->MovementReceipt.FirstBlock != State.MovementReceipt.FirstBlock;
+				PreviousSource->MovementReceipt.FirstBlock != State.MovementReceipt.FirstBlock ||
+				PreviousSource->MovementReceipt.HandoffDemands != State.MovementReceipt.HandoffDemands;
 			State.bRequiresTravelBarrier = bTravelBarrier;
 			bResidencyChanged |= PreviousResidency != State.FineResidency.GetResidencyRevision();
 			bRuntimeChanged |= PreviousRuntimeDemand != State.FineResidency.GetRuntimeDemandRevision();
@@ -601,7 +603,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	// 布局 Page 的合并、拆分只改变 Fine 呈现；稳定 Shard 驻留变化才修改粗域前驱。
 	bCoarsePlanChanged |= bResidencyChanged;
 	bPlanChanged |= bCoarsePlanChanged;
-	bAnyChanged |= bPlanChanged;
+	bAnyChanged |= bPlanChanged || bSourceChanged;
 
 	if (!bAnyChanged)
 	{
@@ -610,22 +612,25 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 	if (!bPlanChanged)
 	{
 		FVoxelInterestSet PriorityOnly;
-		if (!Manager.CopyForPriority(PreviousInterest, PriorityOnly, ConfigurationError)) return false;
+		if (!Manager.CopyForPriority(PreviousInterest, PriorityOnly, ConfigurationError, bSourceChanged)) return false;
 		for (const FVoxelStreamingSource& Source : InSources)
 		{
 			auto& Accepted = PriorityOnly.Sources.FindChecked(Source.Id);
 			Accepted.Source = Source;
 			Accepted.MovementReceipt = CandidateStates.FindChecked(Source.Id)->MovementReceipt;
 		}
-		if (!Manager.RefreshPriorities(InSources, InSettings.DefaultSourceView.FineLevel0RadiusCells, PriorityOnly,
-			ConfigurationError, PlanningResources, PlanningConsumer))
+		if (bSourceChanged)
 		{
-			OutInterest.Reset();
-			return false;
+			if (!Manager.RefreshPriorities(InSources, InSettings.DefaultSourceView.FineLevel0RadiusCells, PriorityOnly,
+				ConfigurationError, PlanningResources, PlanningConsumer))
+			{
+				OutInterest.Reset();
+				return false;
+			}
+			if (!Manager.BuildPublicationInputs(PriorityOnly, ConfigurationError)) return false;
+			check(PrioritySerial < MAX_uint64);
+			PriorityOnly.PriorityRevision = ++PrioritySerial;
 		}
-		if (!Manager.BuildPublicationInputs(PriorityOnly, ConfigurationError)) return false;
-		check(PrioritySerial < MAX_uint64);
-		PriorityOnly.PriorityRevision = ++PrioritySerial;
 		SourceRoot = CandidateRoot;
 		LatestSettings = InSettings;
 		OutInterest = MakeOutput(MoveTemp(PriorityOnly));

@@ -245,9 +245,9 @@ EVoxelHydrologyClosureRead FVoxelHydrologyNetworkSearch::ReadConnection(const FN
 		const auto& Edge = Edges.Graph->Edges[OutConnection.Edge];
 		OutConnection.bFromFirst = Edge.First == Node.LocalIndex;
 		const int32 Other = OutConnection.bFromFirst ? Edge.Second : Edge.First;
-		if constexpr (Use == EStage::Parents || Use == EStage::TraceBoundary)
+		if constexpr (Use == EStage::Parents)
 			OutConnection.FirstStep = OutConnection.bFromFirst ? Edge.FirstStep : Edge.LastStep;
-		if constexpr (Use != EStage::TraceBoundary) OutConnection.BarrierZ = Edge.BarrierZ;
+		OutConnection.BarrierZ = Edge.BarrierZ;
 		if constexpr (Use == EStage::Plateaus || Use == EStage::Parents) OutConnection.Steps = Edge.CellSteps;
 		++RegionEdgeVisits;
 		const FRegion& Region = Regions[Node.Region];
@@ -313,10 +313,9 @@ EVoxelHydrologyClosureRead FVoxelHydrologyNetworkSearch::ReadConnection(const FN
 	if (OutConnection.Neighbor != INDEX_NONE)
 	{
 		const auto& Other = Nodes[OutConnection.Neighbor];
-		if constexpr (Use != EStage::TraceBoundary)
-			OutConnection.BarrierZ = FMath::Max(Node.IsReceiver() ? Node.WaterZ : Node.GroundZ, Other.IsReceiver() ? Other.WaterZ : Other.GroundZ);
+		OutConnection.BarrierZ = FMath::Max(Node.IsReceiver() ? Node.WaterZ : Node.GroundZ, Other.IsReceiver() ? Other.WaterZ : Other.GroundZ);
 		if constexpr (Use == EStage::Plateaus || Use == EStage::Parents) OutConnection.Steps = 1;
-		if constexpr (Use == EStage::Parents || Use == EStage::TraceBoundary) OutConnection.FirstStep = Other.Cell;
+		if constexpr (Use == EStage::Parents) OutConnection.FirstStep = Other.Cell;
 		if constexpr (Use == EStage::Anchors)
 			OutConnection.LastBarrierDistance = (Other.IsReceiver() ? Other.WaterZ : Other.GroundZ) == OutConnection.BarrierZ ? 1 : 0;
 	}
@@ -480,6 +479,12 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 	}
 	int32 DeadlineCheck = 0;
 	FNodeEdges Edges;
+	const auto IsInsidePendingRegion = [this](const int64 X, const int64 Y)
+	{
+		const int64 LocalX = X - int64(PendingRegion.X) * RegionSide;
+		const int64 LocalY = Y - int64(PendingRegion.Y) * RegionSide;
+		return LocalX >= 0 && LocalX < RegionSide && LocalY >= 0 && LocalY < RegionSide;
+	};
 	// 本节点内部边的原顺序和预算单位不变。首步已由外层扣除，批次不能跨过下次时限检查。
 	const auto ReserveEdgeBatch = [&](const FNode& Node, const int32 StartSlot)
 	{
@@ -562,8 +567,11 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 					if (X < Minimum.X || Y < Minimum.Y || X > Maximum.X || Y > Maximum.Y)
 					{
 						Node.UnknownFaces &= ~Mask;
+					continue;
 					}
-					else if (const int32* Neighbor = ByCell.Find(FIntPoint(int32(X), int32(Y))))
+				// 扩区前已检查过旧节点的开放边界。只有本次追加的区域可能补齐这些邻点。
+				if (bOldUpperNode && !IsInsidePendingRegion(X, Y)) continue;
+				if (const int32* Neighbor = ByCell.Find(FIntPoint(int32(X), int32(Y))))
 					{
 						Node.AcrossFace[Face] = *Neighbor;
 						Node.UnknownFaces &= ~Mask;
@@ -899,7 +907,7 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 			auto& Node = Nodes[Cursor++];
 			Node.LowerPotential = Node.Potential;
 			Node.LowerParentCell = Node.ParentCell;
-			Node.bLowerHasParent = Node.bHasParent;
+			Node.LowerParentIndex = Node.bHasParent ? Node.ParentIndex : INDEX_NONE;
 		}
 		else if (Stage == EStage::Certify)
 		{
@@ -914,7 +922,8 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 				// 未知边界在 lower 中仅作最乐观的地面锚点；upper 只来自真实湿根。
 				// 势值及最小父方向两端一致时，任意合法境外延伸都不能改变该控制。
 				Node.bIncluded = Node.Potential.SpillZ != MAX_int32 && Node.Potential == Node.LowerPotential &&
-					Node.bHasParent == Node.bLowerHasParent && (!Node.bHasParent || Node.ParentCell == Node.LowerParentCell);
+					Node.bHasParent == (Node.LowerParentIndex != INDEX_NONE) &&
+					(!Node.bHasParent || Node.ParentCell == Node.LowerParentCell);
 				IncludedCount += Node.bIncluded;
 				if (bEntireRegion && Node.Region == 0 && !Node.bIncluded && TargetIndex == INDEX_NONE) TargetIndex = Cursor - 1;
 				continue;
@@ -935,14 +944,13 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 			}
 			++DirectionProofExpansions;
 			Current = TargetIndex;
-			Slot = 0;
 			TraceSteps = 0;
 			Stage = EStage::TraceBoundary;
 		}
 		else if (Stage == EStage::TraceBoundary)
 		{
 			const auto& Node = Nodes[Current];
-			if (!Node.bLowerHasParent)
+			if (Node.LowerParentIndex == INDEX_NONE)
 			{
 				if (!Node.IsReceiver() && Node.UnknownFaces)
 				{
@@ -961,21 +969,13 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 				OutError = TEXT("Hydrology network unresolved proof has no optimistic boundary dependency");
 				return Failure(OutError);
 			}
-			FConnection Connection;
-			const auto Read = ReadConnection<EStage::TraceBoundary>(Node, Slot, InReadRegion, Edges, Connection, OutError);
-			if (Read != EVoxelHydrologyClosureRead::Ready) return ReadFailure(Read, OutError);
-			if (Connection.bAtEnd || TraceSteps > Nodes.Num())
+			// 下界已选定的父节点在同一轮证明中保持有效，跨区追溯直接沿该边查找真正缺失的区域。
+			if (Node.LowerParentIndex < 0 || Node.LowerParentIndex >= Nodes.Num() || ++TraceSteps >= Nodes.Num())
 			{
 				OutError = TEXT("Hydrology network bounded proof dependency is invalid or cyclic");
 				return Failure(OutError);
 			}
-			if (Connection.Neighbor != INDEX_NONE && Connection.FirstStep == Node.LowerParentCell)
-			{
-				Current = Connection.Neighbor;
-				Slot = 0;
-				++TraceSteps;
-			}
-			else ++Slot;
+			Current = Node.LowerParentIndex;
 		}
 		else if (Stage == EStage::ReceiverProof)
 		{
@@ -1060,7 +1060,6 @@ EVoxelHydrologyNetworkStep FVoxelHydrologyNetworkSearch::Advance(const uint64 In
 				++ReceiverProofExpansions;
 				TargetIndex = Node.ReceiverBlocker;
 				Current = TargetIndex;
-				Slot = 0;
 				TraceSteps = 0;
 				Stage = EStage::TraceBoundary;
 			}

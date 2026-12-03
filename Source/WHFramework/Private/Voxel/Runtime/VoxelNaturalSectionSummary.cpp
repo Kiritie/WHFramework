@@ -17,9 +17,16 @@ bool FVoxelNaturalSectionSummary::IsOpaqueSolid(const FVoxelRuntimeDefinition* I
 	return Shape && (Shape->OcclusionMask & 0x3f) == 0x3f;
 }
 
-void FVoxelNaturalSectionSummary::IncludeRun(const int32 InFirst, const int32 InLast, const bool bAir, const bool bOpaqueSolid)
+void FVoxelNaturalSectionSummary::IncludeRun(const int32 InFirst, const int32 InLast, const bool bAir, const bool bOpaqueSolid, const bool bFluid)
 {
 	check(InFirst >= 0 && InFirst <= InLast && InLast < VoxelBlock::Volume);
+	static_assert(VoxelBlock::Size == 32);
+	if (bFluid)
+	{
+		const int32 FirstLayer = InFirst / VoxelBlock::FaceArea;
+		const int32 LastLayer = InLast / VoxelBlock::FaceArea;
+		FluidLayers |= (MAX_uint32 << FirstLayer) & (MAX_uint32 >> (31 - LastLayer));
+	}
 	bAllAir &= bAir;
 	if (bOpaqueSolid) return;
 	bAllOpaqueSolid = false;

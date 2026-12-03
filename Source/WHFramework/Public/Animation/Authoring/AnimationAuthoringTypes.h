@@ -192,6 +192,8 @@ struct WHFRAMEWORK_API FAnimationAuthoringClip
 {
 	GENERATED_BODY()
 
+	bool Serialize(FArchive& Archive);
+
 	UPROPERTY(EditAnywhere)
 	FGuid Id;
 
@@ -239,4 +241,13 @@ struct WHFRAMEWORK_API FAnimationAuthoringClip
 	// 仅表现通知；命中、伤害、取消窗口继续由项目能力数据拥有。
 	UPROPERTY(EditAnywhere)
 	TArray<FAnimationAuthoringMarker> Markers;
+};
+
+template <>
+struct TStructOpsTypeTraits<FAnimationAuthoringClip> : TStructOpsTypeTraitsBase2<FAnimationAuthoringClip>
+{
+	enum
+	{
+		WithSerializer = true
+	};
 };

@@ -25,6 +25,6 @@ class FVoxelAssetGeometryTools
 public:
 	static bool ValidateLOD(const FVoxelAssetLOD& InLOD, FString& OutError);
 	static bool Analyze(const FVoxelAssetData& InData, FVoxelAssetGeometryReport& OutReport, FString& OutError, bool bInBuildMesh = true);
-	// 仅处理指定部件，始终保留最大连通块；候选不直接修改源资产。
+	// 处理指定网格，或在 ID 为空时处理所有未锁定网格；保留各网格的最大连通块。
 	static bool StageIslandRemoval(const FVoxelAssetData& InData, const FGuid& InPart, int32 InMaximumCells, FVoxelAssetData& OutCandidate, int32& OutRemoved, FString& OutError);
 };

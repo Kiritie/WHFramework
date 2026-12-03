@@ -2,10 +2,13 @@
 
 #include "Asset/Creator/AssetCreator.h"
 #include "Asset/Creator/AssetCreationField.h"
+#include "Asset/Creator/AssetPublicationRecord.h"
 #include "AssetDeleteModel.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimSequenceBase.h"
+#include "Character/Asset/CharacterAsset.h"
+#include "Character/Asset/CharacterAssetEditorService.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "Engine/DataAsset.h"
@@ -133,73 +136,6 @@ namespace AssetCreation
 		return FPaths::ProjectConfigDir() / TEXT("AssetCreatorTemplates.json");
 	}
 
-	FString ReferencesPath()
-	{
-		return FPaths::ProjectConfigDir() / TEXT("AssetReferences.json");
-	}
-
-	bool LoadReferences(TArray<TSharedPtr<FJsonValue>>& Entries, FString& OutError)
-	{
-		const FString Path = ReferencesPath();
-		FString Text;
-		if (IFileManager::Get().FileExists(*Path) &&
-			(!FFileHelper::LoadFileToString(Text, *Path) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Entries)))
-		{
-			OutError = TEXT("Cannot read asset references: ") + Path;
-			return false;
-		}
-		return true;
-	}
-
-	void UpsertReference(TArray<TSharedPtr<FJsonValue>>& Entries, const TSharedRef<FJsonObject>& Record,
-		const TArray<FString>& ProductPackages, const TArray<FString>& OwnedPackages, bool bOwnershipKnown)
-	{
-		const FString PublicationId = Record->GetStringField(TEXT("publicationId"));
-		Entries.RemoveAll([&PublicationId](const TSharedPtr<FJsonValue>& Entry)
-		{
-			const TSharedPtr<FJsonObject> Object = Entry.IsValid() ? Entry->AsObject() : nullptr;
-			FString Existing;
-			return Object && Object->TryGetStringField(TEXT("publicationId"), Existing) && Existing == PublicationId;
-		});
-		TArray<TSharedPtr<FJsonValue>> Outputs;
-		for (const FString& Package : ProductPackages)
-		{
-			Outputs.Add(MakeShared<FJsonValueString>(Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package)));
-		}
-		Record->SetArrayField(TEXT("outputs"), Outputs);
-		TArray<TSharedPtr<FJsonValue>> Owned;
-		for (const FString& Package : OwnedPackages)
-		{
-			Owned.Add(MakeShared<FJsonValueString>(Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package)));
-		}
-		Record->SetArrayField(TEXT("ownedOutputs"), Owned);
-		Record->SetBoolField(TEXT("ownershipKnown"), bOwnershipKnown);
-		Entries.Add(MakeShared<FJsonValueObject>(Record));
-	}
-
-	bool SaveReferences(const TArray<TSharedPtr<FJsonValue>>& Entries, FString& OutError)
-	{
-		const FString Path = ReferencesPath();
-		FString Text;
-		FJsonSerializer::Serialize(Entries, TJsonWriterFactory<>::Create(&Text));
-		const FString Temporary = Path + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".tmp");
-		if (!FFileHelper::SaveStringToFile(Text, *Temporary) || !IFileManager::Get().Move(*Path, *Temporary, true, true))
-		{
-			IFileManager::Get().Delete(*Temporary);
-			OutError = TEXT("The asset references index could not be saved: ") + Path;
-			return false;
-		}
-		return true;
-	}
-
-	bool UpdateReferences(const TSharedRef<FJsonObject>& Record, const TArray<FString>& ProductPackages, const TArray<FString>& OwnedPackages, bool bOwnershipKnown, FString& OutError)
-	{
-		TArray<TSharedPtr<FJsonValue>> Entries;
-		if (!LoadReferences(Entries, OutError)) return false;
-		UpsertReference(Entries, Record, ProductPackages, OwnedPackages, bOwnershipKnown);
-		return SaveReferences(Entries, OutError);
-	}
-
 	void LoadTemplates()
 	{
 		FString Text;
@@ -322,6 +258,244 @@ namespace AssetCreation
 		Object->SetArrayField(TEXT("overwrite"), Overwrite);
 		return Object;
 	}
+
+
+	const FString PublicationRoot(TEXT("/Game/Assets/Publications/"));
+	const FString CatalogPackage = PublicationRoot + TEXT("DA_PublicationCatalog");
+
+	IAssetRegistry& PublicationRegistry()
+	{
+		return FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+	}
+
+	FSoftObjectPath CanonicalReference(const FSoftObjectPath& Path)
+	{
+		return Path.IsNull() ? Path : PublicationRegistry().GetRedirectedObjectPath(Path);
+	}
+
+	UAssetPublicationCatalog* GetPublicationCatalog()
+	{
+		const FString ObjectPath = CatalogPackage + TEXT(".DA_PublicationCatalog");
+		if (!FPackageName::DoesPackageExist(CatalogPackage)) return nullptr;
+		return LoadObject<UAssetPublicationCatalog>(nullptr, *ObjectPath);
+	}
+
+	bool FindPublicationAssets(TMap<FGuid, UAssetPublicationRecord*>& OutRecords, FString& OutError)
+	{
+		TArray<FAssetData> Assets;
+		PublicationRegistry().GetAssetsByClass(UAssetPublicationRecord::StaticClass()->GetClassPathName(), Assets);
+		for (const FAssetData& Asset : Assets)
+		{
+			if (!FPackageName::DoesPackageExist(Asset.PackageName.ToString())) continue;
+			UAssetPublicationRecord* Record = Cast<UAssetPublicationRecord>(Asset.GetAsset());
+			if (!Record || !Record->Request.PublicationId.IsValid())
+			{
+				OutError = TEXT("Invalid publication record: ") + Asset.GetObjectPathString();
+				return false;
+			}
+			if (OutRecords.Contains(Record->Request.PublicationId))
+			{
+				OutError = TEXT("Duplicate publication ID: ") + Record->Request.PublicationId.ToString();
+				return false;
+			}
+			OutRecords.Add(Record->Request.PublicationId, Record);
+		}
+		return true;
+	}
+
+	TSharedRef<FJsonObject> RecordJson(const UAssetPublicationRecord& Asset)
+	{
+		FAssetCreationRequest Request = Asset.Request;
+		Request.Source = CanonicalReference(Request.Source);
+		Request.Target = CanonicalReference(Request.Target);
+		for (auto& Entry : Request.Slots)
+		{
+			Entry.Value.Source = CanonicalReference(Entry.Value.Source);
+			Entry.Value.Product = CanonicalReference(Entry.Value.Product);
+		}
+		TSharedRef<FJsonObject> Object = RequestJson(Request);
+		Object->SetNumberField(TEXT("version"), Asset.TemplateVersion);
+		Object->SetStringField(TEXT("identity"), Asset.Identity);
+		if (!Asset.SourceHash.IsEmpty()) Object->SetStringField(TEXT("sourceHash"), Asset.SourceHash);
+		if (!Asset.InputHash.IsEmpty()) Object->SetStringField(TEXT("inputHash"), Asset.InputHash);
+		Object->SetBoolField(TEXT("ownershipKnown"), Asset.bOwnershipKnown);
+		const auto WriteOutputs = [&Object](const TCHAR* Key, const TArray<TSoftObjectPtr<UObject>>& Outputs)
+		{
+			TArray<TSharedPtr<FJsonValue>> Values;
+			for (const TSoftObjectPtr<UObject>& Output : Outputs)
+			{
+				Values.Add(MakeShared<FJsonValueString>(CanonicalReference(Output.ToSoftObjectPath()).ToString()));
+			}
+			Object->SetArrayField(Key, MoveTemp(Values));
+		};
+		WriteOutputs(TEXT("outputs"), Asset.Outputs);
+		WriteOutputs(TEXT("ownedOutputs"), Asset.OwnedOutputs);
+		TSharedRef<FJsonObject> Managed = MakeShared<FJsonObject>();
+		for (const auto& Entry : Asset.ManagedFields) Managed->SetStringField(Entry.Key.ToString(), Entry.Value);
+		Object->SetObjectField(TEXT("managed"), Managed);
+		return Object;
+	}
+
+	bool SavePublicationRecord(const TSharedRef<FJsonObject>& Object, TMap<FGuid, UAssetPublicationRecord*>& Records, FString& OutError)
+	{
+		FAssetCreationRequest Request;
+		if (!FAssetCreationPlan::Parse(Json(Object), Request, OutError)) return false;
+		if (!Request.PublicationId.IsValid() || Request.Target.IsNull())
+		{
+			OutError = TEXT("Publication record requires a valid ID and target.");
+			return false;
+		}
+		UAssetPublicationRecord* Asset = Records.FindRef(Request.PublicationId);
+		if (!Asset)
+		{
+			const FString Package = PublicationRoot + TEXT("DA_Publication_") + Request.PublicationId.ToString(EGuidFormats::Digits);
+			Asset = Cast<UAssetPublicationRecord>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationRecord::StaticClass(), Package, OutError));
+			if (!Asset) return false;
+		}
+		const TSharedRef<FJsonObject> Previous = RecordJson(*Asset);
+		const auto Fill = [Asset](const TSharedRef<FJsonObject>& Data, FAssetCreationRequest InRequest)
+		{
+			Asset->Request = MoveTemp(InRequest);
+			Data->TryGetNumberField(TEXT("version"), Asset->TemplateVersion);
+			Data->TryGetStringField(TEXT("identity"), Asset->Identity);
+			Asset->SourceHash.Reset();
+			Asset->InputHash.Reset();
+			Data->TryGetStringField(TEXT("sourceHash"), Asset->SourceHash);
+			Data->TryGetStringField(TEXT("inputHash"), Asset->InputHash);
+			Asset->bOwnershipKnown = false;
+			Data->TryGetBoolField(TEXT("ownershipKnown"), Asset->bOwnershipKnown);
+			const auto ReadOutputs = [&Data](const TCHAR* Key, TArray<TSoftObjectPtr<UObject>>& Dest)
+			{
+				TArray<FString> Paths;
+				Data->TryGetStringArrayField(Key, Paths);
+				Dest.Reset(Paths.Num());
+				for (const FString& Path : Paths) Dest.AddUnique(TSoftObjectPtr<UObject>(CanonicalReference(FSoftObjectPath(Path))));
+			};
+			ReadOutputs(TEXT("outputs"), Asset->Outputs);
+			ReadOutputs(TEXT("ownedOutputs"), Asset->OwnedOutputs);
+			Asset->ManagedFields.Reset();
+			const TSharedPtr<FJsonObject>* Managed = nullptr;
+			if (Data->TryGetObjectField(TEXT("managed"), Managed))
+			{
+				for (const auto& Entry : (*Managed)->Values) Asset->ManagedFields.Add(FName(*Entry.Key), Entry.Value->AsString());
+			}
+		};
+		const bool bWasDirty = Asset->GetOutermost()->IsDirty();
+		const FAssetCreationRequest PreviousRequest = Asset->Request;
+		Request.Source = CanonicalReference(Request.Source);
+		Request.Target = CanonicalReference(Request.Target);
+		for (auto& Entry : Request.Slots)
+		{
+			Entry.Value.Source = CanonicalReference(Entry.Value.Source);
+			Entry.Value.Product = CanonicalReference(Entry.Value.Product);
+		}
+		Fill(Object, MoveTemp(Request));
+		if (!FVoxelEditorAssetIO::Save(Asset, OutError))
+		{
+			Fill(Previous, PreviousRequest);
+			Asset->GetOutermost()->SetDirtyFlag(bWasDirty);
+			return false;
+		}
+		Records.Add(Asset->Request.PublicationId, Asset);
+		return true;
+	}
+
+	bool SavePublicationCatalog(const TMap<FGuid, UAssetPublicationRecord*>& Records, FString& OutError)
+	{
+		UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+		if (!Catalog)
+		{
+			Catalog = Cast<UAssetPublicationCatalog>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationCatalog::StaticClass(), CatalogPackage, OutError));
+			if (!Catalog) return false;
+		}
+		TArray<TSoftObjectPtr<UAssetPublicationRecord>> References;
+		for (const auto& Entry : Records) References.Add(Entry.Value);
+		References.Sort([](const auto& Left, const auto& Right)
+		{
+			return Left.ToString() < Right.ToString();
+		});
+		if (References == Catalog->Records && FPackageName::DoesPackageExist(CatalogPackage)) return true;
+		TArray<TSoftObjectPtr<UAssetPublicationRecord>> Previous = MoveTemp(Catalog->Records);
+		const bool bWasDirty = Catalog->GetOutermost()->IsDirty();
+		Catalog->Records = MoveTemp(References);
+		if (FVoxelEditorAssetIO::Save(Catalog, OutError)) return true;
+		Catalog->Records = MoveTemp(Previous);
+		Catalog->GetOutermost()->SetDirtyFlag(bWasDirty);
+		return false;
+	}
+
+	bool LoadPublicationAssets(TMap<FGuid, UAssetPublicationRecord*>& Records, FString& OutError)
+	{
+		if (!FindPublicationAssets(Records, OutError)) return false;
+		if (GetPublicationCatalog()) return true;
+		const FString Path = FPaths::ProjectConfigDir() / TEXT("AssetReferences.json");
+		if (IFileManager::Get().FileExists(*Path))
+		{
+			FString Text;
+			TArray<TSharedPtr<FJsonValue>> Legacy;
+			if (!FFileHelper::LoadFileToString(Text, *Path) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Legacy))
+			{
+				OutError = TEXT("Cannot migrate publication references: ") + Path;
+				return false;
+			}
+			for (const TSharedPtr<FJsonValue>& Value : Legacy)
+			{
+				const TSharedPtr<FJsonObject> Entry = Value.IsValid() ? Value->AsObject() : nullptr;
+				FGuid PublicationId;
+				FString Id;
+				FString Target;
+				if (!Entry || !Entry->TryGetStringField(TEXT("publicationId"), Id) || !FGuid::Parse(Id, PublicationId) ||
+					!Entry->TryGetStringField(TEXT("target"), Target))
+				{
+					OutError = TEXT("Invalid legacy publication record in ") + Path;
+					return false;
+				}
+				if (Records.Contains(PublicationId) || Target.StartsWith(TEXT("/Game/Automation/"))) continue;
+				if (!SavePublicationRecord(Entry.ToSharedRef(), Records, OutError)) return false;
+			}
+		}
+		return SavePublicationCatalog(Records, OutError);
+	}
+
+	bool LoadReferences(TArray<TSharedPtr<FJsonValue>>& Entries, FString& OutError)
+	{
+		TMap<FGuid, UAssetPublicationRecord*> Records;
+		if (!LoadPublicationAssets(Records, OutError)) return false;
+		for (const auto& Entry : Records)
+		{
+			TSharedRef<FJsonObject> Data = RecordJson(*Entry.Value);
+			Data->SetStringField(TEXT("recordAsset"), Entry.Value->GetPathName());
+			Entries.Add(MakeShared<FJsonValueObject>(Data));
+		}
+		return true;
+	}
+
+	void SetReferenceOutputs(const TSharedRef<FJsonObject>& Record,
+		const TArray<FString>& ProductPackages, const TArray<FString>& OwnedPackages, bool bOwnershipKnown)
+	{
+		const auto WritePackages = [&Record](const TCHAR* Key, const TArray<FString>& Packages)
+		{
+			TArray<TSharedPtr<FJsonValue>> Outputs;
+			for (const FString& Package : Packages)
+			{
+				Outputs.Add(MakeShared<FJsonValueString>(Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package)));
+			}
+			Record->SetArrayField(Key, MoveTemp(Outputs));
+		};
+		WritePackages(TEXT("outputs"), ProductPackages);
+		WritePackages(TEXT("ownedOutputs"), OwnedPackages);
+		Record->SetBoolField(TEXT("ownershipKnown"), bOwnershipKnown);
+	}
+
+	bool UpdateReferences(const TSharedRef<FJsonObject>& Record, const TArray<FString>& ProductPackages,
+		const TArray<FString>& OwnedPackages, bool bOwnershipKnown, FString& OutError)
+	{
+		TMap<FGuid, UAssetPublicationRecord*> Records;
+		if (!LoadPublicationAssets(Records, OutError)) return false;
+		SetReferenceOutputs(Record, ProductPackages, OwnedPackages, bOwnershipKnown);
+		return SavePublicationRecord(Record, Records, OutError) && SavePublicationCatalog(Records, OutError);
+	}
+
 
 	bool Fail(FString& OutError, const FString& Message)
 	{
@@ -584,16 +758,21 @@ bool FAssetCreationPlan::SaveTemplate(FName InName, const FAssetCreationRequest&
 	return Templates.Contains(InName);
 }
 
-TArray<FVoxelAssetProduct> FAssetCreationPlan::GetSlotProducts(const UVoxelAsset& Source, const TArray<FName>& Kinds)
+TArray<FVoxelAssetProduct> FAssetCreationPlan::GetSlotProducts(const UObject& Source, const TArray<FName>& Kinds)
 {
 	TArray<FVoxelAssetProduct> Products;
+	const UVoxelAsset* Voxel = Cast<UVoxelAsset>(&Source);
+	const UCharacterAsset* Character = Cast<UCharacterAsset>(&Source);
+	if (!Voxel && !Character) return Products;
+	const FVoxelAssetBuild& Build = Character ? Character->LastBuild : Voxel->LastBuild;
+	const FGuid Id = Character ? Character->Id : Voxel->Data.Id;
 	for (FName Kind : Kinds)
 	{
-		for (const FVoxelAssetProduct& Product : Source.LastBuild.Products)
+		for (const FVoxelAssetProduct& Product : Build.Products)
 		{
 			if (Product.Kind != Kind) continue;
-			const bool bAssetProduct = Product.Source == Source.Data.Id;
-			const bool bPartProduct = Kind == TEXT("PartMesh") && Source.Data.Parts.ContainsByPredicate([&Product](const FVoxelAssetPart& Part)
+			const bool bAssetProduct = Product.Source == Id;
+			const bool bPartProduct = Kind == TEXT("PartMesh") && Voxel && Voxel->Data.Parts.ContainsByPredicate([&Product](const FVoxelAssetPart& Part)
 			{
 				return Part.Id == Product.Source;
 			});
@@ -669,6 +848,10 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		if (UVoxelAsset* Source = OutPlan.Request.Source.IsNull() ? nullptr : Cast<UVoxelAsset>(OutPlan.Request.Source.TryLoad()))
 		{
 			Root = Source->ResolvePublicationRoot(Root);
+		}
+		else if (const UCharacterAsset* Character = Cast<UCharacterAsset>(OutPlan.Request.Source.ResolveObject()))
+		{
+			Root = Character->ResolvePublicationRoot(Root);
 		}
 		OutPlan.Package = Root / Relative / (TEXT("DA_") + Name);
 		if (!FPackageName::IsValidLongPackageName(OutPlan.Package))
@@ -762,6 +945,33 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		{
 			return Fail(OutError, TEXT("Unreadable creation record: ") + OutPlan.Package);
 		}
+		if (Record)
+		{
+			FGuid PreviousId;
+			FString Id;
+			if (Record->TryGetStringField(TEXT("publicationId"), Id) && FGuid::Parse(Id, PreviousId))
+			{
+				TMap<FGuid, UAssetPublicationRecord*> Publications;
+				if (GetPublicationCatalog() && !FindPublicationAssets(Publications, OutError)) return false;
+				if (const UAssetPublicationRecord* Previous = Publications.FindRef(PreviousId))
+				{
+					OutPlan.PreviousPublicationRecordPackage = Previous->GetOutermost()->GetFName();
+					for (const auto& Output : Previous->OwnedOutputs)
+					{
+						if (Previous->bOwnershipKnown)
+						{
+							OutPlan.PreviousOwnedPackages.Add(CanonicalReference(Output.ToSoftObjectPath()).GetLongPackageFName());
+						}
+					}
+				}
+				else if (!GetPublicationCatalog() && Existing->GetOutermost()->GetMetaData().GetValue(Existing, OwnershipKey) == TEXT("1"))
+				{
+					TArray<FString> Owned;
+					Existing->GetOutermost()->GetMetaData().GetValue(Existing, OwnedOutputsKey).ParseIntoArrayLines(Owned);
+					for (const FString& Output : Owned) OutPlan.PreviousOwnedPackages.Add(FName(*Output));
+				}
+			}
+		}
 		if (bResumingPreparedRequest)
 		{
 			const FString& Prepared = Existing->GetOutermost()->GetMetaData().GetValue(Existing, PreparedKey);
@@ -774,18 +984,18 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	{
 		for (const auto& Value : (*PreviousFields)->Values) OutPlan.Managed.Add(FName(*Value.Key), Value.Value->AsString());
 	}
-	TMap<FSoftObjectPath, UVoxelAsset*> ValidatedSources;
+	TMap<FSoftObjectPath, FAssetCreationSourceState> ValidatedSources;
 	if (!InRequest.Source.IsNull())
 	{
 		UObject* Source = InRequest.Source.TryLoad();
-		if (!Source || (Template->SourceClass && !Source->IsA(Template->SourceClass)) || !Template->ValidateSource)
+		if (!Source || (Template->SourceClass && !Source->IsA(Template->SourceClass) && !(Template->AlternateSourceClass && Source->IsA(Template->AlternateSourceClass))) || !Template->ValidateSource)
 			return Fail(OutError, TEXT("The selected source is missing or unsupported by the template: ") + InRequest.Source.ToString());
 		FAssetCreationSourceState State;
 		if (!Template->ValidateSource(*Source, State, OutError))
 			return Fail(OutError, InRequest.Source.ToString() + TEXT(": ") + OutError);
 		if (!State.Revision.IsValid() && State.Hash.IsEmpty())
 			return Fail(OutError, TEXT("The source adapter did not provide a revision or content hash."));
-		if (UVoxelAsset* Voxel = Cast<UVoxelAsset>(Source)) ValidatedSources.Add(InRequest.Source, Voxel);
+		ValidatedSources.Add(InRequest.Source, State);
 		if (InRequest.Build.IsValid() && InRequest.Build != State.Build) return Fail(OutError, TEXT("Selected source build is stale."));
 		OutPlan.Request.Build = State.Build;
 		OutPlan.SourceRevision = State.Revision;
@@ -810,15 +1020,25 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		}
 		const FSoftObjectPath SourcePath = Bound && !Bound->Source.IsNull() ? Bound->Source : InRequest.Source;
 		if (SourcePath.IsNull() && !Bound) continue;
-		if (!Bound && !Cast<UVoxelAsset>(SourcePath.ResolveObject())) continue;
-		UVoxelAsset*& Source = ValidatedSources.FindOrAdd(SourcePath);
-		if (!Source)
+		UObject* Source = SourcePath.TryLoad();
+		const UCharacterAsset* Character = Cast<UCharacterAsset>(Source);
+		const UVoxelAsset* Voxel = Cast<UVoxelAsset>(Source);
+		if (!Character && !Voxel)
 		{
-			Source = Cast<UVoxelAsset>(SourcePath.TryLoad());
-			if (!Source || !FAssetCreator::ValidateSource(*Source, OutError))
-				return Fail(OutError, Slot.Key.ToString() + TEXT(" requires a saved voxel build: ") + SourcePath.ToString() + TEXT(" ") + OutError);
+			if (!Bound) continue;
+			return Fail(OutError, TEXT("Missing or unsupported build source: ") + SourcePath.ToString());
 		}
-		if (Bound && Bound->Build.IsValid() && Bound->Build != Source->LastBuild.Id)
+		FAssetCreationSourceState* State = ValidatedSources.Find(SourcePath);
+		if (!State)
+		{
+			FAssetCreationSourceState SlotState;
+			const bool bValid = Character ? FCharacterAssetEditorService::ValidateSource(*Source, SlotState, OutError) :
+				FAssetCreator::ValidateVoxelSource(*Source, SlotState, OutError);
+			if (!bValid) return false;
+			State = &ValidatedSources.Add(SourcePath, SlotState);
+		}
+		const FGuid SourceId = Character ? Character->Id : Voxel->Data.Id;
+		if (Bound && Bound->Build.IsValid() && Bound->Build != State->Build)
 			return Fail(OutError, TEXT("Selected build is stale for ") + Slot.Key.ToString());
 		const TArray<FVoxelAssetProduct> Products = GetSlotProducts(*Source, Slot.Value);
 		const FVoxelAssetProduct* Selected = nullptr;
@@ -830,9 +1050,9 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		else
 		{
 			// Part meshes are explicit choices; they are not a default for the whole asset.
-			const TArray<FVoxelAssetProduct> Defaults = Products.FilterByPredicate([Source](const FVoxelAssetProduct& Product)
+			const TArray<FVoxelAssetProduct> Defaults = Products.FilterByPredicate([SourceId](const FVoxelAssetProduct& Product)
 			{
-				return Product.Source == Source->Data.Id;
+				return Product.Source == SourceId;
 			});
 			if (Defaults.Num() > 1 && Defaults[1].Kind == Defaults[0].Kind)
 			{
@@ -855,10 +1075,10 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		}
 		if (Bound)
 		{
-			OutPlan.SlotRevisions.Add(Slot.Key, Source->Revision);
+			OutPlan.SlotRevisions.Add(Slot.Key, State->Revision);
 			FAssetCreationSlot& Resolved = OutPlan.Request.Slots.FindChecked(Slot.Key);
-			Resolved.Build = Source->LastBuild.Id;
-			Resolved.SourceHash = Source->LastBuild.SourceHash;
+			Resolved.Build = State->Build;
+			Resolved.SourceHash = State->Hash;
 		}
 	}
 	TMap<UObject*, TStrongObjectPtr<UObject>> Copies;
@@ -939,7 +1159,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	}
 	if (Template->ValidatePreview)
 	{
-		if (!Template->ValidatePreview(*Candidate, OutError)) return false;
+		if (!Template->ValidatePreview(*Candidate, OutPlan.Request, OutError)) return false;
 	}
 	else if (Template->Validate && !Template->Validate(*Candidate, OutError)) return false;
 	OutPlan.Steps.Insert((Existing ? TEXT("Update ") : TEXT("Create ")) + OutPlan.Package + TEXT("  ") + OutPlan.Identity.ToString(), 0);
@@ -971,6 +1191,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	if (!Preview(RecheckRequest, Current, OutResult)) return false;
 	if (Current.SourceRevision != SourceRevision || Current.SourceHash != SourceHash || Current.InputHash != InputHash || Current.Version != Version ||
 		Current.Package != Package || Current.Identity != Identity || Current.PreviousRecord != PreviousRecord ||
+		Current.PreviousPublicationRecordPackage != PreviousPublicationRecordPackage ||
 		!Current.SlotRevisions.OrderIndependentCompareEqual(SlotRevisions) ||
 		!Current.RelatedOwners.OrderIndependentCompareEqual(RelatedOwners) || !Current.Before.OrderIndependentCompareEqual(Before) ||
 		!Current.After.OrderIndependentCompareEqual(After))
@@ -1017,6 +1238,10 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 				return Reject(Package, TEXT("Source binding produced an unexpected definition: ") + Package);
 		}
 	}
+	OwnedPackages.RemoveAll([this](const FString& Name)
+	{
+		return !CanOwnPublicationOutput(FSoftObjectPath(Name + TEXT(".") + FPackageName::GetLongPackageAssetName(Name)), Request.Source);
+	});
 	const bool bNew = !Target;
 	if (!Target)
 	{
@@ -1263,23 +1488,25 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	}
 	const bool bOwnershipKnown = Metadata.GetValue(Target, OwnershipKey) == TEXT("1");
 	FString OutputCleanupWarning;
+	// Update the active native references before removing products retired by this publication.
+	if (!UpdateReferences(Record, ProductPackages, OwnedPackages, bOwnershipKnown, OutResult)) return false;
 	if (bOwnershipKnown)
 	{
-		const TArray<FString> PreviousOwnedPackages = OwnedPackages;
+		const TArray<FString> OwnedBeforeCleanup = OwnedPackages;
 		CleanupRetiredOutputs(Request.PublicationId, ProductPackages, OwnedPackages, OutputCleanupWarning);
-		if (OwnedPackages != PreviousOwnedPackages)
+		if (OwnedPackages != OwnedBeforeCleanup)
 		{
 			Metadata.SetValue(Target, OwnedOutputsKey, *FString::Join(OwnedPackages, TEXT("\n")));
 			if (!SaveOutput(*Target, OutResult))
 			{
-				Metadata.SetValue(Target, OwnedOutputsKey, *FString::Join(PreviousOwnedPackages, TEXT("\n")));
+				Metadata.SetValue(Target, OwnedOutputsKey, *FString::Join(OwnedBeforeCleanup, TEXT("\n")));
 				TargetPackage->SetDirtyFlag(false);
 				return false;
 			}
+			if (!UpdateReferences(Record, ProductPackages, OwnedPackages, bOwnershipKnown, OutResult)) return false;
 		}
 	}
-	if (!UpdateReferences(Record, ProductPackages, OwnedPackages, bOwnershipKnown, OutResult)) return false;
-	FAssetCreator::RefreshReferencesWindow();
+	FAssetCreator::RefreshReferences();
 	OutResult = (bCompleted ? TEXT("Reused ") : TEXT("Saved ")) + Target->GetPathName();
 	if (!OutputCleanupWarning.IsEmpty()) OutResult += TEXT("; ") + OutputCleanupWarning;
 	if (UVoxelAsset* Source = Cast<UVoxelAsset>(Request.Source.ResolveObject()))
@@ -1291,6 +1518,25 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 		}
 	}
 	return true;
+}
+
+bool FAssetCreationPlan::CanOwnPublicationOutput(const FSoftObjectPath& InPath, const FSoftObjectPath& InSource)
+{
+	if (!InPath.IsValid() || !InPath.GetSubPathString().IsEmpty())
+	{
+		return false;
+	}
+	const FSoftObjectPath Path = AssetCreation::CanonicalReference(InPath);
+	const FString Package = Path.GetLongPackageName();
+	if (InPath.GetLongPackageName().Contains(TEXT("/__ExternalAsset__/"), ESearchCase::IgnoreCase) ||
+		Package.Contains(TEXT("/__ExternalAsset__/"), ESearchCase::IgnoreCase) ||
+		(!InSource.IsNull() && Package == AssetCreation::CanonicalReference(InSource).GetLongPackageName()))
+	{
+		return false;
+	}
+	const FAssetData Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Path);
+	const UClass* Class = Asset.GetClass();
+	return !Class || (!Class->IsChildOf(UCharacterAsset::StaticClass()) && !Class->IsChildOf(UVoxelAsset::StaticClass()));
 }
 
 bool FAssetCreationPlan::SetPublicationOwnership(const FGuid& InPublicationId, const TArray<FString>& InOwnedOutputs, FString& OutError)
@@ -1325,10 +1571,13 @@ bool FAssetCreationPlan::SetPublicationOwnership(const FGuid& InPublicationId, c
 		if (Value.IsValid() && Value->TryGetString(Path)) Available.Add(Path);
 	}
 	TArray<FString> OwnedPackages;
+	FString SourcePath;
+	Record->TryGetStringField(TEXT("source"), SourcePath);
+	const FSoftObjectPath Source(SourcePath);
 	for (const FString& Path : InOwnedOutputs)
 	{
 		const FSoftObjectPath Output(Path);
-		if (!Available.Contains(Path) || !Output.IsValid() || !Output.GetSubPathString().IsEmpty() || Path == TargetPath)
+		if (!Available.Contains(Path) || !CanOwnPublicationOutput(Output, Source) || Path == TargetPath)
 			return Fail(OutError, TEXT("A selected output is invalid or no longer belongs to the publication list: ") + Path);
 		for (const TSharedPtr<FJsonValue>& Value : Entries)
 		{
@@ -1401,6 +1650,13 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		OutError = TEXT("The publication target is invalid. The record and its outputs have not been deleted.");
 		return false;
 	}
+	FString SourcePath;
+	Record->TryGetStringField(TEXT("source"), SourcePath);
+	const FSoftObjectPath SourceAssetPath(SourcePath);
+	if (!CanOwnPublicationOutput(FSoftObjectPath(Target), SourceAssetPath))
+	{
+		return Fail(OutError, TEXT("The publication target is a source asset or a Build product."));
+	}
 	if (!Record->TryGetBoolField(TEXT("ownershipKnown"), bOwnershipKnown) || !bOwnershipKnown)
 	{
 		OutError = TEXT("This older publication does not record which outputs it owns. Some outputs may be shared by other assets, so the publication and its outputs have not been deleted.");
@@ -1418,13 +1674,23 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 				OutError = TEXT("The publication has an invalid owned output; the record was retained.");
 				return false;
 			}
-			OutPaths.AddUnique(Path);
+			if (CanOwnPublicationOutput(FSoftObjectPath(Path), SourceAssetPath))
+			{
+				OutPaths.AddUnique(Path);
+			}
 		}
 	}
 	TArray<FString> ReferencedPaths = OutPaths;
 	TArray<FAssetData> Assets;
 	TArray<UObject*> Objects;
 	TMap<UObject*, TWeakObjectPtr<UAnimSequenceBase>> AnimationControllers;
+	FString RecordPath;
+	Record->TryGetStringField(TEXT("recordAsset"), RecordPath);
+	UAssetPublicationRecord* NativeRecord = Cast<UAssetPublicationRecord>(FSoftObjectPath(RecordPath).TryLoad());
+	if (!NativeRecord || NativeRecord->GetOutermost()->IsDirty())
+	{
+		return Fail(OutError, TEXT("Save or restore the publication record before deleting its outputs."));
+	}
 	for (const FString& Path : OutPaths)
 	{
 		const FSoftObjectPath AssetPath(Path);
@@ -1445,6 +1711,10 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 			// A prior partial deletion may already have removed this package.
 			continue;
 		}
+		if (Asset->IsA<UCharacterAsset>() || Asset->IsA<UVoxelAsset>())
+		{
+			return Fail(OutError, TEXT("A source asset cannot be deleted by its publication: ") + Path);
+		}
 		ReferencedPaths.AddUnique(Asset->GetPathName());
 		Assets.AddUnique(FAssetData(Asset));
 		Objects.AddUnique(Asset);
@@ -1458,6 +1728,8 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 			AnimationControllers.Add(Cast<UObject>(&Sequence->GetController()), Sequence);
 		}
 	}
+	Objects.Add(NativeRecord);
+	Assets.Add(FAssetData(NativeRecord));
 	for (const TSharedPtr<FJsonValue>& Value : Entries)
 	{
 		const TSharedPtr<FJsonObject> Entry = Value.IsValid() ? Value->AsObject() : nullptr;
@@ -1477,9 +1749,7 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		}
 	}
 	FString TemplateName;
-	FString SourcePath;
 	Record->TryGetStringField(TEXT("template"), TemplateName);
-	Record->TryGetStringField(TEXT("source"), SourcePath);
 	const FAssetCreationTemplate* Template = FindTemplate(FName(*TemplateName));
 	UObject* Source = Template && Template->DisconnectSource && !SourcePath.IsEmpty() ? FSoftObjectPath(SourcePath).TryLoad() : nullptr;
 	TMap<FName, FString> SourceBefore;
@@ -1509,9 +1779,21 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 			Field->ExportTextItem_Direct(Before, Field->ContainerPtrToValuePtr<void>(Source), nullptr, Source, PPF_None);
 		}
 		bSourceChanged = true;
-		if (!Template->DisconnectSource(*Source, OutPaths, OutError) || !FVoxelEditorAssetIO::Save(Source, OutError)) return false;
-		const FString Filename = FPackageName::LongPackageNameToFilename(Source->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
-		FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get().ScanModifiedAssetFiles({Filename});
+		if (!Template->DisconnectSource(*Source, OutPaths, OutError)) return false;
+		bSourceChanged = false;
+		for (const auto& Entry : SourceBefore)
+		{
+			const FProperty* Field = FindFProperty<FProperty>(Source->GetClass(), Entry.Key);
+			FString After;
+			Field->ExportTextItem_Direct(After, Field->ContainerPtrToValuePtr<void>(Source), nullptr, Source, PPF_None);
+			bSourceChanged |= After != Entry.Value;
+		}
+		if (bSourceChanged)
+		{
+			if (!FVoxelEditorAssetIO::Save(Source, OutError)) return false;
+			const FString Filename = FPackageName::LongPackageNameToFilename(Source->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
+			FAssetRegistryModule::GetRegistry().ScanModifiedAssetFiles({Filename});
+		}
 	}
 	if (!Objects.IsEmpty())
 	{
@@ -1581,6 +1863,17 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 	{
 		OutError = FString::Printf(TEXT("Deleted %d of %d loaded outputs. The publication record was retained; refresh and retry deletion.\n\n%s"),
 			DeletedCount, Assets.Num(), *FString::Join(OutPaths, TEXT("\n")));
+		if (!FPackageName::DoesPackageExist(FSoftObjectPath(RecordPath).GetLongPackageName()))
+		{
+			TMap<FGuid, UAssetPublicationRecord*> Publications;
+			FString RecoveryError;
+			if (!FindPublicationAssets(Publications, RecoveryError) ||
+				!SavePublicationRecord(Record.ToSharedRef(), Publications, RecoveryError) ||
+				!SavePublicationCatalog(Publications, RecoveryError))
+			{
+				OutError += TEXT("\nCould not restore the publication record: ") + RecoveryError;
+			}
+		}
 		return false;
 	}
 	bDeleted = true;
@@ -1591,16 +1884,20 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 bool FAssetCreationPlan::RemoveReference(const FGuid& InPublicationId, FString& OutError)
 {
 	using namespace AssetCreation;
-	TArray<TSharedPtr<FJsonValue>> Entries;
-	if (!LoadReferences(Entries, OutError)) return false;
-	Entries.RemoveAll([&InPublicationId](const TSharedPtr<FJsonValue>& Value)
+	TMap<FGuid, UAssetPublicationRecord*> Records;
+	if (!LoadPublicationAssets(Records, OutError)) return false;
+	if (const UAssetPublicationRecord* Record = Records.FindRef(InPublicationId))
 	{
-		const TSharedPtr<FJsonObject> Entry = Value.IsValid() ? Value->AsObject() : nullptr;
-		FString Text;
-		FGuid Id;
-		return Entry && Entry->TryGetStringField(TEXT("publicationId"), Text) && FGuid::Parse(Text, Id) && Id == InPublicationId;
-	});
-	return SaveReferences(Entries, OutError);
+		if (Record->GetOutermost()->IsDirty() || ObjectTools::DeleteAssets({FAssetData(Record)}, false) != 1)
+			return Fail(OutError, TEXT("The publication record could not be removed."));
+		Records.Remove(InPublicationId);
+	}
+	return SavePublicationCatalog(Records, OutError);
+}
+
+bool FAssetCreationPlan::ReadPublicationReferences(TArray<TSharedPtr<FJsonValue>>& OutEntries, FString& OutError)
+{
+	return AssetCreation::LoadReferences(OutEntries, OutError);
 }
 
 bool FAssetCreationPlan::SyncReferences(FString& OutError)
@@ -1609,9 +1906,10 @@ bool FAssetCreationPlan::SyncReferences(FString& OutError)
 	LoadTemplates();
 	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
 	Registry.SearchAllAssets(true);
-	TArray<TSharedPtr<FJsonValue>> Entries;
-	if (!LoadReferences(Entries, OutError)) return false;
-	bool bFoundPublication = false;
+	const bool bMigrated = GetPublicationCatalog() != nullptr;
+	TMap<FGuid, UAssetPublicationRecord*> Publications;
+	if (!LoadPublicationAssets(Publications, OutError)) return false;
+	if (bMigrated) return SavePublicationCatalog(Publications, OutError);
 	TSet<FSoftObjectPath> Seen;
 	for (const auto& Entry : Templates)
 	{
@@ -1636,6 +1934,9 @@ bool FAssetCreationPlan::SyncReferences(FString& OutError)
 				if (!Record->TryGetStringField(TEXT("requestId"), PublicationId) || !FGuid::Parse(PublicationId, ParsedId)) continue;
 				Record->SetStringField(TEXT("publicationId"), PublicationId);
 			}
+			FGuid ParsedId;
+			if (!FGuid::Parse(PublicationId, ParsedId) || Publications.Contains(ParsedId) ||
+				Target->GetPathName().StartsWith(TEXT("/Game/Automation/"))) continue;
 			Record->SetStringField(TEXT("target"), Target->GetPathName());
 			FAssetCreationRequest Parsed;
 			FString ParseError;
@@ -1644,11 +1945,11 @@ bool FAssetCreationPlan::SyncReferences(FString& OutError)
 			Metadata.GetValue(Target, OutputsKey).ParseIntoArrayLines(Products);
 			TArray<FString> Owned;
 			Metadata.GetValue(Target, OwnedOutputsKey).ParseIntoArrayLines(Owned);
-			UpsertReference(Entries, Record.ToSharedRef(), Products, Owned, Metadata.GetValue(Target, OwnershipKey) == TEXT("1"));
-			bFoundPublication = true;
+			SetReferenceOutputs(Record.ToSharedRef(), Products, Owned, Metadata.GetValue(Target, OwnershipKey) == TEXT("1"));
+			if (!SavePublicationRecord(Record.ToSharedRef(), Publications, OutError)) return false;
 		}
 	}
-	return !bFoundPublication || SaveReferences(Entries, OutError);
+	return SavePublicationCatalog(Publications, OutError);
 }
 
 bool FAssetCreationPlan::Parse(const FString& InJson, FAssetCreationRequest& OutRequest, FString& OutError)
@@ -1751,9 +2052,20 @@ bool FAssetCreationPlan::Parse(const FString& InJson, FAssetCreationRequest& Out
 
 bool FAssetCreationPlan::ReadRequest(UObject& InTarget, FAssetCreationRequest& OutRequest, FString& OutError)
 {
+	using namespace AssetCreation;
 	if (!InTarget.GetOutermost()->GetMetaData().GetValue(&InTarget, AssetCreation::PendingKey).IsEmpty())
 		return AssetCreation::Fail(OutError, TEXT("Publication has not completed: ") + InTarget.GetPathName());
 	const FString& Record = InTarget.GetOutermost()->GetMetaData().GetValue(&InTarget, AssetCreation::RecordKey);
+	if (GetPublicationCatalog())
+	{
+		TMap<FGuid, UAssetPublicationRecord*> Publications;
+		if (!FindPublicationAssets(Publications, OutError)) return false;
+		for (const auto& Entry : Publications)
+		{
+			if (CanonicalReference(Entry.Value->Request.Target) == FSoftObjectPath(&InTarget))
+				return Parse(Json(RecordJson(*Entry.Value)), OutRequest, OutError);
+		}
+	}
 	return Parse(Record, OutRequest, OutError);
 }
 

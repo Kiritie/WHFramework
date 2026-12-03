@@ -4,6 +4,21 @@
 #include "UObject/AssetRegistryTagsContext.h"
 #include "UObject/UnrealType.h"
 
+void FVoxelAssetData::ClearLegacyOutlinerLocks()
+{
+	const auto Clear = [](auto& Entries)
+	{
+		for (auto& Entry : Entries) Entry.bLocked = false;
+	};
+	Clear(Parts);
+	Clear(Bones);
+	Clear(Clips);
+	Clear(Palette);
+	Clear(Sockets);
+	Clear(RuntimeIKChains);
+	Clear(Collision);
+}
+
 UVoxelAsset::UVoxelAsset(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
@@ -27,6 +42,7 @@ void UVoxelAsset::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
 void UVoxelAsset::PostLoad()
 {
 	Super::PostLoad();
+	Data.ClearLegacyOutlinerLocks();
 	Revision = FGuid::NewGuid();
 }
 
@@ -48,13 +64,12 @@ void UVoxelAsset::PostDuplicate(EDuplicateMode::Type InMode)
 }
 
 #if WITH_EDITOR
-void UVoxelAsset::InitializeNewAsset(EVoxelAssetRenderMode InRenderMode)
+void UVoxelAsset::InitializeNewAsset()
 {
 	if (Data.Id.IsValid())
 	{
 		return;
 	}
-	CreationMode = InRenderMode == EVoxelAssetRenderMode::LowPoly ? InRenderMode : EVoxelAssetRenderMode::Pixel;
 	Data.Id = FGuid::NewGuid();
 	Data.Name = GetFName();
 	SetManagedPaths(Data);
@@ -129,7 +144,7 @@ void UVoxelAsset::SetManagedPaths(FVoxelAssetData& InOutData, const FString& InD
 TArray<FName> UVoxelAsset::GetRecoveryProperties() const
 {
 	return {GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild), GET_MEMBER_NAME_CHECKED(UVoxelAsset, GenericPublication),
-		GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming)};
+		GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming), GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName)};
 }
 
 void UVoxelAsset::PostEditChangeProperty(FPropertyChangedEvent& InEvent)

@@ -1,0 +1,16 @@
+#pragma once
+
+#include "Voxel/Authoring/VoxelAssetTypes.h"
+#include "VoxelAssetSettingsFields.generated.h"
+
+USTRUCT()
+struct FVoxelAssetSettingsFields
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = "Build")
+	FVoxelAssetLOD LOD;
+
+	UPROPERTY(EditAnywhere, Category = "Build")
+	bool bStaticFoliageWind = false;
+};

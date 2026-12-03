@@ -2,21 +2,23 @@
 #include "Asset/Creator/SAssetReferences.h"
 
 #include "Asset/Creator/AssetCreator.h"
+#include "Asset/Creator/AssetBuild.h"
 #include "Asset/Creator/AssetCreationField.h"
 #include "Engine/DataAsset.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
 #include "AssetRegistry/AssetData.h"
-#include "Framework/Docking/TabManager.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "PropertyCustomizationHelpers.h"
 #include "Voxel/Authoring/VoxelAsset.h"
-#include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Widgets/SBoxPanel.h"
+#include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Styling/AppStyle.h"
 
@@ -24,59 +26,84 @@
 
 namespace AssetCreatorWindow
 {
-	const FName TabId(TEXT("AssetCreator"));
-	const FName ReferencesTabId(TEXT("AssetReferences"));
-	TWeakPtr<SAssetCreator> Panel;
-	TWeakPtr<SAssetReferences> ReferencesPanel;
+	enum class EPage : int32
+	{
+		Creator,
+		References,
+	};
+
+	TWeakPtr<SWindow> Window;
+	TWeakPtr<SWidgetSwitcher> Pages;
+	TWeakPtr<SAssetCreator> Creator;
+	TWeakPtr<SAssetReferences> References;
+
+	void EnsureWindow()
+	{
+		if (Window.IsValid()) return;
+
+		const TSharedRef<SAssetCreator> Form = SNew(SAssetCreator);
+		const TSharedRef<SWidgetSwitcher> Content = SNew(SWidgetSwitcher);
+		Content->AddSlot()[Form];
+		const TSharedRef<SWindow> NewWindow = SNew(SWindow)
+			.Title(LOCTEXT("Title", "Asset Creator"))
+			.ClientSize(FVector2D(1000.0, 720.0))
+			.IsTopmostWindow(false)
+			[Content];
+		Window = NewWindow;
+		Pages = Content;
+		Creator = Form;
+		FSlateApplication::Get().AddWindow(NewWindow);
+	}
 }
 
-void FAssetCreator::RegisterWindow()
+void FAssetCreator::CloseWindows()
 {
-	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(AssetCreatorWindow::ReferencesTabId,
-		FOnSpawnTab::CreateLambda([](const FSpawnTabArgs&)
-		{
-			TSharedRef<SAssetReferences> Content = SNew(SAssetReferences);
-			AssetCreatorWindow::ReferencesPanel = Content;
-			return SNew(SDockTab).TabRole(ETabRole::NomadTab)[Content];
-		})).SetDisplayName(LOCTEXT("ReferencesTitle", "Asset References")).SetMenuType(ETabSpawnerMenuType::Hidden);
-	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(AssetCreatorWindow::TabId,
-		FOnSpawnTab::CreateLambda([](const FSpawnTabArgs&)
-		{
-			TSharedRef<SAssetCreator> Content = SNew(SAssetCreator);
-			AssetCreatorWindow::Panel = Content;
-			return SNew(SDockTab).TabRole(ETabRole::NomadTab)[Content];
-		})).SetDisplayName(LOCTEXT("Title", "Asset Creator")).SetMenuType(ETabSpawnerMenuType::Hidden);
-}
-
-void FAssetCreator::UnregisterWindow()
-{
-	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(AssetCreatorWindow::ReferencesTabId);
-	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(AssetCreatorWindow::TabId);
-	AssetCreatorWindow::Panel.Reset();
-	AssetCreatorWindow::ReferencesPanel.Reset();
+	if (!FSlateApplication::IsInitialized()) return;
+	if (const TSharedPtr<SWindow> Window = AssetCreatorWindow::Window.Pin())
+	{
+		Window->RequestDestroyWindow();
+	}
+	AssetCreatorWindow::Window.Reset();
+	AssetCreatorWindow::Pages.Reset();
+	AssetCreatorWindow::Creator.Reset();
+	AssetCreatorWindow::References.Reset();
 }
 
 void FAssetCreator::OpenWindow(const FAssetCreationRequest* InRequest, bool bInRepublish)
 {
-	FGlobalTabmanager::Get()->TryInvokeTab(AssetCreatorWindow::TabId);
-	if (InRequest)
+	using namespace AssetCreatorWindow;
+	EnsureWindow();
+	if (InRequest) Creator.Pin()->SetRequest(*InRequest, bInRepublish);
+	Pages.Pin()->SetActiveWidgetIndex(static_cast<int32>(EPage::Creator));
+	Window.Pin()->BringToFront();
+}
+
+void FAssetCreator::ShowReferences()
+{
+	using namespace AssetCreatorWindow;
+	EnsureWindow();
+	const TSharedPtr<SWidgetSwitcher> Content = Pages.Pin();
+	if (const TSharedPtr<SAssetReferences> Panel = References.Pin())
 	{
-		if (TSharedPtr<SAssetCreator> Panel = AssetCreatorWindow::Panel.Pin())
-		{
-			Panel->SetRequest(*InRequest, bInRepublish);
-		}
+		Panel->Reload();
 	}
+	else
+	{
+		const TSharedRef<SAssetReferences> NewPanel = SNew(SAssetReferences);
+		References = NewPanel;
+		Content->AddSlot()[NewPanel];
+	}
+	Content->SetActiveWidgetIndex(static_cast<int32>(EPage::References));
 }
 
-void FAssetCreator::OpenReferencesWindow()
+void FAssetCreator::RefreshReferences()
 {
-	FGlobalTabmanager::Get()->TryInvokeTab(AssetCreatorWindow::ReferencesTabId);
+	using namespace AssetCreatorWindow;
+	const TSharedPtr<SWidgetSwitcher> Content = Pages.Pin();
+	if (!Content || Content->GetActiveWidgetIndex() != static_cast<int32>(EPage::References)) return;
+	if (const TSharedPtr<SAssetReferences> Panel = References.Pin()) Panel->Reload();
 }
 
-void FAssetCreator::RefreshReferencesWindow()
-{
-	if (TSharedPtr<SAssetReferences> Panel = AssetCreatorWindow::ReferencesPanel.Pin()) Panel->Reload();
-}
 
 void SAssetCreator::Construct(const FArguments& InArgs)
 {
@@ -127,12 +154,14 @@ void SAssetCreator::Rebuild()
 		[SNew(STextBlock).Text(LOCTEXT("Title", "Asset Creator")).Font(FAppStyle::GetFontStyle("HeadingExtraSmall"))]
 		+ SHorizontalBox::Slot().AutoWidth()
 		[SNew(SButton).Text(LOCTEXT("OpenReferences", "Asset References"))
-			.OnClicked_Lambda([]() { FGlobalTabmanager::Get()->TryInvokeTab(AssetCreatorWindow::ReferencesTabId); return FReply::Handled(); })]
+			.OnClicked_Lambda([]() { FAssetCreator::ShowReferences(); return FReply::Handled(); })]
 	];
 	if (bRepublish)
 	{
 		Form->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
-		[SNew(STextBlock).Text(FText::Format(LOCTEXT("Republishing", "Republishing  •  {0}"), FText::FromString(Request.PublicationId.ToString())))];
+		[SNew(STextBlock).Text(Request.PublicationId.IsValid()
+			? FText::Format(LOCTEXT("Republishing", "Republishing  •  {0}"), FText::FromString(Request.PublicationId.ToString()))
+			: LOCTEXT("UpdatePublication", "Update publication"))];
 	}
 	auto Row = [this](FText Label, TSharedRef<SWidget> Widget)
 	{
@@ -244,11 +273,22 @@ void SAssetCreator::Rebuild()
 	}
 	else
 	{
-		Row(LOCTEXT("Source", "Source asset"), SNew(SObjectPropertyEntryBox)
-		.AllowedClass(Template->SourceClass ? Template->SourceClass : UObject::StaticClass())
-		.ObjectPath_Lambda([this]() { return Request.Source.ToString(); })
-		.OnObjectChanged_Lambda([this](const FAssetData& Entry)
+		UClass* PrimaryClass = Template->SourceClass;
+		UClass* AlternateClass = Template->AlternateSourceClass;
+		const auto IsUnsupportedSource = [PrimaryClass, AlternateClass](const FAssetData& Entry)
 		{
+			return PrimaryClass && !Entry.IsInstanceOf(PrimaryClass) && (!AlternateClass || !Entry.IsInstanceOf(AlternateClass));
+		};
+		Row(LOCTEXT("Source", "Source asset"), SNew(SObjectPropertyEntryBox)
+		.AllowedClass(PrimaryClass && !AlternateClass ? PrimaryClass : UObject::StaticClass())
+		.OnShouldFilterAsset_Lambda(IsUnsupportedSource)
+		.ObjectPath_Lambda([this]() { return Request.Source.ToString(); })
+		.OnObjectChanged_Lambda([this, IsUnsupportedSource](const FAssetData& Entry)
+		{
+			if (Entry.IsValid() && IsUnsupportedSource(Entry))
+			{
+				return;
+			}
 			Request.Source = Entry.IsValid() ? Entry.GetSoftObjectPath() : FSoftObjectPath();
 			Request.Build.Invalidate();
 			Request.SourceParameters = FAssetCreationPlan::FindTemplate(Request.Template)->DefaultSourceParameters;
@@ -264,9 +304,23 @@ void SAssetCreator::Rebuild()
 	{
 		Row(LOCTEXT("SourceBuild", "Build"), SNew(SButton)
 			.Text(Request.Build.IsValid() ? FText::Format(LOCTEXT("SelectedBuild", "{0}  •  Select latest"), FText::FromString(Request.Build.ToString())) : LOCTEXT("LatestBuild", "Latest saved build"))
-			.OnClicked_Lambda([this]()
+			.OnClicked_Lambda([this, Template]()
 			{
 				Request.Build.Invalidate();
+				if (UObject* Source = Request.Source.TryLoad())
+				{
+					for (auto& Pair : Request.Slots)
+					{
+						FAssetCreationSlot& Slot = Pair.Value;
+						if (!Slot.Source.IsNull() && Slot.Source != Request.Source) continue;
+						Slot.Build.Invalidate();
+						Slot.SourceHash.Reset();
+						const TArray<FName>* Kinds = Template->ProductSlots.Find(Pair.Key);
+						if (!Kinds || Slot.Product.IsNull()) continue;
+						const TArray<FVoxelAssetProduct> Products = FAssetCreationPlan::GetSlotProducts(*Source, *Kinds);
+						if (Products.Num() == 1) Slot.Product = Products[0].Asset;
+					}
+				}
 				InvalidatePlan();
 				Rebuild();
 				return FReply::Handled();

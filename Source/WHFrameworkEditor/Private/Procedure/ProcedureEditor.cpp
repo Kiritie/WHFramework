@@ -82,7 +82,7 @@ void FProcedureEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& 
 
 void FProcedureEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
-	AddWindowMenu(FProcedureEditorCommands::Get().OpenProcedureEditorWindow, Commands);
+	AddWindowMenu(FProcedureEditorCommands::Get().OpenProcedureEditorWindow, Commands, TEXT("Flow"), NSLOCTEXT("FrameworkWindowMenu", "Flow", "Flow"));
 	
 	AddToolbarMenu(FProcedureEditorCommands::Get().OpenProcedureEditorWindow, Commands);
 }

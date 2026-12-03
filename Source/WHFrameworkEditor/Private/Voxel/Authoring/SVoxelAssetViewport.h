@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+
 #include "CoreMinimal.h"
 #include "SEditorViewport.h"
 #include "UObject/StrongObjectPtr.h"
@@ -8,6 +10,7 @@
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 
 class FAdvancedPreviewScene;
+class SAssetMeshLODViewport;
 class FVoxelAssetToolkit;
 class FVoxelAssetViewportClient;
 class UProceduralMeshComponent;
@@ -26,11 +29,12 @@ public:
 	virtual ~SVoxelAssetViewport() override;
 	void Construct(const FArguments& InArgs);
 	TSharedRef<SWidget> BuildCaptureMenu();
-	TSharedRef<SWidget> BuildLightingMenu();
-	void SetData(const FVoxelAssetData& InData, EVoxelAssetRenderMode InRenderMode);
+	TSharedRef<SWidget> MakeWorldSettings();
+	void SetData(const FVoxelAssetData& InData);
 	void SetPose(const FGuid& InClip, double InFrame);
 	void PreviewClip(const FAnimationAuthoringClip& InClip, double InFrame);
 	void FocusContent();
+	void LinkLODComparisonCamera(const TSharedRef<SAssetMeshLODViewport>& Other);
 	void SetProjection(ELevelViewportType InType);
 	FString GetCamera() const;
 	bool SetCamera(const FString& Projection, const FVector& Location, const FRotator& Rotation, float FieldOfView, float OrthoZoom, FString& OutError);
@@ -42,11 +46,9 @@ public:
 	void RefreshWeights();
 	const FString& GetStatus() const;
 	bool IsReady() const;
+	TOptional<int32> GetDisplayedTriangleCount(FGuid MeshId) const;
 	bool Raycast(const FVector& InOrigin, const FVector& InDirection, FGuid& OutPart, FIntVector& OutCell, FIntVector& OutNormal) const;
 	FGuid PickBone(const FVector& InOrigin, const FVector& InDirection) const;
-	FVoxelAssetPolygonHit PickPolygonSurface(const FVector& InOrigin, const FVector& InDirection) const;
-	void PreviewPolygonWeights(const FGuid& InPart, const TMap<int32, TArray<FVoxelAssetWeight>>& InWeights, const FGuid& InBone);
-	void PreviewPolygonColors(const FGuid& InPart, const TMap<int32, FColor>& InColors);
 	bool GetPartTransform(const FGuid& InPart, FTransform& OutTransform) const;
 
 protected:
@@ -57,12 +59,11 @@ protected:
 
 private:
 	friend class FVoxelAssetViewportClient;
-	void ApplyMesh(FVoxelAssetMeshResult&& InMesh, EVoxelAssetRenderMode InRenderMode);
+	void ApplyMesh(FVoxelAssetMeshResult&& InMesh);
 	void UpdateReferences();
 	void UpdateSkin(bool bForceUpload = false);
 	void DrawOverlay(const FSceneView* InView, FPrimitiveDrawInterface* InPDI) const;
 	void PollMesh();
-	UTextureCube* GetNeutralSky();
 
 private:
 	TWeakPtr<FVoxelAssetToolkit> Toolkit;
@@ -91,9 +92,7 @@ private:
 	bool bDataReady = false;
 	bool bSkyCapturePending = false;
 	bool bInitialContentFocused = false;
+	TSharedRef<FAssetPreviewCaptureOptions> CaptureOptions = MakeShared<FAssetPreviewCaptureOptions>();
 	bool bCapturingSubject = false;
-	int32 CaptureScale = 1;
-	FString CaptureAngle = TEXT("Current");
-	FString CaptureBackground = TEXT("Light");
 	FString Status;
 };

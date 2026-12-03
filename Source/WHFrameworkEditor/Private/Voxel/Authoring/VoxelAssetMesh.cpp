@@ -88,20 +88,19 @@ bool FVoxelAssetMesh::PartTransforms(const FVoxelAssetData& InData, TMap<FGuid, 
 }
 
 bool FVoxelAssetMesh::Build(const FVoxelAssetData& InData, FVoxelAssetMeshResult& OutMesh, FString& OutError,
-	const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate, EVoxelAssetRenderMode InRenderMode)
+	const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate)
 {
 	OutMesh = FVoxelAssetMeshResult();
 	TMap<FGuid, FTransform> Transforms;
-	if (!FVoxelAssetEditing::ValidateForMode(InData, InRenderMode, OutError, InCancel) || !PartTransforms(InData, Transforms, OutError))
+	if (!FVoxelAssetEditing::Validate(InData, OutError, InCancel) || !PartTransforms(InData, Transforms, OutError))
 	{
 		return false;
 	}
-	return BuildSurface(InData, Transforms, OutMesh, OutError, InCancel, InOnlyPart, bInIncludeSeparate, InRenderMode);
+	return BuildSurface(InData, Transforms, OutMesh, OutError, InCancel, InOnlyPart, bInIncludeSeparate);
 }
 
 bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGuid, FTransform>& Transforms, FVoxelAssetMeshResult& OutMesh,
-	FString& OutError, const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate,
-	EVoxelAssetRenderMode InRenderMode)
+	FString& OutError, const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate)
 {
 	using namespace VoxelAssetMeshPrivate;
 	auto IsIncluded = [&](const FVoxelAssetPart& Part)
@@ -122,7 +121,7 @@ bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGu
 		return IsIncluded(Part) && !Part.Cuboids.IsEmpty() && Part.bSmoothWeights &&
 			Part.Cuboids.ContainsByPredicate([](const FVoxelAssetCuboid& Voxel) { return !Voxel.Weights.IsEmpty(); });
 	};
-	if (InRenderMode == EVoxelAssetRenderMode::Pixel && InData.Parts.ContainsByPredicate(NeedsGridSurface))
+	if (InData.Parts.ContainsByPredicate(NeedsGridSurface))
 	{
 		FVoxelAssetData GridData = InData;
 		bool bConverted = false;
@@ -143,7 +142,7 @@ bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGu
 		if (bConverted)
 		{
 			// 展开格是临时表面输入，单部件展开与网格顶点各有自己的容量限制。
-			return BuildSurface(GridData, Transforms, OutMesh, OutError, InCancel, InOnlyPart, bInIncludeSeparate, InRenderMode);
+			return BuildSurface(GridData, Transforms, OutMesh, OutError, InCancel, InOnlyPart, bInIncludeSeparate);
 		}
 	}
 	TMap<FGuid, const FVoxelAssetPalette*> Palette;
@@ -165,45 +164,9 @@ bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGu
 			continue;
 		}
 		const FTransform& PartTransform = Transforms.FindChecked(Part->Id);
+		int32& TriangleCount = OutMesh.PartTriangleCounts.Add(Part->Id, 0);
 		const FTransform Transform = InOnlyPart.IsValid()
 			? FTransform(-PartTransform.InverseTransformPosition(Part->PivotCm)) : PartTransform;
-		if (InRenderMode == EVoxelAssetRenderMode::LowPoly)
-		{
-			const FVoxelAssetPolygonSurface& Surface = Part->PolygonSurface;
-			if (Surface.Indices.IsEmpty())
-			{
-				continue;
-			}
-			FVoxelAssetMeshSection& Section = OutMesh.Sections[FindMeshSection(Surface.Palette, Sections, OutMesh)];
-			const int32 Base = Section.Positions.Num();
-			Section.PolygonParts.Add({Part->Id, Section.Indices.Num(), Surface.Indices.Num(), Base});
-			const FLinearColor Tint = Palette.FindChecked(Surface.Palette)->Color;
-			for (const FVoxelAssetSurfaceVertex& Vertex : Surface.Vertices)
-			{
-				if (InCancel && InCancel->Load())
-				{
-					OutError = TEXT("Preview mesh build cancelled");
-					return false;
-				}
-				const FVector Position = Transform.TransformPosition(Vertex.PositionCm);
-				Section.Positions.Add(Position);
-				Section.Normals.Add(Transform.GetRotation().RotateVector(Vertex.Normal / Transform.GetScale3D()).GetSafeNormal());
-				Section.UVs.Add(Vertex.UV);
-				Section.Colors.Add(FLinearColor::FromSRGBColor(Vertex.Color) * Tint);
-				Section.Weights.Add(Vertex.Weights);
-				OutMesh.Bounds += Position;
-			}
-			for (int32 Index = 0; Index < Surface.Indices.Num(); Index += 3)
-			{
-				// UE 面索引与源数据的外法线叉积约定相反。
-				Section.Indices.Add(Base + Surface.Indices[Index]);
-				Section.Indices.Add(Base + Surface.Indices[Index + 2]);
-				Section.Indices.Add(Base + Surface.Indices[Index + 1]);
-			}
-			OutMesh.VertexCount += Surface.Vertices.Num();
-			OutMesh.ExposedFaces += Surface.Indices.Num() / 3;
-			continue;
-		}
 		if (!Part->Cuboids.IsEmpty())
 		{
 			FVoxelAssetMeshResult CuboidMesh;
@@ -219,6 +182,10 @@ bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGu
 			OutMesh.Bounds += CuboidMesh.Bounds;
 			OutMesh.VertexCount += CuboidMesh.VertexCount;
 			OutMesh.ExposedFaces += CuboidMesh.ExposedFaces;
+			for (const FVoxelAssetMeshSection& Section : CuboidMesh.Sections)
+			{
+				TriangleCount += Section.Indices.Num() / 3;
+			}
 			OutMesh.Sections.Append(MoveTemp(CuboidMesh.Sections));
 			continue;
 		}
@@ -417,6 +384,7 @@ bool FVoxelAssetMesh::BuildSurface(const FVoxelAssetData& InData, const TMap<FGu
 						Section.Indices.Add(First + Offset);
 					}
 					OutMesh.VertexCount += 4;
+					TriangleCount += 2;
 				}
 			}
 		}
@@ -494,39 +462,6 @@ bool FVoxelAssetMesh::BuildIndex(const FVoxelAssetData& InData, FVoxelAssetSpati
 	return true;
 }
 
-void FVoxelAssetMeshSection::TracePolygonParts(const FVector& InOrigin, const FVector& InDirection, bool bInTwoSided,
-	TFunctionRef<const FVector&(int32)> InGetPosition, FVoxelAssetPolygonHit& InOutHit) const
-{
-	for (const FVoxelAssetPolygonPartRange& Range : PolygonParts)
-	{
-		const int32 EndIndex = Range.FirstIndex + Range.IndexCount;
-		for (int32 Index = Range.FirstIndex; Index < EndIndex; Index += 3)
-		{
-			const FVector& First = InGetPosition(Indices[Index]);
-			const FVector Edge1 = InGetPosition(Indices[Index + 1]) - First;
-			const FVector Edge2 = InGetPosition(Indices[Index + 2]) - First;
-			const FVector Cross = FVector::CrossProduct(InDirection, Edge2);
-			const double Determinant = FVector::DotProduct(Edge1, Cross);
-			// These buffer indices use UE's winding, so visible front faces yield a negative determinant.
-			if (bInTwoSided ? FMath::IsNearlyZero(Determinant, UE_DOUBLE_SMALL_NUMBER) : Determinant >= -UE_DOUBLE_SMALL_NUMBER)
-			{
-				continue;
-			}
-			const FVector Offset = InOrigin - First;
-			const double U = FVector::DotProduct(Offset, Cross) / Determinant;
-			const FVector SecondCross = FVector::CrossProduct(Offset, Edge1);
-			const double V = FVector::DotProduct(InDirection, SecondCross) / Determinant;
-			const double Distance = FVector::DotProduct(Edge2, SecondCross) / Determinant;
-			if (U >= 0.0 && V >= 0.0 && U + V <= 1.0 && Distance >= 0.0 && Distance < InOutHit.Distance)
-			{
-				InOutHit.Part = Range.Part;
-				InOutHit.Vertices = FIntVector(Indices[Index], Indices[Index + 1], Indices[Index + 2]) - FIntVector(Range.FirstVertex);
-				InOutHit.Position = InOrigin + InDirection * Distance;
-				InOutHit.Distance = Distance;
-			}
-		}
-	}
-}
 
 bool FVoxelAssetMesh::Raycast(const FVoxelAssetSpatialIndex& InIndex, const FVector& InOrigin, const FVector& InDirection, FGuid& OutPart, FIntVector& OutCell, FIntVector& OutNormal)
 {

@@ -7,6 +7,8 @@
 
 class UVoxelAsset;
 class SVoxelAssetViewport;
+class SAssetMeshLODComparison;
+class SWidgetSwitcher;
 struct FVoxelAssetGeometryTask;
 
 UCLASS()
@@ -15,13 +17,10 @@ class UVoxelAssetGeometryOptions : public UObject
 	GENERATED_BODY()
 
 public:
-	UPROPERTY(VisibleAnywhere)
-	FGuid Part;
-
-	UPROPERTY(EditAnywhere, meta = (ClampMin = "1", ClampMax = "500000"))
+	UPROPERTY(EditAnywhere, Category = "Cleanup", meta = (ClampMin = "1", ClampMax = "500000"))
 	int32 MaximumIslandCells = 8;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "LOD")
 	FVoxelAssetLOD LOD;
 };
 
@@ -43,17 +42,23 @@ private:
 	FReply Accept();
 	FReply ApplyLOD();
 	FReply Discard();
+	FReply InspectBuiltLODs();
+	FReply PreviewDraftLODs();
+	FReply OpenBuiltMesh();
+	FSoftObjectPath GetBuiltMeshPath() const;
 	void Refresh();
 
 	TWeakObjectPtr<UVoxelAsset> Asset;
 	TStrongObjectPtr<UVoxelAssetGeometryOptions> Options;
 	TSharedPtr<SVoxelAssetViewport> Before;
 	TSharedPtr<SVoxelAssetViewport> After;
+	TSharedPtr<SAssetMeshLODComparison> BuiltPreview;
+	TSharedPtr<SWidgetSwitcher> Comparison;
 	TSharedPtr<FVoxelAssetGeometryTask, ESPMode::ThreadSafe> Task;
 	TOptional<FVoxelAssetData> Candidate;
 	FGuid CandidateRevision;
 	FGuid OptionsRevision;
 	FSimpleDelegate OnSourceChanged;
 	FText Status;
-	TArray<TSharedPtr<FGuid>> PartChoices;
+	FText SourceSummary;
 };

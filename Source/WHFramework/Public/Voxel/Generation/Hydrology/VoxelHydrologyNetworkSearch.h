@@ -133,12 +133,12 @@ private:
 		FVoxelHydrologyRegionPotential Potential;
 		FVoxelHydrologyRegionPotential LowerPotential;
 		FIntPoint LowerParentCell = FIntPoint::ZeroValue;
+		int32 LowerParentIndex = INDEX_NONE;
 		int32 AcrossFace[4] = {INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE};
 		uint8 UnknownFaces = 0;
 		uint8 LowerProfileParentMask = 0;
 		bool bIncluded = false;
 		bool bHasParent = false;
-		bool bLowerHasParent = false;
 		bool bNewUpperBoundary = false;
 		bool bRetainedLowerSpill = false;
 		bool IsReceiver() const { return WaterZ != MIN_int32; }

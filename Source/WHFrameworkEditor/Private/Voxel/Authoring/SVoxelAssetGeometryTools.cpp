@@ -1,21 +1,22 @@
 #include "Voxel/Authoring/SVoxelAssetGeometryTools.h"
 
 #include "Async/Async.h"
-#include "Framework/Application/SlateApplication.h"
+#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
+#include "Asset/Authoring/AssetAuthoringToolPanels.h"
+#include "Asset/Authoring/SAssetMeshLODViewport.h"
+#include "AssetCompilingManager.h"
+#include "Editor.h"
 #include "IDetailsView.h"
-#include "Modules/ModuleManager.h"
-#include "PropertyEditorModule.h"
-#include "PropertyEditorDelegates.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
 #include "Voxel/Authoring/VoxelAsset.h"
+#include "Voxel/Authoring/VoxelAssetBaker.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
 #include "Widgets/Input/SButton.h"
-#include "Widgets/Input/SComboBox.h"
-#include "Widgets/Layout/SSplitter.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Widgets/SBoxPanel.h"
-#include "Widgets/SWindow.h"
-#include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "VoxelAssetGeometryTools"
 
@@ -26,8 +27,10 @@ struct FVoxelAssetGeometryTask
 	FVoxelAssetData Source;
 	FVoxelAssetData Candidate;
 	FGuid Revision;
-	FGuid Part;
 	int32 MaximumCells = 8;
+	int32 ExpectedInstances = 1;
+	int32 TriangleBudget = 0;
+	int32 SectionBudget = 0;
 	int32 Removed = 0;
 	bool bRepair = false;
 	bool bSuccess = false;
@@ -44,97 +47,21 @@ void SVoxelAssetGeometryTools::Construct(const FArguments& InArgs)
 	{
 		Options->LOD = Source->Data.LOD;
 		OptionsRevision = Source->Revision;
-		for (const FVoxelAssetPart& Part : Source->Data.Parts)
-		{
-			PartChoices.Add(MakeShared<FGuid>(Part.Id));
-		}
-		if (!Source->Data.Parts.IsEmpty())
-		{
-			Options->Part = Source->Data.Parts[0].Id;
-		}
 	}
-	FDetailsViewArgs Args;
-	Args.bHideSelectionTip = true;
-	TSharedRef<IDetailsView> Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(Args);
-	if (Asset.IsValid() && Asset->GetRenderMode() == EVoxelAssetRenderMode::LowPoly)
-	{
-		Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& InProperty)
-		{
-			const FName Name = InProperty.Property.GetFName();
-			return Name != GET_MEMBER_NAME_CHECKED(UVoxelAssetGeometryOptions, Part) &&
-				Name != GET_MEMBER_NAME_CHECKED(UVoxelAssetGeometryOptions, MaximumIslandCells);
-		}));
-		Details->SetObject(Options.Get());
-		ChildSlot
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().FillHeight(1)
-			[
-				SNew(SSplitter)
-				+ SSplitter::Slot().Value(0.35f)[Details]
-				+ SSplitter::Slot().Value(0.65f)
-				[
-					SNew(SVerticalBox)
-					+ SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(LOCTEXT("SourceLOD0", "Source (LOD 0)"))]
-					+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(Before, SVoxelAssetViewport)]
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[SNew(SButton).Text(LOCTEXT("LOD", "Apply LOD Settings")).OnClicked(this, &SVoxelAssetGeometryTools::ApplyLOD)]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this] { return Status; })]
-		];
-		Status = LOCTEXT("LowPolyLODInitial", "Optional static LODs are generated on the next build. LOD0 uses the imported surface.");
-		Refresh();
-		return;
-	}
-	Details->SetObject(Options.Get());
+	const TSharedRef<IDetailsView> Details = SAssetAuthoringDetailsPanel::CreateLODSettingsView(*Options);
 	ChildSlot
 	[
-		SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SComboBox<TSharedPtr<FGuid>>)
-			.OptionsSource(&PartChoices)
-			.OnGenerateWidget_Lambda([this](TSharedPtr<FGuid> InPart)
-			{
-				const FVoxelAssetPart* Part = Asset.IsValid() && InPart ? Asset->Data.Parts.FindByPredicate([&InPart](const FVoxelAssetPart& InEntry) { return InEntry.Id == *InPart; }) : nullptr;
-				return SNew(STextBlock).Text(Part ? FText::FromName(Part->Name) : LOCTEXT("MissingPart", "Missing Part"));
-			})
-			.OnSelectionChanged_Lambda([this](TSharedPtr<FGuid> InPart, ESelectInfo::Type InSelectInfo)
-			{
-				if (InPart)
-				{
-					Options->Part = *InPart;
-				}
-			})
-			[
-				SNew(STextBlock).Text_Lambda([this]()
-				{
-					const FVoxelAssetPart* Part = Asset.IsValid() ? Asset->Data.Parts.FindByPredicate([this](const FVoxelAssetPart& InEntry) { return InEntry.Id == Options->Part; }) : nullptr;
-					return Part ? FText::FromName(Part->Name) : LOCTEXT("ChoosePart", "Select Part");
-				})
-			]
-		]
-		+ SVerticalBox::Slot().FillHeight(1)
-		[
-			SNew(SSplitter)
-			+ SSplitter::Slot().Value(0.3f)[Details]
-			+ SSplitter::Slot().Value(0.35f)
-			[
-				SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(LOCTEXT("Before", "Source"))]
-				+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(Before, SVoxelAssetViewport)]
-			]
-			+ SSplitter::Slot().Value(0.35f)
-			[
-				SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text(LOCTEXT("After", "Candidate"))]
-				+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(After, SVoxelAssetViewport)]
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
+		SNew(SAssetAuthoringGeometryPanel)
+		.Options(Details)
+		.Source(AssetAuthoringPreviewScene::MakeViewportPanel(
+			SAssignNew(Before, SVoxelAssetViewport),
+			TAttribute<FText>::CreateLambda([this] { return SourceSummary; })))
+		.Comparison(
+			SAssignNew(Comparison, SWidgetSwitcher)
+			+ SWidgetSwitcher::Slot()[SAssignNew(BuiltPreview, SAssetMeshLODComparison)]
+			+ SWidgetSwitcher::Slot()[SAssignNew(After, SVoxelAssetViewport)]
+		)
+		.Actions(
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
 			[SNew(SButton).Text(LOCTEXT("Analyze", "Analyze")).OnClicked(this, &SVoxelAssetGeometryTools::Analyze, false)]
@@ -145,13 +72,25 @@ void SVoxelAssetGeometryTools::Construct(const FArguments& InArgs)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
 			[SNew(SButton).Text(LOCTEXT("Discard", "Discard")).OnClicked(this, &SVoxelAssetGeometryTools::Discard)]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
-			[SNew(SButton).Text(LOCTEXT("LOD", "Apply LOD Settings")).IsEnabled_Lambda([this]() { return !Task; }).OnClicked(this, &SVoxelAssetGeometryTools::ApplyLOD)]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Status; })]
+			[SNew(SButton).Text(LOCTEXT("DraftLODs", "Preview Draft LODs"))
+				.IsEnabled_Lambda([this] { return Asset.IsValid() && !Task; }).OnClicked(this, &SVoxelAssetGeometryTools::PreviewDraftLODs)]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
+			[SNew(SButton).Text(LOCTEXT("InspectLODs", "Inspect Built LODs"))
+				.IsEnabled_Lambda([this] { return GetBuiltMeshPath().IsValid(); }).OnClicked(this, &SVoxelAssetGeometryTools::InspectBuiltLODs)]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
+			[SNew(SButton).Text(LOCTEXT("OpenBuiltMesh", "Open Built Mesh"))
+				.IsEnabled_Lambda([this] { return GEditor && GetBuiltMeshPath().IsValid(); }).OnClicked(this, &SVoxelAssetGeometryTools::OpenBuiltMesh)]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(2)
+			[SNew(SButton).Text(LOCTEXT("LOD", "Apply LOD Settings"))
+				.IsEnabled_Lambda([this] { return Asset.IsValid() && !Task && GEditor && !GEditor->PlayWorld && !GEditor->bIsSimulatingInEditor; })
+				.OnClicked(this, &SVoxelAssetGeometryTools::ApplyLOD)]
+		)
+		.Status_Lambda([this] { return Status; })
 	];
-	Status = LOCTEXT("Initial", "Analyze the selected part before creating a cleanup candidate. Its largest connected component is retained. Static LODs are generated on the next build.");
+	Before->LinkLODComparisonCamera(BuiltPreview->GetViewport());
+	Status = LOCTEXT("Initial", "Build the asset to inspect its LODs. Analyze or create a cleanup candidate for the entire source.");
 	Refresh();
+	if (GetBuiltMeshPath().IsValid()) InspectBuiltLODs();
 }
 
 SVoxelAssetGeometryTools::~SVoxelAssetGeometryTools()
@@ -164,10 +103,10 @@ void SVoxelAssetGeometryTools::Refresh()
 {
 	if (const UVoxelAsset* Source = Asset.Get(); Source && Before)
 	{
-		Before->SetData(Source->Data, Source->GetRenderMode());
+		Before->SetData(Source->Data);
 		if (After)
 		{
-			After->SetData(Candidate.IsSet() ? Candidate.GetValue() : Source->Data, Source->GetRenderMode());
+			After->SetData(Candidate.IsSet() ? Candidate.GetValue() : Source->Data);
 		}
 	}
 }
@@ -183,16 +122,26 @@ FReply SVoxelAssetGeometryTools::Analyze(bool bInRepair)
 	Task = MakeShared<FVoxelAssetGeometryTask, ESPMode::ThreadSafe>();
 	Task->Source = Source->Data;
 	Task->Revision = Source->Revision;
-	Task->Part = Options->Part;
 	Task->MaximumCells = Options->MaximumIslandCells;
 	Task->bRepair = bInRepair;
 	const TSharedRef<FVoxelAssetGeometryTask, ESPMode::ThreadSafe> Work = Task.ToSharedRef();
+	const FVoxelAssetLOD& DraftLOD = Options->LOD;
+	Task->ExpectedInstances = DraftLOD.ExpectedInstances;
+	Task->TriangleBudget = DraftLOD.TriangleBudget;
+	Task->SectionBudget = DraftLOD.SectionBudget;
 	Work->Future = Async(EAsyncExecution::ThreadPool, [Work]()
 	{
-		Work->bSuccess = FVoxelAssetGeometryTools::Analyze(Work->Source, Work->Report, Work->Error);
+		FVoxelAssetData& Source = Work->Source;
+		FVoxelAssetLOD& LOD = Source.LOD;
+		const FVoxelAssetLOD Original = LOD;
+		LOD.ExpectedInstances = Work->ExpectedInstances;
+		LOD.TriangleBudget = Work->TriangleBudget;
+		LOD.SectionBudget = Work->SectionBudget;
+		Work->bSuccess = FVoxelAssetGeometryTools::Analyze(Source, Work->Report, Work->Error);
+		LOD = Original;
 		if (Work->bSuccess && Work->bRepair)
 		{
-			Work->bSuccess = FVoxelAssetGeometryTools::StageIslandRemoval(Work->Source, Work->Part, Work->MaximumCells, Work->Candidate, Work->Removed, Work->Error);
+			Work->bSuccess = FVoxelAssetGeometryTools::StageIslandRemoval(Work->Source, FGuid(), Work->MaximumCells, Work->Candidate, Work->Removed, Work->Error);
 		}
 		Work->bDone.Store(true);
 	});
@@ -217,11 +166,15 @@ void SVoxelAssetGeometryTools::Tick(const FGeometry& InGeometry, double InTime, 
 	}
 	else
 	{
-		Status = FText::FromString(Task->Report.Summary);
+		const FVoxelAssetGeometryReport& Report = Task->Report;
+		SourceSummary = FText::Format(LOCTEXT("SourceStats", "{0} triangles  ·  {1} vertices"),
+			FText::AsNumber(Report.Triangles), FText::AsNumber(Report.Vertices));
+		Status = FText::FromString(Report.Summary);
 		if (Task->bRepair)
 		{
 			Candidate = MoveTemp(Task->Candidate);
 			CandidateRevision = Task->Revision;
+			Comparison->SetActiveWidgetIndex(1);
 			Status = FText::FromString(Task->Report.Summary + FString::Printf(TEXT("\nCandidate removes %d cells. Review the preview before accepting; the source has not changed."), Task->Removed));
 		}
 	}
@@ -236,12 +189,13 @@ FReply SVoxelAssetGeometryTools::Accept()
 		return FReply::Handled();
 	}
 	FString Error;
-	if (!FVoxelAssetEditing::Commit(*Asset.Get(), CandidateRevision, Candidate.GetValue(), LOCTEXT("RepairTransaction", "Clean Up Part Geometry"), Error))
+	if (!FVoxelAssetEditing::Commit(*Asset.Get(), CandidateRevision, Candidate.GetValue(), LOCTEXT("RepairTransaction", "Clean Up Mesh Geometry"), Error))
 	{
 		Status = FText::FromString(Error);
 		return FReply::Handled();
 	}
 	Candidate.Reset();
+	Comparison->SetActiveWidgetIndex(0);
 	OptionsRevision = Asset->Revision;
 	Status = FVoxelAssetEditing::SaveRecovery(*Asset.Get(), Error) ? LOCTEXT("Applied", "Cleanup applied. Rebuild affected products and save the source.") : FText::FromString(Error);
 	OnSourceChanged.ExecuteIfBound();
@@ -251,7 +205,7 @@ FReply SVoxelAssetGeometryTools::Accept()
 
 FReply SVoxelAssetGeometryTools::ApplyLOD()
 {
-	if (!Asset.IsValid() || Task)
+	if (!Asset.IsValid() || Task || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
 	{
 		return FReply::Handled();
 	}
@@ -274,6 +228,7 @@ FReply SVoxelAssetGeometryTools::ApplyLOD()
 		return FReply::Handled();
 	}
 	Candidate.Reset();
+	Comparison->SetActiveWidgetIndex(0);
 	OptionsRevision = Asset->Revision;
 	Status = FVoxelAssetEditing::SaveRecovery(*Asset.Get(), Error) ? LOCTEXT("LODApplied", "LOD settings applied to the source. Rebuild to generate products.") : FText::FromString(Error);
 	OnSourceChanged.ExecuteIfBound();
@@ -287,19 +242,80 @@ FReply SVoxelAssetGeometryTools::Discard()
 	{
 		Candidate.Reset();
 		Refresh();
+		Comparison->SetActiveWidgetIndex(0);
 		Status = LOCTEXT("Discarded", "Candidate discarded. The source was not changed.");
 	}
 	return FReply::Handled();
 }
 
+FSoftObjectPath SVoxelAssetGeometryTools::GetBuiltMeshPath() const
+{
+	const UVoxelAsset* Source = Asset.Get();
+	if (!Source || !Source->LastBuild.IsSavedFor(Source->Data.Id))
+	{
+		return {};
+	}
+	const FVoxelAssetBuild& Build = Source->LastBuild;
+	const FVoxelAssetProduct* Product = Build.FindProduct(Source->Data.Id, TEXT("SkeletalMesh"));
+	if (!Product)
+	{
+		Product = Build.FindProduct(Source->Data.Id, TEXT("CombinedStaticMesh"));
+	}
+	if (!Product)
+	{
+		Product = Build.FindProduct(Source->Data.Id, TEXT("StaticMesh"));
+	}
+	return Product ? Product->Asset : FSoftObjectPath();
+}
+
+FReply SVoxelAssetGeometryTools::InspectBuiltLODs()
+{
+	UObject* Product = GetBuiltMeshPath().TryLoad();
+	if (Product)
+	{
+		const TArray<UObject*> MeshObjects{Product};
+		FAssetCompilingManager::Get().FinishCompilationForObjects(MeshObjects);
+	}
+	if (!BuiltPreview->SetMesh(Product, LOCTEXT("LastBuild", "Last Build"), BuiltPreview->GetLevel(), false))
+	{
+		Status = LOCTEXT("MissingBuiltLOD", "The saved mesh has no readable render LODs.");
+		return FReply::Handled();
+	}
+	Comparison->SetActiveWidgetIndex(0);
+	Status = LOCTEXT("Inspecting", "Showing the current source and the last saved build of the whole asset.");
+	return FReply::Handled();
+}
+
+FReply SVoxelAssetGeometryTools::PreviewDraftLODs()
+{
+	if (!Asset.IsValid() || Task) return FReply::Handled();
+	FVoxelAssetData Draft = Asset->Data;
+	Draft.LOD = Options->LOD;
+	FString Error;
+	UObject* Mesh = FVoxelAssetBaker::CreateLODPreview(Draft, Error);
+	if (Mesh && BuiltPreview->SetMesh(Mesh, LOCTEXT("Draft", "Draft"), FMath::Max(1, BuiltPreview->GetLevel()), false))
+	{
+		Comparison->SetActiveWidgetIndex(0);
+		Status = LOCTEXT("WholePreview", "Previewing draft LODs for the whole asset.");
+	}
+	else
+	{
+		Status = Error.IsEmpty() ? LOCTEXT("DraftFailed", "Could not create the draft LODs.") : FText::FromString(Error);
+	}
+	return FReply::Handled();
+}
+
+FReply SVoxelAssetGeometryTools::OpenBuiltMesh()
+{
+	UObject* Mesh = GetBuiltMeshPath().TryLoad();
+	UAssetEditorSubsystem* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
+	if (Mesh && Editors) Editors->OpenEditorForAsset(Mesh);
+	return FReply::Handled();
+}
+
 void SVoxelAssetGeometryTools::Open(UVoxelAsset& InAsset, FSimpleDelegate InOnSourceChanged)
 {
-	const bool bLowPoly = InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly;
-	TSharedRef<SWindow> Window = SNew(SWindow)
-		.Title(LOCTEXT("Title", "Geometry & LOD"))
-		.ClientSize(bLowPoly ? FVector2D(1000, 700) : FVector2D(1300, 760));
-	Window->SetContent(SNew(SVoxelAssetGeometryTools).Asset(&InAsset).OnSourceChanged(InOnSourceChanged));
-	FSlateApplication::Get().AddWindow(Window);
+	SAssetAuthoringGeometryPanel::Open(SNew(SVoxelAssetGeometryTools).Asset(&InAsset).OnSourceChanged(InOnSourceChanged));
 }
 
 #undef LOCTEXT_NAMESPACE

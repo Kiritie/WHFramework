@@ -26,6 +26,8 @@
 #include "Asset/AssetModuleStatics.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Character/Components/CharacterMovementComponentBase.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/Pawn.h"
 #include "Main/MainModule.h"
@@ -525,7 +527,7 @@ void UVoxelModule::OnRefresh(
 		{
 			ApplyTask(
 				MoveTemp(InResult));
-		}, ViewSettings.Budget.ResultApplyMilliseconds);
+		}, ViewSettings.Budget.ResultApplyMilliseconds, Observation.bInitialSpawn);
 
 	if (IsAuthority() && !RegionStore.GetDirectoryError().IsEmpty())
 	{
@@ -540,6 +542,12 @@ void UVoxelModule::OnRefresh(
 		return;
 	}
 	const double AfterScheduler = FPlatformTime::Seconds();
+	if (Observation.bInitialSpawn)
+	{
+		// 生效的计划结果先唤醒下一批生产者，避免在网格和碰撞提交之后才补充后台工作。
+		EmergeManager->AdvanceNaturalConsumerWakes(
+			TerrainFrameContext.Deadline(ViewSettings.Budget.AdmissionMilliseconds * 0.5));
+	}
 	const double NetworkDeadline = TerrainFrameContext.Deadline(0.1);
 	const int32 NetworkServiceCount = TerrainNetworkComponents.Num() + (OverlayReplica ? 1 : 0);
 	for (int32 Count = 0; Count < NetworkServiceCount && FPlatformTime::Seconds() < NetworkDeadline; ++Count)
@@ -692,7 +700,8 @@ void UVoxelModule::OnRefresh(
 	const double EmergeStart = FPlatformTime::Seconds();
 
 	EmergeManager->Tick(*CurrentInterest, CurrentInterest->DemandRevision, Now,
-		ViewSettings.Budget.DataAdmissionPerFrame, ViewSettings.Budget.AdmissionMilliseconds, &TerrainFrameContext);
+		ViewSettings.Budget.DataAdmissionPerFrame, ViewSettings.Budget.AdmissionMilliseconds, &TerrainFrameContext,
+		Observation.bInitialSpawn);
 	const auto EmergeAdmission = EmergeManager->GetLastResourceAdmission();
 	if (EmergeAdmission == EVoxelTerrainResourceAdmission::CapacityUnachievable ||
 		EmergeAdmission == EVoxelTerrainResourceAdmission::InvalidRequest)
@@ -788,6 +797,7 @@ void UVoxelModule::OnRefresh(
 		if (GenerationCache)
 		{
 			const FVoxelGenerationCacheStats CacheStats = GenerationCache->GetStats(false);
+			GenerationCache->LogHydrologyProducerWaits();
 			UE_LOG(LogTemp, Display,
 				TEXT("Voxel cache: base=%d natural=%d hydro=%d cave=%d ecology=%d feature=%d structure=%d waits=%llu waitMs=%.2f"),
 				CacheStats.BaseColumns,
@@ -853,11 +863,18 @@ void UVoxelModule::OnTermination(const EPhase InPhase)
 		{
 			RecordRetirementFailure(Error);
 			UE_LOG(LogTemp, Error, TEXT("Voxel world could not be retired during host termination: %s"), *Error);
-			// 持久化失败不能宣称世界已退役；世界正在销毁时仍须在 GC 前释放已排空的导航呈现。
-			if (GetWorld() && GetWorld()->bIsTearingDown && NavigationPresenter &&
-				(bWorldRetirementStarted || NavigationPresenter->TryCloseForWorldStop()))
+			// 宿主销毁无法等待持久化，导航和渲染呈现仍须在 GC 前解除世界引用。
+			if (const UWorld* World = GetWorld(); World && World->bIsTearingDown)
 			{
-				NavigationPresenter->Reset();
+				if (NavigationPresenter && (bWorldRetirementStarted || NavigationPresenter->TryCloseForWorldStop()))
+				{
+					NavigationPresenter->Reset();
+				}
+				FString PresentationError;
+				if (ViewManager && !ViewManager->TryResetForWorldStop(PresentationError))
+				{
+					UE_LOG(LogTemp, Error, TEXT("Voxel view could not be released before world GC: %s"), *PresentationError);
+				}
 			}
 		}
 	}
@@ -1694,7 +1711,7 @@ bool UVoxelModule::TryCountPublishedTerrainMeshes(int32& OutCount, uint64& OutSe
 TMap<FName, FVoxelPlanDiagnostics> UVoxelModule::GetPlanDiagnostics() const
 {
 	TMap<FName, FVoxelPlanDiagnostics> Result;
-	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology"), TEXT("HydrologyTopology"), TEXT("HydrologyPath"), TEXT("HydrologyWaterProfile")};
+	const FName Names[]{TEXT("Hydrology"), TEXT("Cave"), TEXT("Structure"), TEXT("Feature"), TEXT("Ecology"), TEXT("HydrologyTopology"), TEXT("HydrologyPath"), TEXT("HydrologyWaterProfile"), TEXT("HydrologyRegionGraph")};
 	static_assert(UE_ARRAY_COUNT(Names) == static_cast<uint8>(EVoxelGenerationPlanKind::Count));
 	for (uint8 Index = 0; Index < UE_ARRAY_COUNT(Names); ++Index)
 	{
@@ -2137,6 +2154,35 @@ void UVoxelModule::VisitMovementCorridor(TFunctionRef<void(const FIntVector&)> I
 		const FVector Up = Capsule.GetUpVector().GetAbs();
 		const double Radius = Capsule.GetScaledCapsuleRadius();
 		const FVector Extent = (FVector(Radius + 1.) + Up * (Capsule.GetScaledCapsuleHalfHeight() - Radius)) / SectionSize;
+		FVector LowerExtent = Extent;
+		FVector UpperExtent = Extent;
+		FVector GroundUp = FVector::ZeroVector;
+		double GroundGrade = 0.;
+		if (const UCharacterMovementComponent* Movement = Character->GetCharacterMovement(); Movement && Movement->IsMovingOnGround())
+		{
+			// 水平速度不含跨步上探、下落找地面和起跳的位移，提前准备扫掠可能进入的相邻高度层。
+			const FVector Gravity = Movement->GetGravityDirection();
+			const double Step = FMath::Clamp(double(Movement->MaxStepHeight), 0., SectionSize);
+			const double Rise = FMath::Clamp(double(Movement->GetMaxJumpHeightWithJumpTime()), Step, SectionSize);
+			const FVector Down = Gravity * (Step / SectionSize);
+			const FVector Upward = -Gravity * (Rise / SectionSize);
+			LowerExtent -= Down.ComponentMin(Upward);
+			UpperExtent += Down.ComponentMax(Upward);
+			GroundUp = -Gravity;
+			const double FloorZ = FMath::Clamp(double(Movement->GetWalkableFloorZ()), UE_DOUBLE_SMALL_NUMBER, 1.);
+			GroundGrade = FMath::Sqrt(1. - FloorZ * FloorZ) / FloorZ;
+		}
+		else if (const auto* WaterMovement = Cast<UCharacterMovementComponentBase>(Character->GetCharacterMovement());
+			WaterMovement && (WaterMovement->IsSwimming() || WaterMovement->IsFloating()) && !WaterMovement->IsHeadUnderWater())
+		{
+			// 水边跨步会向上扫胶囊，再从落点向下探底；沿水平前瞻也提前请求这些区段。
+			const double ProbeDepth = WaterMovement->GetWaterExitFloorProbeDistance();
+			if (FMath::IsFinite(ProbeDepth) && WaterMovement->MaxStepHeight > 0.f)
+			{
+				LowerExtent.Z += FMath::Clamp(ProbeDepth / SectionSize, 0., 1.);
+				UpperExtent.Z += FMath::Min(double(WaterMovement->MaxStepHeight) / SectionSize, 1.);
+			}
+		}
 		const FVector Travel = MovementLookAhead(Source, ViewSettings.Fine.MaximumPreparationSeconds) / VoxelBlock::Size;
 		const double Length = Travel.GetAbsMax();
 		// 最多前瞻四个区段；较大的胶囊和速度仍由完整保护范围继续调度。
@@ -2147,11 +2193,17 @@ void UVoxelModule::VisitMovementCorridor(TFunctionRef<void(const FIntVector&)> I
 		for (int32 Index = 1; Index <= Steps; ++Index)
 		{
 			const FVector Next = Start + Step * Index;
-			const FVector Min = Previous.ComponentMin(Next) - Extent;
-			const FVector Max = Previous.ComponentMax(Next) + Extent;
+			const FVector CapsuleMin = Previous.ComponentMin(Next) - LowerExtent;
+			const FVector CapsuleMax = Previous.ComponentMax(Next) + UpperExtent;
 			Previous = Next;
-			if (Min.GetMin() < MIN_int32 / VoxelBlock::Size || Max.GetMax() >= MAX_int32 / VoxelBlock::Size ||
-				(Max - Min).GetMax() > 3.) continue;
+			if ((CapsuleMax - CapsuleMin).GetMax() > 3.) continue;
+			// 地面移动速度通常不含连续下台阶的高度变化。沿前瞻距离按可走坡度准备相邻高度层，
+			// 让下一段地面提前进入发布队列。坡度预取最多扩至相邻区段。
+			const double GroundTravel = GroundGrade > 0. ? FVector::VectorPlaneProject(Next - Start, GroundUp).Size() : 0.;
+			const FVector SlopeExtent = GroundUp.GetAbs() * FMath::Min(1., GroundTravel * GroundGrade);
+			const FVector Min = CapsuleMin - SlopeExtent;
+			const FVector Max = CapsuleMax + SlopeExtent;
+			if (Min.GetMin() < MIN_int32 / VoxelBlock::Size || Max.GetMax() >= MAX_int32 / VoxelBlock::Size) continue;
 			for (int32 Z = FMath::FloorToInt(Min.Z); Z <= FMath::FloorToInt(Max.Z); ++Z)
 				for (int32 Y = FMath::FloorToInt(Min.Y); Y <= FMath::FloorToInt(Max.Y); ++Y)
 					for (int32 X = FMath::FloorToInt(Min.X); X <= FMath::FloorToInt(Max.X); ++X)
@@ -2170,11 +2222,10 @@ void UVoxelModule::RefreshMovementSectionDemands()
 {
 	if (!GetWorld() || GetWorld()->GetNetMode() != NM_Standalone) return;
 	const double Now = FPlatformTime::Seconds();
-	VisitMovementCorridor([&](const FIntVector& Section)
+	const auto AddDemand = [&](const FIntVector& Section, const FVoxelTerrainServicePriority& Priority)
 	{
 		const int64 Bottom = int64(Section.Z) * VoxelBlock::Size;
 		if (Bottom >= Manifest.Settings.MaxZ || Bottom + VoxelBlock::Size <= Manifest.Settings.MinZ) return;
-		const auto Priority = GetSectionMovementPriority(Section, {});
 		if (!Priority.SourceStableKey.IsValid()) return;
 		auto& Demand = MovementSectionDemands.FindOrAdd(Section);
 		if (!Demand.Fine.SourceReferences)
@@ -2186,18 +2237,59 @@ void UVoxelModule::RefreshMovementSectionDemands()
 			Demand.Collision.bCollision = Demand.Collision.bFineRender = true;
 			Demand.Collision.bMovementCriticalCollision = Demand.Collision.bMovementCriticalFine = true;
 		}
+		else if (Demand.Frame == GFrameCounter && !FVoxelTerrainWorkSelection::HigherPriority(Priority, Demand.Fine.ServicePriority)) return;
 		Demand.Frame = GFrameCounter;
 		Demand.Fine.ServicePriority = Demand.Collision.ServicePriority = Priority;
 		Demand.Collision.Priority = Priority.SourcePriority;
 		Demand.Collision.DistanceCells = Priority.DistanceCells;
 		Demand.Collision.ForwardScore = Priority.ForwardScore;
+	};
+	VisitMovementCorridor([&](const FIntVector& Section)
+	{
+		AddDemand(Section, GetSectionMovementPriority(Section, {}));
 	});
+	// 未确认的历史区段会阻止服务窗口交接，即使玩家已走出该区段的前瞻范围。
+	for (const auto& Pair : CurrentInterest->Sources)
+	{
+		const auto& Accepted = Pair.Value;
+		const auto& Receipt = Accepted.MovementReceipt;
+		if (!Receipt.bValid || Receipt.WorldEpoch != Epoch ||
+			(Receipt.FirstBlock.Stage != EVoxelFineSafetyStage::History && Receipt.FirstBlock.Stage != EVoxelFineSafetyStage::Connection)) continue;
+		const auto& Live = GetSchedulingSource(Accepted.Source);
+		if (&Live == &Accepted.Source) continue;
+		FVoxelTerrainServicePriority Priority;
+		Priority.Band = EVoxelTerrainServiceBand::P1;
+		Priority.SourceStableKey = Live.Id;
+		Priority.SourcePriority = Accepted.Source.GetSchedulingPriority();
+		for (const FIntVector& Section : Receipt.HandoffDemands)
+		{
+			AddDemand(Section, GetSectionMovementPriority(Section, Priority));
+		}
+	}
 	for (auto It = MovementSectionDemands.CreateIterator(); It; ++It)
 	{
 		if (It.Value().Frame == GFrameCounter) continue;
 		if (ResidencyManager && !CurrentInterest->Exact.Contains(It.Key())) ResidencyManager->RequestRetirement(It.Key());
 		It.RemoveCurrent();
 	}
+}
+
+int32 UVoxelModule::ScanMovementSectionDemands(int32& InOutCursor, const int32 InLimit, const double InDeadline,
+	TFunctionRef<void(const FIntVector&)> InVisit) const
+{
+	const int32 End = MovementSectionDemands.GetMaxIndex();
+	const int32 Limit = FMath::Min(InLimit, End);
+	if (InOutCursor >= End) InOutCursor = 0;
+	int32 Scans = 0;
+	while (Scans < Limit && FPlatformTime::Seconds() < InDeadline)
+	{
+		// 游标记录下次检查的位置；即使区段已移除，空位也计入本轮预算。
+		const FSetElementId Id = FSetElementId::FromInteger(InOutCursor);
+		if (++InOutCursor == End) InOutCursor = 0;
+		++Scans;
+		if (MovementSectionDemands.IsValidId(Id)) InVisit(MovementSectionDemands.Get(Id).Key);
+	}
+	return Scans;
 }
 
 void UVoxelModule::VisitMovementSectionDemands(TFunctionRef<bool(const FIntVector&, const FVoxelFineShardDemand&)> InVisit) const
@@ -2941,8 +3033,9 @@ void UVoxelModule::RefreshInterest(
 			}
 			else
 			{
+				const bool bPrioritiesChanged = CurrentInterest->PriorityRevision != DesiredInterest->PriorityRevision;
 				CommitTerrainInterest(DesiredInterest);
-				ViewManager->RefreshTaskPriorities();
+				if (bPrioritiesChanged) ViewManager->RefreshTaskPriorities();
 			}
 		}
 		// 不清除执行期间新产生的移动请求，避免连续行走丢失末次位置。
@@ -3287,8 +3380,14 @@ void UVoxelModule::CommitTerrainInterest(TSharedPtr<const FVoxelInterestSet, ESP
 	CurrentInterest = MoveTemp(InSnapshot);
 	if (CurrentInterest->PlanningWorkReceipt) CurrentInterest->PlanningWorkReceipt->Resolve(true);
 	InterestRuntime = DesiredInterestRuntime;
-	check(InterestRevision < MAX_uint64);
-	++InterestRevision;
+	if (CurrentInterest->PublicationInputs != PreviousInterest->PublicationInputs ||
+		CurrentInterest->PublicationRevision != PreviousInterest->PublicationRevision ||
+		CurrentInterest->PriorityRevision != PreviousInterest->PriorityRevision ||
+		CurrentInterest->DemandRevision != PreviousInterest->DemandRevision)
+	{
+		check(InterestRevision < MAX_uint64);
+		++InterestRevision;
+	}
 	for (auto& Pair : Sources)
 	{
 		if (const auto* Accepted = CurrentInterest->Sources.Find(Pair.Key))
@@ -3385,12 +3484,23 @@ bool UVoxelModule::IsTerrainSafeAt(const FGuid& InSource, const FBox& InWorldBou
 				const bool bVisualReady = !bRequiresVisual || ViewManager->IsLatestFinePresented(Key);
 				if (!bCollisionReady || !bVisualReady)
 				{
-					UE_CLOG(FParse::Param(FCommandLine::Get(), TEXT("TerrainStartupStageDetails")), LogTemp, Display, TEXT("Movement terrain unavailable: section=%s collision=%d fine=%d"),
-						*Key.ToString(), bCollisionReady, bVisualReady);
+					UE_CLOG(FParse::Param(FCommandLine::Get(), TEXT("TerrainMovementCoverageDetails")) ||
+						FParse::Param(FCommandLine::Get(), TEXT("TerrainStartupStageDetails")), LogTemp, Display,
+						TEXT("Movement terrain unavailable: section=%s collision=%d fine=%d movementDemand=%d bounds=%s"),
+						*Key.ToString(), bCollisionReady, bVisualReady, MovementSectionDemands.Contains(Key), *InWorldBounds.ToString());
 					return false;
 				}
 			}
 	return true;
+}
+
+bool UVoxelModule::TrySampleFluid(const FIntVector& InCell, bool& bOutFluid) const
+{
+	bOutFluid = false;
+	if (!IsReady()) return false;
+	if (Runtime->TryIsFluid(InCell, bOutFluid)) return true;
+	return ViewManager && GetWorld() && GetWorld()->GetNetMode() == NM_Standalone &&
+		ViewManager->TrySamplePresentedFluid(InCell, bOutFluid);
 }
 
 void UVoxelModule::LogTerrainGeometryHistogram() const

@@ -367,7 +367,9 @@ EVoxelTerrainResourceAdmission FVoxelTerrainResources::TryAcquire(const FVoxelGe
 	}
 	const uint64 InputBytes = InPool == EVoxelTerrainResourcePool::Input ? InBytes : 0;
 	const uint64 Handles = uint64(InReservedSplits + 1) * TerrainLeaseHandleBytes();
-	if (!PrepareEntries(InReservedSplits + 1, InputBytes + Handles))
+	// QueryAcquire 已在同一把锁内核对所有容量，只有需要扩页时才准备新槽位。
+	const int64 RequiredEntries = int64(State.LeaseCount) + State.ReservedSplitCount + InReservedSplits + 1;
+	if (RequiredEntries > EntryCapacity && !PrepareEntries(InReservedSplits + 1, InputBytes + Handles))
 	{
 		return EVoxelTerrainResourceAdmission::CapacityBlocked;
 	}
@@ -377,8 +379,9 @@ EVoxelTerrainResourceAdmission FVoxelTerrainResources::TryAcquire(const FVoxelGe
 	State.LeaseHandleBytes += Handles;
 	++State.LeaseCount;
 	State.ReservedSplitCount += InReservedSplits;
-	OutLease = MakeShared<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>(AsShared(), Serial);
 	AdvanceVersion();
+	Lock.Unlock();
+	OutLease = MakeShared<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>(AsShared(), Serial);
 	return EVoxelTerrainResourceAdmission::Granted;
 }
 
@@ -540,6 +543,7 @@ TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> FVoxelTerrainResourc
 	++State.LeaseCount;
 	// Payload 总量不变；新句柄和账本节点仍须预授予独立的 Input 容量。
 	AdvanceVersion();
+	Lock.Unlock();
 	return MakeShared<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>(AsShared(), ChildSerial);
 }
 

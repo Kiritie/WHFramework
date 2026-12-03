@@ -184,6 +184,7 @@ public:
 	TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> CapturePresentedSnapshot() const;
 	bool IsFinePresented(const FIntVector& InSection) const;
 	bool IsLatestFinePresented(const FIntVector& InSection) const;
+	bool TrySamplePresentedFluid(const FIntVector& InCell, bool& bOutFluid) const;
 	bool IsFineGeometryPrepared(const FIntVector& InSection) const;
 	bool IsFinePresentationCurrent(const FVoxelFineOwnerEvidence& InEvidence) const;
 	TSharedPtr<const FVoxelFineShardGeometry, ESPMode::ThreadSafe> FindFineCollisionGeometry(
@@ -365,6 +366,7 @@ private:
 	FFineShardWorkQueue FineShardWorkQueues[int32(EVoxelTerrainServiceBand::Count)];
 	int32 FineShardReadyCount = 0;
 	int32 NextFineAdmissionBand = 1;
+	int32 FineMovementAdmissionCursor = 0;
 	uint64 FineShardScanSerial = 0;
 	uint64 FineShardAdmissionScans = 0;
 	uint64 FineShardAdmissionAttempts = 0;
@@ -567,18 +569,16 @@ private:
 	};
 	struct FPublicationSources
 	{
-		bool bScoped = false;
-		TArray<FBox> ScopeBoxes;
 		TArray<FVoxelCoverageRect> RecheckCoverageRects;
 	};
 	bool NeedsInitialPublication(const FVoxelPublishGroupKey& InKey, FVoxelViewSourceId InSource, bool bInVisible) const;
 	FVoxelGameThreadContinuation PublishInitialSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
 	FVoxelGameThreadContinuation PublishDynamicSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
-	FVoxelGameThreadContinuation GatherPresentedCoarseSpansSteps(const FVoxelCoverageRect& Rect, const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys,
+	FVoxelGameThreadContinuation GatherPresentedCoarseSpansSteps(const IVoxelTerrainPresentedSnapshot& Snapshot,
+		const FVoxelCoverageRect& Rect, const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys,
 		const TSet<FVoxelMacroTileKey>& LocalMacroKeys, TArray<FBox>& Spans) const;
-	FVoxelGameThreadContinuation UpdatePublicationCoverageSteps(const FPublicationSources& InSources, const FGuid& InGroup, FVoxelViewSourceId InSource,
-		TArray<FBox> InBoxes, TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommon = nullptr, bool bInRetainPresented = false,
-		bool bInKeepRetainedLocal = true);
+	FVoxelGameThreadContinuation UpdatePublicationCoverageSteps(const FGuid& InGroup, FVoxelViewSourceId InSource,
+		TArray<FBox> InBoxes, TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommon = nullptr, bool bInRetainPresented = false);
 	void ResolveCoverageVisibility();
 	FVoxelGameThreadContinuation ResolveInitialLayoutSteps();
 

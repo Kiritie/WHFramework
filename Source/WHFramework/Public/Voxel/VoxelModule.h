@@ -205,6 +205,7 @@ public:
 	void AbandonTerrainInterest(const FVoxelInterestSet& InSnapshot);
 	void NotifyTerrainSectionReplacement(const FIntVector& InSection, uint64 InWorldEpoch);
 	bool IsTerrainSafeAt(const FGuid& InSource, const FBox& InWorldBounds, bool bInRequireLocalVisual = false) const;
+	bool TrySampleFluid(const FIntVector& InCell, bool& bOutFluid) const;
 	FVoxelWorldRuntime* GetRuntime();
 	const FVoxelWorldRuntime* GetRuntime() const;
 	bool CaptureFineOverlays(const FVoxelGenerationBounds& InBounds, FVoxelFineOverlayCapture& OutCapture, FString& OutError,
@@ -292,6 +293,7 @@ public:
 	FVoxelTerrainServicePriority GetSectionMovementPriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const;
 	void VisitMovementSections(TFunctionRef<void(const FIntVector&)> InVisit) const;
 	bool HasMovementSectionDemands() const { return !MovementSectionDemands.IsEmpty(); }
+	int32 ScanMovementSectionDemands(int32& InOutCursor, int32 InLimit, double InDeadline, TFunctionRef<void(const FIntVector&)> InVisit) const;
 	void VisitMovementSectionDemands(TFunctionRef<bool(const FIntVector&, const FVoxelFineShardDemand&)> InVisit) const;
 	const FVoxelExactDemand* FindMovementCollisionDemand(const FIntVector& InSection) const;
 	const FVoxelFineShardDemand* FindMovementFineDemand(const FVoxelFineShardKey& InKey) const;

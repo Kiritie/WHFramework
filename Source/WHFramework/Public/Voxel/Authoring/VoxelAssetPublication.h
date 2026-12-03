@@ -62,7 +62,7 @@ struct WHFRAMEWORK_API FVoxelAssetPublicationSettings
 };
 
 /** Shared directory template, remapped to the source asset's content mount. */
-UCLASS(BlueprintType, Config = Game, DefaultConfig, meta = (DisplayName = "Voxel"))
+UCLASS(BlueprintType, Config = Game, DefaultConfig, meta = (DisplayName = "Voxel Publication"))
 class WHFRAMEWORK_API UVoxelAssetPublicationDefaults : public UDeveloperSettings
 {
 	GENERATED_BODY()
@@ -70,7 +70,7 @@ class WHFRAMEWORK_API UVoxelAssetPublicationDefaults : public UDeveloperSettings
 public:
 	virtual FName GetCategoryName() const override
 	{
-		return TEXT("WHFramework");
+		return TEXT("Asset");
 	}
 
 	UPROPERTY(Config, EditAnywhere, Category = "Publication", meta = (ContentDir))

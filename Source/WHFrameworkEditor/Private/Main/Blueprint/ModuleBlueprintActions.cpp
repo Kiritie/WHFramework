@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Main/Blueprint/ModuleBlueprintActions.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 
 #include "Main/MainEditor.h"
 #include "Main/Base/ModuleBlueprint.h"
@@ -14,6 +15,7 @@ FModuleBlueprintActions::FModuleBlueprintActions(EAssetTypeCategories::Type InAs
 	AssetName = NSLOCTEXT("AssetTypeActions", "ModuleBlueprintActions", "Module Blueprint");
 	AssetColor = FColor(0, 96, 128);
 	AssetClass = UModuleBlueprint::StaticClass();
+	SubMenus = {FrameworkAssetCategories::Modules()};
 	FactoryClass = UModuleBlueprintFactory::StaticClass();
 }
 

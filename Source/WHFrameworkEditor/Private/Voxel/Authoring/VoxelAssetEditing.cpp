@@ -13,6 +13,7 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
+#include "Misc/Base64.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Compression.h"
 #include "Misc/Change.h"
@@ -41,13 +42,65 @@ namespace VoxelAssetEditingPrivate
 	constexpr int32 MaxHistory = 2048;
 	constexpr int64 MaxHistoryBytes = 32ll * 1024ll * 1024ll;
 	constexpr int64 MaxSourceJsonBytes = 256ll * 1024ll * 1024ll;
-	constexpr int64 MaxPolygonJsonBytes = 128ll * 1024ll * 1024ll;
-	constexpr int64 MaxPolygonAssemblyJsonBytes = 1024ll * 1024ll;
+	constexpr int64 MaxPartJsonBytes = 128ll * 1024ll * 1024ll;
+	constexpr int64 MaxManifestBytes = 1024ll * 1024ll;
+	constexpr int64 MaxReferencePixelsBytes = 128ll * 1024ll * 1024ll;
 	constexpr const TCHAR* TransferManifestFilename = TEXT("manifest.json");
 	constexpr uint8 SnapshotMagic[] = {'V', 'X', 'S', 'N', 'A', 'P', '0', '1'};
+	constexpr int32 PortablePackageFormat = 3;
 
-	bool ReadPolygonWeights(const FString& InFilename, const TArray<FAnimationAuthoringBone>& InBones,
-		FVoxelAssetPolygonSurface& InOutSurface, FString& OutError);
+	bool IsSourceTexturePixels(const FProperty& Property)
+	{
+		return Property.GetOwnerStruct() == FAssetSourceTexture::StaticStruct() &&
+			Property.GetFName() == GET_MEMBER_NAME_CHECKED(FAssetSourceTexture, Pixels);
+	}
+
+	const FJsonObjectConverter::CustomExportCallback ExportReferencePixels = FJsonObjectConverter::CustomExportCallback::CreateLambda(
+		[](FProperty* Property, const void* Value) -> TSharedPtr<FJsonValue>
+		{
+			if (IsSourceTexturePixels(*Property))
+			{
+				const TArray<uint8>& Pixels = *static_cast<const TArray<uint8>*>(Value);
+				return MakeShared<FJsonValueString>(FBase64::Encode(Pixels));
+			}
+			return nullptr;
+		});
+
+	const FJsonObjectConverter::CustomImportCallback ImportReferencePixels = FJsonObjectConverter::CustomImportCallback::CreateLambda(
+		[](const TSharedPtr<FJsonValue>& JsonValue, FProperty* Property, void* Value)
+		{
+			const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+			const TSharedPtr<FJsonObject>* TextureObject = nullptr;
+			if (!StructProperty || StructProperty->Struct != FAssetSourceTexture::StaticStruct() ||
+				!JsonValue->TryGetObject(TextureObject) || !TextureObject || !TextureObject->IsValid())
+			{
+				return false;
+			}
+
+			FString Encoded;
+			if (!(*TextureObject)->TryGetStringField(TEXT("pixels"), Encoded))
+			{
+				return false;
+			}
+
+			FAssetSourceTexture Texture;
+			if (Encoded.Len() > ((MaxReferencePixelsBytes + 2) / 3) * 4 ||
+				(!Encoded.IsEmpty() && !FBase64::Decode(Encoded, Texture.Pixels)) ||
+				Texture.Pixels.Num() > MaxReferencePixelsBytes)
+			{
+				return false;
+			}
+
+			// The converter checks for a JSON array before calling an import callback on an array property.
+			TMap<FJsonObject::FStringType, TSharedPtr<FJsonValue>> Fields = (*TextureObject)->Values;
+			Fields.Remove(TEXT("pixels"));
+			if (!FJsonObjectConverter::JsonAttributesToUStruct(Fields, FAssetSourceTexture::StaticStruct(), &Texture))
+			{
+				return false;
+			}
+			*static_cast<FAssetSourceTexture*>(Value) = MoveTemp(Texture);
+			return true;
+		});
 
 	// Weight-file v1 uses signed fixed-point coordinates and explicit little-endian integers.
 	int64 QuantizeBindingValue(double InValue)
@@ -79,25 +132,6 @@ namespace VoxelAssetEditingPrivate
 		uint8 Result[16];
 		Digest.Final(Result);
 		return BytesToHex(Result, UE_ARRAY_COUNT(Result));
-	}
-
-	FString PolygonBindingFingerprint(const FVoxelAssetPolygonSurface& InSurface)
-	{
-		TArray<uint8> Bytes;
-		Bytes.Reserve(2 * sizeof(uint32) + InSurface.Vertices.Num() * 3 * sizeof(int64) + InSurface.Indices.Num() * sizeof(uint32));
-		FMemoryWriter Writer(Bytes, true);
-		uint32 Vertices = InSurface.Vertices.Num();
-		uint32 Indices = InSurface.Indices.Num();
-		Writer << Vertices << Indices;
-		for (const FVoxelAssetSurfaceVertex& Vertex : InSurface.Vertices)
-		{
-			WriteBindingVector(Writer, Vertex.PositionCm);
-		}
-		for (uint32 Index : InSurface.Indices)
-		{
-			Writer << Index;
-		}
-		return BindingDigest(Bytes);
 	}
 
 	FString RigBindingFingerprint(const TArray<FAnimationAuthoringBone>& InBones)
@@ -213,40 +247,6 @@ namespace VoxelAssetEditingPrivate
 		uint8 Bytes[16];
 		Digest.Final(Bytes);
 		OutHash = BytesToHex(Bytes, 16);
-		return true;
-	}
-
-	bool ReadSnapshotMode(const TSharedRef<FJsonObject>& InRoot, EVoxelAssetRenderMode& OutMode, FString& OutError)
-	{
-		OutMode = EVoxelAssetRenderMode::Pixel;
-		if (!InRoot->HasField(TEXT("rendering")))
-		{
-			return true;
-		}
-		const TSharedPtr<FJsonObject>* Rendering = nullptr;
-		if (!InRoot->TryGetObjectField(TEXT("rendering"), Rendering))
-		{
-			OutError = TEXT("Snapshot rendering settings are invalid.");
-			return false;
-		}
-		// 旧 mode 是体素数据的显示偏好，旧快照始终使用像素几何。
-		if (!(*Rendering)->HasField(TEXT("creationMode")))
-		{
-			return true;
-		}
-		FString Mode;
-		if (!(*Rendering)->TryGetStringField(TEXT("creationMode"), Mode))
-		{
-			OutError = TEXT("Snapshot creation mode is invalid.");
-			return false;
-		}
-		const int64 ModeValue = StaticEnum<EVoxelAssetRenderMode>()->GetValueByNameString(Mode);
-		if (ModeValue != static_cast<int64>(EVoxelAssetRenderMode::Pixel) && ModeValue != static_cast<int64>(EVoxelAssetRenderMode::LowPoly))
-		{
-			OutError = TEXT("Snapshot creation mode is invalid.");
-			return false;
-		}
-		OutMode = static_cast<EVoxelAssetRenderMode>(ModeValue);
 		return true;
 	}
 
@@ -503,10 +503,6 @@ void FVoxelAssetEditing::Normalize(FVoxelAssetData& InOutData)
 		{
 			Cell.Weights.Sort([](const FVoxelAssetWeight& Left, const FVoxelAssetWeight& Right) { return Left.Bone.ToString() < Right.Bone.ToString(); });
 		}
-		for (FVoxelAssetSurfaceVertex& Vertex : Part.PolygonSurface.Vertices)
-		{
-			Vertex.Weights.Sort([](const FVoxelAssetWeight& Left, const FVoxelAssetWeight& Right) { return Left.Bone < Right.Bone; });
-		}
 		for (FVoxelAssetCuboid& Voxel : Part.Cuboids)
 		{
 			Voxel.Weights.Sort([](const FVoxelAssetWeight& Left, const FVoxelAssetWeight& Right) { return Left.Bone.ToString() < Right.Bone.ToString(); });
@@ -534,39 +530,54 @@ void FVoxelAssetEditing::Normalize(FVoxelAssetData& InOutData)
 	}
 }
 
-FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData)
+FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bIncludeEmbeddedImages, bool bIncludeStaticFoliageWind)
 {
 	FVoxelAssetData Normalized = InData;
+	if (!bIncludeEmbeddedImages)
+	{
+		Normalized.References.RemoveAll([](const FVoxelAssetReference& Reference) { return Reference.EmbeddedTexture.HasPixels(); });
+	}
 	Normalize(Normalized);
+	// Preserve the serialized LOD representation used by saved build and recovery checksums.
+	Normalized.LOD.PrepareLegacyFingerprint();
 	TArray<uint8> Bytes;
 	FMemoryWriter Writer(Bytes, true);
 	class FSourceFingerprintArchive final : public FObjectAndNameAsStringProxyArchive
 	{
 	public:
-		FSourceFingerprintArchive(FArchive& InInner, bool bInHasPolygonData, bool bInStaticFoliageWind)
-			: FObjectAndNameAsStringProxyArchive(InInner, false), bHasPolygonData(bInHasPolygonData), bStaticFoliageWind(bInStaticFoliageWind)
+		FSourceFingerprintArchive(FArchive& InInner, bool bInHasPolygonData, bool bInStaticFoliageWind, bool bInHasEmbeddedImages)
+			: FObjectAndNameAsStringProxyArchive(InInner, false), bHasPolygonData(bInHasPolygonData), bStaticFoliageWind(bInStaticFoliageWind), bHasEmbeddedImages(bInHasEmbeddedImages)
 		{
 		}
 
 		virtual bool ShouldSkipProperty(const FProperty* InProperty) const override
 		{
 			// 空的多边形字段不改变既有像素源及快照的指纹。
-			return (!bHasPolygonData && InProperty->GetOwnerStruct() == FVoxelAssetPart::StaticStruct() &&
+			return (InProperty->GetOwnerStruct() == FVoxelAssetLOD::StaticStruct() &&
+				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetLOD, Levels)) ||
+				(!bHasPolygonData && InProperty->GetOwnerStruct() == FVoxelAssetPart::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, PolygonSurface)) ||
 				(!bStaticFoliageWind && InProperty->GetOwnerStruct() == FVoxelAssetData::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetData, bStaticFoliageWind)) ||
+				(!bHasEmbeddedImages && InProperty->GetOwnerStruct() == FVoxelAssetReference::StaticStruct() &&
+					InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetReference, EmbeddedTexture)) ||
 				FObjectAndNameAsStringProxyArchive::ShouldSkipProperty(InProperty);
 		}
 
 	private:
 		bool bHasPolygonData;
 		bool bStaticFoliageWind;
+		bool bHasEmbeddedImages;
 	};
 	const bool bHasPolygonData = Normalized.Parts.ContainsByPredicate([](const FVoxelAssetPart& Part)
 	{
 		return Part.PolygonSurface.Palette.IsValid() || !Part.PolygonSurface.Vertices.IsEmpty() || !Part.PolygonSurface.Indices.IsEmpty();
 	});
-	FSourceFingerprintArchive Archive(Writer, bHasPolygonData, Normalized.bStaticFoliageWind);
+	const bool bHasEmbeddedImages = Normalized.References.ContainsByPredicate([](const FVoxelAssetReference& Reference)
+	{
+		return !Reference.EmbeddedTexture.Pixels.IsEmpty();
+	});
+	FSourceFingerprintArchive Archive(Writer, bHasPolygonData, bIncludeStaticFoliageWind && Normalized.bStaticFoliageWind, bHasEmbeddedImages);
 	FVoxelAssetData::StaticStruct()->SerializeItem(Archive, &Normalized, nullptr);
 	FMD5 Digest;
 	Digest.Update(Bytes.GetData(), Bytes.Num());
@@ -658,8 +669,6 @@ bool FVoxelAssetEditing::Validate(const FVoxelAssetData& InData, FString& OutErr
 		}
 	}
 	int64 TotalCells = 0;
-	int64 TotalSurfaceVertices = 0;
-	int64 TotalSurfaceIndices = 0;
 	TSet<FGuid> PartIds;
 	for (const FVoxelAssetPart& Part : InData.Parts)
 	{
@@ -699,67 +708,8 @@ bool FVoxelAssetEditing::Validate(const FVoxelAssetData& InData, FString& OutErr
 		const FVoxelAssetPolygonSurface& Surface = Part.PolygonSurface;
 		if (!Surface.Vertices.IsEmpty() || !Surface.Indices.IsEmpty() || Surface.Palette.IsValid())
 		{
-			TotalSurfaceVertices += Surface.Vertices.Num();
-			TotalSurfaceIndices += Surface.Indices.Num();
-			if (Surface.Vertices.IsEmpty() || Surface.Indices.IsEmpty() || Surface.Indices.Num() % 3 != 0 ||
-				TotalSurfaceVertices > Limits.MaxVertices || TotalSurfaceIndices > int64(Limits.MaxVertices) * 6 ||
-				!PaletteIds.Contains(Surface.Palette))
-			{
-				OutError = TEXT("Polygon source has invalid geometry counts, missing palette, or exceeds capacity");
-				return false;
-			}
-			for (const FVoxelAssetSurfaceVertex& Vertex : Surface.Vertices)
-			{
-				if (InCancel && InCancel->Load())
-				{
-					OutError = TEXT("Source validation cancelled");
-					return false;
-				}
-				if (Vertex.PositionCm.ContainsNaN() || Vertex.PositionCm.GetAbsMax() > 1000000.0 ||
-					Vertex.Normal.ContainsNaN() || !Vertex.Normal.IsNormalized() ||
-					!FMath::IsFinite(Vertex.UV.X) || !FMath::IsFinite(Vertex.UV.Y) || Vertex.Weights.Num() > 4)
-				{
-					OutError = TEXT("Polygon vertex has invalid position, normal, UV or influence count");
-					return false;
-				}
-				float Sum = 0.0f;
-				TSet<FGuid> WeightedBones;
-				for (const FVoxelAssetWeight& Influence : Vertex.Weights)
-				{
-					if (!BoneIds.Contains(Influence.Bone) || WeightedBones.Contains(Influence.Bone) ||
-						!FMath::IsFinite(Influence.Weight) || Influence.Weight <= 0.0f)
-					{
-						OutError = TEXT("Invalid polygon skin influence");
-						return false;
-					}
-					WeightedBones.Add(Influence.Bone);
-					Sum += Influence.Weight;
-				}
-				if (!Vertex.Weights.IsEmpty() && !FMath::IsNearlyEqual(Sum, 1.0f, 0.001f))
-				{
-					OutError = TEXT("Polygon skin weights must sum to one");
-					return false;
-				}
-			}
-			for (int32 Index = 0; Index < Surface.Indices.Num(); Index += 3)
-			{
-				const int32 First = Surface.Indices[Index];
-				const int32 Second = Surface.Indices[Index + 1];
-				const int32 Third = Surface.Indices[Index + 2];
-				if (!Surface.Vertices.IsValidIndex(First) || !Surface.Vertices.IsValidIndex(Second) || !Surface.Vertices.IsValidIndex(Third) ||
-					First == Second || Second == Third || Third == First)
-				{
-					OutError = TEXT("Polygon source has a missing or repeated triangle index");
-					return false;
-				}
-				const FVector A = Surface.Vertices[Second].PositionCm - Surface.Vertices[First].PositionCm;
-				const FVector B = Surface.Vertices[Third].PositionCm - Surface.Vertices[First].PositionCm;
-				if (FVector::CrossProduct(A, B).SizeSquared() <= UE_DOUBLE_SMALL_NUMBER * UE_DOUBLE_SMALL_NUMBER)
-				{
-					OutError = TEXT("Polygon source has a triangle with zero area");
-					return false;
-				}
-			}
+			OutError = TEXT("This legacy polygon source cannot build voxel geometry. Migrate its published mesh or import an FBX into a Character Asset.");
+			return false;
 		}
 		TArray<const FVoxelAssetCuboid*> SortedCuboids;
 		for (const FVoxelAssetCuboid& Voxel : Part.Cuboids)
@@ -920,6 +870,7 @@ bool FVoxelAssetEditing::Validate(const FVoxelAssetData& InData, FString& OutErr
 			return false;
 		}
 	}
+	int64 EmbeddedImageBytes = 0;
 	for (const FVoxelAssetReference& Reference : InData.References)
 	{
 		if (!Unique(Reference.Id))
@@ -930,6 +881,17 @@ bool FVoxelAssetEditing::Validate(const FVoxelAssetData& InData, FString& OutErr
 			Reference.SizeCm.X > 100000.0 || Reference.SizeCm.Y > 100000.0)
 		{
 			OutError = TEXT("Invalid reference image transform");
+			return false;
+		}
+		const FAssetSourceTexture& Texture = Reference.EmbeddedTexture;
+		EmbeddedImageBytes += Texture.Pixels.Num();
+		const bool bHasEmbeddedSource = Texture.HasPixels() || Texture.Width != 0 || Texture.Height != 0 || Texture.Format != TSF_Invalid;
+		const bool bInvalidPixels = bHasEmbeddedSource && (Texture.Format != TSF_BGRA8 ||
+			Texture.Width <= 0 || Texture.Width > 16384 || Texture.Height <= 0 || Texture.Height > 16384 ||
+			static_cast<int64>(Texture.Width) * Texture.Height * sizeof(FColor) != Texture.Pixels.Num() || !Reference.Texture.IsNull());
+		if (bInvalidPixels || EmbeddedImageBytes > MaxReferencePixelsBytes)
+		{
+			OutError = TEXT("Invalid embedded reference image or the reference images exceed the 128 MiB total pixel limit.");
 			return false;
 		}
 	}
@@ -964,59 +926,6 @@ bool FVoxelAssetEditing::Validate(const FVoxelAssetData& InData, FString& OutErr
 		return false;
 	}
 	return true;
-}
-
-bool FVoxelAssetEditing::ValidateForMode(const FVoxelAssetData& InData, EVoxelAssetRenderMode InMode, FString& OutError, const TAtomic<bool>* InCancel)
-{
-	for (const FVoxelAssetPart& Part : InData.Parts)
-	{
-		if (InMode == EVoxelAssetRenderMode::LowPoly && (!Part.Cells.IsEmpty() || !Part.Cuboids.IsEmpty() || Part.bVariableSizeVoxels))
-		{
-			OutError = TEXT("Low Poly assets require vertex and triangle source. Replace legacy voxel geometry with a polygon surface.");
-			return false;
-		}
-		if (InMode == EVoxelAssetRenderMode::Pixel && (!Part.PolygonSurface.Vertices.IsEmpty() ||
-			!Part.PolygonSurface.Indices.IsEmpty() || Part.PolygonSurface.Palette.IsValid()))
-		{
-			OutError = TEXT("Pixel assets only accept grid cells or cuboids. Create a Low Poly asset to import a polygon surface.");
-			return false;
-		}
-	}
-	return Validate(InData, OutError, InCancel);
-}
-
-bool FVoxelAssetEditing::SupportsEdit(EVoxelAssetRenderMode InMode, EVoxelAssetEdit InEdit)
-{
-	if (InMode != EVoxelAssetRenderMode::LowPoly)
-	{
-		return true;
-	}
-	switch (InEdit)
-	{
-	case EVoxelAssetEdit::FillBox:
-	case EVoxelAssetEdit::EraseBox:
-	case EVoxelAssetEdit::PaintBox:
-	case EVoxelAssetEdit::SetCells:
-	case EVoxelAssetEdit::EraseCells:
-	case EVoxelAssetEdit::FloodPaint:
-	case EVoxelAssetEdit::DrawLine:
-	case EVoxelAssetEdit::ResamplePart:
-	case EVoxelAssetEdit::TransformCells:
-	case EVoxelAssetEdit::CopyCells:
-	case EVoxelAssetEdit::ExtrudeCells:
-	case EVoxelAssetEdit::MirrorCells:
-	case EVoxelAssetEdit::BindCells:
-	case EVoxelAssetEdit::PackPartCuboids:
-	case EVoxelAssetEdit::UnpackPartCuboids:
-	case EVoxelAssetEdit::AddCuboid:
-	case EVoxelAssetEdit::ReplaceCuboid:
-	case EVoxelAssetEdit::EraseCuboidRegion:
-	case EVoxelAssetEdit::PaintCuboidRegion:
-	case EVoxelAssetEdit::BindCuboidRegion:
-		return false;
-	default:
-		return true;
-	}
 }
 
 bool FVoxelAssetEditing::CheckLocks(const FVoxelAssetData& InBefore, const FVoxelAssetData& InAfter, bool bInAllowUnlock, FString& OutError)
@@ -1055,17 +964,6 @@ bool FVoxelAssetEditing::CheckLocks(const FVoxelAssetData& InBefore, const FVoxe
 				continue;
 			}
 			RequiredParts.Add(Part.Id);
-			if (!Part.PolygonSurface.Vertices.IsEmpty())
-			{
-				RequiredPalette.Add(Part.PolygonSurface.Palette);
-				for (const FVoxelAssetSurfaceVertex& Vertex : Part.PolygonSurface.Vertices)
-				{
-					for (const FVoxelAssetWeight& Weight : Vertex.Weights)
-					{
-						RequiredBones.Add(Weight.Bone);
-					}
-				}
-			}
 			for (const FVoxelAssetCell& Cell : Part.Cells)
 			{
 				RequiredPalette.Add(Cell.Palette);
@@ -1368,10 +1266,10 @@ bool FVoxelAssetEditing::Stage(const FVoxelAssetData& InData, const TArray<FVoxe
 	return true;
 }
 
-bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices, bool bUseCurrentSource)
+bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices)
 {
-	const UVoxelAsset* Template = bUseCurrentSource ? &InAsset : InPreset.TemplateAsset.LoadSynchronous();
-	if (!Template || (!bUseCurrentSource && (Template == &InAsset || Template->GetOutermost()->IsDirty())))
+	const UVoxelAsset* Template = InPreset.TemplateAsset.LoadSynchronous();
+	if (!Template || Template == &InAsset || Template->GetOutermost()->IsDirty())
 	{
 		OutError = TEXT("Choose a saved preset with a different, saved voxel source asset.");
 		return false;
@@ -1394,7 +1292,6 @@ bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const 
 		}
 		ParameterNames.Add(Parameter.Name);
 		PaletteNames.Add(Parameter.PaletteName);
-		if (bUseCurrentSource && MatchingPalettes == 0) continue;
 		if (!Palette || !Color)
 		{
 			OutError = TEXT("Preset color parameters must have unique names and refer to distinct palettes in the candidate model.");
@@ -1414,10 +1311,6 @@ bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const 
 		PartParameterNames.Add(Parameter.Name);
 		const FName* Choice = InPartChoices ? InPartChoices->Find(Parameter.Name) : nullptr;
 		const FName Selected = Choice ? *Choice : Parameter.DefaultOption;
-		if (bUseCurrentSource && Selected.IsNone())
-		{
-			continue;
-		}
 		TSet<FName> OptionNames;
 		TSet<FName> GroupParts;
 		TSet<FName> SelectedParts;
@@ -1466,7 +1359,7 @@ bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const 
 			}
 		}
 	}
-	if (!ValidateForMode(Candidate, InAsset.GetRenderMode(), OutError) || !ValidateManagedPaths(InAsset, Candidate, OutError) || !CheckLocks(InAsset.Data, Candidate, false, OutError)) return false;
+	if (!Validate(Candidate, OutError) || !ValidateManagedPaths(InAsset, Candidate, OutError) || !CheckLocks(InAsset.Data, Candidate, false, OutError)) return false;
 	OutCandidate = MoveTemp(Candidate);
 	OutError.Reset();
 	return true;
@@ -1484,7 +1377,7 @@ bool FVoxelAssetEditing::Commit(UVoxelAsset& InAsset, const FGuid& InExpectedRev
 		OutError = TEXT("The source changed; create a new candidate against the current revision");
 		return false;
 	}
-	if (!ValidateForMode(InCandidate, InAsset.GetRenderMode(), OutError) || !ValidateManagedPaths(InAsset, InCandidate, OutError) || !CheckLocks(InAsset.Data, InCandidate, true, OutError))
+	if (!Validate(InCandidate, OutError) || !ValidateManagedPaths(InAsset, InCandidate, OutError) || !CheckLocks(InAsset.Data, InCandidate, true, OutError))
 	{
 		return false;
 	}
@@ -1621,6 +1514,20 @@ namespace VoxelAssetEditingPrivate
 		FPresentationValue Before;
 		FPresentationValue After;
 	};
+
+	void CommitPresentationChange(UVoxelAsset& Asset, const FVoxelAssetPresentationEdit& Edit,
+		FPresentationValue Before, FPresentationValue After, const FText& Label)
+	{
+		const FScopedTransaction Transaction(Label);
+		auto Change = MakeUnique<FPresentationChange>(Edit, Before, After);
+		Change->Apply(&Asset);
+		if (GUndo && Asset.HasAnyFlags(RF_Transactional))
+		{
+			GUndo->StoreUndo(&Asset, MoveTemp(Change));
+		}
+		Asset.MarkPackageDirty();
+		Asset.PostEditChange();
+	}
 }
 
 bool FVoxelAssetEditing::IsPresentationProperty(EVoxelAssetEdit InType, const FProperty& InProperty)
@@ -1658,167 +1565,49 @@ bool FVoxelAssetEditing::CommitStagedPresentation(UVoxelAsset& InAsset, const FG
 	const FPresentationValue After = ReadPresentation(*Property, Updated);
 	if (!(Before == After))
 	{
-		FScopedTransaction Transaction(InLabel);
-		TUniquePtr<FPresentationChange> Change = MakeUnique<FPresentationChange>(InEdit, Before, After);
-		Change->Apply(&InAsset);
-		if (GUndo && InAsset.HasAnyFlags(RF_Transactional))
-		{
-			GUndo->StoreUndo(&InAsset, MoveTemp(Change));
-		}
-		InAsset.MarkPackageDirty();
-		InAsset.PostEditChange();
+		CommitPresentationChange(InAsset, InEdit, Before, After, InLabel);
 	}
 	OutError.Reset();
 	return true;
 }
 
-bool FVoxelAssetEditing::CommitPolygonColors(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart,
-	const TMap<int32, FColor>& InColors, const FText& InLabel, FString& OutError)
+bool FVoxelAssetEditing::SetPartVisibility(UVoxelAsset& Asset, const FGuid& PartId, bool bVisible, const FText& Label)
 {
 	using namespace VoxelAssetEditingPrivate;
-	if (!IsInGameThread() || InRevision != InAsset.Revision || InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly)
+	if (!IsInGameThread()) return false;
+	const FVoxelAssetPart* Part = Asset.Data.Parts.FindByPredicate([&PartId](const FVoxelAssetPart& Entry) { return Entry.Id == PartId; });
+	if (!Part || Part->bLocked || Part->bVisible == bVisible) return false;
+	const FVoxelAssetPresentationEdit Edit{EVoxelAssetEdit::SetPart, PartId, GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, bVisible)};
+	CommitPresentationChange(Asset, Edit, {NAME_None, Part->bVisible}, {NAME_None, bVisible}, Label);
+	return true;
+}
+
+bool FVoxelAssetEditing::RenameMesh(UVoxelAsset& Asset, const FGuid& Id, FName Name, bool bCommit, const FText& Label, FText& Error)
+{
+	using namespace VoxelAssetEditingPrivate;
+	const FVoxelAssetPart* Mesh = Find(Asset.Data.Parts, Id);
+	if (!IsInGameThread() || !Mesh || Mesh->bLocked || Name.IsNone())
 	{
-		OutError = TEXT("Paint vertex colors on an unlocked Low Poly part at the current editor revision.");
+		Error = NSLOCTEXT("VoxelAssetEditing", "CannotRenameMesh", "This mesh cannot be renamed.");
 		return false;
 	}
-	FVoxelAssetPart* Part = Find(InAsset.Data.Parts, InPart);
-	if (!Part || Part->bLocked)
+	if (Asset.Data.Parts.ContainsByPredicate([Id, Name](const FVoxelAssetPart& Other) { return Other.Id != Id && Other.Name == Name; }))
 	{
-		OutError = TEXT("Paint vertex colors on an unlocked Low Poly part.");
+		Error = NSLOCTEXT("VoxelAssetEditing", "DuplicateMeshName", "Choose a unique mesh name.");
 		return false;
 	}
-	if (!ValidateManagedPaths(InAsset, OutError))
+	if (bCommit && Mesh->Name != Name)
 	{
-		return false;
+		// Mesh attachments, locked descendants and generated products identify this mesh by GUID.
+		const FVoxelAssetPresentationEdit Edit{EVoxelAssetEdit::SetPart, Id, GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, Name)};
+		CommitPresentationChange(Asset, Edit, {Mesh->Name, false}, {Name, false}, Label);
 	}
-	struct FVertexColorChange
-	{
-		int32 Vertex;
-		FColor Before;
-		FColor After;
-	};
-	TArray<FVertexColorChange> Updated;
-	for (const auto& Entry : InColors)
-	{
-		if (!Part->PolygonSurface.Vertices.IsValidIndex(Entry.Key))
-		{
-			OutError = TEXT("A painted vertex does not belong to the current polygon topology.");
-			return false;
-		}
-		const FColor Before = Part->PolygonSurface.Vertices[Entry.Key].Color;
-		if (Entry.Value != Before)
-		{
-			Updated.Add({Entry.Key, Before, Entry.Value});
-		}
-	}
-	if (Updated.IsEmpty())
-	{
-		OutError.Reset();
-		return true;
-	}
-	class FColorChange : public FCommandChange
-	{
-	public:
-		FColorChange(const FGuid& InPartId, TArray<FVertexColorChange>&& InVertices)
-			: PartId(InPartId), Vertices(MoveTemp(InVertices))
-		{
-		}
-		virtual void Apply(UObject* InObject) override { Set(InObject, &FVertexColorChange::After); }
-		virtual void Revert(UObject* InObject) override { Set(InObject, &FVertexColorChange::Before); }
-		virtual FString ToString() const override { return TEXT("Voxel asset vertex colors"); }
-		virtual SIZE_T GetSize() const override { return sizeof(*this) + Vertices.GetAllocatedSize(); }
-	private:
-		void Set(UObject* InObject, FColor FVertexColorChange::* InValue)
-		{
-			UVoxelAsset* Source = CastChecked<UVoxelAsset>(InObject);
-			FVoxelAssetPart* Target = Find(Source->Data.Parts, PartId);
-			if (Target && !Vertices.ContainsByPredicate([Target](const FVertexColorChange& Entry)
-			{
-				return !Target->PolygonSurface.Vertices.IsValidIndex(Entry.Vertex);
-			}))
-			{
-				for (const FVertexColorChange& Entry : Vertices)
-				{
-					Target->PolygonSurface.Vertices[Entry.Vertex].Color = Entry.*InValue;
-				}
-				Source->Revision = FGuid::NewGuid();
-			}
-		}
-		FGuid PartId;
-		TArray<FVertexColorChange> Vertices;
-	};
-	FScopedTransaction Transaction(InLabel);
-	TUniquePtr<FColorChange> Change = MakeUnique<FColorChange>(InPart, MoveTemp(Updated));
-	Change->Apply(&InAsset);
-	if (GUndo && InAsset.HasAnyFlags(RF_Transactional))
-	{
-		GUndo->StoreUndo(&InAsset, MoveTemp(Change));
-	}
-	InAsset.MarkPackageDirty();
-	InAsset.PostEditChange();
-	OutError.Reset();
 	return true;
 }
 
 namespace VoxelAssetEditingPrivate
 {
-	bool ReadPolygonSurface(const FString& InFilename, FVoxelAssetPolygonSurface& OutSurface, FString& OutError)
-	{
-		const int64 Bytes = IFileManager::Get().FileSize(*InFilename);
-		FString Json;
-		if (Bytes <= 0 || Bytes > MaxPolygonJsonBytes || !FFileHelper::LoadFileToString(Json, *InFilename))
-		{
-			OutError = TEXT("Read a local polygon surface JSON file no larger than 128 MiB.");
-			return false;
-		}
-		TSharedPtr<FJsonObject> Object;
-		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object.IsValid() ||
-			!FJsonObjectConverter::JsonObjectToUStruct(Object.ToSharedRef(), FVoxelAssetPolygonSurface::StaticStruct(), &OutSurface, 0, 0) ||
-			OutSurface.Vertices.IsEmpty() || OutSurface.Indices.IsEmpty())
-		{
-			OutError = TEXT("Polygon surface JSON must provide nonempty vertices and triangle indices.");
-			return false;
-		}
-		return true;
-	}
-
-	void SetPolygonSurface(FVoxelAssetPart& InOutPart, FVoxelAssetPolygonSurface&& InSurface, const TArray<FVoxelAssetPalette>& InPalette)
-	{
-		if (!InSurface.Palette.IsValid())
-		{
-			InSurface.Palette = InOutPart.PolygonSurface.Palette;
-			if (!InSurface.Palette.IsValid() && !InPalette.IsEmpty())
-			{
-				InSurface.Palette = InPalette[0].Id;
-			}
-		}
-		InOutPart.Cells.Reset();
-		InOutPart.Cuboids.Reset();
-		InOutPart.bVariableSizeVoxels = false;
-		InOutPart.PolygonSurface = MoveTemp(InSurface);
-	}
-
-	void PreserveMatchingPolygonWeights(const FVoxelAssetPolygonSurface& InExisting, FVoxelAssetPolygonSurface& InOutSurface)
-	{
-		if (InExisting.Vertices.Num() != InOutSurface.Vertices.Num() || InExisting.Indices != InOutSurface.Indices)
-		{
-			return;
-		}
-		for (int32 Index = 0; Index < InOutSurface.Vertices.Num(); ++Index)
-		{
-			if (!InOutSurface.Vertices[Index].Weights.IsEmpty() ||
-				InOutSurface.Vertices[Index].PositionCm != InExisting.Vertices[Index].PositionCm)
-			{
-				return;
-			}
-		}
-		for (int32 Index = 0; Index < InOutSurface.Vertices.Num(); ++Index)
-		{
-			InOutSurface.Vertices[Index].Weights = InExisting.Vertices[Index].Weights;
-		}
-	}
-
-	bool ReadPolygonAssemblyFile(const FString& InDirectory, FString InRelativePath, FString& OutPath)
+	bool ReadTransferFile(const FString& InDirectory, FString InRelativePath, FString& OutPath)
 	{
 		FPaths::NormalizeFilename(InRelativePath);
 		if (InRelativePath.IsEmpty() || !FPaths::IsRelative(InRelativePath) || InRelativePath.Contains(TEXT(":")))
@@ -1848,23 +1637,28 @@ namespace VoxelAssetEditingPrivate
 			!FJsonObjectConverter::JsonObjectToUStruct(Object.ToSharedRef(), FVoxelAssetPart::StaticStruct(), &OutPart, 0, 0) ||
 			(OutPart.Cells.IsEmpty() && OutPart.Cuboids.IsEmpty()))
 		{
-			OutError = TEXT("Read a Pixel part geometry JSON file with cells or cuboids within 256 MiB.");
+			OutError = TEXT("Read a voxel part geometry JSON file with cells or cuboids within 256 MiB.");
+			return false;
+		}
+		if (OutPart.PolygonSurface.Palette.IsValid() || !OutPart.PolygonSurface.Vertices.IsEmpty() || !OutPart.PolygonSurface.Indices.IsEmpty())
+		{
+			OutError = TEXT("Legacy polygon geometry requires migration to a Character Asset.");
 			return false;
 		}
 		return true;
 	}
 
 	template <typename EntryType>
-	bool ReadPolygonAssemblyRecords(const FJsonObject& InManifest, const FString& InDirectory, const TCHAR* InFileField,
-		const TCHAR* InArrayField, int32 InLimit, TArray<EntryType>& OutEntries, FString& OutError)
+	bool ReadTransferRecords(const FJsonObject& InManifest, const FString& InDirectory, const TCHAR* InFileField,
+		const TCHAR* InArrayField, int32 InLimit, TArray<EntryType>& OutEntries, FString& OutError, int64 InMaxBytes = MaxPartJsonBytes)
 	{
 		FString Path;
 		FString Json;
 		TSharedPtr<FJsonObject> Object;
 		const TArray<TSharedPtr<FJsonValue>>* Records = nullptr;
-		const bool bValidPath = InManifest.TryGetStringField(InFileField, Path) && ReadPolygonAssemblyFile(InDirectory, Path, Path);
+		const bool bValidPath = InManifest.TryGetStringField(InFileField, Path) && ReadTransferFile(InDirectory, Path, Path);
 		const int64 Bytes = bValidPath ? IFileManager::Get().FileSize(*Path) : INDEX_NONE;
-		if (Bytes <= 0 || Bytes > MaxPolygonJsonBytes ||
+		if (Bytes <= 0 || Bytes > InMaxBytes ||
 			!FFileHelper::LoadFileToString(Json, *Path) ||
 			!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object.IsValid() ||
 			!Object->TryGetArrayField(InArrayField, Records) || Records->Num() > InLimit)
@@ -1878,7 +1672,8 @@ namespace VoxelAssetEditingPrivate
 		{
 			const TSharedPtr<FJsonObject>* Entry = nullptr;
 			if (!Record->TryGetObject(Entry) ||
-				!FJsonObjectConverter::JsonObjectToUStruct(Entry->ToSharedRef(), EntryType::StaticStruct(), &Entries.AddDefaulted_GetRef(), 0, 0))
+				!FJsonObjectConverter::JsonObjectToUStruct(Entry->ToSharedRef(), EntryType::StaticStruct(), &Entries.AddDefaulted_GetRef(),
+					0, 0, false, nullptr, &ImportReferencePixels))
 			{
 				OutError = FString::Printf(TEXT("The '%s' file contains an invalid '%s' record."), InFileField, InArrayField);
 				return false;
@@ -1889,228 +1684,29 @@ namespace VoxelAssetEditingPrivate
 	}
 }
 
-bool FVoxelAssetEditing::ImportPolygonSurface(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart,
-	const FString& InFilename, const FGuid& InPalette, FString& OutError)
-{
-	using namespace VoxelAssetEditingPrivate;
-	const FVoxelAssetPart* Part = Find(InAsset.Data.Parts, InPart);
-	if (InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly || !Part || Part->bLocked || InAsset.Revision != InRevision)
-	{
-		OutError = TEXT("Import polygon surfaces into an unlocked part of a Low Poly asset at its current revision.");
-		return false;
-	}
-	FVoxelAssetPolygonSurface Surface;
-	if (!ReadPolygonSurface(InFilename, Surface, OutError))
-	{
-		return false;
-	}
-	if (InPalette.IsValid())
-	{
-		Surface.Palette = InPalette;
-	}
-	FVoxelAssetData Candidate = InAsset.Data;
-	SetPolygonSurface(*Find(Candidate.Parts, InPart), MoveTemp(Surface), Candidate.Palette);
-	return Commit(InAsset, InRevision, Candidate, NSLOCTEXT("VoxelAsset", "ImportPolygonSurface", "Import Polygon Surface"), OutError);
-}
-
-static bool WritePolygonSurface(const FVoxelAssetPolygonSurface& InSurface, const FString& InFilename, FString& OutError, bool bInSplitWeights = false)
-{
-	FJsonObjectConverter::CustomExportCallback Export;
-	if (bInSplitWeights)
-	{
-		Export.BindLambda([](FProperty* InProperty, const void*) -> TSharedPtr<FJsonValue>
-		{
-			if (InProperty->GetOwnerStruct() == FVoxelAssetSurfaceVertex::StaticStruct() &&
-				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetSurfaceVertex, Weights))
-			{
-				return MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>());
-			}
-			return nullptr;
-		});
-	}
-	const TSharedPtr<FJsonObject> Object = FJsonObjectConverter::UStructToJsonObject(InSurface, 0, 0, Export.IsBound() ? &Export : nullptr);
-	if (!Object.IsValid())
-	{
-		OutError = TEXT("The polygon surface could not be serialized.");
-		return false;
-	}
-	Object->RemoveField(TEXT("palette"));
-	FString Json;
-	FJsonSerializer::Serialize(Object.ToSharedRef(), TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
-	const FTCHARToUTF8 Utf8(*Json);
-	if (Utf8.Length() > VoxelAssetEditingPrivate::MaxPolygonJsonBytes)
-	{
-		OutError = TEXT("Polygon surface JSON exceeds 128 MiB.");
-		return false;
-	}
-	return FVoxelEditorAssetIO::SaveTextAtomically(Json, InFilename, OutError);
-}
-
-bool FVoxelAssetEditing::ExportPolygonSurface(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InFilename, FString& OutError)
-{
-	const FVoxelAssetPart* Part = VoxelAssetEditingPrivate::Find(InAsset.Data.Parts, InPart);
-	if (InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly || !Part || Part->PolygonSurface.Indices.IsEmpty())
-	{
-		OutError = TEXT("Select a Low Poly part with a polygon surface.");
-		return false;
-	}
-	return WritePolygonSurface(Part->PolygonSurface, InFilename, OutError);
-}
-
-bool VoxelAssetEditingPrivate::ReadPolygonWeights(const FString& InFilename, const TArray<FAnimationAuthoringBone>& InBones,
-	FVoxelAssetPolygonSurface& InOutSurface, FString& OutError)
-{
-	if (InBones.IsEmpty())
-	{
-		OutError = TEXT("Import vertex weights after setting the source skeleton.");
-		return false;
-	}
-	const int64 Bytes = IFileManager::Get().FileSize(*InFilename);
-	FString Json;
-	if (Bytes <= 0 || Bytes > MaxPolygonJsonBytes || !FFileHelper::LoadFileToString(Json, *InFilename))
-	{
-		OutError = TEXT("Read a local vertex weight JSON file no larger than 128 MiB.");
-		return false;
-	}
-	TSharedPtr<FJsonObject> Object;
-	const TArray<TSharedPtr<FJsonValue>>* Rows = nullptr;
-	double Format = 0.0;
-	FString SurfaceFingerprint;
-	FString RigFingerprint;
-	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object.IsValid() ||
-		!Object->TryGetNumberField(TEXT("format"), Format) || Format != 1.0 ||
-		!Object->TryGetStringField(TEXT("surfaceFingerprint"), SurfaceFingerprint) ||
-		!Object->TryGetStringField(TEXT("rigFingerprint"), RigFingerprint) ||
-		!Object->TryGetArrayField(TEXT("weights"), Rows))
-	{
-		OutError = TEXT("Expected vertex weight format 1 with surfaceFingerprint, rigFingerprint and weights.");
-		return false;
-	}
-	if (Rows->Num() != InOutSurface.Vertices.Num() ||
-		InOutSurface.Vertices.ContainsByPredicate([](const FVoxelAssetSurfaceVertex& InVertex)
-		{
-			return InVertex.PositionCm.ContainsNaN() || InVertex.PositionCm.GetAbsMax() > 1000000.0;
-		}) ||
-		!SurfaceFingerprint.Equals(PolygonBindingFingerprint(InOutSurface), ESearchCase::IgnoreCase))
-	{
-		OutError = TEXT("Vertex weights do not match the selected part's ordered positions and triangle indices.");
-		return false;
-	}
-	if (!RigFingerprint.Equals(RigBindingFingerprint(InBones), ESearchCase::IgnoreCase))
-	{
-		OutError = TEXT("Vertex weights do not match the source skeleton names, hierarchy or reference pose.");
-		return false;
-	}
-
-	TMap<FString, FGuid> BonesByName;
-	for (const FAnimationAuthoringBone& Bone : InBones)
-	{
-		BonesByName.Add(Bone.Name.ToString(), Bone.Id);
-	}
-	for (int32 Index = 0; Index < Rows->Num(); ++Index)
-	{
-		const TArray<TSharedPtr<FJsonValue>>* Influences = nullptr;
-		if (!(*Rows)[Index]->TryGetArray(Influences) || Influences->Num() > 4)
-		{
-			OutError = FString::Printf(TEXT("Vertex index %d requires zero to four influences."), Index);
-			return false;
-		}
-		TArray<FVoxelAssetWeight>& Weights = InOutSurface.Vertices[Index].Weights;
-		Weights.Reset(Influences->Num());
-		float Sum = 0.0f;
-		for (const TSharedPtr<FJsonValue>& Entry : *Influences)
-		{
-			const TSharedPtr<FJsonObject>* Influence = nullptr;
-			FString BoneName;
-			double Amount = 0.0;
-			if (!Entry->TryGetObject(Influence) || !(*Influence)->TryGetStringField(TEXT("bone"), BoneName) ||
-				!(*Influence)->TryGetNumberField(TEXT("weight"), Amount) || !FMath::IsFinite(Amount) ||
-				Amount > 1.0 || static_cast<float>(Amount) <= 0.0f)
-			{
-				OutError = FString::Printf(TEXT("Vertex index %d has an invalid bone or weight."), Index);
-				return false;
-			}
-			const FGuid* Bone = BonesByName.Find(BoneName);
-			if (!Bone || Weights.ContainsByPredicate([Bone](const FVoxelAssetWeight& Weight) { return Weight.Bone == *Bone; }))
-			{
-				OutError = FString::Printf(TEXT("Vertex index %d refers to unknown or duplicate bone '%s'."), Index, *BoneName);
-				return false;
-			}
-			const float Weight = static_cast<float>(Amount);
-			Weights.Add({*Bone, Weight});
-			Sum += Weight;
-		}
-		if (!Weights.IsEmpty() && !FMath::IsNearlyEqual(Sum, 1.0f, 0.001f))
-		{
-			OutError = FString::Printf(TEXT("Weights for vertex index %d must sum to one."), Index);
-			return false;
-		}
-	}
-	return true;
-}
-
-bool FVoxelAssetEditing::ImportPolygonWeights(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart, const FString& InFilename, FString& OutError)
-{
-	using namespace VoxelAssetEditingPrivate;
-	const FVoxelAssetPart* Part = Find(InAsset.Data.Parts, InPart);
-	if (InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly || !Part || Part->bLocked || InAsset.Revision != InRevision ||
-		Part->PolygonSurface.Indices.IsEmpty() || InAsset.Data.Bones.IsEmpty())
-	{
-		OutError = TEXT("Select an unlocked Low Poly part with a polygon surface and an existing source skeleton.");
-		return false;
-	}
-	FVoxelAssetData Candidate = InAsset.Data;
-	FVoxelAssetPart* EditedPart = Find(Candidate.Parts, InPart);
-	if (!ReadPolygonWeights(InFilename, Candidate.Bones, EditedPart->PolygonSurface, OutError))
-	{
-		return false;
-	}
-	return Commit(InAsset, InRevision, Candidate, NSLOCTEXT("VoxelAsset", "ImportPolygonWeights", "Import Vertex Weights"), OutError);
-}
-
-bool FVoxelAssetEditing::ImportPolygonAssembly(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename, FString& OutError)
-{
-	using namespace VoxelAssetEditingPrivate;
-	if (!IsInGameThread() || InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly || InAsset.Revision != InRevision)
-	{
-		OutError = TEXT("Import a polygon assembly on the editor game thread into a Low Poly asset at its current revision.");
-		return false;
-	}
-	const int64 Bytes = IFileManager::Get().FileSize(*InFilename);
-	FString Json;
-	if (Bytes <= 0 || Bytes > MaxPolygonAssemblyJsonBytes || !FFileHelper::LoadFileToString(Json, *InFilename))
-	{
-		OutError = TEXT("Read a local polygon assembly JSON file no larger than 1 MiB.");
-		return false;
-	}
-	TSharedPtr<FJsonObject> Manifest;
-	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Manifest) || !Manifest.IsValid())
-	{
-		OutError = TEXT("The polygon assembly main file is not valid JSON.");
-		return false;
-	}
-	return ImportTransferManifest(InAsset, InRevision, InFilename, *Manifest, OutError);
-}
-
 bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename,
 	const FJsonObject& InManifest, FString& OutError)
 {
 	using namespace VoxelAssetEditingPrivate;
-	const bool bPixel = InAsset.GetRenderMode() == EVoxelAssetRenderMode::Pixel;
-	const TCHAR* ExpectedFormat = bPixel ? TEXT("WHVoxelPixelSource") : TEXT("WHVoxelPolygonAssembly");
-	const TCHAR* GeometryField = bPixel ? TEXT("voxels") : TEXT("surface");
+	const TCHAR* ExpectedFormat = TEXT("WHVoxelPixelSource");
+	const TCHAR* GeometryField = TEXT("voxels");
 	const FVoxelAssetLimits Limits;
 	FString Format;
 	FString Units;
 	FString Scope = TEXT("assembly");
+	if (InManifest.TryGetStringField(TEXT("format"), Format) && Format == TEXT("WHVoxelPolygonAssembly"))
+	{
+		OutError = TEXT("Migrate the legacy polygon assembly's published mesh or import its FBX into a Character Asset.");
+		return false;
+	}
 	double Version = 0;
 	const TArray<TSharedPtr<FJsonValue>>* Parts = nullptr;
 	if (!InManifest.TryGetStringField(TEXT("format"), Format) || Format != ExpectedFormat ||
-		!InManifest.TryGetNumberField(TEXT("version"), Version) || Version != 1.0 ||
+		!InManifest.TryGetNumberField(TEXT("version"), Version) || (Version != 1.0 && Version != 2.0) ||
 		!InManifest.TryGetStringField(TEXT("units"), Units) || Units != TEXT("cm") ||
 		!InManifest.TryGetArrayField(TEXT("parts"), Parts) || Parts->Num() > Limits.MaxParts)
 	{
-		OutError = FString::Printf(TEXT("Expected %s v1 in centimeters with at most %d parts."), ExpectedFormat, Limits.MaxParts);
+		OutError = FString::Printf(TEXT("Expected %s v1 or v2 in centimeters with at most %d parts."), ExpectedFormat, Limits.MaxParts);
 		return false;
 	}
 	if ((InManifest.HasField(TEXT("scope")) && !InManifest.TryGetStringField(TEXT("scope"), Scope)) ||
@@ -2161,6 +1757,7 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 			OutError = TEXT("Assembly asset metadata requires a valid origin identity and name.");
 			return false;
 		}
+		Metadata.LOD.UpgradeLegacyLevels();
 		bSameSource = Metadata.Id == InAsset.Data.Id;
 		Candidate.Name = Metadata.Name;
 		Candidate.LOD = MoveTemp(Metadata.LOD);
@@ -2173,11 +1770,29 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 			Candidate.Skeleton = MoveTemp(Metadata.Skeleton);
 		}
 	}
+	const bool bHasImagesFile = InManifest.HasField(TEXT("images"));
+	if (bHasImagesFile != (Version == 2.0))
+	{
+		OutError = TEXT("A version 2 package must contain an images file.");
+		return false;
+	}
+	if (bHasImagesFile)
+	{
+		if (bPartScope || !bComplete || !AssetObject || !Candidate.References.IsEmpty())
+		{
+			OutError = TEXT("An images file requires a complete package with no inline references.");
+			return false;
+		}
+		if (!ReadTransferRecords(InManifest, Directory, TEXT("images"), TEXT("references"), 16, Candidate.References, OutError, MaxSourceJsonBytes))
+		{
+			return false;
+		}
+	}
 	TMap<FGuid, FGuid> BoneRemap;
 	if (InManifest.HasField(TEXT("skeleton")))
 	{
 		TArray<FAnimationAuthoringBone> Bones;
-		if (!ReadPolygonAssemblyRecords(InManifest, Directory, TEXT("skeleton"), TEXT("bones"), Limits.MaxBones, Bones, OutError) ||
+		if (!ReadTransferRecords(InManifest, Directory, TEXT("skeleton"), TEXT("bones"), Limits.MaxBones, Bones, OutError) ||
 			!FAnimationAuthoring::Validate(Bones, {}, OutError))
 		{
 			return false;
@@ -2212,12 +1827,12 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 		}
 	}
 	if (InManifest.HasField(TEXT("animations")) &&
-		!ReadPolygonAssemblyRecords(InManifest, Directory, TEXT("animations"), TEXT("clips"), Limits.MaxClips, Candidate.Clips, OutError))
+		!ReadTransferRecords(InManifest, Directory, TEXT("animations"), TEXT("clips"), Limits.MaxClips, Candidate.Clips, OutError))
 	{
 		return false;
 	}
 	if (InManifest.HasField(TEXT("poses")) &&
-		(bPartScope || !ReadPolygonAssemblyRecords(InManifest, Directory, TEXT("poses"), TEXT("poses"), 128, Candidate.Poses, OutError)))
+		(bPartScope || !ReadTransferRecords(InManifest, Directory, TEXT("poses"), TEXT("poses"), 128, Candidate.Poses, OutError)))
 	{
 		if (bPartScope) OutError = TEXT("A part package cannot replace asset poses.");
 		return false;
@@ -2225,7 +1840,7 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 	if (InManifest.HasField(TEXT("palette")))
 	{
 		TArray<FVoxelAssetPalette> Palette;
-		if (!ReadPolygonAssemblyRecords(InManifest, Directory, TEXT("palette"), TEXT("palette"), Limits.MaxPalette, Palette, OutError))
+		if (!ReadTransferRecords(InManifest, Directory, TEXT("palette"), TEXT("palette"), Limits.MaxPalette, Palette, OutError))
 		{
 			return false;
 		}
@@ -2234,7 +1849,7 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 		{
 			if (!Entry.Id.IsValid() || Seen.Contains(Entry.Id))
 			{
-				OutError = TEXT("Polygon assembly palette contains a missing or repeated identity.");
+				OutError = TEXT("The voxel package palette contains a missing or repeated identity.");
 				return false;
 			}
 			Seen.Add(Entry.Id);
@@ -2252,8 +1867,6 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 	TSet<FGuid> ImportedPartIds;
 	TMap<FGuid, FGuid> PartIdRemap;
 	TMap<FGuid, FVector> DeclaredOffsets;
-	int64 ImportedVertices = 0;
-	int64 ImportedIndices = 0;
 	int64 ImportedCells = 0;
 	for (const TSharedPtr<FJsonValue>& Entry : *Parts)
 	{
@@ -2285,9 +1898,9 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 			!Metadata.Cells.IsEmpty() || !Metadata.Cuboids.IsEmpty() || !Metadata.PolygonSurface.Vertices.IsEmpty() ||
 			!Metadata.PolygonSurface.Indices.IsEmpty() || Metadata.PolygonSurface.Palette.IsValid())) ||
 			(bComplete && !bHasMetadata) || (!bHasSurface && (!bComplete || (*PartObject)->HasField(TEXT("weights")))) ||
-			(bPixel && ((*PartObject)->HasField(TEXT("weights")) || (*PartObject)->HasField(TEXT("surface")))) ||
+			((*PartObject)->HasField(TEXT("weights")) || (*PartObject)->HasField(TEXT("surface"))) ||
 			(bHasSurface && (!(*PartObject)->TryGetStringField(GeometryField, SurfacePath) ||
-				!ReadPolygonAssemblyFile(Directory, SurfacePath, SurfacePath))))
+				!ReadTransferFile(Directory, SurfacePath, SurfacePath))))
 		{
 			OutError = FString::Printf(TEXT("Part '%s' has invalid metadata or surface file."), *NameText);
 			return false;
@@ -2355,105 +1968,36 @@ bool FVoxelAssetEditing::ImportTransferManifest(UVoxelAsset& InAsset, const FGui
 		{
 			Target->LocalTransform = FTransform(Translation);
 		}
-		if (bPixel)
-		{
-			FVoxelAssetPart Geometry;
-			if (bHasSurface && !ReadPixelGeometryFile(SurfacePath, Geometry, OutError))
-			{
-				OutError = FString::Printf(TEXT("Part '%s': %s"), *NameText, *OutError);
-				return false;
-			}
-			ImportedCells += int64(Geometry.Cells.Num()) + Geometry.Cuboids.Num();
-			if (ImportedCells > Limits.MaxCells)
-			{
-				OutError = TEXT("The package exceeds the source cell budget.");
-				return false;
-			}
-			auto RemapWeights = [&BoneRemap](auto& InOutVoxels)
-			{
-				for (auto& Voxel : InOutVoxels)
-				{
-					for (FVoxelAssetWeight& Weight : Voxel.Weights)
-					{
-						if (const FGuid* Bone = BoneRemap.Find(Weight.Bone)) Weight.Bone = *Bone;
-					}
-				}
-			};
-			if (!BoneRemap.IsEmpty())
-			{
-				RemapWeights(Geometry.Cells);
-				RemapWeights(Geometry.Cuboids);
-			}
-			Target->Cells = MoveTemp(Geometry.Cells);
-			Target->Cuboids = MoveTemp(Geometry.Cuboids);
-			Target->bVariableSizeVoxels = bHasMetadata ? Metadata.bVariableSizeVoxels : Geometry.bVariableSizeVoxels;
-			continue;
-		}
-
-		FVoxelAssetPolygonSurface Surface;
-		if (bHasSurface && !ReadPolygonSurface(SurfacePath, Surface, OutError))
+		FVoxelAssetPart Geometry;
+		if (bHasSurface && !ReadPixelGeometryFile(SurfacePath, Geometry, OutError))
 		{
 			OutError = FString::Printf(TEXT("Part '%s': %s"), *NameText, *OutError);
 			return false;
 		}
-		if ((*PartObject)->HasField(TEXT("palette")))
+		ImportedCells += int64(Geometry.Cells.Num()) + Geometry.Cuboids.Num();
+		if (ImportedCells > Limits.MaxCells)
 		{
-			FString PaletteId;
-			if (!(*PartObject)->TryGetStringField(TEXT("palette"), PaletteId) || !FGuid::Parse(PaletteId, Surface.Palette) || !Surface.Palette.IsValid())
-			{
-				OutError = FString::Printf(TEXT("Part '%s' has an invalid palette identity."), *NameText);
-				return false;
-			}
-		}
-		ImportedVertices += Surface.Vertices.Num();
-		ImportedIndices += Surface.Indices.Num();
-		if (ImportedVertices > Limits.MaxVertices || ImportedIndices > int64(Limits.MaxVertices) * 6)
-		{
-			OutError = TEXT("The assembly exceeds the source polygon budget.");
+			OutError = TEXT("The package exceeds the source cell budget.");
 			return false;
 		}
-		if ((*PartObject)->HasField(TEXT("weights")))
+		auto RemapWeights = [&BoneRemap](auto& InOutVoxels)
 		{
-			FString WeightsPath;
-			if (!(*PartObject)->TryGetStringField(TEXT("weights"), WeightsPath) || !ReadPolygonAssemblyFile(Directory, WeightsPath, WeightsPath))
+			for (auto& Voxel : InOutVoxels)
 			{
-				OutError = FString::Printf(TEXT("Part '%s' requires a relative weights file."), *NameText);
-				return false;
-			}
-			if (!ReadPolygonWeights(WeightsPath, Candidate.Bones, Surface, OutError))
-			{
-				OutError = FString::Printf(TEXT("Part '%s': %s"), *NameText, *OutError);
-				return false;
-			}
-		}
-		else
-		{
-			if (!BoneRemap.IsEmpty())
-			{
-				for (FVoxelAssetSurfaceVertex& Vertex : Surface.Vertices)
+				for (FVoxelAssetWeight& Weight : Voxel.Weights)
 				{
-					for (FVoxelAssetWeight& Weight : Vertex.Weights)
-					{
-						if (const FGuid* Bone = BoneRemap.Find(Weight.Bone))
-						{
-							Weight.Bone = *Bone;
-						}
-					}
+					if (const FGuid* Bone = BoneRemap.Find(Weight.Bone)) Weight.Bone = *Bone;
 				}
 			}
-			if (!bComplete)
-			{
-				PreserveMatchingPolygonWeights(Target->PolygonSurface, Surface);
-			}
-		}
-		if (bHasSurface)
+		};
+		if (!BoneRemap.IsEmpty())
 		{
-			SetPolygonSurface(*Target, MoveTemp(Surface), Candidate.Palette);
+			RemapWeights(Geometry.Cells);
+			RemapWeights(Geometry.Cuboids);
 		}
-		else
-		{
-			Target->PolygonSurface = FVoxelAssetPolygonSurface();
-		}
+		Target->Cells = MoveTemp(Geometry.Cells);
+		Target->Cuboids = MoveTemp(Geometry.Cuboids);
+		Target->bVariableSizeVoxels = bHasMetadata ? Metadata.bVariableSizeVoxels : Geometry.bVariableSizeVoxels;
 	}
 	auto RemapPart = [&PartIdRemap](FGuid& InOutId)
 	{
@@ -2509,7 +2053,7 @@ bool FVoxelAssetEditing::CommitTransferAssembly(UVoxelAsset& InAsset, const FGui
 	TArray<FVoxelAssetGenerationRecord> History;
 	if (bHasHistory)
 	{
-		if (!ReadPolygonAssemblyRecords(InManifest, InDirectory, TEXT("history"), TEXT("history"), MaxHistory, History, OutError))
+		if (!ReadTransferRecords(InManifest, InDirectory, TEXT("history"), TEXT("history"), MaxHistory, History, OutError))
 		{
 			return false;
 		}
@@ -2560,7 +2104,8 @@ bool FVoxelAssetEditing::CommitTransferAssembly(UVoxelAsset& InAsset, const FGui
 		OutError = TEXT("The source revision changed while preparing the package.");
 		return false;
 	}
-	if (!ValidateForMode(InCandidate, InAsset.GetRenderMode(), OutError) || !ValidateManagedPaths(InAsset, InCandidate, OutError) ||
+	InCandidate.ClearLegacyOutlinerLocks();
+	if (!Validate(InCandidate, OutError) || !ValidateManagedPaths(InAsset, InCandidate, OutError) ||
 		!CheckLocks(InAsset.Data, InCandidate, true, OutError))
 	{
 		return false;
@@ -2592,63 +2137,6 @@ bool FVoxelAssetEditing::CommitTransferAssembly(UVoxelAsset& InAsset, const FGui
 	return true;
 }
 
-bool FVoxelAssetEditing::ExportPolygonWeights(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InFilename, FString& OutError)
-{
-	using namespace VoxelAssetEditingPrivate;
-	const FVoxelAssetPart* Part = Find(InAsset.Data.Parts, InPart);
-	if (InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly || !Part ||
-		Part->PolygonSurface.Indices.IsEmpty() || InAsset.Data.Bones.IsEmpty())
-	{
-		OutError = TEXT("Select a Low Poly part with a polygon surface and an existing source skeleton.");
-		return false;
-	}
-	TMap<FGuid, FString> BoneNames;
-	for (const FAnimationAuthoringBone& Bone : InAsset.Data.Bones)
-	{
-		BoneNames.Add(Bone.Id, Bone.Name.ToString());
-	}
-	TArray<TSharedPtr<FJsonValue>> Rows;
-	Rows.Reserve(Part->PolygonSurface.Vertices.Num());
-	for (const FVoxelAssetSurfaceVertex& Vertex : Part->PolygonSurface.Vertices)
-	{
-		TArray<TSharedPtr<FJsonValue>> Influences;
-		for (const FVoxelAssetWeight& Weight : Vertex.Weights)
-		{
-			const FString* Name = BoneNames.Find(Weight.Bone);
-			if (!Name)
-			{
-				OutError = TEXT("The source surface refers to a missing bone.");
-				return false;
-			}
-			const TSharedRef<FJsonObject> Influence = MakeShared<FJsonObject>();
-			Influence->SetStringField(TEXT("bone"), *Name);
-			Influence->SetNumberField(TEXT("weight"), Weight.Weight);
-			Influences.Add(MakeShared<FJsonValueObject>(Influence));
-		}
-		Rows.Add(MakeShared<FJsonValueArray>(MoveTemp(Influences)));
-	}
-	const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-	Object->SetNumberField(TEXT("format"), 1);
-	Object->SetStringField(TEXT("surfaceFingerprint"), PolygonBindingFingerprint(Part->PolygonSurface));
-	Object->SetStringField(TEXT("rigFingerprint"), RigBindingFingerprint(InAsset.Data.Bones));
-	Object->SetArrayField(TEXT("weights"), MoveTemp(Rows));
-	FString Json;
-	FJsonSerializer::Serialize(Object, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
-	const FTCHARToUTF8 Utf8(*Json);
-	if (Utf8.Length() > MaxPolygonJsonBytes)
-	{
-		OutError = TEXT("Vertex weight JSON exceeds 128 MiB.");
-		return false;
-	}
-	if (!FFileHelper::SaveStringToFile(Json, *InFilename, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-	{
-		OutError = TEXT("The vertex weight file could not be written.");
-		return false;
-	}
-	OutError.Reset();
-	return true;
-}
-
 static TSharedPtr<FJsonObject> CaptureVoxelSnapshotHeader(const UVoxelAsset& InAsset, FString& OutError)
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -2673,17 +2161,31 @@ static TSharedPtr<FJsonObject> CaptureVoxelSnapshotHeader(const UVoxelAsset& InA
 		Extensions->SetField(Name.ToString(), Value);
 	}
 	Root->SetObjectField(TEXT("extensions"), Extensions);
-	TSharedRef<FJsonObject> Rendering = MakeShared<FJsonObject>();
-	Rendering->SetStringField(TEXT("creationMode"), StaticEnum<EVoxelAssetRenderMode>()->GetNameStringByValue(static_cast<int64>(InAsset.GetRenderMode())));
-	Root->SetObjectField(TEXT("rendering"), Rendering);
 	return Root;
+}
+
+void FVoxelAssetEditing::RemoveLegacyLODFields(FJsonObject& SourceObject)
+{
+	const TSharedPtr<FJsonObject>* LOD;
+	if (SourceObject.TryGetObjectField(FJsonObjectConverter::StandardizeCase(TEXT("LOD")), LOD))
+	{
+		(*LOD)->RemoveField(TEXT("staticTriangleRatios"));
+		(*LOD)->RemoveField(TEXT("staticScreenSizes"));
+	}
 }
 
 static bool WriteVoxelSnapshot(const TSharedRef<FJsonObject>& Root, const FVoxelAssetData& InData,
 	const TArray<FVoxelAssetGenerationRecord>& InHistory, const FString& InFilename, FString& OutError, bool bCompress)
 {
 	Root->SetStringField(TEXT("hash"), FVoxelAssetEditing::Fingerprint(InData));
-	Root->SetObjectField(TEXT("data"), FJsonObjectConverter::UStructToJsonObject(InData));
+	const TSharedPtr<FJsonObject> Data = FJsonObjectConverter::UStructToJsonObject(InData, 0, 0, &VoxelAssetEditingPrivate::ExportReferencePixels);
+	if (!Data)
+	{
+		OutError = TEXT("Could not serialize voxel source data.");
+		return false;
+	}
+	FVoxelAssetEditing::RemoveLegacyLODFields(*Data);
+	Root->SetObjectField(TEXT("data"), Data);
 	TArray<TSharedPtr<FJsonValue>> History;
 	for (const FVoxelAssetGenerationRecord& Record : InHistory)
 	{
@@ -2735,6 +2237,30 @@ bool FVoxelAssetEditing::ExportJson(const UVoxelAsset& InAsset, const FString& I
 	return Header && WriteVoxelSnapshot(Header.ToSharedRef(), InAsset.Data, InAsset.History, InFilename, OutError, bCompress);
 }
 
+bool FVoxelAssetEditing::ExportWholeAssetPackage(const UVoxelAsset& InAsset, const FString& InFilename, FString& OutError)
+{
+	if (!IsInGameThread() || !FPaths::GetExtension(InFilename).Equals(TEXT("voxelpkg"), ESearchCase::IgnoreCase))
+	{
+		OutError = TEXT("Export from the editor game thread to a .voxelpkg file.");
+		return false;
+	}
+	if (!Validate(InAsset.Data, OutError))
+	{
+		return false;
+	}
+	FVoxelAssetData Data = InAsset.Data;
+	Data.Paths = FVoxelAssetPaths{};
+	Data.Skeleton.Reset();
+	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetNumberField(TEXT("format"), VoxelAssetEditingPrivate::PortablePackageFormat);
+	const TSharedRef<FJsonObject> Authoring = MakeShared<FJsonObject>();
+	Authoring->SetObjectField(GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming).ToString(),
+		FJsonObjectConverter::UStructToJsonObject(InAsset.ThumbnailFraming));
+	Authoring->SetStringField(GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName).ToString(), InAsset.DisplayName.ToString());
+	Root->SetObjectField(TEXT("extensions"), Authoring);
+	return WriteVoxelSnapshot(Root, Data, InAsset.History, InFilename, OutError, true);
+}
+
 bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InDirectory, FString& OutError)
 {
 	using namespace VoxelAssetEditingPrivate;
@@ -2744,13 +2270,12 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 		OutError = TEXT("Export from the editor game thread to a new package folder.");
 		return false;
 	}
-	if (!ValidateForMode(InAsset.Data, InAsset.GetRenderMode(), OutError))
+	if (!Validate(InAsset.Data, OutError))
 	{
 		return false;
 	}
-	const bool bPixel = InAsset.GetRenderMode() != EVoxelAssetRenderMode::LowPoly;
 	const FVoxelAssetPart* Selected = InPart.IsValid() ? Find(InAsset.Data.Parts, InPart) : nullptr;
-	if (InPart.IsValid() && (!Selected || (bPixel ? Selected->Cells.IsEmpty() && Selected->Cuboids.IsEmpty() : Selected->PolygonSurface.Indices.IsEmpty())))
+	if (InPart.IsValid() && (!Selected || (Selected->Cells.IsEmpty() && Selected->Cuboids.IsEmpty())))
 	{
 		OutError = TEXT("Select a part with geometry for a part package.");
 		return false;
@@ -2794,7 +2319,6 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 		return FVoxelEditorAssetIO::SaveTextAtomically(Json, Path, OutError);
 	};
 	const TSharedRef<FJsonObject> Manifest = MakeShared<FJsonObject>();
-	Manifest->SetNumberField(TEXT("version"), 1);
 	FVoxelAssetData Metadata;
 	Metadata.Id = InAsset.Data.Id;
 	Metadata.Name = InAsset.Data.Name;
@@ -2803,7 +2327,12 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 	Metadata.Skeleton = InAsset.Data.Skeleton;
 	Metadata.Sockets = InAsset.Data.Sockets;
 	Metadata.Collision = InAsset.Data.Collision;
-	Metadata.References = InAsset.Data.References;
+	const bool bHasEmbeddedImages = InAsset.Data.References.ContainsByPredicate([](const FVoxelAssetReference& Reference)
+	{
+		return Reference.EmbeddedTexture.HasPixels();
+	});
+	Manifest->SetNumberField(TEXT("version"), !Selected && bHasEmbeddedImages ? 2 : 1);
+	if (!bHasEmbeddedImages) Metadata.References = InAsset.Data.References;
 	if (!Selected)
 	{
 		const TSharedPtr<FJsonObject> AssetObject = FJsonObjectConverter::UStructToJsonObject(Metadata);
@@ -2812,6 +2341,7 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 		{
 			return false;
 		}
+		RemoveLegacyLODFields(*AssetObject);
 		for (const TCHAR* Field : {TEXT("parts"), TEXT("palette"), TEXT("bones"), TEXT("clips"), TEXT("poses")})
 		{
 			AssetObject->RemoveField(Field);
@@ -2823,18 +2353,19 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 	}
 
 	{
-		Manifest->SetStringField(TEXT("format"), bPixel ? TEXT("WHVoxelPixelSource") : TEXT("WHVoxelPolygonAssembly"));
+		Manifest->SetStringField(TEXT("format"), TEXT("WHVoxelPixelSource"));
 		Manifest->SetStringField(TEXT("units"), TEXT("cm"));
 		Manifest->SetStringField(TEXT("scope"), Selected ? TEXT("part") : TEXT("assembly"));
 		Manifest->SetBoolField(TEXT("complete"), !Selected);
-		auto WriteRecords = [&Manifest, &WriteObject, &OutError](const TCHAR* InField, const TCHAR* InFilename, const TCHAR* InArray, const auto& InRecords)
+		auto WriteRecords = [&Manifest, &WriteObject, &OutError](const TCHAR* InField, const TCHAR* InFilename, const TCHAR* InArray,
+			const auto& InRecords, int64 InMaxBytes)
 		{
 			const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
 			TArray<TSharedPtr<FJsonValue>> Records;
 			Records.Reserve(InRecords.Num());
 			for (const auto& Entry : InRecords)
 			{
-				const TSharedPtr<FJsonObject> Record = FJsonObjectConverter::UStructToJsonObject(Entry);
+				const TSharedPtr<FJsonObject> Record = FJsonObjectConverter::UStructToJsonObject(Entry, 0, 0, &ExportReferencePixels);
 				if (!Record)
 				{
 					OutError = FString::Printf(TEXT("Could not serialize the '%s' package record."), InField);
@@ -2844,8 +2375,12 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 			}
 			Object->SetArrayField(InArray, MoveTemp(Records));
 			Manifest->SetStringField(InField, InFilename);
-			return WriteObject(Object, InFilename, MaxPolygonJsonBytes);
+			return WriteObject(Object, InFilename, InMaxBytes);
 		};
+		if (!Selected && bHasEmbeddedImages && !WriteRecords(TEXT("images"), TEXT("Images.json"), TEXT("references"), InAsset.Data.References, MaxSourceJsonBytes))
+		{
+			return false;
+		}
 		TArray<TSharedPtr<FJsonValue>> Parts;
 		TSet<FName> PartNames;
 		bool bNeedsRig = !Selected;
@@ -2888,7 +2423,7 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 			PartObject->RemoveField(TEXT("cuboids"));
 			PartObject->RemoveField(TEXT("polygonSurface"));
 			Entry->SetObjectField(TEXT("metadata"), PartObject);
-			if (bPixel && (!Part.Cells.IsEmpty() || !Part.Cuboids.IsEmpty()))
+			if (!Part.Cells.IsEmpty() || !Part.Cuboids.IsEmpty())
 			{
 				FVoxelAssetPart Geometry;
 				Geometry.Cells = Part.Cells;
@@ -2924,51 +2459,22 @@ bool FVoxelAssetEditing::ExportTransferPackage(const UVoxelAsset& InAsset, const
 					bNeedsRig |= !Cuboid.Weights.IsEmpty();
 				}
 			}
-			else if (!Part.PolygonSurface.Indices.IsEmpty())
-			{
-				const FString Name = FString::Printf(TEXT("%03d-%s.json"), Parts.Num() + 1, *FPaths::MakeValidFileName(Part.Name.ToString()));
-				const FString Path = Directory / Name;
-				Written.Add(Path);
-				const bool bHasWeights = Part.PolygonSurface.Vertices.ContainsByPredicate([](const FVoxelAssetSurfaceVertex& InVertex)
-				{
-					return !InVertex.Weights.IsEmpty();
-				});
-				if (!WritePolygonSurface(Part.PolygonSurface, Path, OutError, bHasWeights))
-				{
-					return false;
-				}
-				Entry->SetStringField(TEXT("surface"), Name);
-				Entry->SetStringField(TEXT("palette"), Part.PolygonSurface.Palette.ToString(EGuidFormats::DigitsWithHyphens));
-				UsedMaterials.Add(Part.PolygonSurface.Palette);
-				if (bHasWeights)
-				{
-					const FString WeightFilename = FPaths::GetBaseFilename(Name) + TEXT(".weights.json");
-					const FString WeightPath = Directory / WeightFilename;
-					Written.Add(WeightPath);
-					if (!ExportPolygonWeights(InAsset, Part.Id, WeightPath, OutError))
-					{
-						return false;
-					}
-					Entry->SetStringField(TEXT("weights"), WeightFilename);
-					bNeedsRig = true;
-				}
-			}
 			Parts.Add(MakeShared<FJsonValueObject>(Entry));
 		}
 		Manifest->SetArrayField(TEXT("parts"), MoveTemp(Parts));
 		const TArray<FVoxelAssetPalette> Palette = Selected
 			? InAsset.Data.Palette.FilterByPredicate([&UsedMaterials](const FVoxelAssetPalette& InEntry) { return UsedMaterials.Contains(InEntry.Id); })
 			: InAsset.Data.Palette;
-		if (!WriteRecords(TEXT("palette"), TEXT("Palette.json"), TEXT("palette"), Palette) ||
-			(bNeedsRig && !WriteRecords(TEXT("skeleton"), TEXT("Rig.json"), TEXT("bones"), InAsset.Data.Bones)) ||
-			(!Selected && (!WriteRecords(TEXT("animations"), TEXT("Animations.json"), TEXT("clips"), InAsset.Data.Clips) ||
-				!WriteRecords(TEXT("poses"), TEXT("Poses.json"), TEXT("poses"), InAsset.Data.Poses) ||
-				!WriteRecords(TEXT("history"), TEXT("History.json"), TEXT("history"), InAsset.History))))
+		if (!WriteRecords(TEXT("palette"), TEXT("Palette.json"), TEXT("palette"), Palette, MaxPartJsonBytes) ||
+			(bNeedsRig && !WriteRecords(TEXT("skeleton"), TEXT("Rig.json"), TEXT("bones"), InAsset.Data.Bones, MaxPartJsonBytes)) ||
+			(!Selected && (!WriteRecords(TEXT("animations"), TEXT("Animations.json"), TEXT("clips"), InAsset.Data.Clips, MaxPartJsonBytes) ||
+				!WriteRecords(TEXT("poses"), TEXT("Poses.json"), TEXT("poses"), InAsset.Data.Poses, MaxPartJsonBytes) ||
+				!WriteRecords(TEXT("history"), TEXT("History.json"), TEXT("history"), InAsset.History, MaxPartJsonBytes))))
 		{
 			return false;
 		}
 	}
-	bPublished = WriteObject(Manifest, TransferManifestFilename, MaxPolygonAssemblyJsonBytes);
+	bPublished = WriteObject(Manifest, TransferManifestFilename, MaxManifestBytes);
 	return bPublished;
 }
 
@@ -2988,98 +2494,28 @@ bool FVoxelAssetEditing::ImportTransferPackage(UVoxelAsset& InAsset, const FGuid
 	TSharedPtr<FJsonObject> Manifest;
 	FString Format;
 	double Version = 0.0;
-	if (InDirectory.IsEmpty() || Size <= 0 || Size > MaxPolygonAssemblyJsonBytes || !FFileHelper::LoadFileToString(Json, *Filename) ||
+	if (InDirectory.IsEmpty() || Size <= 0 || Size > MaxManifestBytes || !FFileHelper::LoadFileToString(Json, *Filename) ||
 		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Manifest) || !Manifest.IsValid() ||
-		!Manifest->TryGetStringField(TEXT("format"), Format) || !Manifest->TryGetNumberField(TEXT("version"), Version) || Version != 1.0)
+		!Manifest->TryGetStringField(TEXT("format"), Format) || !Manifest->TryGetNumberField(TEXT("version"), Version) || (Version != 1.0 && Version != 2.0))
 	{
-		OutError = TEXT("Select a package directory containing a valid version 1 manifest.json.");
+		OutError = TEXT("Select a package directory containing a valid version 1 or 2 manifest.json.");
 		return false;
 	}
 	return ImportTransferManifest(InAsset, InRevision, Filename, *Manifest, OutError);
 }
 
-bool FVoxelAssetEditing::ImportTransferFile(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart, const FString& InFilename, FString& OutError)
+static bool ReadVoxelSourceDocument(const FString& InFilename, TSharedPtr<FJsonObject>& OutRoot, FString& OutError)
 {
-	using namespace VoxelAssetEditingPrivate;
-	OutError.Reset();
-	if (!IsInGameThread() || InAsset.Revision != InRevision)
-	{
-		OutError = TEXT("Import a source file on the editor game thread at the current source revision.");
-		return false;
-	}
-	{
-		TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*InFilename));
-		if (!Reader || Reader->TotalSize() < 0 || Reader->TotalSize() > MaxSourceJsonBytes)
-		{
-			OutError = TEXT("The selected file is missing or exceeds the 256 MiB import budget.");
-			return false;
-		}
-		uint8 Magic[UE_ARRAY_COUNT(SnapshotMagic)];
-		if (Reader->TotalSize() >= UE_ARRAY_COUNT(SnapshotMagic))
-		{
-			Reader->Serialize(Magic, UE_ARRAY_COUNT(Magic));
-			if (!Reader->IsError() && FMemory::Memcmp(Magic, SnapshotMagic, UE_ARRAY_COUNT(Magic)) == 0)
-			{
-				Reader.Reset();
-				return ImportJson(InAsset, InFilename, OutError);
-			}
-		}
-	}
-	FString Json;
-	TSharedPtr<FJsonObject> Object;
-	if (!FFileHelper::LoadFileToString(Json, *InFilename) ||
-		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) || !Object.IsValid())
-	{
-		OutError = TEXT("The selected file is not a supported transfer JSON.");
-		return false;
-	}
-	FString Format;
-	if (Object->TryGetStringField(TEXT("format"), Format) && (Format == TEXT("WHVoxelPolygonAssembly") || Format == TEXT("WHVoxelPixelSource")))
-	{
-		if (IFileManager::Get().FileSize(*InFilename) > MaxPolygonAssemblyJsonBytes)
-		{
-			OutError = TEXT("The assembly main file exceeds 1 MiB.");
-			return false;
-		}
-		return ImportTransferManifest(InAsset, InRevision, InFilename, *Object, OutError);
-	}
-	if (Object->HasField(TEXT("data")) && Object->HasField(TEXT("hash")))
-	{
-		return ImportSnapshotObject(InAsset, Object.ToSharedRef(), OutError);
-	}
-	const bool bSurface = Object->HasField(TEXT("vertices")) && Object->HasField(TEXT("indices"));
-	const bool bWeights = Object->HasField(TEXT("surfaceFingerprint")) && Object->HasField(TEXT("weights"));
-	Object.Reset();
-	Json.Reset();
-	if (bSurface)
-	{
-		return ImportPolygonSurface(InAsset, InRevision, InPart, InFilename, FGuid(), OutError);
-	}
-	if (bWeights)
-	{
-		return ImportPolygonWeights(InAsset, InRevision, InPart, InFilename, OutError);
-	}
-	OutError = TEXT("The selected JSON is not a supported legacy source, surface or weight file.");
-	return false;
-}
-
-bool FVoxelAssetEditing::ImportJson(UVoxelAsset& InAsset, const FString& InFilename, FString& OutError)
-{
-	if (!IsInGameThread())
-	{
-		OutError = TEXT("Source import requires the editor game thread");
-		return false;
-	}
 	OutError.Reset();
 	const int64 Size = IFileManager::Get().FileSize(*InFilename);
-	if (Size < 0 || Size > VoxelAssetEditingPrivate::MaxSourceJsonBytes)
+	if (Size <= 0 || Size > VoxelAssetEditingPrivate::MaxSourceJsonBytes)
 	{
 		OutError = TEXT("Source JSON missing or exceeds 256 MiB");
 		return false;
 	}
 	FString Json;
 	TArray<uint8> Bytes;
-	if (!FFileHelper::LoadFileToArray(Bytes, *InFilename))
+	if (!FFileHelper::LoadFileToArray(Bytes, *InFilename) || Bytes.IsEmpty() || Bytes.Num() > VoxelAssetEditingPrivate::MaxSourceJsonBytes)
 	{
 		OutError = TEXT("Snapshot could not be read");
 		return false;
@@ -3109,42 +2545,111 @@ bool FVoxelAssetEditing::ImportJson(UVoxelAsset& InAsset, const FString& InFilen
 		const FUTF8ToTCHAR Decoded(reinterpret_cast<const ANSICHAR*>(Raw.GetData()), Raw.Num());
 		Json = FString(Decoded.Length(), Decoded.Get());
 	}
-	else if (!FFileHelper::LoadFileToString(Json, *InFilename))
+	else
 	{
-		OutError = TEXT("Source JSON could not be read");
-		return false;
+		FFileHelper::BufferToString(Json, Bytes.GetData(), Bytes.Num());
 	}
-	TSharedPtr<FJsonObject> Root;
-	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Root) || !Root.IsValid())
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), OutRoot) || !OutRoot.IsValid())
 	{
 		OutError = TEXT("Source JSON is invalid");
 		return false;
 	}
-	return ImportSnapshotObject(InAsset, Root.ToSharedRef(), OutError);
+	return true;
 }
 
-bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TSharedRef<FJsonObject>& Root, FString& OutError)
+bool FVoxelAssetEditing::ImportTransferFile(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename, FString& OutError)
+{
+	using namespace VoxelAssetEditingPrivate;
+	if (!IsInGameThread() || InAsset.Revision != InRevision)
+	{
+		OutError = TEXT("Import a source file on the editor game thread at the current source revision.");
+		return false;
+	}
+	TSharedPtr<FJsonObject> Object;
+	if (!ReadVoxelSourceDocument(InFilename, Object, OutError))
+	{
+		return false;
+	}
+	FString Format;
+	if (Object->TryGetStringField(TEXT("format"), Format) && Format == TEXT("WHVoxelPixelSource"))
+	{
+		if (IFileManager::Get().FileSize(*InFilename) > MaxManifestBytes)
+		{
+			OutError = TEXT("The assembly main file exceeds 1 MiB.");
+			return false;
+		}
+		return ImportTransferManifest(InAsset, InRevision, InFilename, *Object, OutError);
+	}
+	if (Object->HasField(TEXT("data")) && Object->HasField(TEXT("hash")))
+	{
+		return ImportSnapshotObject(InAsset, Object.ToSharedRef(), OutError, true);
+	}
+	OutError = TEXT("Select a .voxelpkg file, a legacy voxel snapshot, or a voxel transfer manifest. For a polygon character, import its FBX into a Character Asset.");
+	return false;
+}
+
+bool FVoxelAssetEditing::ImportJson(UVoxelAsset& InAsset, const FString& InFilename, FString& OutError)
+{
+	if (!IsInGameThread())
+	{
+		OutError = TEXT("Source import requires the editor game thread");
+		return false;
+	}
+	TSharedPtr<FJsonObject> Root;
+	return ReadVoxelSourceDocument(InFilename, Root, OutError) && ImportSnapshotObject(InAsset, Root.ToSharedRef(), OutError);
+}
+
+bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TSharedRef<FJsonObject>& Root, FString& OutError, bool bInTransfer)
 {
 	double Format = 0.0;
 	const TSharedPtr<FJsonObject>* DataObject = nullptr;
+	const TSharedPtr<FJsonObject>* Rendering = nullptr;
+	FString LegacyMode;
+	if (Root->TryGetObjectField(TEXT("rendering"), Rendering) && (*Rendering)->TryGetStringField(TEXT("creationMode"), LegacyMode) &&
+		LegacyMode.Equals(TEXT("LowPoly"), ESearchCase::IgnoreCase))
+	{
+		OutError = TEXT("Migrate this legacy polygon snapshot's published mesh or import its FBX into a Character Asset.");
+		return false;
+	}
 	FString Hash;
 	FVoxelAssetData Candidate;
-	if (!Root->TryGetNumberField(TEXT("format"), Format) || (Format != 1.0 && Format != 2.0) || !Root->TryGetObjectField(TEXT("data"), DataObject) ||
-		!FJsonObjectConverter::JsonObjectToUStruct(DataObject->ToSharedRef(), FVoxelAssetData::StaticStruct(), &Candidate, 0, 0) ||
-		!Root->TryGetStringField(TEXT("hash"), Hash) || Hash != Fingerprint(Candidate) || Candidate.Id != InAsset.Data.Id)
+	if (!Root->TryGetNumberField(TEXT("format"), Format) ||
+		(Format != 1.0 && Format != 2.0 && (!bInTransfer || Format != VoxelAssetEditingPrivate::PortablePackageFormat)) ||
+		!Root->TryGetObjectField(TEXT("data"), DataObject) ||
+		!FJsonObjectConverter::JsonObjectToUStruct(DataObject->ToSharedRef(), FVoxelAssetData::StaticStruct(), &Candidate,
+			0, 0, false, nullptr, &VoxelAssetEditingPrivate::ImportReferencePixels) ||
+		!Root->TryGetStringField(TEXT("hash"), Hash) ||
+		!Candidate.Id.IsValid() || (!bInTransfer && Candidate.Id != InAsset.Data.Id))
 	{
 		OutError = TEXT("Source version, identity or checksum mismatch");
 		return false;
 	}
-	if (Format == 2.0)
+	Candidate.LOD.UpgradeLegacyLevels();
+	if (Hash != Fingerprint(Candidate))
+	{
+		OutError = TEXT("Voxel source checksum mismatch");
+		return false;
+	}
+	if (Format != 1.0)
 	{
 		FString ExpectedSnapshotHash;
 		FString ActualSnapshotHash;
 		if (!Root->TryGetStringField(TEXT("snapshot_hash"), ExpectedSnapshotHash) ||
 			!VoxelAssetEditingPrivate::RecoveryChecksum(Root, ActualSnapshotHash) || ExpectedSnapshotHash != ActualSnapshotHash)
 		{
-			OutError = TEXT("Complete recovery snapshot checksum mismatch (including history and extensions)");
+			OutError = TEXT("Complete voxel source checksum mismatch (including history and extensions)");
 			return false;
+		}
+	}
+	if (bInTransfer)
+	{
+		Candidate.Id = InAsset.Data.Id;
+		Candidate.Paths = InAsset.Data.Paths;
+		Candidate.Skeleton = InAsset.Data.Skeleton;
+		if (!Candidate.Skeleton.IsNull() &&
+			VoxelAssetEditingPrivate::RigBindingFingerprint(InAsset.Data.Bones) != VoxelAssetEditingPrivate::RigBindingFingerprint(Candidate.Bones))
+		{
+			Candidate.Skeleton.Reset();
 		}
 	}
 	const TArray<TSharedPtr<FJsonValue>>* Records = nullptr;
@@ -3182,23 +2687,25 @@ bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TShare
 	TStrongObjectPtr<UVoxelAsset> Staged(NewObject<UVoxelAsset>(GetTransientPackage(), InAsset.GetClass()));
 	TArray<FProperty*> ExtensionProperties;
 	bool bExtensionsMatch = true;
-	EVoxelAssetRenderMode SnapshotMode = EVoxelAssetRenderMode::Pixel;
-	if (Format == 2.0 && !VoxelAssetEditingPrivate::ReadSnapshotMode(Root, SnapshotMode, OutError))
-	{
-		return false;
-	}
-	if (SnapshotMode != InAsset.GetRenderMode())
-	{
-		OutError = TEXT("Snapshot creation mode does not match this asset's creation mode.");
-		return false;
-	}
-	if (Format == 2.0)
+	if (Format != 1.0)
 	{
 		FString SourceClass;
 		const TSharedPtr<FJsonObject>* Extensions = nullptr;
-		const TArray<FName> Names = InAsset.GetRecoveryProperties();
-		if (!Root->TryGetStringField(TEXT("class"), SourceClass) || SourceClass != InAsset.GetClass()->GetPathName() ||
-			!Root->TryGetObjectField(TEXT("extensions"), Extensions) || (*Extensions)->Values.Num() != Names.Num())
+		const FName DisplayName = GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName);
+		TArray<FName> Names = bInTransfer
+			? TArray<FName>{GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming), DisplayName}
+			: InAsset.GetRecoveryProperties();
+		if (!Root->TryGetObjectField(TEXT("extensions"), Extensions))
+		{
+			OutError = TEXT("Recovery class or extension schema mismatch");
+			return false;
+		}
+		if (!(*Extensions)->HasField(DisplayName.ToString()))
+		{
+			Names.Remove(DisplayName);
+		}
+		if (!bInTransfer && (!Root->TryGetStringField(TEXT("class"), SourceClass) ||
+			SourceClass != InAsset.GetClass()->GetPathName() || (*Extensions)->Values.Num() != Names.Num()))
 		{
 			OutError = TEXT("Recovery class or extension schema mismatch");
 			return false;
@@ -3217,7 +2724,8 @@ bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TShare
 			ExtensionProperties.Add(Property);
 		}
 	}
-	if (!ValidateForMode(Candidate, InAsset.GetRenderMode(), OutError) || !ValidateManagedPaths(InAsset, Candidate, OutError) || !CheckLocks(InAsset.Data, Candidate, false, OutError))
+	Candidate.ClearLegacyOutlinerLocks();
+	if (!Validate(Candidate, OutError) || !ValidateManagedPaths(InAsset, Candidate, OutError) || !CheckLocks(InAsset.Data, Candidate, false, OutError))
 	{
 		return false;
 	}
@@ -3226,11 +2734,13 @@ bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TShare
 	{
 		bHistoryMatches = VoxelAssetEditingPrivate::Text(InAsset.History[RecordIndex]) == VoxelAssetEditingPrivate::Text(History[RecordIndex]);
 	}
-	if (bExtensionsMatch && bHistoryMatches && Hash == Fingerprint(InAsset.Data))
+	if (bExtensionsMatch && bHistoryMatches && Fingerprint(Candidate) == Fingerprint(InAsset.Data))
 	{
 		return true;
 	}
-	FScopedTransaction Transaction(NSLOCTEXT("VoxelAsset", "Import", "Import authoring source"));
+	FScopedTransaction Transaction(bInTransfer
+		? NSLOCTEXT("VoxelAsset", "ImportPackage", "Import Source Package")
+		: NSLOCTEXT("VoxelAsset", "Import", "Import authoring source"));
 	InAsset.Modify();
 	InAsset.Data = MoveTemp(Candidate);
 	InAsset.History = MoveTemp(History);
@@ -3311,36 +2821,7 @@ bool FVoxelAssetEditing::Apply(FVoxelAssetData& InOutData, const FVoxelAssetEdit
 		return true;
 	}
 	case EVoxelAssetEdit::AutoBind:
-	{
-		FVoxelAssetPart* Part = Find(InOutData.Parts, InEdit.Target);
-		if (!Part || Part->PolygonSurface.Indices.IsEmpty())
-		{
-			return EditCells(InOutData, InEdit, OutError, InCancel);
-		}
-		if (Part->bLocked || !InEdit.Selection.IsEmpty())
-		{
-			OutError = TEXT("Automatic vertex binding requires an unlocked polygon part and does not use a grid selection.");
-			return false;
-		}
-		FVoxelAssetAutoBinding Binding;
-		TMap<FGuid, FTransform> PartTransforms;
-		if (!Binding.Initialize(InOutData.Bones, InEdit.InfluenceBones, InEdit.Count, OutError) ||
-			!FVoxelAssetMesh::PartTransforms(InOutData, PartTransforms, OutError))
-		{
-			return false;
-		}
-		const FTransform& PartTransform = PartTransforms.FindChecked(Part->Id);
-		for (FVoxelAssetSurfaceVertex& Vertex : Part->PolygonSurface.Vertices)
-		{
-			if (InCancel && InCancel->Load())
-			{
-				OutError = TEXT("Automatic vertex binding cancelled.");
-				return false;
-			}
-			Binding.BindPoint(PartTransform.TransformPosition(Vertex.PositionCm), Vertex.Weights);
-		}
-		return true;
-	}
+		return EditCells(InOutData, InEdit, OutError, InCancel);
 	case EVoxelAssetEdit::PackPartCuboids:
 	case EVoxelAssetEdit::UnpackPartCuboids:
 	case EVoxelAssetEdit::AddCuboid:
@@ -3443,6 +2924,15 @@ bool FVoxelAssetEditing::Apply(FVoxelAssetData& InOutData, const FVoxelAssetEdit
 	case EVoxelAssetEdit::RemoveCollision:
 		return Remove(InOutData.Collision, InEdit.Target, OutError);
 	case EVoxelAssetEdit::SetReference:
+		if (!InEdit.Reference.EmbeddedTexture.HasPixels() && InEdit.Reference.Texture.IsNull())
+		{
+			if (const FVoxelAssetReference* Existing = Find(InOutData.References, InEdit.Reference.Id); Existing && Existing->EmbeddedTexture.HasPixels())
+			{
+				FVoxelAssetReference Updated = InEdit.Reference;
+				Updated.EmbeddedTexture = Existing->EmbeddedTexture;
+				return Put(InOutData.References, Updated, OutError);
+			}
+		}
 		return Put(InOutData.References, InEdit.Reference, OutError);
 	case EVoxelAssetEdit::RemoveReference:
 		return Remove(InOutData.References, InEdit.Target, OutError);
@@ -3549,37 +3039,3 @@ bool FVoxelAssetEditing::Apply(FVoxelAssetData& InOutData, const FVoxelAssetEdit
 		return false;
 	}
 }
-
-#if WITH_DEV_AUTOMATION_TESTS
-#include "Misc/AutomationTest.h"
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetSnapshotCreationModeTest, "WHFramework.VoxelAsset.Editor.SnapshotCreationMode",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FVoxelAssetSnapshotCreationModeTest::RunTest(const FString& InParameters)
-{
-	const TSharedRef<FJsonObject> Snapshot = MakeShared<FJsonObject>();
-	EVoxelAssetRenderMode Mode = EVoxelAssetRenderMode::None;
-	FString Error;
-	TestTrue(TEXT("Unversioned snapshot mode is accepted"), VoxelAssetEditingPrivate::ReadSnapshotMode(Snapshot, Mode, Error));
-	TestEqual(TEXT("Unversioned snapshot mode is Pixel"), Mode, EVoxelAssetRenderMode::Pixel);
-
-	const TSharedRef<FJsonObject> Rendering = MakeShared<FJsonObject>();
-	Snapshot->SetObjectField(TEXT("rendering"), Rendering);
-	Rendering->SetStringField(TEXT("mode"), TEXT("LowPoly"));
-	TestTrue(TEXT("Old LowPoly display preference is accepted"), VoxelAssetEditingPrivate::ReadSnapshotMode(Snapshot, Mode, Error));
-	TestEqual(TEXT("Old LowPoly display preference still describes Pixel source"), Mode, EVoxelAssetRenderMode::Pixel);
-	Rendering->SetStringField(TEXT("mode"), TEXT("None"));
-	TestTrue(TEXT("Old None display preference is accepted"), VoxelAssetEditingPrivate::ReadSnapshotMode(Snapshot, Mode, Error));
-	TestEqual(TEXT("Old None display preference still describes Pixel source"), Mode, EVoxelAssetRenderMode::Pixel);
-
-	Rendering->RemoveField(TEXT("mode"));
-	Rendering->SetStringField(TEXT("creationMode"), TEXT("LowPoly"));
-	TestTrue(TEXT("Creation mode is accepted"), VoxelAssetEditingPrivate::ReadSnapshotMode(Snapshot, Mode, Error));
-	TestEqual(TEXT("New LowPoly snapshot retains its mode"), Mode, EVoxelAssetRenderMode::LowPoly);
-	Rendering->SetStringField(TEXT("creationMode"), TEXT("None"));
-	TestFalse(TEXT("New snapshots must specify an actual geometry mode"), VoxelAssetEditingPrivate::ReadSnapshotMode(Snapshot, Mode, Error));
-	return true;
-}
-
-#endif

@@ -749,6 +749,14 @@ void UCharacterMovementComponentBase::MoveWithCollision(float InDeltaSeconds)
 	}
 }
 
+double UCharacterMovementComponentBase::GetWaterExitFloorProbeDistance() const
+{
+	const UCapsuleComponent* Capsule = CharacterOwner ? CharacterOwner->GetCapsuleComponent() : nullptr;
+	if (!Capsule) return 0.;
+	return 2.0 * Capsule->GetScaledCapsuleHalfHeight() + 2.0 * MaxStepHeight +
+		2.0 * MAX_FLOOR_DIST + FMath::Max(0.f, PerchAdditionalHeight);
+}
+
 UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponentBase::TryWaterExitStep(
 	const FVector& InRemainingDelta, const FHitResult& InHit)
 {
@@ -785,6 +793,8 @@ UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponen
 	const FFindFloorResult SavedFloor = CurrentFloor;
 	const bool bSavedJustTeleported = bJustTeleported;
 	const float StepBudget = MaxStepHeight;
+	const double FloorReach = GetWaterExitFloorProbeDistance();
+	if (!FMath::IsFinite(FloorReach)) return EWaterExitStepResult::Rejected;
 	const FVector Up(0.0, 0.0, StepBudget);
 
 
@@ -841,12 +851,6 @@ UCharacterMovementComponentBase::EWaterExitStepResult UCharacterMovementComponen
 		return Reject();
 	}
 
-	const double FloorReach = 2.0 * Capsule->GetScaledCapsuleHalfHeight() +
-		2.0 * StepBudget + 2.0 * MAX_FLOOR_DIST + FMath::Max(0.f, PerchAdditionalHeight);
-	if (!FMath::IsFinite(FloorReach))
-	{
-		return Reject();
-	}
 	FBox FloorBounds = MakeMovementBounds(CandidateLocation);
 	FloorBounds += MakeMovementBounds(CandidateLocation - FVector(0.0, 0.0, FloorReach));
 	if (Provider->QueryMovementCoverage(FloorBounds) != ECharacterWorldQueryResult::Ready)

@@ -69,6 +69,8 @@ struct WHFRAMEWORK_API FVoxelFineMovementReceipt
 	FIntVector Confirmed = FIntVector::ZeroValue;
 	FVoxelGenerationBounds ProofBounds;
 	FVoxelFineHandoffBlock FirstBlock;
+	static constexpr int32 MaximumHandoffDemands = 8;
+	TArray<FIntVector, TFixedAllocator<MaximumHandoffDemands>> HandoffDemands;
 };
 
 struct WHFRAMEWORK_API FVoxelFineSafetyResult

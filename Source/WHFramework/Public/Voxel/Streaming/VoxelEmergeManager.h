@@ -44,7 +44,10 @@ public:
 		double InNow,
 		int32 InMaxBuildsPerFrame,
 		double InAdmissionMilliseconds,
-		const FVoxelTerrainFrameContext* InFrameContext = nullptr);
+		const FVoxelTerrainFrameContext* InFrameContext = nullptr,
+		bool bInNaturalWakesAdvanced = false);
+
+	void AdvanceNaturalConsumerWakes(double InDeadline);
 
 	bool OnTask(FVoxelTaskResult&& InResult);
 	EVoxelTerrainResourceAdmission GetLastResourceAdmission() const { return LastResourceAdmission; }

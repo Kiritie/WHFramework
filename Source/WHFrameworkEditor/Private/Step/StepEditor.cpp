@@ -56,7 +56,7 @@ void FStepEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comma
 
 void FStepEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
-	AddWindowMenu(FStepEditorCommands::Get().OpenStepEditorWindow, Commands);
+	AddWindowMenu(FStepEditorCommands::Get().OpenStepEditorWindow, Commands, TEXT("Flow"), NSLOCTEXT("FrameworkWindowMenu", "Flow", "Flow"));
 	
 	AddToolbarMenu(FStepEditorCommands::Get().OpenStepEditorWindow, Commands);
 }

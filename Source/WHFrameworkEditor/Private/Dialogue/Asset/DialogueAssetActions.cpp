@@ -1,4 +1,5 @@
 #include "Dialogue/Asset/DialogueAssetActions.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 #include "CoreMinimal.h"
 #include "Dialogue/DialogueEditor.h"
 
@@ -41,6 +42,12 @@ void FDialogueAssetActions::OpenAssetEditor(const TArray<UObject*>& InObjects, T
 uint32 FDialogueAssetActions::GetCategories()
 {
 	return MyAssetCategory; //affects filters
+}
+
+const TArray<FText>& FDialogueAssetActions::GetSubMenus() const
+{
+	static const TArray<FText> Menus{FrameworkAssetCategories::Flow()};
+	return Menus;
 }
 
 #undef LOCTEXT_NAMESPACE

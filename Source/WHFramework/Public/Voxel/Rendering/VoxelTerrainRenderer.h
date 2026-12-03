@@ -32,23 +32,12 @@ struct WHFRAMEWORK_API FVoxelTerrainCoarseDrawNode
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 };
 
-// 原 Coarse 正文持有退休尝试；仅 GT 修改，不参与几何身份或 RT 绘制。
-struct WHFRAMEWORK_API FVoxelTerrainCoarseRetirementAttempt
-{
-	FVoxelGenerationConsumerKey Consumer;
-	FGuid Transaction;
-	EVoxelTerrainResourceAdmission Admission = EVoxelTerrainResourceAdmission::None;
-	FVoxelTerrainResourceLimits Limits;
-	uint64 CapacityVersion = 0;
-	uint64 FrontendVersion = 0;
-	double FirstQueuedSeconds = -1.0;
-};
-
 // 粗层按实际空间 Key 保持一份原始网格；覆盖 Atom 不分配独立粗层几何。
 struct WHFRAMEWORK_API FVoxelTerrainRenderCoarse final : FVoxelTaskCustomPayload
 {
 	FGuid SourceId;
 	bool bFinalPartition = false;
+	bool bProvidesTerrainCoverage = false;
 	TArray<FBox> CoverageExclusions;
 	// 出生时的粗层圆形边界，首次局部移动后由它和实际呈现的近景共同接管。
 	TArray<FBox> InitialStageExclusions;
@@ -62,7 +51,6 @@ struct WHFRAMEWORK_API FVoxelTerrainRenderCoarse final : FVoxelTaskCustomPayload
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
 	FBox OwnershipBounds = FBox(ForceInit);
 	mutable TAtomic<bool> bResidentResourcesReady{false};
-	mutable FVoxelTerrainCoarseRetirementAttempt RetirementAttempt;
 	bool IsResourceReady() const;
 	bool Owns(const FBox& InWorldCellBounds, bool bInAfterFineHandoff = false) const;
 	void UpdateDrawMetrics();
@@ -85,6 +73,8 @@ public:
 	virtual int32 GetFineAtomCount() const = 0;
 	virtual int32 GetOwnerAtomCount(EVoxelFineOwnerKind InKind) const = 0;
 	virtual int32 GetCoarseOwnerCount(EVoxelFineOwnerKind InKind) const = 0;
+	virtual void AppendCoarseColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
+		const FBox& InArea, TArray<FBox>& OutSpans) const = 0;
 	virtual const FVoxelFineOwnerEvidence* Find(const FIntVector& InSection) const = 0;
 };
 
@@ -114,6 +104,8 @@ public:
 	FVoxelTerrainRenderer& operator=(const FVoxelTerrainRenderer&) = delete;
 	EVoxelTerrainResourceAdmission GetNativeStateAdmission() const;
 	uint64 GetCoarseAdmissionVersion() const;
+	TSharedPtr<const FVoxelTerrainRenderCoarse, ESPMode::ThreadSafe> FindSealedCoarseSource(
+		const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource) const;
 	void AppendPresentedColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
 		const FBox& InArea, TArray<FBox>& OutSpans) const;
 	void VisitNativeControlSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
@@ -144,17 +136,6 @@ public:
 		const FVoxelGenerationConsumerKey& InConsumer = {},
 		TFunction<void(const FIntVector&)> InOnAtomSubmitted = {});
 	bool PrepareCoarseTransaction(
-		TSharedPtr<const FVoxelTerrainRenderCoarse, ESPMode::ThreadSafe> InCoarse,
-		bool bInRemove,
-		TFunction<bool()> InIsCurrent,
-		TFunction<void()> InOnSubmitted,
-		FGuid& OutTransaction,
-		const FVoxelTerrainServicePriority& InPriority,
-		double InFirstQueuedSeconds,
-		EVoxelTerrainResourceAdmission* OutAdmission = nullptr,
-		const FVoxelGenerationConsumerKey& InConsumer = {},
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease = nullptr);
-	bool PrepareCoarseTransaction(
 		TConstArrayView<FVoxelTerrainCoarseMutation> InChanges,
 		TFunction<bool()> InIsCurrent,
 		TFunction<void()> InOnSubmitted,
@@ -163,7 +144,8 @@ public:
 		double InFirstQueuedSeconds,
 		EVoxelTerrainResourceAdmission* OutAdmission = nullptr,
 		const FVoxelGenerationConsumerKey& InConsumer = {},
-		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease = nullptr);
+		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease = nullptr,
+		const TCHAR** OutInvalidReason = nullptr);
 	bool IsTransactionPending(const FGuid& InTransaction) const;
 	// 消费原事务的永久失败；调用方保留旧表示且不为同一请求自动构造新事务。
 	bool ConsumeTransactionFailure(const FGuid& InTransaction);

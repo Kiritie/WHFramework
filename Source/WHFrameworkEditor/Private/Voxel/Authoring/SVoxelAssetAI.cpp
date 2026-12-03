@@ -1,6 +1,7 @@
 #include "Voxel/Authoring/SVoxelAssetAI.h"
 
 #include "AI/AIManager.h"
+#include "Asset/Authoring/SAssetAuthoringAIPanel.h"
 
 #include "AssetToolsModule.h"
 #include "Async/Async.h"
@@ -8,7 +9,6 @@
 #include "FileHelpers.h"
 #include "IAssetTools.h"
 #include "IDetailsView.h"
-#include "ISettingsModule.h"
 #include "PropertyEditorDelegates.h"
 #include "Misc/PackageName.h"
 #include "PropertyEditorModule.h"
@@ -26,7 +26,6 @@
 #include "Widgets/Input/SMultiLineEditableTextBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
-#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SWrapBox.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Views/SListView.h"
@@ -93,28 +92,20 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 	Details->OnFinishedChangingProperties().AddSP(this, &SVoxelAssetAI::SettingsChanged);
 	RefreshScopeChoices();
 	Status = LOCTEXT("Initial", "Configure the shared AI service and budgets in project settings, describe a change, then preview the request.");
+	const TSharedRef<SWrapBox> Actions = SAssetAuthoringAIPanel::MakeActions();
+	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("PreviewRequest", "Preview requests")).OnClicked(this, &SVoxelAssetAI::PreviewRequest).IsEnabled_Lambda([this]() { return CanEditSource() && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })];
+	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("Send", "Generate reviewed batch")).OnClicked(this, &SVoxelAssetAI::SendRequest).IsEnabled_Lambda([this]() { return CanEditSource() && bPreviewReady && bReviewed && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })];
+	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("Cancel", "Cancel remaining requests")).OnClicked(this, &SVoxelAssetAI::CancelRequest).IsEnabled_Lambda([this]() { return bQueueRunning || (Session.IsValid() && Session->IsRunning()); })];
 	ChildSlot
 	[
-		SNew(SScrollBox)
-		+ SScrollBox::Slot()
+		SNew(SAssetAuthoringAIPanel)
+		.Options()
+		[
+			SNew(SBox).IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })[Details.ToSharedRef()]
+		]
+		.BeforePrompt()
 		[
 			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SButton).Text(LOCTEXT("OpenAISettings", "Open AI project settings"))
-				.OnClicked_Lambda([]
-				{
-					FModuleManager::LoadModuleChecked<ISettingsModule>(TEXT("Settings")).ShowViewer(TEXT("Project"), TEXT("WHFramework"), TEXT("AIModelSettings"));
-					return FReply::Handled();
-				})
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SExpandableArea)
-				.InitiallyCollapsed(true)
-				.HeaderContent()[SNew(STextBlock).Text(LOCTEXT("Settings", "Request-specific options"))]
-				.BodyContent()[SNew(SBox).IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })[Details.ToSharedRef()]]
-			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
 			[
 				SAssignNew(ScopePicker, SComboBox<TSharedPtr<FVoxelAssetAIScopeChoice>>)
@@ -136,29 +127,24 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
 			[
-				SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("ScopeHint", "Choose a scope above. Part and Bone include children; palette changes affect all consumers. Variant prompts are appended to the base description, each against the same source snapshot. They do not accumulate edits. Output-token limits exclude input charges and are local to this editor window."))
+				SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("ScopeHint", "Choose a scope above. Mesh and Bone include children; palette changes affect all consumers. Variant prompts are appended to the base description, each against the same source snapshot. They do not accumulate edits. Output-token limits exclude input charges and are local to this editor window."))
 			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SBox).HeightOverride(130)
-				[
-					SNew(SMultiLineEditableTextBox)
-					.HintText(LOCTEXT("PromptHint", "Describe the model or local change…"))
-					.OnTextChanged_Lambda([this](const FText& Text)
-					{
-						Prompt = Text.ToString();
-						InvalidateRequestPreview();
-					})
-					.IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(4.0f, 4.0f))
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("PreviewRequest", "Preview requests")).OnClicked(this, &SVoxelAssetAI::PreviewRequest).IsEnabled_Lambda([this]() { return CanEditSource() && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })]
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("Send", "Generate reviewed batch")).OnClicked(this, &SVoxelAssetAI::SendRequest).IsEnabled_Lambda([this]() { return CanEditSource() && bPreviewReady && bReviewed && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })]
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("Cancel", "Cancel remaining requests")).OnClicked(this, &SVoxelAssetAI::CancelRequest).IsEnabled_Lambda([this]() { return bQueueRunning || (Session.IsValid() && Session->IsRunning()); })]
-			]
+		]
+		.Prompt()
+		[
+			SNew(SMultiLineEditableTextBox)
+			.HintText(LOCTEXT("PromptHint", "Describe the model or local change…"))
+			.OnTextChanged_Lambda([this](const FText& Text)
+			{
+				Prompt = Text.ToString();
+				InvalidateRequestPreview();
+			})
+			.IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
+		]
+		.Actions()[Actions]
+		.AfterActions()
+		[
+			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
 			[
 				SNew(SCheckBox)
@@ -261,17 +247,12 @@ void SVoxelAssetAI::SettingsChanged(const FPropertyChangedEvent& InEvent)
 
 FReply SVoxelAssetAI::UseSelectionScope()
 {
-	if (const UVoxelAsset* Source = Asset.Get(); Source && Source->GetRenderMode() == EVoxelAssetRenderMode::LowPoly)
-	{
-		Status = LOCTEXT("LowPolySelectionUnsupported", "Grid selection is only available in Pixel mode; choose a part scope instead.");
-		return FReply::Handled();
-	}
 	FGuid Part;
 	TArray<FIntVector> Selection;
 	if (!OnGetSelection.IsBound() || !OnGetSelection.Execute(Part, Selection) || !Part.IsValid()
 		|| Selection.IsEmpty() || Selection.Num() > FVoxelAssetAIContract::MaxSelectionCells)
 	{
-		Status = LOCTEXT("InvalidSelection", "Select 1–8,192 cells in one source part, then use the current voxel selection.");
+		Status = LOCTEXT("InvalidSelection", "Select 1–8,192 cells in one source mesh, then use the current voxel selection.");
 		return FReply::Handled();
 	}
 	TSet<FIntVector> Unique;
@@ -316,7 +297,7 @@ void SVoxelAssetAI::RefreshScopeChoices()
 	{
 		for (const FVoxelAssetPart& Part : Content->Data.Parts)
 		{
-			Add(EVoxelAssetAIScope::Part, Part.Id, TEXT("Part / ") + Part.Name.ToString() + TEXT(" / ") + Part.Id.ToString(EGuidFormats::Digits).Left(8));
+			Add(EVoxelAssetAIScope::Part, Part.Id, TEXT("Mesh / ") + Part.Name.ToString() + TEXT(" / ") + Part.Id.ToString(EGuidFormats::Digits).Left(8));
 		}
 		for (const FAnimationAuthoringClip& Clip : Content->Data.Clips)
 		{
@@ -352,7 +333,7 @@ FText SVoxelAssetAI::GetScopeLabel() const
 {
 	if (Options->Scope == EVoxelAssetAIScope::Selection)
 	{
-		return FText::Format(LOCTEXT("SelectionScope", "Exact cell selection: {0} cells / part {1}"), FText::AsNumber(Options->Selection.Num()), FText::FromString(Options->ScopeId.ToString(EGuidFormats::Digits).Left(8)));
+		return FText::Format(LOCTEXT("SelectionScope", "Exact cell selection: {0} cells / mesh {1}"), FText::AsNumber(Options->Selection.Num()), FText::FromString(Options->ScopeId.ToString(EGuidFormats::Digits).Left(8)));
 	}
 	for (const TSharedPtr<FVoxelAssetAIScopeChoice>& Choice : ScopeChoices)
 	{
@@ -782,22 +763,12 @@ void SVoxelAssetAI::StartValidation()
 	const FGuid Epoch = StageEpoch;
 	const EVoxelAssetAIScope Scope = FrozenScope;
 	const FGuid ScopeId = FrozenScopeId;
-	const EVoxelAssetRenderMode Mode = Asset.IsValid() ? Asset->GetRenderMode() : EVoxelAssetRenderMode::Pixel;
 	// 后台只读取值快照，不访问源 UObject、选区控件或 HttpRequest。
-	StageTask = Async(EAsyncExecution::ThreadPool, [Source = FrozenData, Edits = SelectedEdits, Scope, ScopeId, Selection = FrozenSelection, Epoch, Cancellation, Mode]()
+	StageTask = Async(EAsyncExecution::ThreadPool, [Source = FrozenData, Edits = SelectedEdits, Scope, ScopeId, Selection = FrozenSelection, Epoch, Cancellation]()
 	{
 		FStageResult Result;
 		Result.Epoch = Epoch;
-		Result.bValid = !Edits.ContainsByPredicate([Mode](const FVoxelAssetEdit& Edit) { return !FVoxelAssetEditing::SupportsEdit(Mode, Edit.Type); });
-		if (!Result.bValid)
-		{
-			Result.Error = TEXT("An operation is unavailable in this asset's creation mode.");
-		}
-		else
-		{
-			Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get()) &&
-				FVoxelAssetEditing::ValidateForMode(Result.Data, Mode, Result.Error, &Cancellation.Get());
-		}
+		Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get());
 		if (Result.bValid && !Cancellation->Load())
 		{
 			Result.bValid = FVoxelAssetAIContract::CheckScope(Source, Result.Data, Scope, ScopeId, Result.Error, Selection);

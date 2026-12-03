@@ -160,6 +160,9 @@ struct WHFRAMEWORK_API FVoxelSection
     // 仅在自然基底已校验且不含方块实体时由生成任务写入。
     TOptional<uint64> PlainNaturalCustomRegionMask;
     FVoxelNaturalSectionSummary NaturalSummary;
+	// 每个含流体的自然层只存一位/格。修改仍由 Overlay 提供。
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NaturalFluidLease;
+	TArray<uint32> NaturalFluidWords;
 
     /**
      * 只存相对 Natural Base 的差异。

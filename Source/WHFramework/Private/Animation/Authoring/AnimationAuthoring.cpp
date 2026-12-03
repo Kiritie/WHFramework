@@ -31,6 +31,26 @@ bool FAnimationAuthoring::IsFiniteTransform(const FTransform& InTransform)
 	return !Rotation.ContainsNaN() && FMath::IsFinite(Rotation.SizeSquared()) && FMath::Abs(Rotation.SizeSquared() - 1.0) < 0.001;
 }
 
+FAnimationAuthoringClip FAnimationAuthoring::MakeReferenceClip(const TArray<FAnimationAuthoringBone>& InBones)
+{
+	FAnimationAuthoringClip Clip;
+	Clip.Id = FGuid::NewGuid();
+	Clip.Name = FName(*FString::Printf(TEXT("Motion_%s"), *Clip.Id.ToString(EGuidFormats::Digits).Left(8)));
+	Clip.Tracks.Reserve(InBones.Num());
+	for (const FAnimationAuthoringBone& Bone : InBones)
+	{
+		FAnimationAuthoringTrack& Track = Clip.Tracks.AddDefaulted_GetRef();
+		Track.Bone = Bone.Id;
+		FAnimationAuthoringKey Start;
+		Start.LocalTransform = Bone.LocalTransform;
+		Track.Keys.Add(Start);
+		FAnimationAuthoringKey End = Start;
+		End.Frame = Clip.NumFrames;
+		Track.Keys.Add(End);
+	}
+	return Clip;
+}
+
 bool FAnimationAuthoring::CompileRig(const TArray<FAnimationAuthoringBone>& InBones, FAnimationAuthoringRig& OutRig, FString& OutError)
 {
 	OutRig = FAnimationAuthoringRig();
@@ -885,4 +905,20 @@ double FAnimationAuthoring::MapPlaybackFrame(const FAnimationAuthoringClip& InCl
 		Offset += Length;
 	}
 	return Start + Offset;
+}
+
+double FAnimationAuthoring::AdvancePlayback(const FAnimationAuthoringClip& InClip, double InFrame, float InDeltaSeconds,
+	float InPlaybackRate, bool& bInOutPlaying)
+{
+	const double End = InClip.bUsePlaybackRange ? InClip.PlaybackEndFrame : InClip.NumFrames;
+	const double Requested = InFrame + static_cast<double>(InDeltaSeconds) * InClip.FrameRate * InPlaybackRate;
+	if (!InClip.bLoop && Requested >= End) bInOutPlaying = false;
+	return MapPlaybackFrame(InClip, Requested);
+}
+
+double FAnimationAuthoring::GetPlaybackStartFrame(const FAnimationAuthoringClip& InClip, double InCurrentFrame)
+{
+	const double Start = InClip.bUsePlaybackRange ? InClip.PlaybackStartFrame : 0;
+	const double End = InClip.bUsePlaybackRange ? InClip.PlaybackEndFrame : InClip.NumFrames;
+	return InCurrentFrame < Start || InCurrentFrame >= End ? Start : InCurrentFrame;
 }

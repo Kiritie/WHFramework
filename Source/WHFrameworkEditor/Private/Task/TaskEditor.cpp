@@ -55,7 +55,7 @@ void FTaskEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comma
 
 void FTaskEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
-	AddWindowMenu(FTaskEditorCommands::Get().OpenTaskEditorWindow, Commands);
+	AddWindowMenu(FTaskEditorCommands::Get().OpenTaskEditorWindow, Commands, TEXT("Flow"), NSLOCTEXT("FrameworkWindowMenu", "Flow", "Flow"));
 	
 	AddToolbarMenu(FTaskEditorCommands::Get().OpenTaskEditorWindow, Commands);
 }

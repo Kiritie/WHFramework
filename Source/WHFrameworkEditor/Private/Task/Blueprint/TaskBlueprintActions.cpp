@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Task/Blueprint/TaskBlueprintActions.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 
 #include "Misc/MessageDialog.h"
 #include "Task/TaskEditor.h"
@@ -14,6 +15,7 @@ FTaskBlueprintActions::FTaskBlueprintActions(EAssetTypeCategories::Type InAssetC
 	AssetName = NSLOCTEXT("AssetTypeActions", "TaskBlueprintActions", "Task Blueprint");
 	AssetColor = FColor(0, 96, 128);
 	AssetClass = UTaskBlueprint::StaticClass();
+	SubMenus = {FrameworkAssetCategories::Flow()};
 	FactoryClass = UTaskBlueprintFactory::StaticClass();
 }
 

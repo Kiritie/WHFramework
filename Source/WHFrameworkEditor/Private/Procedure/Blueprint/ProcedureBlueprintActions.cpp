@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Procedure/Blueprint/ProcedureBlueprintActions.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 
 #include "Misc/MessageDialog.h"
 #include "Procedure/ProcedureEditor.h"
@@ -14,6 +15,7 @@ FProcedureBlueprintActions::FProcedureBlueprintActions(EAssetTypeCategories::Typ
 	AssetName = NSLOCTEXT("AssetTypeActions", "ProcedureBlueprintActions", "Procedure Blueprint");
 	AssetColor = FColor(0, 96, 128);
 	AssetClass = UProcedureBlueprint::StaticClass();
+	SubMenus = {FrameworkAssetCategories::Flow()};
 	FactoryClass = UProcedureBlueprintFactory::StaticClass();
 }
 

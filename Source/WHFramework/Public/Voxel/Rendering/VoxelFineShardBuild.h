@@ -150,6 +150,12 @@ struct WHFRAMEWORK_API FVoxelFineMeshPiece
 struct FVoxelFineShardGeometry;
 struct FVoxelSectionCollisionResult;
 
+struct FVoxelFineFluidMask
+{
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
+	TArray<uint32> Words;
+};
+
 struct WHFRAMEWORK_API FVoxelFineShardEvidence : public FVoxelTaskCustomPayload
 {
 	FVoxelFineBuildAttempt Attempt;
@@ -157,10 +163,12 @@ struct WHFRAMEWORK_API FVoxelFineShardEvidence : public FVoxelTaskCustomPayload
 	TSharedPtr<const void, ESPMode::ThreadSafe> RegistrationLease;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> OverlayVersion;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> MetadataLease;
+	TSharedPtr<const FVoxelFineFluidMask, ESPMode::ThreadSafe> FluidMask;
 	uint64 VertexCount = 0;
 	uint64 TriangleCount = 0;
 	uint64 MeshCapacityBytes = 0;
 	bool bCoverageValidated = false;
+	bool TryIsFluid(const FIntVector& InCell, bool& bOutFluid) const;
 };
 
 struct WHFRAMEWORK_API FVoxelFineShardGeometry final : public FVoxelFineShardEvidence
@@ -210,6 +218,7 @@ public:
 
 private:
 	void VisitResourceSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit) const;
+	EVoxelFineBuildProgress AdvanceFluidMask(FString& OutError);
 	EVoxelFineBuildProgress AdvanceBlockingGeometry(const TAtomic<bool>& InCancel, FString& OutError);
 	void Abort();
 	bool SplitPending(FString& OutError);
@@ -234,6 +243,8 @@ private:
 	int32 BlockedPieceCount = 0;
 	int32 MaximumBatchCount = 0;
 	int32 BlockingSectionCursor = 0;
+	int32 FluidCellCursor = 0;
+	TSharedPtr<FVoxelFineFluidMask, ESPMode::ThreadSafe> BuildingFluidMask;
 	double TextureRepeatsPerCell = 1.0;
 	double BlockSizeCm = 0.0;
 	EVoxelFineBuildProgress State = EVoxelFineBuildProgress::None;

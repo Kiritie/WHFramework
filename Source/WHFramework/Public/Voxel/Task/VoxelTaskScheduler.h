@@ -556,6 +556,10 @@ struct WHFRAMEWORK_API FVoxelTaskDiagnostics
 	uint64 CriticalAdmissionDeferrals = 0;
 	double LastAdmissionMilliseconds = 0.0;
 	double LastResultApplyMilliseconds = 0.0;
+	uint64 InitialProducerResultsAppliedAboveLimit = 0;
+	uint64 InitialMidApplyDispatches = 0;
+	int32 RunnablePendingAtCompletionCapacity = 0;
+	int32 CompletedAwaitingRetirement = 0;
 	double MaximumResultApplyWaitMilliseconds = 0.0;
 	bool bWorkerSelectionFault = false;
 	bool bCompletedSelectionFault = false;
@@ -651,7 +655,8 @@ public:
 
 	void Tick(
 		TFunctionRef<void(FVoxelTaskResult&&)> InApply,
-		double InMaxApplyMilliseconds = 2.0);
+		double InMaxApplyMilliseconds = 2.0,
+		bool bInInitialGeneration = false);
 
 	void CancelSection(const FIntVector& InSection);
 	void CancelTask(EVoxelTaskKind InKind, const FVoxelTaskStamp& InStamp);
@@ -753,6 +758,7 @@ private:
 	{
 		TSharedPtr<FSlot, ESPMode::ThreadSafe> Slot;
 		FVoxelTaskStamp Stamp;
+		const TAtomic<bool>* InitialPlanSpareCapacity = nullptr;
 		void operator()() const;
 	};
 
@@ -800,7 +806,7 @@ private:
 	bool CanStartKind(EVoxelTaskKind InKind) const;
 
 	void RetireCompletedTasks();
-	void Pump();
+	int32 Pump(double InDispatchDeadline = MAX_dbl);
 	void BeginEnqueueBatch();
 	void EndEnqueueBatch();
 	void QueueCanceled(FVoxelTaskRequest&& InRequest, EVoxelTaskBlockReason InFailure = EVoxelTaskBlockReason::None, bool bInAdmissionDisplaced = false);
@@ -921,6 +927,8 @@ private:
 	uint64 NextSequence = 0;
 	uint64 BlockRefreshSequence = 0;
 	uint64 QueueAdmissionVersion = 1;
+	bool bInitialGeneration = false;
+	TAtomic<bool> bInitialPlanSpareCapacity{false};
 
 	double LastBudgetWarning = -10.0;
 	double AdmissionStallStarted = -1.0;

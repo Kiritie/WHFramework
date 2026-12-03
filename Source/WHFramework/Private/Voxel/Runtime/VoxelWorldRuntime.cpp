@@ -345,11 +345,21 @@ void FVoxelWorldRuntime::ReleaseMaterializedBase(const FIntVector& InSection)
 		Section->BaseBlocks.Reset();
 }
 
+const FVoxelSection* FVoxelWorldRuntime::FindReadableSection(const FIntVector& InSection) const
+{
+	const FVoxelSection* Section = FindSection(InSection);
+	if (!Section || Section->Status != EVoxelSectionStatus::DataReady ||
+		(!bAuthority && (!RemoteSectionValidator || !RemoteSectionValidator(InSection, Section->CommittedRevision))))
+	{
+		return nullptr;
+	}
+	return Section;
+}
+
 bool FVoxelWorldRuntime::TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const
 {
-	const FVoxelSection* Section = FindSection(ToSection(InPosition));
-	if (!Section || Section->Status != EVoxelSectionStatus::DataReady ||
-		(!bAuthority && (!RemoteSectionValidator || !RemoteSectionValidator(ToSection(InPosition), Section->CommittedRevision))))
+	const FVoxelSection* Section = FindReadableSection(ToSection(InPosition));
+	if (!Section)
 	{
 		return false;
 	}
@@ -361,6 +371,32 @@ bool FVoxelWorldRuntime::TryGetBlock(const FIntVector& InPosition, FVoxelBlockSt
 	}
 	FString Error;
 	return ReadNaturalBlock(*Section, InPosition, OutState, Error);
+}
+
+bool FVoxelWorldRuntime::TryIsFluid(const FIntVector& InPosition, bool& bOutFluid) const
+{
+	bOutFluid = false;
+	const FVoxelSection* Section = FindReadableSection(ToSection(InPosition));
+	if (!Section)
+	{
+		return false;
+	}
+	const int32 CellIndex = ToCellIndex(InPosition);
+	if (const FVoxelBlockState* Override = Section->Overlay.Find(CellIndex))
+	{
+		const FVoxelRuntimeDefinition* Definition = Registry->Find(Override->TypeId);
+		bOutFluid = !Override->IsAir() && Definition && Definition->Shape == EVoxelShapeKind::Fluid;
+		return true;
+	}
+	const uint32 Layer = uint32(1) << (CellIndex / VoxelBlock::FaceArea);
+	const uint32 FluidLayers = Section->NaturalSummary.FluidLayers;
+	if ((FluidLayers & Layer) != 0)
+	{
+		const int32 WetLayerIndex = FMath::CountBits(FluidLayers & (Layer - 1));
+		const int32 Bit = WetLayerIndex * VoxelBlock::FaceArea + CellIndex % VoxelBlock::FaceArea;
+		bOutFluid = (Section->NaturalFluidWords[Bit / 32] & (uint32(1) << (Bit % 32))) != 0;
+	}
+	return true;
 }
 
 bool FVoxelWorldRuntime::ReadNaturalBlock(const FVoxelSection& InSection, const FIntVector& InPosition,
@@ -429,14 +465,62 @@ bool FVoxelWorldRuntime::PublishBase(
 		return false;
 	}
 
-	if (!InPlainNaturalCustomRegionMask.IsSet())
+	FVoxelNaturalSectionSummary NaturalSummary = InNaturalSummary;
+	const bool bHasWorkerSummary = InNaturalSummary.GeneratorIdentity != 0;
+	if (!InPlainNaturalCustomRegionMask.IsSet() || !bHasWorkerSummary)
 	{
-		for (const FVoxelBlockState& State : InBaseBlocks)
+		for (int32 Index = 0; Index < SectionVolume; ++Index)
 		{
+			const FVoxelBlockState& State = InBaseBlocks[Index];
 			if (!ValidateState(State))
 			{
 				OutError = TEXT("Voxel natural base contains an invalid block state");
 				return false;
+			}
+			if (!bHasWorkerSummary && !State.IsAir())
+			{
+				const FVoxelRuntimeDefinition* Definition = Registry->Find(State.TypeId);
+				if (Definition && Definition->Shape == EVoxelShapeKind::Fluid)
+				{
+					NaturalSummary.FluidLayers |= uint32(1) << (Index / VoxelBlock::FaceArea);
+				}
+			}
+		}
+	}
+
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> NaturalFluidLease;
+	TArray<uint32> NaturalFluidWords;
+	const int32 FluidWordCount = FMath::CountBits(NaturalSummary.FluidLayers) * (VoxelBlock::FaceArea / 32);
+	if (FluidWordCount > 0)
+	{
+		const uint64 FluidBytes = VoxelBoundedAllocation::ArrayBytes<uint32>(FluidWordCount);
+		if (!AcquireRuntimeData(InSection, FluidBytes, false, NaturalFluidLease))
+		{
+			OutError = TEXT("CapacityBlocked: Runtime natural fluid occupancy");
+			return false;
+		}
+		NaturalFluidWords.Reserve(FluidWordCount);
+		NaturalFluidWords.SetNumZeroed(FluidWordCount);
+		int32 Bit = 0;
+		for (int32 Layer = 0; Layer < VoxelBlock::Size; ++Layer)
+		{
+			if ((NaturalSummary.FluidLayers & (uint32(1) << Layer)) == 0) continue;
+			const int32 LayerStart = Layer * VoxelBlock::FaceArea;
+			FVoxelTypeId PreviousType = VoxelBlock::Air;
+			bool bFluid = false;
+			for (int32 Cell = LayerStart; Cell < LayerStart + VoxelBlock::FaceArea; ++Cell, ++Bit)
+			{
+				const FVoxelTypeId Type = InBaseBlocks[Cell].TypeId;
+				if (Type != PreviousType)
+				{
+					const FVoxelRuntimeDefinition* Definition = Registry->Find(Type);
+					bFluid = Type != VoxelBlock::Air && Definition && Definition->Shape == EVoxelShapeKind::Fluid;
+					PreviousType = Type;
+				}
+				if (bFluid)
+				{
+					NaturalFluidWords[Bit / 32] |= uint32(1) << (Bit % 32);
+				}
 			}
 		}
 	}
@@ -459,7 +543,9 @@ bool FVoxelWorldRuntime::PublishBase(
 	Section->BaseBlocks = TSharedPtr<TArray<FVoxelBlockState>, ESPMode::ThreadSafe>(
 		new TArray<FVoxelBlockState>(MoveTemp(InBaseBlocks)), VoxelWorldRuntimePrivate::FNaturalBaseDeleter{MoveTemp(InResourceLease)});
 	Section->PlainNaturalCustomRegionMask = InPlainNaturalCustomRegionMask;
-	Section->NaturalSummary = InNaturalSummary;
+	Section->NaturalSummary = NaturalSummary;
+	Section->NaturalFluidLease = MoveTemp(NaturalFluidLease);
+	Section->NaturalFluidWords = MoveTemp(NaturalFluidWords);
 	Section->Status = EVoxelSectionStatus::BaseReady;
 	Section->Error.Reset();
 	OutError.Reset();

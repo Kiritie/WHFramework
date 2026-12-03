@@ -12,6 +12,21 @@ enum class EVoxelGenerationPlanKind : uint8
 	HydrologyTopology,
 	HydrologyPath,
 	HydrologyWaterProfile,
+	HydrologyRegionGraph,
+	Count
+};
+
+enum class EVoxelHydrologyProducer : uint8
+{
+	Topology,
+	RegionGraph,
+	Control,
+	Runoff,
+	SourceBucket,
+	Sources,
+	Channels,
+	Component,
+	Coverage,
 	Count
 };
 

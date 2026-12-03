@@ -1,6 +1,7 @@
 #include "VoxelAssetBuildCommit.h"
 #include "VoxelAssetIconSource.h"
 
+#include "Asset/Creator/AssetBuildFiles.h"
 #include "EditorFramework/AssetImportData.h"
 #include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
@@ -168,12 +169,9 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		Rollback();
 		return false;
 	}
-	Source.Modify();
-	Source.LastBuild = Committed;
-	Source.MarkPackageDirty();
 	bSourceChanged = true;
 	AddPackageFiles(Source.GetOutermost()->GetName(), TouchedFiles);
-	if (!Backup.Checkpoint(TouchedFiles, OutError) || !FVoxelEditorAssetIO::Save(&Source, OutError) ||
+	if (!Backup.Checkpoint(TouchedFiles, OutError) || !FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Committed, OutError) ||
 		!Backup.Checkpoint(TouchedFiles, OutError) || !Backup.MarkCommitted(OutError))
 	{
 		Rollback();
@@ -251,7 +249,7 @@ bool FVoxelAssetBuildCommitRebuildTest::RunTest(const FString& Parameters)
 	FVoxelAssetBuild FirstStage;
 	FVoxelAssetBuild First;
 	const FString Hash = FVoxelAssetBaker::SourceFingerprint(*Source);
-	if (!FVoxelAssetBaker::Build(Source->Data, Hash, FGuid::NewGuid(), [] { return false; }, FirstStage, Error, Source->GetRenderMode(), Source->ThumbnailFraming) ||
+	if (!FVoxelAssetBaker::Build(Source->Data, Hash, FGuid::NewGuid(), [] { return false; }, FirstStage, Error, Source->ThumbnailFraming) ||
 		!FVoxelAssetBuildCommit::Execute(*Source, FirstStage, [] { return false; }, First, Error))
 	{
 		AddError(TEXT("First build: ") + Error);
@@ -276,7 +274,7 @@ bool FVoxelAssetBuildCommitRebuildTest::RunTest(const FString& Parameters)
 	if (!TestNotEqual(TEXT("The geometry edit changes the source fingerprint"), Hash, EditedHash)) return false;
 	FVoxelAssetBuild SecondStage;
 	FVoxelAssetBuild Second;
-	if (!FVoxelAssetBaker::Build(Source->Data, EditedHash, FGuid::NewGuid(), [] { return false; }, SecondStage, Error, Source->GetRenderMode(), Source->ThumbnailFraming) ||
+	if (!FVoxelAssetBaker::Build(Source->Data, EditedHash, FGuid::NewGuid(), [] { return false; }, SecondStage, Error, Source->ThumbnailFraming) ||
 		!FVoxelAssetBuildCommit::Execute(*Source, SecondStage, [] { return false; }, Second, Error))
 	{
 		AddError(TEXT("Repeated build: ") + Error);

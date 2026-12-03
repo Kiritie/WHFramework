@@ -220,7 +220,7 @@ struct FVoxelAssetPresentationEdit
 class WHFRAMEWORKEDITOR_API FVoxelAssetEditing
 {
 public:
-	static bool BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices = nullptr, bool bUseCurrentSource = false);
+	static bool BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices = nullptr);
 	// 派生资产归源资产所在的内容挂载点；源资产本身仍由用户选择位置。
 	static FString ManagedRoot(const UVoxelAsset& InAsset);
 	static void SetManagedPaths(const UVoxelAsset& InAsset, FVoxelAssetData& InOutData, const FString& InDomain = FString());
@@ -233,21 +233,13 @@ public:
 	/** Explicit, journaled relocation. Calling again resumes an interrupted operation. */
 	static bool ExecuteManagedRelocation(UVoxelAsset& InAsset, FString& OutReport);
 	static bool Validate(const FVoxelAssetData& InData, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
-	static bool ValidateForMode(const FVoxelAssetData& InData, EVoxelAssetRenderMode InMode, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
-	static bool SupportsEdit(EVoxelAssetRenderMode InMode, EVoxelAssetEdit InEdit);
-	static bool ImportPolygonSurface(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart, const FString& InFilename, const FGuid& InPalette, FString& OutError);
-	static bool ImportPolygonAssembly(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename, FString& OutError);
-	static bool ExportPolygonSurface(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InFilename, FString& OutError);
-	static bool ImportPolygonWeights(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart, const FString& InFilename, FString& OutError);
-	static bool ExportPolygonWeights(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InFilename, FString& OutError);
 	static bool ImportTransferPackage(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InDirectory, FString& OutError);
-	static bool ImportTransferFile(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart, const FString& InFilename, FString& OutError);
+	static bool ImportTransferFile(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename, FString& OutError);
+	static bool ExportWholeAssetPackage(const UVoxelAsset& InAsset, const FString& InFilename, FString& OutError);
 	static bool ExportTransferPackage(const UVoxelAsset& InAsset, const FGuid& InPart, const FString& InDirectory, FString& OutError);
-	static bool CommitPolygonColors(UVoxelAsset& InAsset, const FGuid& InRevision, const FGuid& InPart,
-		const TMap<int32, FColor>& InColors, const FText& InLabel, FString& OutError);
 	/** Check that a candidate preserves locked content and its dependencies. */
 	static bool CheckLocks(const FVoxelAssetData& InBefore, const FVoxelAssetData& InAfter, bool bInAllowUnlock, FString& OutError);
-	static FString Fingerprint(const FVoxelAssetData& InData);
+	static FString Fingerprint(const FVoxelAssetData& InData, bool bIncludeEmbeddedImages = true, bool bIncludeStaticFoliageWind = true);
 	static bool Stage(const FVoxelAssetData& InData, const TArray<FVoxelAssetEdit>& InEdits, FVoxelAssetData& OutCandidate, FString& OutError, bool bInAllowUnlock = false, const TAtomic<bool>* InCancel = nullptr);
 	static bool Commit(UVoxelAsset& InAsset, const FGuid& InExpectedRevision, const FVoxelAssetData& InCandidate, const FText& InLabel, FString& OutError, const FVoxelAssetGenerationRecord* InRecord = nullptr);
 	static bool IsPresentationProperty(EVoxelAssetEdit InType, const FProperty& InProperty);
@@ -256,18 +248,21 @@ public:
 	static TUniqueFunction<bool(FString&)> PrepareRecoveryWrite(const UVoxelAsset& InAsset, FString& OutError);
 	static bool LoadRecovery(UVoxelAsset& InAsset, FString& OutError);
 	static bool ExportJson(const UVoxelAsset& InAsset, const FString& InFilename, FString& OutError, bool bCompress = false);
+	static void RemoveLegacyLODFields(class FJsonObject& SourceObject);
 	static bool ImportJson(UVoxelAsset& InAsset, const FString& InFilename, FString& OutError);
 
 private:
 	static bool ImportTransferManifest(UVoxelAsset& InAsset, const FGuid& InRevision, const FString& InFilename,
 		const class FJsonObject& InManifest, FString& OutError);
-	static bool ImportSnapshotObject(UVoxelAsset& InAsset, const TSharedRef<class FJsonObject>& InRoot, FString& OutError);
+	static bool ImportSnapshotObject(UVoxelAsset& InAsset, const TSharedRef<class FJsonObject>& InRoot, FString& OutError, bool bInTransfer = false);
 	static bool CommitTransferAssembly(UVoxelAsset& InAsset, const FGuid& InRevision, const FJsonObject& InManifest,
 		const FString& InDirectory, bool bInSameSource, FVoxelAssetData&& InCandidate, FString& OutError);
 	friend class FVoxelAssetToolkit;
 	friend class FVoxelAssetRecoveryBackgroundTest;
 	static bool CommitStagedPresentation(UVoxelAsset& InAsset, const FGuid& InExpectedRevision, const FVoxelAssetData& InCandidate,
 		const FVoxelAssetPresentationEdit& InEdit, const FText& InLabel, FString& OutError);
+	static bool SetPartVisibility(UVoxelAsset& Asset, const FGuid& PartId, bool bVisible, const FText& Label);
+	static bool RenameMesh(UVoxelAsset& Asset, const FGuid& Id, FName Name, bool bCommit, const FText& Label, FText& Error);
 	static bool Apply(FVoxelAssetData& InOutData, const FVoxelAssetEdit& InEdit, bool bInAllowUnlock, FString& OutError, const TAtomic<bool>* InCancel);
 	static bool EditCells(FVoxelAssetData& InOutData, const FVoxelAssetEdit& InEdit, FString& OutError, const TAtomic<bool>* InCancel);
 	static void Normalize(FVoxelAssetData& InOutData);

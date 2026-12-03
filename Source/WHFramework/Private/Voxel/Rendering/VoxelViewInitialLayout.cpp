@@ -74,8 +74,8 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishInitialSourcesSteps(FPubl
 		const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::Surface, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level};
 		auto Exclusions = Initial.InitialCoarseExclusions.FindRef(Spatial);
 		const auto Near = GetInitialFineExclusions(Rect);
-		co_await UpdatePublicationCoverageSteps(InSources, Group, Source, Exclusions, Near);
-		if (Water) co_await UpdatePublicationCoverageSteps(InSources, Group, Water, MoveTemp(Exclusions), Near);
+		co_await UpdatePublicationCoverageSteps(Group, Source, Exclusions, Near);
+		if (Water) co_await UpdatePublicationCoverageSteps(Group, Water, MoveTemp(Exclusions), Near);
 		Publisher->SetHidden(Group, Source, false);
 		if (Water) Publisher->SetHidden(Group, Water, false);
 	}
@@ -89,7 +89,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishInitialSourcesSteps(FPubl
 		const auto Rect = MacroCoverageRect(Key);
 		if (!Publisher->IsCommitted(Source)) InSources.RecheckCoverageRects.Add(Rect);
 		const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::Macro, FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0), Key.Level};
-		co_await UpdatePublicationCoverageSteps(InSources, Group, Source,
+		co_await UpdatePublicationCoverageSteps(Group, Source,
 			Initial.InitialCoarseExclusions.FindRef(Spatial), GetInitialFineExclusions(Rect));
 		Publisher->SetHidden(Group, Source, false);
 	}

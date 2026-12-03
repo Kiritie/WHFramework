@@ -176,7 +176,6 @@ bool FVoxelViewPublisher::StageImmutable(
 		}
 	}
 	Entry.TerrainStage = InTerrainStage;
-	Entry.bRetiring = false;
 	Entry.GroupKey = Group->Key;
 	OwnerSources.FindOrAdd(Group->Key).Add(FVoxelViewSourceId(InOutSourceId));
 	Entry.bDirty |= Entry.Source != InMesh || Entry.Location != InLocation || Entry.Scale != InScale;
@@ -355,8 +354,9 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 			co_return;
 		}
 	}
-	else if (!InSource.bSourceDirty && bMatchesPresentedSource)
+	else if (!InSource.bSourceDirty && bMatchesPresentedSource && InSource.NativeMesh)
 	{
+		// 相同的裁切不能证明当前几何仍在渲染根中。先比较实际封存的网格，再允许省略提交。
 		TArray<FBox> Desired;
 		const FVector Origin = InSource.Location / Module.BlockSize();
 		const double Step = InSource.Scale / Module.BlockSize();
@@ -369,7 +369,15 @@ FVoxelGameThreadContinuation FVoxelViewPublisher::SetCoverageSourceSteps(
 		co_await VoxelMeshClipper::NormalizeBoxesSteps(Desired);
 		bool bSame = false;
 		co_await EqualBoxes(Desired, InSource.PreviousExclusions, bSame);
-		if (bSame && !bPartitionChanged) { OutSuccess = true; co_return; }
+		if (bSame && !bPartitionChanged)
+		{
+			const auto Sealed = TerrainRenderer->FindSealedCoarseSource(InSource.NativeStamp.GeometryIdentity.Key, SourceKey.Value);
+			if (Sealed && Sealed->Geometry == InSource.NativeMesh)
+			{
+				OutSuccess = true;
+				co_return;
+			}
+		}
 	}
 	if (!Entries.Contains(SourceKey)) co_return;
 	const int32* Existing = PendingUpdateIndices.Find(SourceKey);
@@ -410,7 +418,7 @@ bool FVoxelViewPublisher::SetHidden(const FGuid& InGroup, FVoxelViewSourceId InS
 		return false;
 	}
 
-	const bool bHidden = bInHidden || Entry->bRetiring;
+	const bool bHidden = bInHidden;
 	const FVoxelViewSourceId Key(InSourceId);
 	if (const bool* Pending = PendingVisibility.Find(Key))
 	{
@@ -420,7 +428,7 @@ bool FVoxelViewPublisher::SetHidden(const FGuid& InGroup, FVoxelViewSourceId InS
 		}
 	}
 	else if (Entry->bHidden == bHidden && !SourceVisibilityGenerations.Contains(Key) &&
-		(!PendingPlan || !PendingPlan->Visibility.Contains(Key)))
+		(!PendingPlan || !PendingPlan->Visibility.Contains(Key)) && (!bHidden || !HasUnsettledPresentation(Key)))
 	{
 		return true;
 	}
@@ -2187,44 +2195,39 @@ bool FVoxelViewPublisher::CommitReadyGroup(const FPublicationRef& Publication, F
 			if (!Entry) continue;
 			Entry->LocalWorldBoxes = MoveTemp(Update.LocalWorldBoxes);
 			Update.CommonBoxes.Reset();
-			const bool bRetainedGeometry = !Update.bSourceDirty && Entry->NativeMesh &&
-				Entry->PresentedSource == Update.Source && Entry->PresentedNativeStamp == Update.NativeStamp &&
-				Entry->NativeMesh->WorldCellOrigin == Update.Location / Module.BlockSize() &&
-				Entry->NativeMesh->CellScale == Update.Scale / Module.BlockSize();
-			const bool bUploaded = InGroup.bNativeSubmitted ? InGroup.NativeChanges.ContainsByPredicate([&Update](const auto& Change)
+			const auto* Uploaded = InGroup.bNativeSubmitted ? InGroup.NativeChanges.FindByPredicate([&Update](const auto& Change)
 			{
-				return !Change.bRemove && Change.Item && Change.Item->SourceId == Update.SourceId.Value;
-			}) : GetNativeUpdateWork(Publication.Get(), Update) == ENativeUpdateWork::Upload;
-		if (bUploaded) Entry->bPresentedFinalPartition = Update.bFinalPartition;
-			if (!bUploaded || bRetainedGeometry)
-			{
-				Entry->Exclusions = MoveTemp(Update.Exclusions);
-				Entry->bDirty = !Entry->NativeMesh || Entry->Source != Entry->PresentedSource ||
-					Entry->NativeStamp != Entry->PresentedNativeStamp ||
-					Entry->NativeMesh->WorldCellOrigin != Entry->Location / Module.BlockSize() ||
-					Entry->NativeMesh->CellScale != Entry->Scale / Module.BlockSize();
-				continue;
-			}
-			Entry->NativeMesh = MoveTemp(Update.NativeMesh);
-			Entry->PresentedNativeStamp = Update.NativeStamp;
+				return !Change.bRemove && Change.Item->SourceId == Update.SourceId.Value;
+			}) : nullptr;
 			Entry->Exclusions = MoveTemp(Update.Exclusions);
-			Entry->PresentedSource = Update.Source;
-			Entry->PresentedVertices = Entry->PresentedTriangles = Entry->PresentedBytes = 0;
-			if (const FMeshPtr& Mesh = Update.Source)
+			if (Uploaded)
 			{
-				Entry->PresentedBytes = Mesh->Bytes();
-				for (const auto& Batch : Mesh->Batches)
+				// 相同的源数据和任务戳也可能重新构建。后续移除必须使用本次渲染回执的几何实例。
+				const auto& Geometry = Uploaded->Item->Geometry;
+				if (!Entry->bPresented || Entry->PresentedSource != Geometry->Source)
 				{
-					Entry->PresentedVertices += Batch.Mesh.Vertices.Num();
-					Entry->PresentedTriangles += Batch.Mesh.Triangles.Num() / 3;
+					Entry->PresentedVertices = Entry->PresentedTriangles = 0;
+					Entry->PresentedBytes = Geometry->Source->Bytes();
+					for (const auto& Batch : Geometry->Source->Batches)
+					{
+						Entry->PresentedVertices += Batch.Mesh.Vertices.Num();
+						Entry->PresentedTriangles += Batch.Mesh.Triangles.Num() / 3;
+					}
 				}
+				Entry->NativeMesh = Geometry;
+				Entry->PresentedNativeStamp = Geometry->Stamp;
+				Entry->PresentedSource = Geometry->Source;
+				Entry->bPresentedFinalPartition = Uploaded->Item->bFinalPartition;
+				Entry->bPresented = true;
+				Entry->PresentedWorldBounds = Update.Bounds.IsValid
+					? FBox(Update.Location + Update.Bounds.Min * Update.Scale,
+						Update.Location + Update.Bounds.Max * Update.Scale)
+					: FBox(ForceInit);
 			}
-			Entry->bDirty = Entry->Source != Update.Source || Entry->Location != Update.Location || Entry->Scale != Update.Scale;
-			Entry->bPresented = true;
-			Entry->PresentedWorldBounds = Update.Bounds.IsValid
-				? FBox(Update.Location + Update.Bounds.Min * Update.Scale,
-					Update.Location + Update.Bounds.Max * Update.Scale)
-				: FBox(ForceInit);
+			Entry->bDirty = !Entry->NativeMesh || Entry->Source != Entry->PresentedSource ||
+				Entry->NativeStamp != Entry->PresentedNativeStamp ||
+				Entry->NativeMesh->WorldCellOrigin != Entry->Location / Module.BlockSize() ||
+				Entry->NativeMesh->CellScale != Entry->Scale / Module.BlockSize();
 		}
 		for (const FVoxelViewSourceId SourceKey : InGroup.VisibilitySources)
 		{
@@ -2466,20 +2469,21 @@ void FVoxelViewPublisher::Forget(FVoxelViewSourceId InSourceId)
 	SourceVisibilityGenerations.Remove(Key);
 }
 
-bool FVoxelViewPublisher::Retire(FVoxelViewSourceId InSourceId)
+bool FVoxelViewPublisher::Retire(FVoxelViewSourceId InSourceId, TFunction<bool()> InStillUnwanted)
 {
 	FEntry* Entry = Entries.Find(InSourceId);
 	if (!Entry) return true;
+	if (InStillUnwanted && !InStillUnwanted()) return false;
 	if (IsGroupBusy(Entry->GroupKey)) return false;
-	if (!Entry->bPresented || Entry->bHidden)
+	if (!HasUnsettledPresentation(InSourceId))
 	{
 		Forget(InSourceId);
 		return true;
 	}
 	// 先取得原生根移除的真实回执，再释放源记录及生成层的所有权。
-	Entry->bRetiring = true;
 	const FGuid Group = BeginGroup(Entry->GroupKey);
 	SetTerrainStage(Group, Entry->TerrainStage);
+	if (InStillUnwanted) SetValidation(Group, MoveTemp(InStillUnwanted));
 	if (!SetHidden(Group, InSourceId, true)) return false;
 	CommitGroup(Group);
 	return false;
@@ -2581,8 +2585,9 @@ bool FVoxelViewPublisher::IsPresented(FVoxelViewSourceId InSourceId) const
 
 bool FVoxelViewPublisher::IsCommitted(FVoxelViewSourceId InSourceId) const
 {
-	const FEntry* Entry = Entries.Find(FVoxelViewSourceId(InSourceId));
-	return Entry && Entry->bPresented && !Entry->bDirty;
+	uint64 Triangles = 0;
+	bool bFinalPartition = false;
+	return GetPresentedTriangles(InSourceId, Triangles, bFinalPartition);
 }
 
 bool FVoxelViewPublisher::HasPresentation(FVoxelViewSourceId InSourceId) const

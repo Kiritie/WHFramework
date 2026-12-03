@@ -85,7 +85,7 @@ uint64 FVoxelInterestSet::GetFinalizationAllocatedBytes() const
 }
 
 bool FVoxelInterestManager::CopyForPriority(const FVoxelInterestSet& InPrevious,
-	FVoxelInterestSet& OutInterest, FString& OutError) const
+	FVoxelInterestSet& OutInterest, FString& OutError, const bool bInRefreshPriorities) const
 {
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	const uint64 Bytes = FMath::Max<uint64>(1, InPrevious.GetOwnedAllocatedBytes());
@@ -104,10 +104,13 @@ bool FVoxelInterestManager::CopyForPriority(const FVoxelInterestSet& InPrevious,
 			OutInterest.GetOwnedAllocatedBytes(), Bytes);
 		return false;
 	}
-	int32 FineCount = 0;
-	for (const auto& Pair : OutInterest.Exact) FineCount += Pair.Value.bFineRender ? 1 : 0;
-	// 复制只授予旧容量；重排前为可能增长的 Map、Set 和 lane 单独授予完整上界。
-	if (!ReserveFinalization(OutInterest, FineCount, OutError)) return false;
+	if (bInRefreshPriorities)
+	{
+		int32 FineCount = 0;
+		for (const auto& Pair : OutInterest.Exact) FineCount += Pair.Value.bFineRender ? 1 : 0;
+		// 重排可能扩大容器；仅更新回执时，副本已有足额租约。
+		if (!ReserveFinalization(OutInterest, FineCount, OutError)) return false;
+	}
 	OutError.Reset();
 	return true;
 }

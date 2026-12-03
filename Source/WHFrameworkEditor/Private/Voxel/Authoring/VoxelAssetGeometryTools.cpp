@@ -1,32 +1,17 @@
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
 
+#include "Asset/Authoring/AssetAuthoringMeshLOD.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 
 bool FVoxelAssetGeometryTools::ValidateLOD(const FVoxelAssetLOD& InLOD, FString& OutError)
 {
-	if (InLOD.StaticTriangleRatios.Num() > 7 || InLOD.StaticTriangleRatios.Num() != InLOD.StaticScreenSizes.Num() ||
-		InLOD.ExpectedInstances < 1 || InLOD.ExpectedInstances > 10000 || InLOD.TriangleBudget < 1 || InLOD.SectionBudget < 1)
+	if (InLOD.ExpectedInstances < 1 || InLOD.ExpectedInstances > 10000 || InLOD.TriangleBudget < 1 || InLOD.SectionBudget < 1)
 	{
-		OutError = TEXT("Invalid LOD settings: at most seven levels, matching ratio and screen size arrays, and positive instance count and budgets are required.");
+		OutError = TEXT("Invalid LOD settings: positive instance count and budgets are required, with at most 10000 instances.");
 		return false;
 	}
-	float PreviousRatio = 1.0f;
-	float PreviousScreen = 1.0f;
-	for (int32 Index = 0; Index < InLOD.StaticTriangleRatios.Num(); ++Index)
-	{
-		const float Ratio = InLOD.StaticTriangleRatios[Index];
-		const float Screen = InLOD.StaticScreenSizes[Index];
-		if (!FMath::IsFinite(Ratio) || !FMath::IsFinite(Screen) || Ratio <= 0.0f || Ratio >= PreviousRatio || Screen <= 0.0f || Screen >= PreviousScreen)
-		{
-			OutError = TEXT("LOD triangle ratios and screen sizes must be between 0 and 1 and strictly decreasing.");
-			return false;
-		}
-		PreviousRatio = Ratio;
-		PreviousScreen = Screen;
-	}
-	OutError.Reset();
-	return true;
+	return AssetAuthoringMeshLOD::Validate(InLOD.Levels, OutError);
 }
 
 bool FVoxelAssetGeometryTools::Analyze(const FVoxelAssetData& InData, FVoxelAssetGeometryReport& OutReport, FString& OutError, bool bInBuildMesh)
@@ -107,13 +92,15 @@ bool FVoxelAssetGeometryTools::Analyze(const FVoxelAssetData& InData, FVoxelAsse
 bool FVoxelAssetGeometryTools::StageIslandRemoval(const FVoxelAssetData& InData, const FGuid& InPart, int32 InMaximumCells, FVoxelAssetData& OutCandidate, int32& OutRemoved, FString& OutError)
 {
 	OutRemoved = 0;
-	if (!InPart.IsValid() || InMaximumCells < 1 || InMaximumCells > FVoxelAssetLimits().MaxCells)
+	if (InMaximumCells < 1 || InMaximumCells > FVoxelAssetLimits().MaxCells)
 	{
-		OutError = TEXT("Select a part and enter a valid maximum island size.");
+		OutError = TEXT("Enter a valid maximum island size.");
 		return false;
 	}
-	const FVoxelAssetPart* Part = InData.Parts.FindByPredicate([&InPart](const FVoxelAssetPart& InEntry) { return InEntry.Id == InPart; });
-	if (!Part || Part->bLocked)
+	if (InPart.IsValid() && !InData.Parts.ContainsByPredicate([&InPart](const FVoxelAssetPart& Part)
+	{
+		return Part.Id == InPart && !Part.bLocked;
+	}))
 	{
 		OutError = TEXT("The part is missing or locked.");
 		return false;
@@ -123,22 +110,36 @@ bool FVoxelAssetGeometryTools::StageIslandRemoval(const FVoxelAssetData& InData,
 	{
 		return false;
 	}
-	FVoxelAssetEdit Edit;
-	Edit.Type = EVoxelAssetEdit::EraseCells;
-	Edit.Target = InPart;
+	TMap<FGuid, TArray<FIntVector>> CellsByMesh;
 	for (const FVoxelAssetIsland& Island : Analysis.Islands)
 	{
-		if (Island.Part == InPart && !Island.bLargest && Island.Cells.Num() <= InMaximumCells)
+		if ((!InPart.IsValid() || Island.Part == InPart) && !Island.bLargest && Island.Cells.Num() <= InMaximumCells)
 		{
-			Edit.Selection.Append(Island.Cells);
+			CellsByMesh.FindOrAdd(Island.Part).Append(Island.Cells);
 		}
 	}
-	if (Edit.Selection.IsEmpty())
+	TArray<FVoxelAssetEdit> Edits;
+	int32 Removed = 0;
+	for (const FVoxelAssetPart& Part : InData.Parts)
+	{
+		if (TArray<FIntVector>* Cells = CellsByMesh.Find(Part.Id); Cells && !Part.bLocked)
+		{
+			Removed += Cells->Num();
+			FVoxelAssetEdit& Edit = Edits.AddDefaulted_GetRef();
+			Edit.Type = EVoxelAssetEdit::EraseCells;
+			Edit.Target = Part.Id;
+			Edit.Selection = MoveTemp(*Cells);
+		}
+	}
+	if (Edits.IsEmpty())
 	{
 		OutError = TEXT("No islands match the limit. The largest connected component is always retained.");
 		return false;
 	}
-	OutRemoved = Edit.Selection.Num();
-	const TArray<FVoxelAssetEdit> Edits = { Edit };
-	return FVoxelAssetEditing::Stage(InData, Edits, OutCandidate, OutError);
+	if (!FVoxelAssetEditing::Stage(InData, Edits, OutCandidate, OutError))
+	{
+		return false;
+	}
+	OutRemoved = Removed;
+	return true;
 }

@@ -40,6 +40,7 @@ public:
 	void SetBaseMovementSettings(float InWalkSpeed, float InSwimSpeed, float InFlySpeed, float InRotationSpeed, float InJumpVelocity);
 	bool IsClimbing() const;
 	bool IsFloating() const;
+	double GetWaterExitFloorProbeDistance() const;
 	bool IsGliding() const;
 	bool IsSprinting() const;
 	bool IsWaitingForTerrain() const;

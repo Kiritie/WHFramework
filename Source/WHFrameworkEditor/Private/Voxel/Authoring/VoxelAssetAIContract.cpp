@@ -23,6 +23,20 @@ namespace VoxelAssetAIContractLimits
 	constexpr double MaxNumberMagnitude = 2147483647.0;
 }
 
+namespace
+{
+	const FJsonObjectConverter::CustomExportCallback OmitEmbeddedReferenceTexture = FJsonObjectConverter::CustomExportCallback::CreateLambda(
+		[](FProperty* Property, const void*) -> TSharedPtr<FJsonValue>
+	{
+		if (Property->GetOwnerStruct() == FVoxelAssetReference::StaticStruct() &&
+			Property->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetReference, EmbeddedTexture))
+		{
+			return MakeShared<FJsonValueNull>();
+		}
+		return nullptr;
+	});
+}
+
 TSharedRef<FJsonObject> FVoxelAssetAIContract::MakeType(const FString& InType)
 {
 	const TSharedRef<FJsonObject> Schema = MakeShared<FJsonObject>();
@@ -62,7 +76,8 @@ TSharedRef<FJsonObject> FVoxelAssetAIContract::MakeStruct(UScriptStruct* InStruc
 		TArray<TPair<FString, TSharedPtr<FJsonObject>>> Fields;
 		for (TFieldIterator<FProperty> Property(InStruct); Property; ++Property)
 		{
-			if (Property->GetFName() == TEXT("bLocked"))
+			if (Property->GetFName() == TEXT("bLocked") ||
+				(InStruct == FVoxelAssetPart::StaticStruct() && Property->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, PolygonSurface)))
 			{
 				continue;
 			}
@@ -135,16 +150,35 @@ TSharedPtr<FJsonObject> FVoxelAssetAIContract::MakeProperty(FProperty* InPropert
 	return nullptr;
 }
 
-FString FVoxelAssetAIContract::BuildSchema(bool bInLowPoly)
+TSharedPtr<FJsonObject> FVoxelAssetAIContract::DescribeSourceData(const FVoxelAssetData& Data)
+{
+	const TSharedPtr<FJsonObject> Json = FJsonObjectConverter::UStructToJsonObject(Data, 0, 0, &OmitEmbeddedReferenceTexture);
+	if (Json) FVoxelAssetEditing::RemoveLegacyLODFields(*Json);
+	const TArray<TSharedPtr<FJsonValue>>* Parts = nullptr;
+	if (Json && Json->TryGetArrayField(TEXT("parts"), Parts))
+	{
+		for (const TSharedPtr<FJsonValue>& Part : *Parts)
+		{
+			Part->AsObject()->RemoveField(TEXT("polygonSurface"));
+		}
+	}
+	const TArray<TSharedPtr<FJsonValue>>* References = nullptr;
+	if (Json && Json->TryGetArrayField(TEXT("references"), References))
+	{
+		for (const TSharedPtr<FJsonValue>& Reference : *References)
+		{
+			Reference->AsObject()->RemoveField(TEXT("embeddedTexture"));
+		}
+	}
+	return Json;
+}
+
+FString FVoxelAssetAIContract::BuildSchema()
 {
 	const TSharedRef<FJsonObject> Definitions = MakeShared<FJsonObject>();
 	TArray<TSharedPtr<FJsonValue>> Variants;
-	auto Add = [&Definitions, &Variants, bInLowPoly](EVoxelAssetEdit InType, const TArray<FName>& InFields)
+	auto Add = [&Definitions, &Variants](EVoxelAssetEdit InType, const TArray<FName>& InFields)
 	{
-		if (bInLowPoly && !FVoxelAssetEditing::SupportsEdit(EVoxelAssetRenderMode::LowPoly, InType))
-		{
-			return;
-		}
 		const TSharedRef<FJsonObject> Type = MakeType(TEXT("string"));
 		Type->SetArrayField(TEXT("enum"), {MakeShared<FJsonValueString>(StaticEnum<EVoxelAssetEdit>()->GetNameStringByValue(static_cast<int64>(InType)))});
 		TArray<TPair<FString, TSharedPtr<FJsonObject>>> Fields;
@@ -371,11 +405,6 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 		OutError = TEXT("Specify the editable scope and object GUID.");
 		return false;
 	}
-	if (InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly && InOptions.Scope == EVoxelAssetAIScope::Selection)
-	{
-		OutError = TEXT("Grid selection is only available for Pixel assets; choose a part or another scope for Low Poly.");
-		return false;
-	}
 	if (!FVoxelAssetEditing::Validate(InAsset.Data, OutError) || !CheckScope(InAsset.Data, InAsset.Data, InOptions.Scope, InOptions.ScopeId, OutError, InOptions.Selection))
 	{
 		return false;
@@ -432,17 +461,8 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 		}
 		if (InOptions.Scope == EVoxelAssetAIScope::Content || Branch.Contains(SourcePart.Id))
 		{
-			if (InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly &&
-				(SourcePart.PolygonSurface.Vertices.Num() > VoxelAssetAIContractLimits::MaxArrayItems ||
-				 SourcePart.PolygonSurface.Indices.Num() > VoxelAssetAIContractLimits::MaxArrayItems))
-			{
-				OutError = FString::Printf(TEXT("Part '%s' exceeds the AI polygon array limit of %d items. Choose a smaller part or use polygon import tools."),
-					*SourcePart.Name.ToString(), VoxelAssetAIContractLimits::MaxArrayItems);
-				return false;
-			}
 			Part.Cells = SourcePart.Cells;
 			Part.Cuboids = SourcePart.Cuboids;
-			Part.PolygonSurface = SourcePart.PolygonSurface;
 		}
 		else if (InOptions.Scope == EVoxelAssetAIScope::Selection && SourcePart.Id == InOptions.ScopeId)
 		{
@@ -474,15 +494,14 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 		}
 	}
 	const TSharedRef<FJsonObject> ContextObject = MakeShared<FJsonObject>();
-	const TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
-	if (!FJsonObjectConverter::UStructToJsonObject(FVoxelAssetData::StaticStruct(), &Context, Data, 0, 0))
+	const TSharedPtr<FJsonObject> Data = DescribeSourceData(Context);
+	if (!Data)
 	{
 		OutError = TEXT("Could not serialize the source snapshot.");
 		return false;
 	}
 	ContextObject->SetObjectField(TEXT("Data"), Data);
 	ContextObject->SetStringField(TEXT("Revision"), InAsset.Revision.ToString(EGuidFormats::DigitsWithHyphens));
-	ContextObject->SetStringField(TEXT("RenderMode"), StaticEnum<EVoxelAssetRenderMode>()->GetNameStringByValue(static_cast<int64>(InAsset.GetRenderMode())));
 	ContextObject->SetStringField(TEXT("Scope"), StaticEnum<EVoxelAssetAIScope>()->GetNameStringByValue(static_cast<int64>(InOptions.Scope)));
 	ContextObject->SetStringField(TEXT("ScopeId"), InOptions.ScopeId.ToString(EGuidFormats::DigitsWithHyphens));
 	if (InOptions.Scope == EVoxelAssetAIScope::Selection)
@@ -505,7 +524,7 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 	FJsonSerializer::Serialize(ContextObject, TJsonWriterFactory<>::Create(&OutInput.ContextJson));
 	OutInput.FunctionName = TEXT("propose_content_edits");
 	OutInput.FunctionDescription = TEXT("Propose independently reviewable groups of typed edits to an editable voxel source. This creates a candidate only; the user accepts it locally.");
-	OutInput.ParametersSchemaJson = BuildSchema(InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly);
+	OutInput.ParametersSchemaJson = BuildSchema();
 	OutInput.Prompt = InPrompt;
 	OutInput.Instructions = TEXT("Produce editable voxel geometry, bones, or animation keyframes by calling the supplied function exactly once. Do not generate code, file paths, shell commands, game rules, damage, abilities, or asset loading instructions. Respect the provided scope and all locally locked parts, bones, clips, layers and palette. Layers are ordered; never remove or reorder a locked layer. CubicHermite tangents are derivatives per frame, rotation tangent components are Roll/Pitch/Yaw degrees per frame. Layer keys use rig-reference-relative additive composition, not an arbitrary identity delta. Keep stable GUIDs for existing objects; use new UUIDs for additions. Names are display labels. Group dependent operations together: creating a part and filling it is one group. Use FillBox and existing palettes for compact constructive geometry; per-cell coordinates are integers at the selected part's CellSizeCm. Preserve parent transforms and unrelated cells. FTransform fields are Rotation quaternion, Translation in cm, Scale3D; use unit quaternions and positive scale. SetKey Target is clip GUID and Secondary is bone GUID; Key.Frame is the frame. Box min/max are inclusive. RetimeClip Count is the new number of frames. Never change paths, unlock data, or replace an external skeleton. For external skeletons preserve every bone reference pose. Never claim a model is animated unless clips contain the required tracks. For Selection scope only change the selected part's cells at the original Selection coordinates; do not add parts, alter part transforms, create or edit palettes, or change bones. Local validation may reject the proposal; provide a concise summary and no claim of successful publication.");
 	OutInput.Instructions += TEXT(" DrawLine uses Target as the part, Secondary as the palette, Minimum and Maximum as inclusive endpoints, and Count as brush width. MoveKeys and CopyKeys use Target as clip, Secondary as bone, Minimum.X and Maximum.X as inclusive frame bounds, and Count as the signed frame offset.");
@@ -516,10 +535,6 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 	OutInput.Instructions += TEXT(" For a newly created model with a discernible front, use model-space +Y as forward and +Z as up. For a new humanoid rig, use an identity root reference rotation, place the character's left limbs on +X and right limbs on -X, and point both feet toward +Y. Check the face, feet, bone positions and skin weights together in model space. Bone rotations are local to their parents; do not rotate the root independently to match a different skeleton or animation. Preserve the established orientation and existing animation poses when editing a model unless the user explicitly requests a change. Shared skeleton reference poses must not be altered; use an explicit retarget pose for different animation coordinate systems.");
 	OutInput.Instructions += FString::Printf(TEXT(" Output limits: use 1 to %d groups, each with at least one edit, and at most %d edits across all groups. Every array may contain at most %d items; every string may contain at most %d UTF-16 code units. Every number must be finite and between -2147483647 and 2147483647 inclusive; integer fields require whole numbers. Additional operation-specific geometry, reference, lock and scope limits are validated locally."),
 		VoxelAssetAIContractLimits::MaxGroups, VoxelAssetAIContractLimits::MaxOperations, VoxelAssetAIContractLimits::MaxArrayItems, VoxelAssetAIContractLimits::MaxStringLength);
-	if (InAsset.GetRenderMode() == EVoxelAssetRenderMode::LowPoly)
-	{
-		OutInput.Instructions = TEXT("Create or edit low-poly polygon assets, bones, IK or animation using the supplied function exactly once. Respect the provided scope and locked entries. Use SetPart with its PolygonSurface vertices, triangle indices, palette and skin weights; positions are part-local centimeters. Preserve stable GUIDs, parent transforms and all unrelated geometry and metadata. Do not use grid cells, cuboids or voxel editing operations. Indices must form valid triangles and weights must reference existing bones and sum to one. SetKey Target is the clip GUID and Secondary is the bone GUID. Preserve external skeleton reference poses. Do not change paths or unlock entries. Every array is limited to 4096 elements; choose a smaller part when the geometry exceeds that limit. Local validation may reject the proposal; do not claim publication.");
-	}
 	return true;
 }
 
@@ -755,8 +770,7 @@ bool FVoxelAssetAIContract::CheckScope(const FVoxelAssetData& InBefore, const FV
 				for (const FVoxelAssetPart& Part : Data->Parts)
 				{
 					if (!Allowed.Contains(Part.Id) && (Part.Cells.ContainsByPredicate([&Change](const FVoxelAssetCell& Cell) { return Cell.Palette == Change.Id; }) ||
-						Part.Cuboids.ContainsByPredicate([&Change](const FVoxelAssetCuboid& Voxel) { return Voxel.Palette == Change.Id; }) ||
-						(!Part.PolygonSurface.Indices.IsEmpty() && Part.PolygonSurface.Palette == Change.Id)))
+						Part.Cuboids.ContainsByPredicate([&Change](const FVoxelAssetCuboid& Voxel) { return Voxel.Palette == Change.Id; })))
 					{
 						bUsedOutside = true;
 					}
@@ -899,7 +913,17 @@ FString FVoxelAssetAIContract::SerializeEdits(const TArray<FVoxelAssetEdit>& InE
 	for (const FVoxelAssetEdit& Edit : InEdits)
 	{
 		const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-		FJsonObjectConverter::UStructToJsonObject(FVoxelAssetEdit::StaticStruct(), &Edit, Object, 0, 0);
+		FJsonObjectConverter::UStructToJsonObject(FVoxelAssetEdit::StaticStruct(), &Edit, Object, 0, 0, &OmitEmbeddedReferenceTexture);
+		const TSharedPtr<FJsonObject>* Part = nullptr;
+		if (Object->TryGetObjectField(TEXT("part"), Part))
+		{
+			(*Part)->RemoveField(TEXT("polygonSurface"));
+		}
+		const TSharedPtr<FJsonObject>* Reference = nullptr;
+		if (Object->TryGetObjectField(TEXT("reference"), Reference))
+		{
+			(*Reference)->RemoveField(TEXT("embeddedTexture"));
+		}
 		Edits.Add(MakeShared<FJsonValueObject>(Object));
 	}
 	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();

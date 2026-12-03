@@ -166,6 +166,9 @@ bool FVoxelAssetAISchemaTest::RunTest(const FString& Parameters)
 	if (Groups.Num() == 1 && Groups[0]->Edits.Num() == 1)
 	{
 		TestEqual(TEXT("Enum is the actual command enum"), static_cast<uint8>(Groups[0]->Edits[0].Type), static_cast<uint8>(EVoxelAssetEdit::FillBox));
+		const FString EditHistory = FVoxelAssetAIContract::SerializeEdits(Groups[0]->Edits);
+		TestTrue(TEXT("Voxel operation is recorded in edit history"), EditHistory.Contains(TEXT("FillBox")));
+		TestFalse(TEXT("Edit history excludes the legacy polygon field"), EditHistory.Contains(TEXT("polygonSurface"), ESearchCase::IgnoreCase));
 	}
 	TestFalse(TEXT("Unapproved enum is rejected locally"), FVoxelAssetAIContract::Parse(Allowed.Replace(TEXT("FillBox"), TEXT("SetPaths")), Groups, Summary, Error));
 	TestFalse(TEXT("Unknown payload field is rejected"), FVoxelAssetAIContract::Parse(Allowed.Replace(TEXT("\"Type\":\"FillBox\""), TEXT("\"ExecuteCode\":\"bad\",\"Type\":\"FillBox\"")), Groups, Summary, Error));

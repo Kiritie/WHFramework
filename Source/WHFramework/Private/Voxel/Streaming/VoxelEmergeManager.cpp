@@ -331,7 +331,8 @@ struct FVoxelExactBaseGenerationWork
 					return Result;
 				}
 				const auto* Definition = State.IsAir() ? nullptr : Registry->Find(State.TypeId);
-				Summary.IncludeRun(Index, End - 1, State.IsAir(), FVoxelNaturalSectionSummary::IsOpaqueSolid(Definition, *Shapes, State.State));
+				Summary.IncludeRun(Index, End - 1, State.IsAir(), FVoxelNaturalSectionSummary::IsOpaqueSolid(Definition, *Shapes, State.State),
+					Definition && Definition->Shape == EVoxelShapeKind::Fluid);
 				if (Definition)
 				{
 					bHasStatefulBlocks |= Definition->EntityKind != 0;
@@ -705,9 +706,16 @@ FVoxelEmergeManager::FVoxelEmergeManager(
 		});
 }
 
+void FVoxelEmergeManager::AdvanceNaturalConsumerWakes(const double InDeadline)
+{
+	if (bResetting) return;
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_EmergeNaturalWakes);
+	PlanCoordinator->AdvanceConsumerWakes(InDeadline, 64);
+}
+
 void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64 InInterestRevision, const double InNow,
 	const int32 InMaxBuildsPerFrame, const double InAdmissionMilliseconds,
-	const FVoxelTerrainFrameContext* InFrameContext)
+	const FVoxelTerrainFrameContext* InFrameContext, const bool bInNaturalWakesAdvanced)
 {
 	if (bResetting)
 	{
@@ -753,15 +761,18 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	{
 		return;
 	}
-	const double WakeStarted = FPlatformTime::Seconds();
-	const double NaturalDeadline = FMath::Min(Deadline, WakeStarted + FMath::Max(0.0, Deadline - WakeStarted) * 0.5);
+	if (!bInNaturalWakesAdvanced)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_EmergeNaturalWakes);
-		PlanCoordinator->AdvanceConsumerWakes(NaturalDeadline, 64);
+		const double WakeStarted = FPlatformTime::Seconds();
+		const double NaturalDeadline = WakeStarted + FMath::Max(0.0, Deadline - WakeStarted) * 0.5;
+		AdvanceNaturalConsumerWakes(NaturalDeadline);
 	}
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_EmergeOverlayWakes);
-		Generator->AdvanceOverlayConsumerWakes(Deadline, 64);
+		// 已有区段等待接纳时，覆盖层唤醒最多使用剩余时间的一半。
+		const bool bHasReadySections = ReadyCriticalSections.Num() > 0 || ReadyBackgroundSections.Num() > 0;
+		const double WakeDeadline = bHasReadySections ? FMath::Min(Deadline, FMath::Lerp(FPlatformTime::Seconds(), Deadline, 0.5)) : Deadline;
+		Generator->AdvanceOverlayConsumerWakes(WakeDeadline, 64);
 	}
 	if (FPlatformTime::Seconds() >= Deadline)
 	{
@@ -933,9 +944,24 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		CandidateKeys.Add(Key);
 		return true;
 	};
-	FIntVector Woken;
-	for (int32 Attempt = 0; Attempt < ReadySteps && FPlatformTime::Seconds() < Deadline && ReadyCriticalSections.Peek(Woken); ++Attempt)
+	// 已取得候选后，为选择和 RequestSection 保留时间。没有候选时可继续寻找至总截止时间。
+	const double ScanDeadline = FMath::Lerp(FPlatformTime::Seconds(), Deadline, 0.5);
+	const auto CanScan = [&]()
 	{
+		return FPlatformTime::Seconds() < (Candidates.IsEmpty() ? Deadline : ScanDeadline);
+	};
+	TArray<int32, TInlineAllocator<2 * ReadySteps>> WakeCandidates;
+	ON_SCOPE_EXIT
+	{
+		for (const int32 Index : WakeCandidates)
+		{
+			if (Candidates[Index].bRunnable) WakeDemandedSection(CandidateKeys[Index]);
+		}
+	};
+	FIntVector Woken;
+	for (int32 Attempt = 0; Attempt < ReadySteps && CanScan() && ReadyCriticalSections.Peek(Woken); ++Attempt)
+	{
+		const int32 CandidateIndex = Candidates.Num();
 		if (!CaptureCandidate(Woken))
 		{
 			DeferTickAdmission(BeforeAdmission, Error);
@@ -944,16 +970,10 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		const bool bDequeued = ReadyCriticalSections.Dequeue(Woken);
 		check(bDequeued);
 		QueuedReadySections.Remove(Woken);
+		if (Candidates.Num() != CandidateIndex) WakeCandidates.Add(CandidateIndex);
 	}
-	TArray<int32, TInlineAllocator<ReadySteps>> BackgroundWakeCandidates;
-	ON_SCOPE_EXIT
-	{
-		for (const int32 Index : BackgroundWakeCandidates)
-		{
-			if (Candidates[Index].bRunnable) WakeDemandedSection(CandidateKeys[Index]);
-		}
-	};
-	for (int32 Attempt = 0; Attempt < ReadySteps && FPlatformTime::Seconds() < Deadline && ReadyBackgroundSections.Peek(Woken); ++Attempt)
+	const int32 CriticalWakeCount = WakeCandidates.Num();
+	for (int32 Attempt = 0; Attempt < ReadySteps && CanScan() && ReadyBackgroundSections.Peek(Woken); ++Attempt)
 	{
 		const int32 CandidateIndex = Candidates.Num();
 		if (!CaptureCandidate(Woken))
@@ -964,10 +984,10 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		const bool bDequeued = ReadyBackgroundSections.Dequeue(Woken);
 		check(bDequeued);
 		QueuedReadySections.Remove(Woken);
-		if (Candidates.Num() != CandidateIndex) BackgroundWakeCandidates.Add(CandidateIndex);
+		if (Candidates.Num() != CandidateIndex) WakeCandidates.Add(CandidateIndex);
 	}
 	// 独立数据消费者不修改已提交的 Interest；局部稀疏游标仍进入同一服务选择器。
-	for (int32 Step = 0; Step < ExternalSteps && !ExternalDataDemands.IsEmpty() && FPlatformTime::Seconds() < Deadline; ++Step)
+	for (int32 Step = 0; Step < ExternalSteps && !ExternalDataDemands.IsEmpty() && CanScan(); ++Step)
 	{
 		const int32 Index = ExternalDataCursor % ExternalDataOrder.GetMaxIndex();
 		if (ExternalDataOrder.IsValidIndex(Index) && !CaptureCandidate(ExternalDataOrder[Index]))
@@ -977,16 +997,17 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		}
 		ExternalDataCursor = Index + 1;
 	}
-	for (int32 LaneIndex = 0; LaneIndex < 2 && FPlatformTime::Seconds() < Deadline; ++LaneIndex)
+	const int32 BackgroundWakeCount = WakeCandidates.Num() - CriticalWakeCount;
+	for (int32 LaneIndex = 0; LaneIndex < 2 && CanScan(); ++LaneIndex)
 	{
 		const auto& Lane = AdmissionLanes[LaneIndex];
 		int32& Scan = NextAdmissionIndices[LaneIndex];
 		const bool bBackground = LaneIndex != 0;
-		const int32 CandidateEnd = Candidates.Num() + LaneSteps - (bBackground ? BackgroundWakeCandidates.Num() : 0);
+		const int32 CandidateEnd = Candidates.Num() + LaneSteps - (bBackground ? BackgroundWakeCount : 0);
 		// 已完成的源区块仍留在需求顺序中。尾段允许多看一些条目，候选额度与帧截止时间不变。
 		const int32 ScanLimit = FMath::Min(bBackground ? BackgroundScanSteps : LaneSteps, Lane.Num());
 		for (int32 Attempt = 0; Attempt < ScanLimit && Candidates.Num() < CandidateEnd &&
-			FPlatformTime::Seconds() < Deadline; ++Attempt)
+			CanScan(); ++Attempt)
 		{
 			const int32 Index = Scan % Lane.Num();
 			if (!CaptureCandidate(OrderedKeys[Lane[Index]]))

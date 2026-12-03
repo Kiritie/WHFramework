@@ -24,7 +24,8 @@ public:
 		int32 InP0RadiusCells, FVoxelInterestSet& InOutInterest, FString& OutError,
 		TSharedPtr<FVoxelTerrainResources, ESPMode::ThreadSafe> InResources = nullptr,
 		const FVoxelGenerationConsumerKey& InConsumer = {});
-	bool CopyForPriority(const FVoxelInterestSet& InPrevious, FVoxelInterestSet& OutInterest, FString& OutError) const;
+	bool CopyForPriority(const FVoxelInterestSet& InPrevious, FVoxelInterestSet& OutInterest, FString& OutError,
+		bool bInRefreshPriorities = true) const;
 	bool BuildPublicationInputs(FVoxelInterestSet& InOutInterest, FString& OutError) const;
 	FVoxelInterestSet Compute(
 		TConstArrayView<FVoxelStreamingSource> InSources,

@@ -1,3 +1,4 @@
+#include "Character/Asset/CharacterAsset.h"
 #include "Asset/Creator/SAssetCreator.h"
 
 #include "Asset/Creator/AssetCreationField.h"
@@ -340,8 +341,8 @@ void SAssetCreator::AddSlot(FName Field, const TArray<FName>& Kinds)
 {
 	const FAssetCreationSlot* Binding = Request.Slots.Find(Field);
 	const FSoftObjectPath ParentSource = Binding && !Binding->Source.IsNull() ? Binding->Source : Request.Source;
-	const UVoxelAsset* Source = Cast<UVoxelAsset>(ParentSource.TryLoad());
-	const TWeakObjectPtr<const UVoxelAsset> SourceWeak(Source);
+	const UObject* Source = ParentSource.TryLoad();
+	const TWeakObjectPtr<const UVoxelAsset> SourceWeak(Cast<UVoxelAsset>(Source));
 	const TArray<FVoxelAssetProduct> Products = Source ? FAssetCreationPlan::GetSlotProducts(*Source, Kinds) : TArray<FVoxelAssetProduct>();
 	TArray<FString> Names;
 	for (FName Kind : Kinds) Names.Add(Kind.ToString());
@@ -367,8 +368,9 @@ void SAssetCreator::AddSlot(FName Field, const TArray<FName>& Kinds)
 			})
 			+ SHorizontalBox::Slot().FillWidth(1)
 			[
-				SNew(SObjectPropertyEntryBox).AllowedClass(UVoxelAsset::StaticClass())
-				.ToolTipText(LOCTEXT("SlotSource", "Choose a voxel source for this slot. An empty selection uses the main source."))
+				SNew(SObjectPropertyEntryBox).AllowedClass(UDataAsset::StaticClass())
+				.OnShouldFilterAsset_Lambda([](const FAssetData& Entry){ return !Entry.IsInstanceOf(UVoxelAsset::StaticClass()) && !Entry.IsInstanceOf(UCharacterAsset::StaticClass()); })
+				.ToolTipText(LOCTEXT("SlotSource", "Choose a source for this slot. An empty selection uses the main source."))
 				.ObjectPath(ParentSource.ToString())
 				.OnObjectChanged_Lambda([this, Field](const FAssetData& Asset)
 				{

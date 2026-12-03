@@ -12,7 +12,6 @@ void FAssetModifierEditorCommands::RegisterCommands()
 {
 	UI_COMMAND(OpenAssetModifierEditorWindow, "Asset Modifier Editor", "Bring up AssetModifierEditor window", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::T));
 	UI_COMMAND(OpenAssetCreatorWindow, "Asset Creator", "Open Asset Creator", EUserInterfaceActionType::Button, FInputChord());
-	UI_COMMAND(OpenAssetReferencesWindow, "Asset References", "Open Asset References", EUserInterfaceActionType::Button, FInputChord());
 }
 
 //////////////////////////////////////////////////////////////////////////

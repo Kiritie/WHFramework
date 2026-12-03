@@ -1,7 +1,9 @@
 #include "Voxel/Generation/VoxelGenerationPlanCoordinator.h"
 
-#include "Misc/ScopeExit.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/ScopeExit.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Voxel/Generation/Caves/VoxelCaveGenerator.h"
 #include "Voxel/Generation/Hydrology/VoxelHydrologyComponent.h"
@@ -29,6 +31,11 @@ namespace
 		return Kind == EVoxelGenerationPlanKind::HydrologyPath || Kind == EVoxelGenerationPlanKind::HydrologyWaterProfile;
 	}
 
+	bool IsHydrologyRegionFact(const EVoxelGenerationPlanKind Kind)
+	{
+		return IsHydrologyComponent(Kind) || Kind == EVoxelGenerationPlanKind::HydrologyRegionGraph;
+	}
+
 	int32 MaximumMissingPerExecution(const FVoxelGenerationPlanDependency& Dependency, const FVoxelGenerationSettings& Settings)
 	{
 		const auto Kind = Dependency.Kind;
@@ -41,25 +48,25 @@ namespace
 			return FVoxelGenerationPlanCache::GetCoverageTopologyRange(Dependency.HydrologyKey, Settings, First, Last, Count)
 				? FMath::Max(1, Count) : 1;
 		}
-		return IsHydrologyComponent(Kind) ? FVoxelHydrologyMacroInput::MaximumRegionInputTiles : MaximumHydrologyDependencies;
+		return IsHydrologyRegionFact(Kind) ? FVoxelHydrologyMacroInput::MaximumRegionInputTiles : MaximumHydrologyDependencies;
 	}
 
 	EVoxelGenerationPlanKind GetPrerequisiteKind(const FVoxelGenerationPlanDependency& InFact)
 	{
 		if (InFact.Kind == EVoxelGenerationPlanKind::Hydrology) return EVoxelGenerationPlanKind::HydrologyWaterProfile;
-		if (IsHydrologyComponent(InFact.Kind)) return EVoxelGenerationPlanKind::HydrologyTopology;
+		if (IsHydrologyRegionFact(InFact.Kind)) return EVoxelGenerationPlanKind::HydrologyTopology;
 		return EVoxelGenerationPlanKind::Hydrology;
 	}
 
 	bool OwnsHydrologyBuild(const EVoxelGenerationPlanKind Kind)
 	{
-		return Kind == EVoxelGenerationPlanKind::Hydrology || IsHydrologyComponent(Kind);
+		return Kind == EVoxelGenerationPlanKind::Hydrology || IsHydrologyRegionFact(Kind);
 	}
 
 	FIntPoint PrerequisiteRetentionCenter(const FVoxelGenerationPlanDependency& InDependency, const FVoxelGenerationSettings& Settings)
 	{
 		const int64 Side = InDependency.Kind == EVoxelGenerationPlanKind::Hydrology ? VoxelHydrology::CoverageSide :
-			IsHydrologyComponent(InDependency.Kind) ? int64(Settings.HydrologyCellSize) * Settings.HydrologyRegionSide :
+			IsHydrologyRegionFact(InDependency.Kind) ? int64(Settings.HydrologyCellSize) * Settings.HydrologyRegionSide :
 			InDependency.Kind == EVoxelGenerationPlanKind::Ecology ? FVoxelGenerationQuery::EcologyTileSide :
 			FVoxelGenerationQuery::GenerationPlanTileSide;
 		const auto Coordinate = InDependency.Coordinate();
@@ -101,6 +108,7 @@ namespace
 		case EVoxelGenerationPlanKind::Hydrology:
 		case EVoxelGenerationPlanKind::HydrologyPath:
 		case EVoxelGenerationPlanKind::HydrologyWaterProfile:
+		case EVoxelGenerationPlanKind::HydrologyRegionGraph:
 		case EVoxelGenerationPlanKind::HydrologyTopology:
 			Dependency.HydrologyKey.Coordinate = FIntPoint(InCoordinate.X, InCoordinate.Y);
 			break;
@@ -130,6 +138,7 @@ FIntVector FVoxelGenerationPlanDependency::Coordinate() const
 	case EVoxelGenerationPlanKind::Hydrology:
 	case EVoxelGenerationPlanKind::HydrologyPath:
 	case EVoxelGenerationPlanKind::HydrologyWaterProfile:
+	case EVoxelGenerationPlanKind::HydrologyRegionGraph:
 	case EVoxelGenerationPlanKind::HydrologyTopology:
 		return FIntVector(HydrologyKey.Coordinate.X, HydrologyKey.Coordinate.Y, 0);
 	case EVoxelGenerationPlanKind::Ecology:
@@ -600,9 +609,9 @@ bool FVoxelGenerationPlanCoordinator::GetPrerequisiteRange(const FVoxelGeneratio
 	const auto& Settings = Config->Recipe->Settings;
 	const auto Coordinate = InDependency.Coordinate();
 
-	if (InDependency.Kind == EVoxelGenerationPlanKind::HydrologyTopology || IsHydrologyComponent(InDependency.Kind))
+	if (InDependency.Kind == EVoxelGenerationPlanKind::HydrologyTopology || IsHydrologyRegionFact(InDependency.Kind))
 	{
-		if (IsHydrologyComponent(InDependency.Kind))
+		if (IsHydrologyRegionFact(InDependency.Kind))
 		{
 			if (FVoxelHydrologyMacroInput::GetRegionInputRange(InDependency.HydrologyKey, Settings, OutMin, OutMax))
 			{
@@ -726,10 +735,10 @@ bool FVoxelGenerationPlanCoordinator::RetainDependencies(
 	for (const FVoxelGenerationPlanDependency& Dependency : InDependencies)
 	{
 		const FIntVector Coordinate = Dependency.Coordinate();
-		const bool bRegionalHydrology = Dependency.Kind == EVoxelGenerationPlanKind::HydrologyTopology || IsHydrologyComponent(Dependency.Kind);
+		const bool bRegionalHydrology = Dependency.Kind == EVoxelGenerationPlanKind::HydrologyTopology || IsHydrologyRegionFact(Dependency.Kind);
 		const bool bHydrology = Dependency.Kind == EVoxelGenerationPlanKind::Hydrology;
 		const bool bEcology = Dependency.Kind == EVoxelGenerationPlanKind::Ecology;
-		Point.bKeepSharedHydrologyWhilePending |= bHydrology || IsHydrologyComponent(Dependency.Kind);
+		Point.bKeepSharedHydrologyWhilePending |= bHydrology || IsHydrologyRegionFact(Dependency.Kind);
 		const int64 Side = bRegionalHydrology ? int64(Settings.HydrologyCellSize) * Settings.HydrologyRegionSide :
 			bHydrology ? HydrologySide : bEcology ? FVoxelGenerationQuery::EcologyTileSide : FVoxelGenerationQuery::GenerationPlanTileSide;
 		// Cache 按水文/生态中心与其他计划原点回收；保留实际依赖键直到消费者完成。
@@ -1333,10 +1342,9 @@ bool FVoxelGenerationPlanCoordinator::Queue(
 
 				case EVoxelGenerationPlanKind::HydrologyPath:
 				case EVoxelGenerationPlanKind::HydrologyWaterProfile:
+				case EVoxelGenerationPlanKind::HydrologyRegionGraph:
 				{
-					const auto Detail = Dependency.Kind == EVoxelGenerationPlanKind::HydrologyPath ?
-						EVoxelHydrologyChannelDetail::Connectivity : EVoxelHydrologyChannelDetail::WaterProfile;
-					Result.bSuccess = Query.AdvanceHydrologyComponent(Dependency.HydrologyKey, Detail, Result.Error, &Cancel);
+					Result.bSuccess = Query.AdvanceScheduledHydrologyRegion(Dependency.HydrologyKey, Dependency.Kind, Result.Error, &Cancel);
 					break;
 				}
 				case EVoxelGenerationPlanKind::HydrologyTopology:
@@ -1388,10 +1396,12 @@ bool FVoxelGenerationPlanCoordinator::Queue(
 				{
 					Result.bSuccess = true;
 					Result.bContinue = true;
-					// 保留生产者的即时续跑证明，复用调度器原有 8ms 时间片，不把每个小片退回 GT 重排。
+					// 保留生产者的即时续跑证明，让调度器在本次工作线程授额内连续推进。
 					Result.bContinueImmediately = Result.Error.StartsWith(TEXT("YieldedImmediate:"));
 					if (!Result.bContinueImmediately && ObservedHydrologyWait.IsBlocked())
 					{
+						TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceWaitForProducer);
+						CapturedCache->RecordHydrologyProducerWait(ObservedHydrologyWait.Producer);
 						ReadDependencies->HydrologyWait = MoveTemp(ObservedHydrologyWait);
 #if !UE_BUILD_SHIPPING
 						static TAtomic<uint64> HydrologyWaits{0};
@@ -1462,6 +1472,23 @@ bool FVoxelGenerationPlanCoordinator::Queue(
 						FClosureRegistration Registration(*this);
 						int32 Required = State->Prerequisites.Num();
 						for (const auto& Missing : Reads->Missing) if (!State->Prerequisites.Contains(Missing)) ++Required;
+#if !UE_BUILD_SHIPPING
+						static const bool bTraceHydrologyDependencies = FParse::Param(FCommandLine::Get(),
+							TEXT("TerrainHydrologyDependencyDetails"));
+						if (bTraceHydrologyDependencies && IsHydrologyComponent(Dependency.Kind))
+						{
+							FString TopologyKeys;
+							for (const auto& Missing : Reads->Missing)
+							{
+								const bool bKnown = State->Prerequisites.Contains(Missing);
+								TopologyKeys.Appendf(TEXT(" %s[%s,%s]"), *Missing.Coordinate().ToString(),
+									bKnown ? TEXT("known") : TEXT("new"), IsCached(Missing) ? TEXT("ready") : TEXT("missing"));
+							}
+							UE_LOG(LogTemp, Display, TEXT("Voxel hydrology topology wait: epoch=%llu kind=%d region=%s token=%llu inputs:%s"),
+								Result.Stamp.WorldEpoch, int32(Dependency.Kind), *Dependency.Coordinate().ToString(),
+								Result.Stamp.Token, *TopologyKeys);
+						}
+#endif
 						FString AdmissionError;
 						bool bRegistered = PreparePrerequisites(*State, Required, AdmissionError);
 						if (!bRegistered) Result.Error = MoveTemp(AdmissionError);

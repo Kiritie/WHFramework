@@ -29,6 +29,7 @@ namespace
 			if (!Geometry || FVoxelRendererMeshSourcePath::Contains(Path, Geometry)) return;
 			const FVoxelRendererMeshSourcePath Current{Geometry, Path};
 			Lease(Geometry->MetadataLease);
+			if (Geometry->FluidMask) Lease(Geometry->FluidMask->ResourceLease);
 			FVoxelChangeHierarchy::VisitFineRegistrationSources(Geometry->RegistrationLease, Resources, Visit);
 			if (Geometry->OverlayVersion) Lease(Geometry->OverlayVersion->ResourceLease);
 			for (const auto& Piece : Geometry->Pieces) if (Piece.Mesh) Mesh(*Piece.Mesh, &Current);
@@ -156,36 +157,29 @@ void FVoxelTerrainRenderer::VisitNativeControlSources(FVoxelGenerationRequiredSo
 	if (auto* Component = State->Component.Get()) Visit(Component->GetNativeMaterialLease());
 }
 
-bool FVoxelTerrainRenderer::PrepareCoarseTransaction(const FCoarsePtr InCoarse, const bool bInRemove,
-	TFunction<bool()> InIsCurrent, TFunction<void()> InOnSubmitted, FGuid& OutTransaction,
-	const FVoxelTerrainServicePriority& InPriority, const double InFirstQueuedSeconds,
-	EVoxelTerrainResourceAdmission* OutAdmission, const FVoxelGenerationConsumerKey& InConsumer,
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease)
-{
-	const FVoxelTerrainCoarseMutation Change{InCoarse, bInRemove};
-	return PrepareCoarseTransaction(MakeArrayView(&Change, 1), MoveTemp(InIsCurrent), MoveTemp(InOnSubmitted),
-		OutTransaction, InPriority, InFirstQueuedSeconds, OutAdmission, InConsumer, MoveTemp(InCallbackLease));
-}
-
 bool FVoxelTerrainRenderer::PrepareCoarseTransaction(const TConstArrayView<FVoxelTerrainCoarseMutation> InChanges,
 	TFunction<bool()> InIsCurrent, TFunction<void()> InOnSubmitted, FGuid& OutTransaction,
 	const FVoxelTerrainServicePriority& InPriority, const double InFirstQueuedSeconds,
 	EVoxelTerrainResourceAdmission* OutAdmission, const FVoxelGenerationConsumerKey& InConsumer,
-	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease)
+	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InCallbackLease, const TCHAR** OutInvalidReason)
 {
 	if (OutAdmission) *OutAdmission = EVoxelTerrainResourceAdmission::Granted;
-	const auto Reject = [&](const EVoxelTerrainResourceAdmission Admission)
+	if (OutInvalidReason) *OutInvalidReason = TEXT("");
+	const auto Reject = [&](const EVoxelTerrainResourceAdmission Admission, const TCHAR* Reason = TEXT(""))
 	{
 		if (OutAdmission) *OutAdmission = Admission;
+		if (OutInvalidReason) *OutInvalidReason = Reason;
 		return false;
 	};
 	if (!EnsureState()) return Reject(GetNativeStateAdmission());
-	if (!State->bActive.Load() || !FReadyTransaction::IsSchedulableBand(InPriority.Band) || InChanges.IsEmpty() || !InIsCurrent) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+	if (!State->bActive.Load() || !FReadyTransaction::IsSchedulableBand(InPriority.Band) || InChanges.IsEmpty() || !InIsCurrent)
+		return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("TransactionState"));
 	if (InChanges.Num() > 8192 || State->NextMetadataSerial == MAX_uint64 || State->NativeFrontendRevision == MAX_uint64)
 		return Reject(EVoxelTerrainResourceAdmission::CapacityUnachievable);
-	if (InConsumer.IsValid() && InConsumer.WorldEpoch != State->Epoch) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+	if (InConsumer.IsValid() && InConsumer.WorldEpoch != State->Epoch)
+		return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("ConsumerEpoch"));
 	if (InCallbackLease && (!InCallbackLease->IsOwnedBy(State->Resources.Get()) || InCallbackLease->GetPool() != EVoxelTerrainResourcePool::Input))
-		return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+		return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("CallbackLease"));
 	if (!State->PrepareMetadata()) return Reject(State->MetadataAdmission);
 	const int32 QueueLimit = FVoxelTerrainWorkSelection::IsNear(InPriority.Band) ? VoxelNativePublicationCapacity :
 		VoxelNativePublicationCapacity - VoxelNativeNearPublicationReserve;
@@ -195,14 +189,21 @@ bool FVoxelTerrainRenderer::PrepareCoarseTransaction(const TConstArrayView<FVoxe
 	for (const auto& Change : InChanges)
 	{
 		const auto& Item = Change.Item;
-		if (!Item || !Item->Geometry || !Item->SourceId.IsValid() || (!Change.bRemove && !Item->IsResourceReady()) ||
-			Sources.Contains(Item->SourceId)) return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+		if (!Item || !Item->Geometry || !Item->SourceId.IsValid())
+			return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("MissingMutationSource"));
+		if (!Change.bRemove && !Item->IsResourceReady())
+			return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("MutationNotReady"));
+		if (Sources.Contains(Item->SourceId))
+			return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("DuplicateMutationSource"));
 		if (State->PendingCoarseSources.Contains(Item->SourceId)) return Reject(EVoxelTerrainResourceAdmission::CapacityBlocked);
-		if (Change.bRemove && (!State->LastSealedSnapshot || !SameCoarseGeometry(
-			FindCoarseItem(State->LastSealedSnapshot->CoarseRoot, Item->Geometry->Stamp.GeometryIdentity.Key, Item->SourceId), Item)))
-			return Reject(EVoxelTerrainResourceAdmission::InvalidRequest);
+		if (Change.bRemove && !CanRemoveCoarse(State->LastSealedSnapshot ? State->LastSealedSnapshot->CoarseRoot : FCoarseNodePtr(), Item))
+			return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("RemovalGeometryChanged"));
 		Sources.Add(Item->SourceId);
 	}
+	const auto Sealed = State->LastSealedSnapshot ? State->LastSealedSnapshot->CoarseRoot : FCoarseNodePtr{};
+	if (bDynamicFineCoverage && Sealed && !CanReleaseCoarseColumns(State->PresentedSnapshot ? State->PresentedSnapshot->CoarseRoot : FCoarseNodePtr{},
+		Sealed, Sealed, InChanges, State->Module.GetCurrentInterest(), State->Module.GetDesiredInterestSnapshot().Get(), true))
+		return Reject(EVoxelTerrainResourceAdmission::InvalidRequest, TEXT("CoarseReplacementPending"));
 	const auto Consumer = InConsumer.IsValid() ? InConsumer : FVoxelGenerationConsumerKey::Section(State->Epoch, State->OwnerId, 1,
 		InChanges[0].Item->Geometry->Stamp.GeometryIdentity.Key.Coordinate, State->NextMetadataSerial + 1);
 	const FVoxelRendererCoarseSources SourceContext{*this, State->Resources.Get(), InChanges, InCallbackLease.Get()};

@@ -35,7 +35,8 @@ public:
 	virtual void UnRegisterCustomization(FPropertyEditorModule& PropertyEditor);
 
 public:
-	virtual void AddWindowMenu(const TSharedPtr<const FUICommandInfo>& Command, const TSharedPtr<const FUICommandList>& Commands);
+	void AddWindowMenu(const TSharedPtr<const FUICommandInfo>& Command, const TSharedPtr<const FUICommandList>& Commands,
+		FName SectionName, const FText& SectionLabel);
 
 	virtual void AddToolbarMenu(const TSharedPtr<const FUICommandInfo>& Command, const TSharedPtr<const FUICommandList>& Commands);
 

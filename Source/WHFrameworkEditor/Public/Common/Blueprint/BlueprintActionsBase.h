@@ -22,6 +22,7 @@ public:
 	virtual UClass* GetSupportedClass() const override { return AssetClass; }
 	virtual void OpenAssetEditor(const TArray<UObject*>& InObjects, TSharedPtr<class IToolkitHost> EditWithinLevelEditor = TSharedPtr<IToolkitHost>()) override;
 	virtual uint32 GetCategories() override { return AssetCategory; }
+	virtual const TArray<FText>& GetSubMenus() const override { return SubMenus; }
 	// End IAssetTypeActions Implementation
 
 	virtual TSharedRef<FBlueprintEditorBase> CreateBlueprintEditor() const;
@@ -43,4 +44,5 @@ public:
 	UClass* FactoryClass;
 
 	EAssetTypeCategories::Type AssetCategory;
+	TArray<FText> SubMenus;
 };

@@ -4,22 +4,6 @@
 #include "Templates/Atomic.h"
 #include "Voxel/Authoring/VoxelAssetTypes.h"
 
-struct FVoxelAssetPolygonPartRange
-{
-	FGuid Part;
-	int32 FirstIndex = 0;
-	int32 IndexCount = 0;
-	int32 FirstVertex = 0;
-};
-
-struct FVoxelAssetPolygonHit
-{
-	FGuid Part;
-	FIntVector Vertices = FIntVector(INDEX_NONE);
-	FVector Position = FVector::ZeroVector;
-	double Distance = TNumericLimits<double>::Max();
-};
-
 struct WHFRAMEWORKEDITOR_API FVoxelAssetMeshSection
 {
 	FGuid Palette;
@@ -29,16 +13,12 @@ struct WHFRAMEWORKEDITOR_API FVoxelAssetMeshSection
 	TArray<FVector2D> UVs;
 	TArray<FLinearColor> Colors;
 	TArray<TArray<FVoxelAssetWeight>> Weights;
-	TArray<FVoxelAssetPolygonPartRange> PolygonParts;
-
-	// The accessor supplies the matching section's current vertex positions, including any skin deformation.
-	void TracePolygonParts(const FVector& InOrigin, const FVector& InDirection, bool bInTwoSided,
-		TFunctionRef<const FVector&(int32)> InGetPosition, FVoxelAssetPolygonHit& InOutHit) const;
 };
 
 struct WHFRAMEWORKEDITOR_API FVoxelAssetMeshResult
 {
 	TArray<FVoxelAssetMeshSection> Sections;
+	TMap<FGuid, int32> PartTriangleCounts;
 	FBox Bounds = FBox(ForceInit);
 	int32 ExposedFaces = 0;
 	int32 VertexCount = 0;
@@ -64,8 +44,7 @@ class WHFRAMEWORKEDITOR_API FVoxelAssetMesh
 public:
 	// OnlyPart 有效时输出该部件的轴心局部坐标；无效时输出根坐标系下的合并主体。
 	static bool Build(const FVoxelAssetData& InData, FVoxelAssetMeshResult& OutMesh, FString& OutError,
-		const TAtomic<bool>* InCancel = nullptr, FGuid InOnlyPart = FGuid(), bool bInIncludeSeparate = false,
-		EVoxelAssetRenderMode InRenderMode = EVoxelAssetRenderMode::Pixel);
+		const TAtomic<bool>* InCancel = nullptr, FGuid InOnlyPart = FGuid(), bool bInIncludeSeparate = false);
 	static bool PartTransforms(const FVoxelAssetData& InData, TMap<FGuid, FTransform>& OutTransforms, FString& OutError);
 	/** Generate pixel surfaces directly from non-overlapping part-local cuboids. */
 	static bool BuildCuboids(const TArray<FVoxelAssetCuboid>& InVoxels, const TArray<FVoxelAssetPalette>& InPalette,
@@ -77,6 +56,5 @@ public:
 
 private:
 	static bool BuildSurface(const FVoxelAssetData& InData, const TMap<FGuid, FTransform>& Transforms, FVoxelAssetMeshResult& OutMesh,
-		FString& OutError, const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate,
-		EVoxelAssetRenderMode InRenderMode);
+		FString& OutError, const TAtomic<bool>* InCancel, FGuid InOnlyPart, bool bInIncludeSeparate);
 };

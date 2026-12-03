@@ -14,11 +14,10 @@ class WHFRAMEWORKEDITOR_API FAssetCreator
 public:
 	static void RegisterVoxelTemplate();
 	static FAssetCreationRequest RequestForVoxel(const UVoxelAsset& InSource);
-	static void RegisterWindow();
-	static void UnregisterWindow();
+	static void CloseWindows();
 	static void OpenWindow(const FAssetCreationRequest* InRequest = nullptr, bool bInRepublish = false);
-	static void OpenReferencesWindow();
-	static void RefreshReferencesWindow();
+	static void ShowReferences();
+	static void RefreshReferences();
 
 	using FAdapter = TFunction<bool(UVoxelAsset&, FString&)>;
 

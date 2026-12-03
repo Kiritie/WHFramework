@@ -51,7 +51,7 @@ struct WHFRAMEWORK_API FVoxelPresetPartParameter
 };
 
 /** An editable project asset that selects an authored voxel source as its template. */
-UCLASS(BlueprintType)
+UCLASS(BlueprintType, meta = (DisplayName = "Voxel Starting Template"))
 class WHFRAMEWORK_API UVoxelAssetPreset : public UDataAsset
 {
 	GENERATED_BODY()
@@ -62,6 +62,10 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Preset", meta = (MultiLine = "true"))
 	FText Description;
+
+	/** Optional category from Project Settings > Asset > Voxel Starting Templates. */
+	UPROPERTY(EditAnywhere, Category = "Preset")
+	FName StartingCategory;
 
 	UPROPERTY(EditAnywhere, Category = "Preset")
 	TSoftObjectPtr<UVoxelAsset> TemplateAsset;

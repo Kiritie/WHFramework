@@ -1,7 +1,11 @@
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
 
+#include "Asset/Authoring/SAssetMeshLODViewport.h"
+
 #include "AdvancedPreviewScene.h"
-#include "AssetCompilingManager.h"
+#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Asset/Authoring/AssetAuthoringWorkspace.h"
+#include "Asset/Authoring/AssetSourceTextureEditor.h"
 #include "Async/Async.h"
 #include "Async/ParallelFor.h"
 #include "Components/DirectionalLightComponent.h"
@@ -50,7 +54,6 @@ struct FVoxelAssetPreviewTask
 	TAtomic<bool> bCancelled = false;
 	TAtomic<bool> bDone = false;
 	TFuture<void> Future;
-	EVoxelAssetRenderMode RenderMode = EVoxelAssetRenderMode::None;
 	FVoxelAssetData Data;
 	FVoxelAssetMeshResult Mesh;
 	FVoxelAssetSpatialIndex Index;
@@ -74,6 +77,16 @@ public:
 
 	virtual ~FVoxelAssetViewportClient() override
 	{
+	}
+
+	TWeakPtr<FEditorViewportClient> LODComparisonView;
+
+	virtual void PerspectiveCameraMoved() override
+	{
+		if (const TSharedPtr<FEditorViewportClient> Comparison = LODComparisonView.Pin())
+		{
+			SAssetMeshLODViewport::CopyCamera(*this, *Comparison);
+		}
 	}
 
 	virtual void Tick(float InDeltaSeconds) override
@@ -242,16 +255,7 @@ public:
 private:
 	bool MakeRay(FViewport* InViewport, int32 InMouseX, int32 InMouseY, FVector& OutOrigin, FVector& OutDirection)
 	{
-		FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(InViewport, GetScene(), EngineShowFlags).SetRealtimeUpdate(true));
-		FSceneView* View = CalcSceneView(&ViewFamily);
-		if (!View)
-		{
-			return false;
-		}
-		FViewportCursorLocation Cursor(View, this, InMouseX, InMouseY, true);
-		OutOrigin = Cursor.GetOrigin();
-		OutDirection = Cursor.GetDirection().GetSafeNormal();
-		return !OutDirection.IsNearlyZero();
+		return AssetAuthoringPreviewScene::MakeCursorRay(*this, *InViewport, InMouseX, InMouseY, OutOrigin, OutDirection);
 	}
 
 	bool ContinuePainting(FViewport* InViewport, int32 InMouseX, int32 InMouseY)
@@ -312,37 +316,16 @@ void SVoxelAssetViewport::Construct(const FArguments& InArgs)
 {
 	Toolkit = InArgs._Toolkit;
 	PreviewScene = MakeShared<FAdvancedPreviewScene>(FPreviewScene::ConstructionValues());
-	if (PreviewScene->SkyLight && !PreviewScene->SkyLight->Cubemap)
-	{
-		// 缺失环境贴图时，给本预览场景提供中性天空补光，不改共享 profile。
-		PreviewScene->SetSkyCubemap(GetNeutralSky());
-	}
-	if (PreviewScene->SkyLight)
-	{
-		PreviewScene->SkyLight->SetVisibility(true);
-		if (PreviewScene->SkyLight->Intensity <= 0.0f) PreviewScene->SetSkyBrightness(1.0f);
-		bSkyCapturePending = true;
-	}
-	PreviewScene->SetFloorVisibility(true, true);
-	PreviewScene->SetEnvironmentVisibility(true, true);
+	bSkyCapturePending = AssetAuthoringPreviewScene::ConfigureLighting(*PreviewScene, NeutralSky);
 	MeshComponent = NewObject<UProceduralMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 	MeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	PreviewScene->AddComponent(MeshComponent, FTransform::Identity);
 	SEditorViewport::Construct(SEditorViewport::FArguments());
 }
 
-UTextureCube* SVoxelAssetViewport::GetNeutralSky()
+TSharedRef<SWidget> SVoxelAssetViewport::MakeWorldSettings()
 {
-	if (!NeutralSky.IsValid())
-	{
-		NeutralSky.Reset(FImageUtils::CreateCheckerboardCubeTexture(FColor(200, 200, 200), FColor(200, 200, 200), 16));
-		if (NeutralSky.IsValid())
-		{
-			TArray<UObject*> CompileObjects{NeutralSky.Get()};
-			FAssetCompilingManager::Get().FinishCompilationForObjects(CompileObjects);
-		}
-	}
-	return NeutralSky.Get();
+	return MakeAssetAuthoringWorldSettings(PreviewScene.ToSharedRef());
 }
 
 TSharedRef<FEditorViewportClient> SVoxelAssetViewport::MakeEditorViewportClient()
@@ -362,117 +345,30 @@ void SVoxelAssetViewport::BindCommands()
 
 TSharedPtr<SWidget> SVoxelAssetViewport::BuildViewportToolbar()
 {
-	const FName ViewportToolbarName(TEXT("WHFramework.VoxelAssetEditor.ViewportToolbar"));
-	if (!UToolMenus::Get()->IsMenuRegistered(ViewportToolbarName))
-	{
-		UToolMenu* const Menu = UToolMenus::Get()->RegisterMenu(ViewportToolbarName, NAME_None, EMultiBoxType::SlimHorizontalToolBar);
-		Menu->StyleName = TEXT("ViewportToolbar");
-		FToolMenuSection& Section = Menu->AddSection(TEXT("View"));
-		Section.AddEntry(UE::UnrealEd::CreateCameraSubmenu(UE::UnrealEd::FViewportCameraMenuOptions().ShowAll()));
-		Section.AddEntry(UE::UnrealEd::CreateViewModesSubmenu());
-		Section.AddEntry(UE::UnrealEd::CreateShowSubmenu(FNewToolMenuDelegate::CreateLambda([](UToolMenu* ShowMenu)
+	return AssetAuthoringPreviewScene::BuildViewportToolbar(TEXT("WHFramework.VoxelAssetEditor.ViewportToolbar"), SharedThis(this),
+		[](UToolMenu* ShowMenu)
 		{
 			const FVoxelAssetCommands& Commands = FVoxelAssetCommands::Get();
-			FToolMenuSection& ViewSection = ShowMenu->AddSection(TEXT("VoxelDisplay"), LOCTEXT("VoxelDisplay", "Viewport"));
-			FToolMenuEntry GridEntry = FToolMenuEntry::InitMenuEntry(Commands.Grid);
-			GridEntry.Icon = FSlateIcon(FAppStyle::GetAppStyleSetName(), "ViewportToolbar.SetShowGrid");
-			ViewSection.AddEntry(GridEntry);
-			ViewSection.AddMenuEntry(Commands.Skeleton);
-			ViewSection.AddMenuEntry(Commands.Collision);
-			ViewSection.AddMenuEntry(Commands.ShowWeights);
-			FToolMenuSection& PartsSection = ShowMenu->AddSection(TEXT("PartDisplay"), LOCTEXT("PartDisplay", "Parts"));
-			PartsSection.AddMenuEntry(Commands.SoloSelectedPart);
-		})));
-	}
-	FToolMenuContext Context;
-	Context.AppendCommandList(GetCommandList());
-	Context.AddObject(UE::UnrealEd::CreateViewportToolbarDefaultContext(SharedThis(this)));
-	return UToolMenus::Get()->GenerateWidget(ViewportToolbarName, Context);
+			AssetAuthoringPreviewScene::AddShowOptions(*ShowMenu, LOCTEXT("PartsDisplay", "Meshes"), FToolMenuEntry::InitMenuEntry(Commands.Grid),
+				FToolMenuEntry::InitMenuEntry(Commands.Skeleton), FToolMenuEntry::InitMenuEntry(Commands.Collision),
+				FToolMenuEntry::InitMenuEntry(Commands.ShowWeights), FToolMenuEntry::InitMenuEntry(Commands.SoloSelectedPart));
+		});
 }
 
 TSharedRef<SWidget> SVoxelAssetViewport::BuildCaptureMenu()
 {
-		FMenuBuilder Menu(true, nullptr);
-		Menu.BeginSection(NAME_None, LOCTEXT("CaptureAngle", "Screenshot angle"));
-		for (const FString Angle : { FString(TEXT("Current")), FString(TEXT("Front")), FString(TEXT("Back")), FString(TEXT("Left")), FString(TEXT("Right")), FString(TEXT("FrontLeft")), FString(TEXT("FrontRight")) })
-		{
-			Menu.AddMenuEntry(FText::FromString(Angle), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this, Angle] { CaptureAngle = Angle; })));
-		}
-		Menu.EndSection();
-		Menu.BeginSection(NAME_None, LOCTEXT("CaptureBackground", "Background"));
-		for (const FString Background : { FString(TEXT("Light")), FString(TEXT("Gray")), FString(TEXT("Dark")), FString(TEXT("Transparent")) })
-		{
-			Menu.AddMenuEntry(FText::FromString(Background), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this, Background] { CaptureBackground = Background; })));
-		}
-		Menu.EndSection();
-		Menu.BeginSection(NAME_None, LOCTEXT("CaptureScale", "Resolution"));
-		for (const int32 Scale : { 1, 2, 4 })
-		{
-			Menu.AddMenuEntry(FText::FromString(FString::Printf(TEXT("%dx"), Scale)), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this, Scale] { CaptureScale = Scale; })));
-		}
-		Menu.EndSection();
-		Menu.AddMenuEntry(LOCTEXT("CaptureSubject", "Capture screenshot"), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this]
-		{
-			FString Path;
-			FString Error;
-			const bool bCaptured = CaptureSubject(CaptureScale, CaptureAngle, CaptureBackground, Path, Error);
-			if (const TSharedPtr<FVoxelAssetToolkit> ToolkitOwner = Toolkit.Pin()) ToolkitOwner->Report(bCaptured ? Path : Error);
-		})));
-		return Menu.MakeWidget();
-}
-
-TSharedRef<SWidget> SVoxelAssetViewport::BuildLightingMenu()
-{
-	FMenuBuilder Menu(true, nullptr);
-	auto LightControl = [this, &Menu](const FText& Label, int32 Field)
+	return AssetAuthoringPreviewScene::BuildCaptureMenu(CaptureOptions, [Weak = TWeakPtr<SVoxelAssetViewport>(SharedThis(this))](const FAssetPreviewCaptureOptions& Settings)
 	{
-		Menu.AddWidget(
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3, 0)
-			[
-				SNew(STextBlock).Text(Label)
-			]
-			+ SHorizontalBox::Slot().AutoWidth()
-			[
-				SNew(SBox).WidthOverride(72.0f)
-				[
-					SNew(SNumericEntryBox<float>)
-					.AllowSpin(true)
-					.Delta(Field < 2 ? 1.0f : 0.05f)
-					.MinValue(Field < 2 ? -180.0f : 0.0f)
-					.MaxValue(Field < 2 ? 180.0f : 20.0f)
-					.Value_Lambda([this, Field]() -> TOptional<float>
-					{
-						if (!PreviewScene || !PreviewScene->DirectionalLight || !PreviewScene->SkyLight) return TOptional<float>();
-						const FRotator Direction = PreviewScene->GetLightDirection();
-						if (Field == 0) return Direction.Yaw;
-						if (Field == 1) return Direction.Pitch;
-						return Field == 2 ? PreviewScene->DirectionalLight->Intensity : PreviewScene->SkyLight->Intensity;
-					})
-					.OnValueChanged_Lambda([this, Field](float Value)
-					{
-						if (!PreviewScene || !PreviewScene->DirectionalLight || !PreviewScene->SkyLight) return;
-						FRotator Direction = PreviewScene->GetLightDirection();
-						float LightIntensity = PreviewScene->DirectionalLight->Intensity;
-						float SkyIntensity = PreviewScene->SkyLight->Intensity;
-						if (Field == 0) Direction.Yaw = Value;
-						else if (Field == 1) Direction.Pitch = Value;
-						else if (Field == 2) LightIntensity = Value;
-						else SkyIntensity = Value;
-						FString Error;
-						SetLighting(Direction, LightIntensity, SkyIntensity, Error);
-					})
-				]
-			], FText::GetEmpty(), true);
-	};
-	LightControl(LOCTEXT("LightYaw", "Yaw"), 0);
-	LightControl(LOCTEXT("LightPitch", "Pitch"), 1);
-	LightControl(LOCTEXT("LightIntensity", "Light"), 2);
-	LightControl(LOCTEXT("SkyIntensity", "Sky"), 3);
-	return Menu.MakeWidget();
+		if (const TSharedPtr<SVoxelAssetViewport> Viewport = Weak.Pin())
+		{
+			FString Path, Error;
+			const bool bCaptured = Viewport->CaptureSubject(Settings.Scale, Settings.Angle, Settings.Background, Path, Error);
+			if (const TSharedPtr<FVoxelAssetToolkit> Owner = Viewport->Toolkit.Pin()) Owner->Report(bCaptured ? Path : Error);
+		}
+	});
 }
 
-void SVoxelAssetViewport::SetData(const FVoxelAssetData& InData, EVoxelAssetRenderMode InRenderMode)
+void SVoxelAssetViewport::SetData(const FVoxelAssetData& InData)
 {
 	bDataReady = false;
 	if (MeshTask)
@@ -481,7 +377,6 @@ void SVoxelAssetViewport::SetData(const FVoxelAssetData& InData, EVoxelAssetRend
 		RetiredTasks.Add(MeshTask);
 	}
 	MeshTask = MakeShared<FVoxelAssetPreviewTask, ESPMode::ThreadSafe>();
-	MeshTask->RenderMode = InRenderMode;
 	MeshTask->Data = InData;
 	if (const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin(); Owner && Owner->bSoloSelectedPart && Owner->SelectedPart.IsValid())
 	{
@@ -491,15 +386,14 @@ void SVoxelAssetViewport::SetData(const FVoxelAssetData& InData, EVoxelAssetRend
 			{
 				Part.Cells.Reset();
 				Part.Cuboids.Reset();
-				Part.PolygonSurface = FVoxelAssetPolygonSurface();
 			}
 		}
 	}
 	const TSharedPtr<FVoxelAssetPreviewTask, ESPMode::ThreadSafe> Task = MeshTask;
 	Task->Future = Async(EAsyncExecution::ThreadPool, [Task]
 	{
-		Task->bSuccess = FVoxelAssetMesh::Build(Task->Data, Task->Mesh, Task->Error, &Task->bCancelled, FGuid(), true, Task->RenderMode);
-		if (Task->RenderMode == EVoxelAssetRenderMode::Pixel && Task->bSuccess && !Task->bCancelled.Load())
+		Task->bSuccess = FVoxelAssetMesh::Build(Task->Data, Task->Mesh, Task->Error, &Task->bCancelled, FGuid(), true);
+		if (Task->bSuccess && !Task->bCancelled.Load())
 		{
 			Task->bSuccess = FVoxelAssetMesh::BuildIndex(Task->Data, Task->Index, Task->Error);
 		}
@@ -544,7 +438,7 @@ void SVoxelAssetViewport::PollMesh()
 		Status = Error;
 		return;
 	}
-	ApplyMesh(MoveTemp(Completed->Mesh), Completed->RenderMode);
+	ApplyMesh(MoveTemp(Completed->Mesh));
 	if (!bInitialContentFocused && Mesh.Bounds.IsValid)
 	{
 		FocusContent();
@@ -556,7 +450,12 @@ void SVoxelAssetViewport::PollMesh()
 	RefreshWeights();
 }
 
-void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh, EVoxelAssetRenderMode InRenderMode)
+TOptional<int32> SVoxelAssetViewport::GetDisplayedTriangleCount(FGuid MeshId) const
+{
+	return bDataReady ? TOptional<int32>(Mesh.PartTriangleCounts.FindRef(MeshId)) : TOptional<int32>();
+}
+
+void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh)
 {
 	WeightColors.Reset();
 	UploadedComponentPose = ReferencePose;
@@ -621,9 +520,7 @@ void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh, EVoxelAssetR
 	const FText Statistics = FText::Format(LOCTEXT("PreviewStatistics", "{0} triangles · {1} vertices · {2} material sections · {3} bones · Bounds {4} × {5} × {6} cm"),
 		FText::AsNumber(TriangleCount), FText::AsNumber(Mesh.VertexCount), FText::AsNumber(Mesh.Sections.Num()), FText::AsNumber(Rig.Bones.Num()),
 		FText::AsNumber(Size.X, &Dimensions), FText::AsNumber(Size.Y, &Dimensions), FText::AsNumber(Size.Z, &Dimensions));
-	Status = InRenderMode == EVoxelAssetRenderMode::Pixel
-		? FText::Format(LOCTEXT("PixelPreviewStatistics", "{0} voxel faces · {1}"), FText::AsNumber(Mesh.ExposedFaces), Statistics).ToString()
-		: Statistics.ToString();
+	Status = FText::Format(LOCTEXT("PixelPreviewStatistics", "{0} voxel faces · {1}"), FText::AsNumber(Mesh.ExposedFaces), Statistics).ToString();
 	RequestRedraw();
 }
 
@@ -671,9 +568,8 @@ void SVoxelAssetViewport::RefreshWeights()
 	{
 		return;
 	}
-	const bool bPaintingColors = !Owner->IsPixelMode() && Owner->Tool == EVoxelAssetTool::Paint;
-	const bool bShowWeights = !bPaintingColors && (Owner->bShowWeights || Owner->Tool == EVoxelAssetTool::Weight);
-	if (!bShowWeights && !bPaintingColors && WeightColors.IsEmpty())
+	const bool bShowWeights = Owner->bShowWeights || Owner->Tool == EVoxelAssetTool::Weight;
+	if (!bShowWeights && WeightColors.IsEmpty())
 	{
 		return;
 	}
@@ -692,13 +588,9 @@ void SVoxelAssetViewport::RefreshWeights()
 	for (int32 SectionIndex = 0; SectionIndex < Mesh.Sections.Num(); ++SectionIndex)
 	{
 		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
-		if (bShowWeights || bPaintingColors)
-		{
-			WeightColors.Add(Section.Colors);
-		}
 		if (bShowWeights)
 		{
-			TArray<FLinearColor>& Colors = WeightColors.Last();
+			TArray<FLinearColor>& Colors = WeightColors.AddDefaulted_GetRef();
 			Colors.SetNum(Section.Positions.Num());
 			for (int32 VertexIndex = 0; VertexIndex < Section.Positions.Num(); ++VertexIndex)
 			{
@@ -713,7 +605,7 @@ void SVoxelAssetViewport::RefreshWeights()
 						}
 					}
 				}
-				Colors[VertexIndex] = FLinearColor::LerpUsingHSV(FLinearColor::Blue, FLinearColor::Red, FMath::Clamp(Weight, 0.0f, 1.0f));
+				Colors[VertexIndex] = AssetAuthoringPreviewScene::GetWeightColor(Weight);
 			}
 		}
 		UMaterialInterface* Material = bShowWeights ? WeightMaterial.Get() : Materials.FindRef(Mesh.Sections[SectionIndex].Palette).Get();
@@ -801,7 +693,8 @@ void SVoxelAssetViewport::UpdateReferences()
 		const FVoxelAssetReference& Previous = AppliedReferences[ReferenceIndex];
 		const FVoxelAssetReference& Current = Data.References[ReferenceIndex];
 		bUnchanged = Previous.Id == Current.Id && Previous.Texture == Current.Texture && Previous.bVisible == Current.bVisible &&
-			Previous.SizeCm == Current.SizeCm && Previous.LocalTransform.Equals(Current.LocalTransform);
+			Previous.SizeCm == Current.SizeCm && Previous.LocalTransform.Equals(Current.LocalTransform) &&
+			FAssetSourceTexture::StaticStruct()->CompareScriptStruct(&Previous.EmbeddedTexture, &Current.EmbeddedTexture, 0);
 	}
 	if (bUnchanged)
 	{
@@ -818,7 +711,9 @@ void SVoxelAssetViewport::UpdateReferences()
 		{
 			continue;
 		}
-		UTexture2D* Texture = Reference.Texture.LoadSynchronous();
+		FString Error;
+		UTexture2D* Texture = Reference.EmbeddedTexture.HasPixels() ?
+			AssetSourceTextureEditor::CreatePreview(Reference.EmbeddedTexture, Error) : Reference.Texture.LoadSynchronous();
 		if (!Texture)
 		{
 			continue;
@@ -862,16 +757,7 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 	}
 	if (Owner->bShowGrid)
 	{
-		for (int32 Line = -8; Line <= 8; ++Line)
-		{
-			const double Offset = Line * 25.0;
-			InPDI->DrawLine(FVector(Offset, -200.0, 0.0), FVector(Offset, 200.0, 0.0), FLinearColor(0.25f, 0.35f, 0.45f), SDPG_World);
-			InPDI->DrawLine(FVector(-200.0, Offset, 0.0), FVector(200.0, Offset, 0.0), FLinearColor(0.25f, 0.35f, 0.45f), SDPG_World);
-		}
-		InPDI->DrawPoint(FVector::ZeroVector, FLinearColor::White, 5.0f, SDPG_Foreground);
-		InPDI->DrawLine(FVector::ZeroVector, FVector(25.0, 0.0, 0.0), FLinearColor::Red, SDPG_Foreground, 2.0f);
-		InPDI->DrawLine(FVector::ZeroVector, FVector(0.0, 25.0, 0.0), FLinearColor::Green, SDPG_Foreground, 2.0f);
-		InPDI->DrawLine(FVector::ZeroVector, FVector(0.0, 0.0, 25.0), FLinearColor::Blue, SDPG_Foreground, 2.0f);
+		AssetAuthoringPreviewScene::DrawGrid(*InPDI);
 	}
 	if (Owner->bShowSkeleton)
 	{
@@ -912,14 +798,13 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 		{
 			if (Owner->bSoloSelectedPart && Collision.Part != Owner->SelectedPart) continue;
 			const FTransform Transform = AttachmentTransform(Collision.Bone, Collision.Part, Collision.LocalTransform);
-			DrawWireBox(InPDI, Transform.ToMatrixWithScale(), FBox(-Collision.ExtentCm, Collision.ExtentCm), FLinearColor::Green, SDPG_Foreground);
+			AssetAuthoringPreviewScene::DrawCollisionBox(*InPDI, Transform, Collision.ExtentCm);
 		}
 		for (const FVoxelAssetSocket& Socket : Data.Sockets)
 		{
 			if (Owner->bSoloSelectedPart && Socket.Part != Owner->SelectedPart) continue;
 			const FTransform Transform = AttachmentTransform(Socket.Bone, Socket.Part, Socket.LocalTransform);
-			InPDI->DrawPoint(Transform.GetTranslation(), FLinearColor(1.f, 0.f, 1.f), 7.0f, SDPG_Foreground);
-			InPDI->DrawLine(Transform.GetTranslation(), Transform.TransformPosition(FVector(5.0, 0.0, 0.0)), FLinearColor::Red, SDPG_Foreground);
+			AssetAuthoringPreviewScene::DrawSocket(*InPDI, Transform);
 		}
 	}
 	const FVoxelAssetPart* Part = Data.Parts.FindByPredicate([&Owner](const FVoxelAssetPart& InPart) { return InPart.Id == Owner->SelectedPart; });
@@ -931,7 +816,7 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisX() * 10.0, FLinearColor::Red, SDPG_Foreground);
 		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisY() * 10.0, FLinearColor::Green, SDPG_Foreground);
 		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisZ() * 10.0, FLinearColor::Blue, SDPG_Foreground);
-		if (Owner->IsPixelMode() && Owner->bShowGrid && !Owner->bAnimationPreview)
+		if (Owner->bShowGrid && !Owner->bAnimationPreview)
 		{
 			const int32 FirstAxis = (Owner->PlaneAxis + 1) % 3;
 			const int32 SecondAxis = (Owner->PlaneAxis + 2) % 3;
@@ -972,7 +857,16 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 
 void SVoxelAssetViewport::FocusContent()
 {
-	Client->FocusViewportOnBox(Mesh.Bounds.IsValid ? Mesh.Bounds : FBox(FVector(-50.0), FVector(50.0)));
+	const bool bCompareLOD = Client->LODComparisonView.IsValid();
+	Client->FocusViewportOnBox(Mesh.Bounds.IsValid ? Mesh.Bounds : FBox(FVector(-50.0), FVector(50.0)), bCompareLOD);
+	if (bCompareLOD) Client->PerspectiveCameraMoved();
+}
+
+void SVoxelAssetViewport::LinkLODComparisonCamera(const TSharedRef<SAssetMeshLODViewport>& Other)
+{
+	Client->LODComparisonView = Other->GetViewportClient();
+	Other->LinkCameraClient(Client.ToSharedRef());
+	Client->PerspectiveCameraMoved();
 }
 
 void SVoxelAssetViewport::OnFocusViewportToSelection()
@@ -1024,20 +918,12 @@ FString SVoxelAssetViewport::GetLighting() const
 
 bool SVoxelAssetViewport::SetLighting(const FRotator& Direction, float LightIntensity, float SkyIntensity, FString& OutError)
 {
-	if (!PreviewScene || !PreviewScene->DirectionalLight || !PreviewScene->SkyLight)
+	if (!PreviewScene)
 	{
 		OutError = TEXT("Preview lighting is unavailable.");
 		return false;
 	}
-	if (Direction.ContainsNaN() || !FMath::IsFinite(LightIntensity) || !FMath::IsFinite(SkyIntensity) || LightIntensity < 0.0f || LightIntensity > 20.0f || SkyIntensity < 0.0f || SkyIntensity > 20.0f)
-	{
-		OutError = TEXT("Provide finite light direction and intensities between 0 and 20.");
-		return false;
-	}
-	PreviewScene->SetLightDirection(Direction);
-	PreviewScene->SetLightBrightness(LightIntensity);
-	PreviewScene->SetSkyBrightness(SkyIntensity);
-	PreviewScene->SkyLight->SetVisibility(SkyIntensity > 0.0f);
+	if (!AssetAuthoringPreviewScene::SetLighting(*PreviewScene, Direction, LightIntensity, SkyIntensity, OutError)) return false;
 	bSkyCapturePending = true;
 	RequestRedraw();
 	return true;
@@ -1071,245 +957,18 @@ bool SVoxelAssetViewport::SetCamera(const FString& Projection, const FVector& Lo
 
 bool SVoxelAssetViewport::CaptureSubject(int32 Scale, const FString& Angle, const FString& Background, FString& OutPath, FString& OutError)
 {
-	if (!IsReady() || !Client || !Client->Viewport || !MeshComponent || !PreviewScene ||
-		!PreviewScene->DirectionalLight || !PreviewScene->SkyLight || !Mesh.Bounds.IsValid)
+	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+	if (!Owner || !IsReady() || !Client || !MeshComponent || !PreviewScene)
 	{
 		OutError = FString::Printf(TEXT("The voxel preview is not ready or has no visible subject. %s"), *Status);
-		return false;
-	}
-	if (Scale != 1 && Scale != 2 && Scale != 4)
-	{
-		OutError = TEXT("Screenshot scale must be 1, 2 or 4.");
-		return false;
-	}
-	const FIntPoint ViewSize = Client->Viewport->GetSizeXY();
-	const int32 Width = ViewSize.X * Scale;
-	const int32 Height = ViewSize.Y * Scale;
-	if (Width < 64 || Height < 64 || Width > 8192 || Height > 8192 || int64(Width) * Height > 33554432)
-	{
-		OutError = TEXT("Screenshot dimensions must be at least 64 pixels, at most 8192 per side and at most 32 megapixels.");
-		return false;
-	}
-	FColor BackgroundColor;
-	if (Background == TEXT("Light")) BackgroundColor = FColor(235, 235, 235);
-	else if (Background == TEXT("Gray")) BackgroundColor = FColor(145, 145, 145);
-	else if (Background == TEXT("Dark")) BackgroundColor = FColor(52, 52, 52);
-	else if (Background == TEXT("Transparent")) BackgroundColor = FColor::Transparent;
-	else
-	{
-		OutError = TEXT("Background must be Light, Gray, Dark or Transparent.");
-		return false;
-	}
-	FRotator Rotation = Client->GetViewRotation();
-	FVector Location = Client->GetViewLocation();
-	const bool bCurrent = Angle == TEXT("Current");
-	if (!bCurrent)
-	{
-		float Yaw = 0.0f;
-		if (Angle == TEXT("Front")) Yaw = -90.0f;
-		else if (Angle == TEXT("Back")) Yaw = 90.0f;
-		else if (Angle == TEXT("Left")) Yaw = 0.0f;
-		else if (Angle == TEXT("Right")) Yaw = 180.0f;
-		else if (Angle == TEXT("FrontLeft")) Yaw = -45.0f;
-		else if (Angle == TEXT("FrontRight")) Yaw = -135.0f;
-		else
-		{
-			OutError = TEXT("Unsupported screenshot angle.");
-			return false;
-		}
-		Rotation = FRotator(0.0f, Yaw, 0.0f);
-		const double Radius = Mesh.Bounds.GetExtent().Size();
-		const double Aspect = double(Width) / Height;
-		const double HalfFov = FMath::DegreesToRadians(FMath::Clamp(double(Client->ViewFOV), 5.0, 150.0) * 0.5);
-		const double Distance = Radius * (1.0 + 1.15 / (FMath::Tan(HalfFov) * FMath::Min(1.0, Aspect)));
-		Location = Mesh.Bounds.GetCenter() - Rotation.Vector() * Distance;
-	}
-	else if (Client->GetViewportType() != LVT_Perspective)
-	{
-		OutError = TEXT("Current-angle capture requires a perspective viewport; select a named angle for orthographic views.");
-		return false;
-	}
-	if (FScreenshotRequest::IsScreenshotRequested() || GIsHighResScreenshot)
-	{
-		OutError = TEXT("Another screenshot is already in progress.");
-		return false;
-	}
-	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
-	if (!Owner)
-	{
-		OutError = TEXT("The voxel editor has closed.");
-		return false;
-	}
-	UTextureCube* const CaptureSky = GetNeutralSky();
-	if (!CaptureSky)
-	{
-		OutError = TEXT("The neutral capture environment could not be created.");
 		return false;
 	}
 	TGuardValue<bool> GridGuard(Owner->bShowGrid, false);
 	TGuardValue<bool> SkeletonGuard(Owner->bShowSkeleton, false);
 	TGuardValue<bool> CollisionGuard(Owner->bShowCollision, false);
-	TGuardValue<bool> AxesGuard(Client->bDrawAxes, false);
 	TGuardValue<bool> CaptureGuard(bCapturingSubject, true);
-	const bool bSavedModeWidgets = Client->EngineShowFlags.ModeWidgets;
-	Client->EngineShowFlags.SetModeWidgets(false);
-	const FVector SavedLocation = Client->GetViewLocation();
-	const FRotator SavedRotation = Client->GetViewRotation();
-	const FVector SavedLookAt = Client->GetLookAtLocation();
-	const bool bSavedOrbit = Client->bUsingOrbitCamera;
-	const ELevelViewportType SavedType = Client->GetViewportType();
-	const FRotator SavedLightDirection = PreviewScene->GetLightDirection();
-	const float SavedLightIntensity = PreviewScene->DirectionalLight->Intensity;
-	const float SavedSkyIntensity = PreviewScene->SkyLight->Intensity;
-	UTextureCube* const SavedSky = PreviewScene->SkyLight->Cubemap;
-	const bool bSavedSkyVisible = PreviewScene->SkyLight->IsVisible();
-	if (bSavedOrbit)
-	{
-		Client->ToggleOrbitCamera(false);
-		if (bCurrent)
-		{
-			Location = Client->GetViewLocation();
-			Rotation = Client->GetViewRotation();
-		}
-	}
-	Client->SetViewportType(LVT_Perspective);
-	Client->SetViewLocation(Location);
-	Client->SetViewRotation(Rotation);
-	// Use a horizontal key aligned to the camera and a neutral hemispheric fill for the screenshot.
-	PreviewScene->SetLightDirection(FRotator(0.0f, Rotation.Yaw, 0.0f));
-	PreviewScene->SetLightBrightness(0.85f);
-	PreviewScene->SetSkyCubemap(CaptureSky);
-	PreviewScene->SetSkyBrightness(1.25f);
-	PreviewScene->SkyLight->SetVisibility(true);
-	PreviewScene->UpdateCaptureContents();
-	TStrongObjectPtr<UTextureRenderTarget2D> MaskTarget(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
-	MaskTarget->ClearColor = FLinearColor::Transparent;
-	MaskTarget->InitCustomFormat(Width, Height, PF_FloatRGBA, false);
-	MaskTarget->UpdateResourceImmediate(true);
-	USceneCaptureComponent2D* MaskCapture = NewObject<USceneCaptureComponent2D>(GetTransientPackage(), NAME_None, RF_Transient);
-	MaskCapture->TextureTarget = MaskTarget.Get();
-	MaskCapture->CaptureSource = SCS_SceneColorHDR;
-	MaskCapture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-	MaskCapture->bCaptureEveryFrame = false;
-	MaskCapture->bCaptureOnMovement = false;
-	MaskCapture->FOVAngle = Client->ViewFOV;
-	MaskCapture->ShowFlags.SetAtmosphere(false);
-	MaskCapture->ShowFlags.SetFog(false);
-	MaskCapture->ShowFlags.SetTemporalAA(false);
-	MaskCapture->ShowFlags.SetMotionBlur(false);
-	PreviewScene->AddComponent(MaskCapture, FTransform(Rotation, Location));
-	MaskCapture->ShowOnlyComponent(MeshComponent);
-	PreviewScene->GetWorld()->SendAllEndOfFrameUpdates();
-	FlushRenderingCommands();
-	MaskCapture->CaptureScene();
-	FlushRenderingCommands();
-	TArray<FLinearColor> MaskPixels;
-	FReadSurfaceDataFlags MaskReadFlags(RCM_MinMax);
-	MaskReadFlags.SetLinearToGamma(false);
-	const bool bMaskRead = MaskTarget->GameThread_GetRenderTargetResource()->ReadLinearColorPixels(MaskPixels, MaskReadFlags, FIntRect(0, 0, Width, Height));
-	PreviewScene->RemoveComponent(MaskCapture);
-	FHighResScreenshotConfig& Config = GetHighResScreenshotConfig();
-	const FIntRect SavedRegion = Config.CaptureRegion;
-	const FIntRect SavedUnscaledRegion = Config.UnscaledCaptureRegion;
-	const bool bSavedMask = Config.bMaskEnabled;
-	const FString SavedFilename = Config.FilenameOverride;
-	const uint32 SavedResolutionX = GScreenshotResolutionX;
-	const uint32 SavedResolutionY = GScreenshotResolutionY;
-	TArray<FColor> Pixels;
-	int32 CapturedWidth = 0;
-	int32 CapturedHeight = 0;
-	const FDelegateHandle Handle = FScreenshotRequest::OnScreenshotCaptured().AddLambda([&Pixels, &CapturedWidth, &CapturedHeight](int32 InWidth, int32 InHeight, const TArray<FColor>& InPixels)
-	{
-		CapturedWidth = InWidth;
-		CapturedHeight = InHeight;
-		Pixels = InPixels;
-	});
-	const bool bConfigured = Config.SetResolution(Width, Height);
-	if (bConfigured)
-	{
-		Config.SetMaskEnabled(false);
-		const FString RawDir = FPaths::ProjectSavedDir() / TEXT("Automation/VoxelPreview");
-		IFileManager::Get().MakeDirectory(*RawDir, true);
-		Config.SetFilename(FPaths::ConvertRelativePathToFull(RawDir / (TEXT("viewport-") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png"))));
-		if (Client->Viewport->TakeHighResScreenShot()) Client->Viewport->Draw();
-	}
-	FScreenshotRequest::OnScreenshotCaptured().Remove(Handle);
-	Config.CaptureRegion = SavedRegion;
-	Config.UnscaledCaptureRegion = SavedUnscaledRegion;
-	Config.SetMaskEnabled(bSavedMask);
-	Config.SetFilename(SavedFilename);
-	GScreenshotResolutionX = SavedResolutionX;
-	GScreenshotResolutionY = SavedResolutionY;
-	GIsHighResScreenshot = false;
-	PreviewScene->SetLightDirection(SavedLightDirection);
-	PreviewScene->SetLightBrightness(SavedLightIntensity);
-	PreviewScene->SetSkyCubemap(SavedSky);
-	PreviewScene->SetSkyBrightness(SavedSkyIntensity);
-	PreviewScene->SkyLight->SetVisibility(bSavedSkyVisible);
-	PreviewScene->UpdateCaptureContents();
-	Client->EngineShowFlags.SetModeWidgets(bSavedModeWidgets);
-	Client->SetViewportType(SavedType);
-	if (bSavedOrbit) Client->ToggleOrbitCamera(true);
-	Client->SetViewLocation(SavedLocation);
-	Client->SetViewRotation(SavedRotation);
-	Client->SetLookAtLocation(SavedLookAt);
-	RequestRedraw();
-	if (!bMaskRead || MaskPixels.Num() != Width * Height || CapturedWidth != Width || CapturedHeight != Height || Pixels.Num() != Width * Height)
-	{
-		OutError = TEXT("The editor viewport screenshot could not be captured at the requested size.");
-		return false;
-	}
-	int32 MinX = Width;
-	int32 MinY = Height;
-	int32 MaxX = -1;
-	int32 MaxY = -1;
-	for (int32 Index = 0; Index < Pixels.Num(); ++Index)
-	{
-		FColor Pixel = Pixels[Index];
-		const float Alpha = FMath::Clamp(1.0f - MaskPixels[Index].A, 0.0f, 1.0f);
-		Pixel.A = FMath::RoundToInt(Alpha * 255.0f);
-		if (Pixel.A > 0)
-		{
-			MinX = FMath::Min(MinX, Index % Width);
-			MinY = FMath::Min(MinY, Index / Width);
-			MaxX = FMath::Max(MaxX, Index % Width);
-			MaxY = FMath::Max(MaxY, Index / Width);
-		}
-		if (Background != TEXT("Transparent"))
-		{
-			Pixel.R = FMath::RoundToInt(Pixel.R * Alpha + BackgroundColor.R * (1.0f - Alpha));
-			Pixel.G = FMath::RoundToInt(Pixel.G * Alpha + BackgroundColor.G * (1.0f - Alpha));
-			Pixel.B = FMath::RoundToInt(Pixel.B * Alpha + BackgroundColor.B * (1.0f - Alpha));
-			Pixel.A = 255;
-		}
-		Pixels[Index] = Pixel;
-	}
-	if (MaxX < MinX || MaxY < MinY)
-	{
-		OutError = TEXT("The subject is outside the camera or has no visible pixels.");
-		return false;
-	}
-	const int32 Padding = FMath::Max(1, FMath::CeilToInt(FMath::Max(MaxX - MinX + 1, MaxY - MinY + 1) * 0.06));
-	MinX = FMath::Max(0, MinX - Padding);
-	MinY = FMath::Max(0, MinY - Padding);
-	MaxX = FMath::Min(Width - 1, MaxX + Padding);
-	MaxY = FMath::Min(Height - 1, MaxY + Padding);
-	const int32 CropWidth = MaxX - MinX + 1;
-	const int32 CropHeight = MaxY - MinY + 1;
-	TArray<FColor> Cropped;
-	Cropped.Reserve(CropWidth * CropHeight);
-	for (int32 Y = MinY; Y <= MaxY; ++Y) Cropped.Append(Pixels.GetData() + Y * Width + MinX, CropWidth);
-	TArray64<uint8> Png;
-	FImageUtils::PNGCompressImageArray(CropWidth, CropHeight, TArrayView64<const FColor>(Cropped.GetData(), Cropped.Num()), Png);
-	const FString Directory = FPaths::ProjectSavedDir() / TEXT("Automation/VoxelPreview");
-	IFileManager::Get().MakeDirectory(*Directory, true);
-	OutPath = FPaths::ConvertRelativePathToFull(Directory / (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png")));
-	if (Png.IsEmpty() || !FFileHelper::SaveArrayToFile(Png, *OutPath))
-	{
-		OutError = TEXT("Cannot encode or save the preview PNG.");
-		return false;
-	}
-	return true;
+	return AssetAuthoringPreviewScene::CaptureSubject(*Client, *PreviewScene, *MeshComponent, Mesh.Bounds, NeutralSky,
+		Scale, Angle, Background, FPaths::ProjectSavedDir() / TEXT("Automation/VoxelPreview"), OutPath, OutError);
 }
 
 bool SVoxelAssetViewport::Capture(int32 Width, int32 Height, FString& OutPath, FString& OutError)
@@ -1383,93 +1042,8 @@ bool SVoxelAssetViewport::Raycast(const FVector& InOrigin, const FVector& InDire
 	return FVoxelAssetMesh::Raycast(SpatialIndex, InOrigin, InDirection, OutPart, OutCell, OutNormal);
 }
 
-FVoxelAssetPolygonHit SVoxelAssetViewport::PickPolygonSurface(const FVector& InOrigin, const FVector& InDirection) const
-{
-	FVoxelAssetPolygonHit Hit;
-	const FTransform& Transform = MeshComponent->GetComponentTransform();
-	const FVector LocalOrigin = Transform.InverseTransformPosition(InOrigin);
-	const FVector LocalDirection = Transform.InverseTransformVector(InDirection).GetSafeNormal();
-	for (int32 SectionIndex = 0; SectionIndex < Mesh.Sections.Num(); ++SectionIndex)
-	{
-		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
-		const FProcMeshSection* RenderedSection = MeshComponent->GetProcMeshSection(SectionIndex);
-		if (Section.PolygonParts.IsEmpty() || !RenderedSection || !RenderedSection->bSectionVisible ||
-			!RenderedSection->SectionLocalBox.IsValid || RenderedSection->ProcVertexBuffer.Num() != Section.Positions.Num() ||
-			RenderedSection->ProcIndexBuffer.Num() != Section.Indices.Num())
-		{
-			continue;
-		}
-		const FBox& Bounds = RenderedSection->SectionLocalBox;
-		const double RayLength = FVector::DotProduct(Bounds.GetCenter() - LocalOrigin, LocalDirection) + Bounds.GetExtent().Size() + 1.0;
-		const FVector Segment = LocalDirection * FMath::Min(RayLength, Hit.Distance);
-		if (RayLength <= 0.0 || !FMath::LineBoxIntersection(Bounds, LocalOrigin, LocalOrigin + Segment, Segment))
-		{
-			continue;
-		}
-		const UMaterialInterface* Material = MeshComponent->GetMaterial(SectionIndex);
-		Section.TracePolygonParts(LocalOrigin, LocalDirection, Material && Material->IsTwoSided(), [RenderedSection](int32 Index) -> const FVector&
-		{
-			return RenderedSection->ProcVertexBuffer[Index].Position;
-		}, Hit);
-	}
-	return Hit;
-}
 
-void SVoxelAssetViewport::PreviewPolygonWeights(const FGuid& InPart, const TMap<int32, TArray<FVoxelAssetWeight>>& InWeights, const FGuid& InBone)
-{
-	for (int32 SectionIndex = 0; SectionIndex < Mesh.Sections.Num(); ++SectionIndex)
-	{
-		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
-		const FVoxelAssetPolygonPartRange* Range = Section.PolygonParts.FindByPredicate([&InPart](const FVoxelAssetPolygonPartRange& Entry)
-		{
-			return Entry.Part == InPart;
-		});
-		if (!Range || !WeightColors.IsValidIndex(SectionIndex))
-		{
-			continue;
-		}
-		TArray<FLinearColor>& Colors = WeightColors[SectionIndex];
-		for (const auto& Entry : InWeights)
-		{
-			const FVoxelAssetWeight* Weight = Entry.Value.FindByPredicate([&InBone](const FVoxelAssetWeight& Influence)
-			{
-				return Influence.Bone == InBone;
-			});
-			Colors[Range->FirstVertex + Entry.Key] = FLinearColor::LerpUsingHSV(FLinearColor::Blue, FLinearColor::Red, Weight ? Weight->Weight : 0.f);
-		}
-		// Weight Paint uses the reference pose, so only the displayed colors change.
-		MeshComponent->UpdateMeshSection_LinearColor(SectionIndex, Section.Positions, Section.Normals, Section.UVs, Colors, TArray<FProcMeshTangent>(), false);
-		UploadedComponentPose.Reset();
-		RequestRedraw();
-		return;
-	}
-}
 
-void SVoxelAssetViewport::PreviewPolygonColors(const FGuid& InPart, const TMap<int32, FColor>& InColors)
-{
-	for (int32 SectionIndex = 0; SectionIndex < Mesh.Sections.Num(); ++SectionIndex)
-	{
-		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
-		const FVoxelAssetPolygonPartRange* Range = Section.PolygonParts.FindByPredicate([&InPart](const FVoxelAssetPolygonPartRange& Entry)
-		{
-			return Entry.Part == InPart;
-		});
-		const FVoxelAssetPalette* Palette = Data.Palette.FindByPredicate([&Section](const FVoxelAssetPalette& Entry) { return Entry.Id == Section.Palette; });
-		if (!Range || !Palette || !WeightColors.IsValidIndex(SectionIndex))
-		{
-			continue;
-		}
-		TArray<FLinearColor>& Colors = WeightColors[SectionIndex];
-		for (const auto& Entry : InColors)
-		{
-			Colors[Range->FirstVertex + Entry.Key] = FLinearColor::FromSRGBColor(Entry.Value) * Palette->Color;
-		}
-		MeshComponent->UpdateMeshSection_LinearColor(SectionIndex, Section.Positions, Section.Normals, Section.UVs, Colors, TArray<FProcMeshTangent>(), false);
-		UploadedComponentPose.Reset();
-		RequestRedraw();
-		return;
-	}
-}
 
 FGuid SVoxelAssetViewport::PickBone(const FVector& InOrigin, const FVector& InDirection) const
 {

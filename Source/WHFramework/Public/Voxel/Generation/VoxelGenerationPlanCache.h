@@ -292,11 +292,11 @@ public:
 	bool AdvanceHydrologyGraph(const FVoxelHydrologyRegionKey& InKey,
 		TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 		FVoxelHydrologyRegionGraphBuild::FReadCell InReadCell, FVoxelHydrologyRegionGraphPtr& OutGraph,
-		FString& OutError, const TAtomic<bool>* InCancel = nullptr);
+		FString& OutError, const TAtomic<bool>* InCancel = nullptr, bool* bOutScheduledRead = nullptr);
 	bool AdvanceHydrologyGraph(const FVoxelHydrologyRegionKey& InKey,
 		TSharedRef<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe> InConfig,
 		FVoxelHydrologyMacroInput::FTileLookup InLookup, FVoxelHydrologyMacroInput::FRequestTile InRequestTile,
-		FVoxelHydrologyRegionGraphPtr& OutGraph, FString& OutError, const TAtomic<bool>* InCancel = nullptr);
+		FVoxelHydrologyRegionGraphPtr& OutGraph, FString& OutError, const TAtomic<bool>* InCancel = nullptr, bool* bOutScheduledRead = nullptr);
 	void CancelHydrologyGraphBuild(const FVoxelHydrologyRegionKey& InKey, uint64 InWorldEpoch,
 		const FGuid& InOwnerId, uint64 InOwnerIncarnation, uint64 InAttemptId);
 
@@ -336,7 +336,7 @@ public:
 		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe>& OutResult,
 		FString& OutError, const TAtomic<bool>* InCancel = nullptr,
 		EVoxelHydrologyChannelDetail InDetail = EVoxelHydrologyChannelDetail::WaterProfile,
-		double InBatchDeadline = 0.0);
+		double InBatchDeadline = 0.0, const FVoxelHydrologyMacroInput::FRequestTile* InRequestGraph = nullptr);
 
 	bool FindCave(
 		const FVoxelGenerationTileKey& InKey,
@@ -437,6 +437,8 @@ public:
 	FVoxelGenerationCacheStats GetStats(bool bInIncludeAllocatedBytes = true) const;
 	FVoxelPlanDiagnostics GetPlanDiagnostics(EVoxelGenerationPlanKind InKind) const;
 	void RecordPlanDonation(EVoxelGenerationPlanKind InKind);
+	void RecordHydrologyProducerWait(EVoxelHydrologyProducer InProducer);
+	void LogHydrologyProducerWaits() const;
 	uint64 GetAllocatedBytes() const;
 
 private:
@@ -607,6 +609,8 @@ private:
 
 	TAtomic<uint64> GateWaitCount { 0 };
 	TAtomic<uint64> GateWaitMicroseconds { 0 };
+	TAtomic<uint64> HydrologyProducerWaits[int32(EVoxelHydrologyProducer::Count)];
+	TAtomic<uint64> AdditionalHydrologyGraphSlices{0};
 	static constexpr int32 PlanKindCount = static_cast<int32>(EVoxelGenerationPlanKind::Count);
 	mutable TAtomic<uint64> PlanHits[PlanKindCount];
 	mutable TAtomic<uint64> PlanMisses[PlanKindCount];

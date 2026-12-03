@@ -1,14 +1,25 @@
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
-#include "Voxel/Authoring/VoxelAssetPolygonWeightStroke.h"
+
+#include "Voxel/Authoring/VoxelAssetReferences.h"
+#include "Asset/Authoring/AssetAuthoringToolbar.h"
+#include "Asset/Authoring/AssetWeightBrush.h"
+#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Asset/Authoring/AssetAuthoringWorkspace.h"
+#include "Asset/Authoring/AssetSourceTextureEditor.h"
+#include "Asset/Authoring/SAssetSourceImagePreview.h"
 #include "HAL/PlatformTime.h"
 
-#include "Voxel/Authoring/SVoxelAnimationTimeline.h"
+#include "Asset/Authoring/SAssetAnimationTimelinePanel.h"
+#include "Asset/Authoring/SAssetAuthoringOutliner.h"
+#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
 #include "Voxel/Authoring/SVoxelAssetGeometryTools.h"
+#include "Asset/Authoring/AssetAuthoringToolPanels.h"
 
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
 #include "Animation/Authoring/AnimationAuthoring.h"
 #include "AssetRegistry/AssetData.h"
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "Async/Async.h"
 #include "Editor.h"
 #include "DesktopPlatformModule.h"
@@ -23,23 +34,18 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/FileManager.h"
 #include "Framework/Application/SlateApplication.h"
-#include "DetailWidgetRow.h"
-#include "IDetailChildrenBuilder.h"
-#include "IDetailPropertyRow.h"
+#include "IStructureDetailsView.h"
 #include "IDetailsView.h"
-#include "IPropertyTypeCustomization.h"
 #include "JsonObjectConverter.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Modules/ModuleManager.h"
-#include "PropertyCustomizationHelpers.h"
 #include "PropertyEditorDelegates.h"
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
-#include "Rendering/DrawElements.h"
 #include "ScopedTransaction.h"
 #include "Styling/AppStyle.h"
-#include "UObject/StructOnScope.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
@@ -64,7 +70,6 @@
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/SOverlay.h"
-#include "Widgets/SLeafWidget.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -76,7 +81,9 @@ namespace VoxelAssetToolkitTabs
 {
 	const FName Objects(TEXT("VoxelAsset.Objects"));
 	const FName Viewport(TEXT("VoxelAsset.Viewport"));
+	const FName World(TEXT("VoxelAsset.World"));
 	const FName Operation(TEXT("VoxelAsset.Operation"));
+	const FName Command(TEXT("VoxelAsset.Command"));
 	const FName Timeline(TEXT("VoxelAsset.Timeline"));
 	const FName Output(TEXT("VoxelAsset.Output"));
 	const FName Extension(TEXT("VoxelAsset.Extension"));
@@ -85,222 +92,6 @@ namespace VoxelAssetToolkitTabs
 
 namespace
 {
-	class SVoxelHierarchyTree : public STreeView<TSharedPtr<FVoxelAssetTreeItem>>
-	{
-	public:
-		TFunction<TSharedPtr<SWidget>(const FVoxelAssetTreeItem&)> BuildMenu;
-
-		virtual void Private_OnItemRightClicked(TSharedPtr<FVoxelAssetTreeItem> InItem, const FPointerEvent& InEvent) override
-		{
-			SetSelection(InItem, ESelectInfo::OnMouseClick);
-			if (TSharedPtr<SWidget> Menu = BuildMenu(*InItem))
-			{
-				FSlateApplication::Get().PushMenu(AsShared(), FWidgetPath(), Menu.ToSharedRef(),
-					InEvent.GetScreenSpacePosition(), FPopupTransitionEffect(FPopupTransitionEffect::ContextMenu));
-			}
-		}
-	};
-
-	class SVoxelKeyRuler : public SLeafWidget
-	{
-	public:
-		SLATE_BEGIN_ARGS(SVoxelKeyRuler) {}
-			SLATE_ARGUMENT(TFunction<const FAnimationAuthoringClip*()>, ReadClip)
-			SLATE_ARGUMENT(TFunction<double()>, ReadFrame)
-			SLATE_ARGUMENT(TFunction<void(double)>, Scrub)
-		SLATE_END_ARGS()
-
-		void Construct(const FArguments& InArgs)
-		{
-			ReadClip = InArgs._ReadClip;
-			ReadFrame = InArgs._ReadFrame;
-			Scrub = InArgs._Scrub;
-			ForceVolatile(true);
-		}
-
-		virtual FVector2D ComputeDesiredSize(float) const override { return FVector2D(400, 34); }
-		virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&, FSlateWindowElementList& Elements, int32 Layer, const FWidgetStyle&, bool) const override
-		{
-			const FAnimationAuthoringClip* Clip = ReadClip();
-			if (!Clip) return Layer;
-			const float Width = FMath::Max(Geometry.GetLocalSize().X - 16.f, 1.f);
-			auto Position = [&](double Frame) { return 8.f + Width * FMath::Clamp(Frame / FMath::Max(Clip->NumFrames, 1), 0.0, 1.0); };
-			TArray<FVector2D> Line = {FVector2D(8, 18), FVector2D(Width + 8, 18)};
-			FSlateDrawElement::MakeLines(Elements, Layer, Geometry.ToPaintGeometry(), Line, ESlateDrawEffect::None, FLinearColor::Gray, true, 1.f);
-			const int32 LabelCount = FMath::Max(1, FMath::FloorToInt(Width / 54.f));
-			const int32 Step = FMath::Max(1, FMath::DivideAndRoundUp(Clip->NumFrames, LabelCount));
-			auto DrawTick = [&](int32 Frame)
-			{
-				const float TickX = Position(Frame);
-				const TArray<FVector2D> Tick = {FVector2D(TickX, 18), FVector2D(TickX, 23)};
-				FSlateDrawElement::MakeLines(Elements, Layer + 1, Geometry.ToPaintGeometry(), Tick, ESlateDrawEffect::None, FLinearColor::Gray, true);
-				const float LabelX = Frame == Clip->NumFrames ? FMath::Max(0.f, TickX - 22.f) : TickX + 3.f;
-				FSlateDrawElement::MakeText(Elements, Layer + 1, Geometry.ToPaintGeometry(FVector2D(44, 14), FSlateLayoutTransform(FVector2D(LabelX, 2))),
-					FString::FromInt(Frame), FCoreStyle::GetDefaultFontStyle("Regular", 8), ESlateDrawEffect::None, FLinearColor::White);
-			};
-			for (int32 Frame = 0; Frame < Clip->NumFrames; Frame += Step)
-			{
-				if (Frame == 0 || Position(Clip->NumFrames) - Position(Frame) >= 48.f)
-				{
-					DrawTick(Frame);
-				}
-			}
-			DrawTick(Clip->NumFrames);
-			const float X = Position(ReadFrame());
-			Line = {FVector2D(X, 4), FVector2D(X, 31)};
-			FSlateDrawElement::MakeLines(Elements, Layer + 2, Geometry.ToPaintGeometry(), Line, ESlateDrawEffect::None, FLinearColor(0.2f, 0.7f, 1.f), true, 2.f);
-			return Layer + 2;
-		}
-		virtual FReply OnMouseButtonDown(const FGeometry& Geometry, const FPointerEvent& Event) override
-		{
-			if (Event.GetEffectingButton() != EKeys::LeftMouseButton) return FReply::Unhandled();
-			const FAnimationAuthoringClip* Clip = ReadClip();
-			if (!Clip) return FReply::Unhandled();
-			const float X = Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition()).X;
-			Scrub(FMath::RoundToInt(FMath::Clamp((X - 8.f) / FMath::Max(Geometry.GetLocalSize().X - 16.f, 1.f), 0.f, 1.f) * Clip->NumFrames));
-			return FReply::Handled();
-		}
-	private:
-		TFunction<const FAnimationAuthoringClip*()> ReadClip;
-		TFunction<double()> ReadFrame;
-		TFunction<void(double)> Scrub;
-	};
-
-	class SVoxelBoneTrack : public SLeafWidget
-	{
-	public:
-		SLATE_BEGIN_ARGS(SVoxelBoneTrack) {}
-			SLATE_ARGUMENT(FGuid, Bone)
-			SLATE_ARGUMENT(TFunction<const FAnimationAuthoringClip*()>, ReadClip)
-			SLATE_ARGUMENT(TFunction<double()>, ReadFrame)
-			SLATE_ARGUMENT(TFunction<void(FGuid, double, FGuid)>, Select)
-		SLATE_END_ARGS()
-
-		void Construct(const FArguments& InArgs)
-		{
-			Bone = InArgs._Bone;
-			ReadClip = InArgs._ReadClip;
-			ReadFrame = InArgs._ReadFrame;
-			Select = InArgs._Select;
-			ForceVolatile(true);
-			SetToolTipText(LOCTEXT("BoneTrackTip", "Click a track or key to select this bone and frame. Gold: base keys; purple: layer keys."));
-		}
-
-		virtual FVector2D ComputeDesiredSize(float) const override
-		{
-			return FVector2D(300, 24);
-		}
-
-		virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&, FSlateWindowElementList& Elements, int32 Layer, const FWidgetStyle&, bool) const override
-		{
-			const FAnimationAuthoringClip* Clip = ReadClip();
-			if (!Clip)
-			{
-				return Layer;
-			}
-			const float Width = FMath::Max(Geometry.GetLocalSize().X - 16.f, 1.f);
-			auto FrameX = [&](double Frame) { return 8.f + Width * FMath::Clamp(Frame / FMath::Max(Clip->NumFrames, 1), 0.0, 1.0); };
-			const TArray<FVector2D> Baseline = { FVector2D(8, 12), FVector2D(Width + 8, 12) };
-			FSlateDrawElement::MakeLines(Elements, Layer, Geometry.ToPaintGeometry(), Baseline, ESlateDrawEffect::None, FLinearColor(0.19f, 0.19f, 0.19f), true, 1.f);
-			auto DrawKeys = [&](const TArray<FAnimationAuthoringTrack>& Tracks, const FLinearColor& Color, float Y)
-			{
-				const FAnimationAuthoringTrack* Track = Tracks.FindByPredicate([this](const FAnimationAuthoringTrack& Item) { return Item.Bone == Bone; });
-				if (!Track) return;
-				for (const FAnimationAuthoringKey& Key : Track->Keys)
-				{
-					const FVector2D Point(FrameX(Key.Frame) - 3.5f, Y - 3.5f);
-					FSlateDrawElement::MakeBox(Elements, Layer + 1, Geometry.ToPaintGeometry(FVector2D(7, 7), FSlateLayoutTransform(Point)), FAppStyle::GetBrush("WhiteBrush"), ESlateDrawEffect::None, Color);
-				}
-			};
-			DrawKeys(Clip->Tracks, FLinearColor(1.f, 0.7f, 0.15f), 12.f);
-			for (const FAnimationAuthoringLayer& AnimationLayer : Clip->Layers)
-			{
-				DrawKeys(AnimationLayer.Tracks, FLinearColor(0.7f, 0.4f, 1.f), 6.f);
-			}
-			const float X = FrameX(ReadFrame());
-			const TArray<FVector2D> Playhead = { FVector2D(X, 0), FVector2D(X, 24) };
-			FSlateDrawElement::MakeLines(Elements, Layer + 2, Geometry.ToPaintGeometry(), Playhead, ESlateDrawEffect::None, FLinearColor(0.2f, 0.7f, 1.f), true, 1.f);
-			return Layer + 2;
-		}
-
-		virtual FReply OnMouseButtonDown(const FGeometry& Geometry, const FPointerEvent& Event) override
-		{
-			const FAnimationAuthoringClip* Clip = ReadClip();
-			if (!Clip || Event.GetEffectingButton() != EKeys::LeftMouseButton)
-			{
-				return FReply::Unhandled();
-			}
-			const FVector2D Local = Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition());
-			const float X = Local.X;
-			const float Width = FMath::Max(Geometry.GetLocalSize().X - 16.f, 1.f);
-			double Frame = FMath::RoundToInt(FMath::Clamp((X - 8.f) / Width, 0.f, 1.f) * Clip->NumFrames);
-			float Distance = 7.f;
-			FGuid SelectedLayer;
-			auto SnapKeys = [&](const TArray<FAnimationAuthoringTrack>& Tracks, FGuid InLayer)
-			{
-				const FAnimationAuthoringTrack* Track = Tracks.FindByPredicate([this](const FAnimationAuthoringTrack& Item) { return Item.Bone == Bone; });
-				if (!Track) return;
-				for (const FAnimationAuthoringKey& Key : Track->Keys)
-				{
-					const float KeyX = 8.f + Width * static_cast<float>(Key.Frame) / FMath::Max(Clip->NumFrames, 1);
-					if (FMath::Abs(X - KeyX) < Distance)
-					{
-						Distance = FMath::Abs(X - KeyX);
-						Frame = Key.Frame;
-					SelectedLayer = InLayer;
-					}
-				}
-			};
-			if (Local.Y < 9.f)
-			{
-				for (const FAnimationAuthoringLayer& AnimationLayer : Clip->Layers)
-				{
-					SnapKeys(AnimationLayer.Tracks, AnimationLayer.Id);
-				}
-			}
-			else
-			{
-				SnapKeys(Clip->Tracks, FGuid());
-			}
-			if (SelectedLayer.IsValid())
-			{
-				TArray<const FAnimationAuthoringLayer*> MatchingLayers;
-				for (const FAnimationAuthoringLayer& Layer : Clip->Layers)
-				{
-					const FAnimationAuthoringTrack* Track = Layer.Tracks.FindByPredicate(
-						[this](const FAnimationAuthoringTrack& Item) { return Item.Bone == Bone; });
-					if (Track && Track->Keys.ContainsByPredicate([Frame](const FAnimationAuthoringKey& Key) { return Key.Frame == Frame; }))
-					{
-						MatchingLayers.Add(&Layer);
-					}
-				}
-				if (MatchingLayers.Num() > 1)
-				{
-					FMenuBuilder Menu(true, nullptr);
-					for (const FAnimationAuthoringLayer* Layer : MatchingLayers)
-					{
-						Menu.AddMenuEntry(FText::FromName(Layer->Name), FText::GetEmpty(), FSlateIcon(),
-							FUIAction(FExecuteAction::CreateSPLambda(SharedThis(this), [this, Frame, LayerId = Layer->Id]
-							{
-								Select(Bone, Frame, LayerId);
-							})));
-					}
-					FSlateApplication::Get().PushMenu(AsShared(), FWidgetPath(), Menu.MakeWidget(),
-						Event.GetScreenSpacePosition(), FPopupTransitionEffect(FPopupTransitionEffect::ContextMenu));
-					return FReply::Handled();
-				}
-			}
-			Select(Bone, Frame, SelectedLayer);
-			return FReply::Handled();
-		}
-
-	private:
-		FGuid Bone;
-		TFunction<const FAnimationAuthoringClip*()> ReadClip;
-		TFunction<double()> ReadFrame;
-		TFunction<void(FGuid, double, FGuid)> Select;
-	};
-
 	class FVoxelHierarchyDrag final : public FDecoratedDragDropOp
 	{
 	public:
@@ -346,129 +137,7 @@ namespace
 			});
 	}
 
-	class FVoxelAssetIKChainDetails final : public IPropertyTypeCustomization
-	{
-	public:
-		explicit FVoxelAssetIKChainDetails(TFunction<TArray<FAnimationAuthoringBone>()> InBones) : GetBones(MoveTemp(InBones)) {}
 
-		void CustomizeHeader(TSharedRef<IPropertyHandle> InChain, FDetailWidgetRow& OutHeader, IPropertyTypeCustomizationUtils& InUtils) override
-		{
-		}
-
-		void CustomizeChildren(TSharedRef<IPropertyHandle> InChain, IDetailChildrenBuilder& OutChildren, IPropertyTypeCustomizationUtils& InUtils) override
-		{
-			if (const TSharedPtr<IPropertyHandle> Id = InChain->GetChildHandle(GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, Id)); Id && Id->IsValidHandle())
-			{
-				OutChildren.AddProperty(Id.ToSharedRef()).IsEnabled(false);
-			}
-			for (const FName Name : {GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, Goal), GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, Solver),
-				GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, StartBone), GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, EndBone)})
-			{
-				const TSharedPtr<IPropertyHandle> Field = InChain->GetChildHandle(Name);
-				if (!Field || !Field->IsValidHandle()) continue;
-				if (Name != GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, StartBone) && Name != GET_MEMBER_NAME_CHECKED(FVoxelAssetIKChain, EndBone))
-				{
-					OutChildren.AddProperty(Field.ToSharedRef());
-					continue;
-				}
-				const TSharedRef<IPropertyHandle> Handle = Field.ToSharedRef();
-				const auto Bones = GetBones;
-				OutChildren.AddCustomRow(Handle->GetPropertyDisplayName())
-				.NameContent()[Handle->CreatePropertyNameWidget()]
-				.ValueContent().MinDesiredWidth(180.f)
-				[
-					SNew(SComboButton)
-					.ButtonContent()[SNew(STextBlock).Text_Lambda([Handle, Bones]
-					{
-						TArray<void*> Values;
-						Handle->AccessRawData(Values);
-						if (Values.Num() == 1 && Values[0])
-						{
-							const FGuid Id = *static_cast<const FGuid*>(Values[0]);
-							for (const FAnimationAuthoringBone& Bone : Bones()) if (Bone.Id == Id) return FText::FromName(Bone.Name);
-						}
-						return LOCTEXT("IKBoneUnset", "Select Bone");
-					})]
-					.OnGetMenuContent_Lambda([Handle, Bones]
-					{
-						FMenuBuilder Menu(true, nullptr);
-						for (const FAnimationAuthoringBone& Bone : Bones())
-						{
-							const FGuid Id = Bone.Id;
-							Menu.AddMenuEntry(FText::FromName(Bone.Name), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([Handle, Id]
-							{
-								Handle->SetValueFromFormattedString(Id.ToString(EGuidFormats::Digits));
-							})));
-						}
-						return Menu.MakeWidget();
-					})
-				];
-			}
-		}
-	private:
-		TFunction<TArray<FAnimationAuthoringBone>()> GetBones;
-	};
-
-	class FVoxelAssetPartDetails final : public IPropertyTypeCustomization
-	{
-	public:
-		FVoxelAssetPartDetails(TFunction<bool(FName)> InIsVisible, TFunction<TOptional<bool>()> InGetVariable, TDelegate<void(bool)> InApplyVariable)
-			: IsVisible(MoveTemp(InIsVisible)), GetVariable(MoveTemp(InGetVariable)), ApplyVariable(MoveTemp(InApplyVariable))
-		{
-		}
-
-		void CustomizeHeader(TSharedRef<IPropertyHandle> InPart, FDetailWidgetRow& OutHeader, IPropertyTypeCustomizationUtils& InUtils) override
-		{
-		}
-
-		void CustomizeChildren(TSharedRef<IPropertyHandle> InPart, IDetailChildrenBuilder& OutChildren, IPropertyTypeCustomizationUtils& InUtils) override
-		{
-			const TArray<FName> LeadingFields = {
-				GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, Id),
-				GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, Parent),
-				GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, Name)
-			};
-			for (const FName Name : LeadingFields)
-			{
-				if (const TSharedPtr<IPropertyHandle> Field = InPart->GetChildHandle(Name); Field && Field->IsValidHandle() && IsVisible(Name))
-				{
-					OutChildren.AddProperty(Field.ToSharedRef());
-				}
-			}
-			if (const TOptional<bool> Variable = GetVariable(); Variable.IsSet())
-			{
-				const TSharedRef<FStructOnScope> Settings = MakeShared<FStructOnScope>(FVoxelAssetPartVoxelDetails::StaticStruct());
-				FVoxelAssetPartVoxelDetails* Values = reinterpret_cast<FVoxelAssetPartVoxelDetails*>(Settings->GetStructMemory());
-				Values->VoxelMode = Variable.GetValue() ? EVoxelAssetPartVoxelMode::VariableSize : EVoxelAssetPartVoxelMode::FixedGrid;
-				if (IDetailPropertyRow* Row = OutChildren.AddExternalStructureProperty(Settings, GET_MEMBER_NAME_CHECKED(FVoxelAssetPartVoxelDetails, VoxelMode)))
-				{
-					Row->GetPropertyHandle()->SetOnPropertyValueChanged(FSimpleDelegate::CreateLambda([Settings, Values, Apply = ApplyVariable]
-					{
-						Apply.ExecuteIfBound(Values->VoxelMode == EVoxelAssetPartVoxelMode::VariableSize);
-					}));
-				}
-			}
-			uint32 Count = 0;
-			InPart->GetNumChildren(Count);
-			for (uint32 Index = 0; Index < Count; ++Index)
-			{
-				const TSharedPtr<IPropertyHandle> Field = InPart->GetChildHandle(Index);
-				if (Field && Field->IsValidHandle())
-				{
-					const FName Name = Field->GetProperty()->GetFName();
-					if (!LeadingFields.Contains(Name) && IsVisible(Name))
-					{
-						OutChildren.AddProperty(Field.ToSharedRef());
-					}
-				}
-			}
-		}
-
-	private:
-		TFunction<bool(FName)> IsVisible;
-		TFunction<TOptional<bool>()> GetVariable;
-		TDelegate<void(bool)> ApplyVariable;
-	};
 }
 
 struct FVoxelAssetEditTask
@@ -500,105 +169,44 @@ FVoxelAssetToolkit::~FVoxelAssetToolkit()
 		EditTask->Future.Wait();
 	}
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(ObjectChangedHandle);
-	if (Details)
-	{
-		Details->OnFinishedChangingProperties().Remove(DetailsChangedHandle);
-	}
 	if (GEditor)
 	{
 		GEditor->UnregisterForUndo(this);
 	}
 }
 
-void FVoxelAssetToolkit::Init(EToolkitMode::Type InMode, const TSharedPtr<IToolkitHost>& InHost, UVoxelAsset* InAsset, TSharedPtr<SWidget> InExtensionWidget, TSharedPtr<SWidget> InAIWidget)
+void FVoxelAssetToolkit::Init(EToolkitMode::Type InMode, const TSharedPtr<IToolkitHost>& InHost, UVoxelAsset* InAsset, TSharedPtr<SWidget> InAIWidget)
 {
 	Asset = InAsset;
 	RecoveryRevision = Asset->Revision;
-	ExtensionWidget = InExtensionWidget;
 	AIWidget = InAIWidget;
 	Operation = NewObject<UVoxelAssetOperation>(GetTransientPackage(), NAME_None, RF_Transient);
-	FDetailsViewArgs DetailsArgs;
-	DetailsArgs.bAllowSearch = true;
-	DetailsArgs.bHideSelectionTip = true;
-	Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(DetailsArgs);
+	Details = SAssetAuthoringDetailsPanel::CreateDetailsView();
 	Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateSP(this, &FVoxelAssetToolkit::IsOperationPropertyVisible));
-	Details->SetIsPropertyReadOnlyDelegate(FIsPropertyReadOnly::CreateLambda([](const FPropertyAndParent& InProperty)
+	Details->SetIsPropertyReadOnlyDelegate(FIsPropertyReadOnly::CreateSPLambda(this, [this](const FPropertyAndParent& P)
 	{
-		const auto IsIdentityField = [](const FProperty& InField)
-		{
-			return InField.GetFName() == TEXT("Id") || InField.GetFName() == TEXT("Parent");
-		};
-		if (IsIdentityField(InProperty.Property))
-		{
-			return true;
-		}
-		for (const FProperty* Parent : InProperty.ParentProperties)
-		{
-			if (IsIdentityField(*Parent))
-			{
-				return true;
-			}
-		}
-		return false;
+		return !SAssetAuthoringDetailsPanel::IsGuidProperty(P.Property) &&
+			(!CanModify() || SAssetAuthoringDetailsPanel::IsIdentityProperty(P));
 	}));
-	Details->SetIsPropertyEditingEnabledDelegate(FIsPropertyEditingEnabled::CreateSPLambda(this, [this]
-	{
-		const FVoxelAssetIKChain* Chain = SelectedKind == EVoxelAssetTreeKind::RuntimeIK
-			? Asset->Data.RuntimeIKChains.FindByPredicate([this](const FVoxelAssetIKChain& Entry) { return Entry.Id == SelectedId; }) : nullptr;
-		return CanModify() && (!Chain || !Chain->bLocked);
-	}));
-	Details->RegisterInstancedCustomPropertyTypeLayout(FVoxelAssetIKChain::StaticStruct()->GetFName(),
-		FOnGetPropertyTypeCustomizationInstance::CreateSPLambda(this, [this]
-		{
-			return MakeShared<FVoxelAssetIKChainDetails>([this] { return Asset ? Asset->Data.Bones : TArray<FAnimationAuthoringBone>(); });
-		}));
-	Details->RegisterInstancedCustomPropertyTypeLayout(FVoxelAssetPart::StaticStruct()->GetFName(),
-		FOnGetPropertyTypeCustomizationInstance::CreateSPLambda(this, [this]
-		{
-			return MakeShared<FVoxelAssetPartDetails>([this](FName InName) { return IsPartFieldVisible(InName); },
-				[this]() -> TOptional<bool>
-				{
-					const FVoxelAssetPart* Part = FindPart();
-					if (!IsPixelMode() || !Part || Operation->Edit.Type != EVoxelAssetEdit::SetPart || Operation->Edit.Part.Id != Part->Id)
-					{
-						return {};
-					}
-					return Part->bVariableSizeVoxels || !Part->Cuboids.IsEmpty();
-				}, TDelegate<void(bool)>::CreateSP(this, &FVoxelAssetToolkit::ApplyPartVoxelMode, SelectedPart));
-		}));
-	Details->SetObject(Operation);
-	DetailsChangedHandle = Details->OnFinishedChangingProperties().AddSP(this, &FVoxelAssetToolkit::FinishOperationParameters);
+	CreateSelectionDetails();
 	GEditor->RegisterForUndo(this);
 	ObjectChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddSP(this, &FVoxelAssetToolkit::HandleObjectChanged);
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &FVoxelAssetToolkit::Tick));
 	BindCommands();
-	RebuildTree();
-	const TSharedRef<FTabManager::FLayout> Layout = FTabManager::NewLayout(TEXT("VoxelAssetEditor_Workspace_v8"))
-		->AddArea(FTabManager::NewPrimaryArea()->SetOrientation(Orient_Vertical)
-			->Split(FTabManager::NewSplitter()->SetOrientation(Orient_Horizontal)
-				->Split(FTabManager::NewStack()->SetSizeCoefficient(0.20f)->AddTab(VoxelAssetToolkitTabs::Objects, ETabState::OpenedTab)->SetHideTabWell(false))
-				->Split(FTabManager::NewSplitter()->SetOrientation(Orient_Vertical)->SetSizeCoefficient(0.55f)
-					->Split(FTabManager::NewStack()->SetSizeCoefficient(0.68f)->AddTab(VoxelAssetToolkitTabs::Viewport, ETabState::OpenedTab)->SetHideTabWell(true))
-					->Split(FTabManager::NewStack()->SetSizeCoefficient(0.32f)
-						->AddTab(VoxelAssetToolkitTabs::Timeline, ETabState::OpenedTab)
-						->AddTab(VoxelAssetToolkitTabs::Output, ETabState::OpenedTab)
-						->SetForegroundTab(VoxelAssetToolkitTabs::Timeline)))
-				->Split(FTabManager::NewSplitter()->SetOrientation(Orient_Vertical)->SetSizeCoefficient(0.25f)
-					->Split(FTabManager::NewStack()->SetSizeCoefficient(0.45f)
-						->AddTab(VoxelAssetToolkitTabs::Extension, ExtensionWidget.IsValid() ? ETabState::OpenedTab : ETabState::ClosedTab)
-						->AddTab(VoxelAssetToolkitTabs::AI, AIWidget.IsValid() ? ETabState::OpenedTab : ETabState::ClosedTab)
-						->SetForegroundTab(VoxelAssetToolkitTabs::Extension))
-					->Split(FTabManager::NewStack()->SetSizeCoefficient(0.55f)
-						->AddTab(VoxelAssetToolkitTabs::Operation, ETabState::OpenedTab)
-						->SetForegroundTab(VoxelAssetToolkitTabs::Operation)))));
+	SAssignNew(ViewportWidget, SVoxelAssetViewport).Toolkit(StaticCastSharedRef<FVoxelAssetToolkit>(AsShared()));
+	const FAssetAuthoringWorkspaceTabs Tabs{
+		VoxelAssetToolkitTabs::Objects, VoxelAssetToolkitTabs::Viewport, VoxelAssetToolkitTabs::Timeline,
+		VoxelAssetToolkitTabs::Output, VoxelAssetToolkitTabs::Extension, VoxelAssetToolkitTabs::AI,
+		VoxelAssetToolkitTabs::Operation, VoxelAssetToolkitTabs::World
+	};
+	const auto Layout = MakeAssetAuthoringWorkspace(TEXT("VoxelAssetEditor_Workspace_v9"), Tabs,
+		true, AIWidget.IsValid());
 	InitAssetEditor(InMode, InHost, TEXT("VoxelAssetEditor"), Layout, true, true, Asset);
 	TSharedRef<FExtender> ToolbarExtension = MakeShared<FExtender>();
 	ToolbarExtension->AddToolBarExtension(TEXT("Asset"), EExtensionHook::After, GetToolkitCommands(), FToolBarExtensionDelegate::CreateSP(this, &FVoxelAssetToolkit::ExtendToolbar));
 	AddToolbarExtender(ToolbarExtension);
 	Refresh();
-	Report(IsPixelMode()
-		? LOCTEXT("EditorReady", "Ready. Left-click to draw, Ctrl-click to select, and press Esc to cancel a stroke. Changes in Details are applied explicitly.")
-		: LOCTEXT("LowPolyEditorReady", "Select a part to import a polygon surface. Click a visible surface to select its part."));
+	Report(LOCTEXT("EditorReady", "Ready. Left-click to draw, Ctrl-click to select, and press Esc to cancel a stroke. Object properties are applied when edited."));
 	RegenerateMenusAndToolbars();
 }
 
@@ -628,7 +236,9 @@ void FVoxelAssetToolkit::RegisterTabSpawners(const TSharedRef<FTabManager>& InTa
 	FAssetEditorToolkit::RegisterTabSpawners(InTabManager);
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Objects, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnObjects)).SetDisplayName(LOCTEXT("Objects", "Outliner")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Viewport, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnViewport)).SetDisplayName(LOCTEXT("Viewport", "Viewport")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
+	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::World, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnWorld)).SetDisplayName(LOCTEXT("World", "World")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Operation, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnOperation)).SetDisplayName(LOCTEXT("Operation", "Details")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
+	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Command, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnToolOperation)).SetDisplayName(LOCTEXT("ToolOperation", "Operation")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Timeline, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnTimeline)).SetDisplayName(LOCTEXT("Timeline", "Animation")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Output, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnOutput)).SetDisplayName(LOCTEXT("Output", "Log")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
 	InTabManager->RegisterTabSpawner(VoxelAssetToolkitTabs::Extension, FOnSpawnTab::CreateSP(this, &FVoxelAssetToolkit::SpawnExtension)).SetDisplayName(LOCTEXT("Extension", "Asset")).SetGroup(WorkspaceMenuCategory.ToSharedRef());
@@ -640,7 +250,9 @@ void FVoxelAssetToolkit::RegisterTabSpawners(const TSharedRef<FTabManager>& InTa
 
 void FVoxelAssetToolkit::UnregisterTabSpawners(const TSharedRef<FTabManager>& InTabManager)
 {
-	for (const FName Tab : {VoxelAssetToolkitTabs::Objects, VoxelAssetToolkitTabs::Viewport, VoxelAssetToolkitTabs::Operation, VoxelAssetToolkitTabs::Timeline, VoxelAssetToolkitTabs::Output, VoxelAssetToolkitTabs::Extension, VoxelAssetToolkitTabs::AI})
+	for (const FName Tab : {VoxelAssetToolkitTabs::Objects, VoxelAssetToolkitTabs::Viewport, VoxelAssetToolkitTabs::Operation,
+		VoxelAssetToolkitTabs::Timeline, VoxelAssetToolkitTabs::Output, VoxelAssetToolkitTabs::Extension, VoxelAssetToolkitTabs::AI,
+		VoxelAssetToolkitTabs::World, VoxelAssetToolkitTabs::Command})
 	{
 		InTabManager->UnregisterTabSpawner(Tab);
 	}
@@ -651,8 +263,6 @@ void FVoxelAssetToolkit::AddReferencedObjects(FReferenceCollector& InCollector)
 {
 	InCollector.AddReferencedObject(Asset);
 	InCollector.AddReferencedObject(Operation);
-	InCollector.AddReferencedObject(SkeletonImport);
-	InCollector.AddReferencedObject(SequenceImport);
 }
 
 FString FVoxelAssetToolkit::GetReferencerName() const
@@ -703,12 +313,7 @@ void FVoxelAssetToolkit::BindCommands()
 		{
 			EndStroke(true);
 			EndBoneWidget(true);
-			if (!IsPixelMode() && Tool == EVoxelAssetTool::Select && InTool == EVoxelAssetTool::Select)
-			{
-				return;
-			}
-			const bool bRefreshWeightView = (Tool == EVoxelAssetTool::Weight) != (InTool == EVoxelAssetTool::Weight) ||
-				(!IsPixelMode() && (Tool == EVoxelAssetTool::Paint) != (InTool == EVoxelAssetTool::Paint));
+			const bool bRefreshWeightView = (Tool == EVoxelAssetTool::Weight) != (InTool == EVoxelAssetTool::Weight);
 			Tool = InTool;
 			bPlaying = false;
 			bAnimationPreview = false;
@@ -720,11 +325,8 @@ void FVoxelAssetToolkit::BindCommands()
 					ViewportWidget->RefreshWeights();
 				}
 			}
-		}), FCanExecuteAction::CreateSPLambda(this, [this, InTool]
-		{
-			return CanModify() && (InTool == EVoxelAssetTool::Select || InTool == EVoxelAssetTool::Paint || IsPixelMode() ||
-				(InTool == EVoxelAssetTool::Weight && !Asset->Data.Bones.IsEmpty()));
-		}), FIsActionChecked::CreateSPLambda(this, [this, InTool] { return Tool == InTool; }));
+		}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify),
+			FIsActionChecked::CreateSPLambda(this, [this, InTool] { return Tool == InTool; }));
 	};
 	BindTool(Commands.Select, EVoxelAssetTool::Select);
 	BindTool(Commands.Add, EVoxelAssetTool::Add);
@@ -739,12 +341,12 @@ void FVoxelAssetToolkit::BindCommands()
 	Bindings->MapAction(Commands.NewClip, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CreateClip), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify));
 	Bindings->MapAction(Commands.SetKey, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::SetKey), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanSetAnimationKey));
 	Bindings->MapAction(Commands.DeleteKey, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::RemoveKey), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanRemoveAnimationKey));
-	Bindings->MapAction(Commands.Connected, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::SelectConnected), FCanExecuteAction::CreateSPLambda(this, [this] { return IsPixelMode() && CanEditPart(); }));
-	Bindings->MapAction(Commands.Extrude, FExecuteAction::CreateSPLambda(this, [this] { PrepareOperation(EVoxelAssetEdit::ExtrudeCells); }), FCanExecuteAction::CreateSPLambda(this, [this] { return IsPixelMode() && CanEditPart(); }));
-	Bindings->MapAction(Commands.Mirror, FExecuteAction::CreateSPLambda(this, [this] { PrepareOperation(EVoxelAssetEdit::MirrorCells); }), FCanExecuteAction::CreateSPLambda(this, [this] { return IsPixelMode() && CanEditPart(); }));
+	Bindings->MapAction(Commands.Connected, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::SelectConnected), FCanExecuteAction::CreateSPLambda(this, [this] { return CanEditPart(); }));
+	Bindings->MapAction(Commands.Extrude, FExecuteAction::CreateSPLambda(this, [this] { PrepareOperation(EVoxelAssetEdit::ExtrudeCells); }), FCanExecuteAction::CreateSPLambda(this, [this] { return CanEditPart(); }));
+	Bindings->MapAction(Commands.Mirror, FExecuteAction::CreateSPLambda(this, [this] { PrepareOperation(EVoxelAssetEdit::MirrorCells); }), FCanExecuteAction::CreateSPLambda(this, [this] { return CanEditPart(); }));
 	Bindings->MapAction(Commands.Validate, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::Validate));
 	Bindings->MapAction(Commands.Bake, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::Build), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify));
-	Bindings->MapAction(Commands.Play, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::TogglePlayback), FCanExecuteAction::CreateSPLambda(this, [this] { return !bStroke && !bBoneWidget && FindClip() != nullptr; }), FIsActionChecked::CreateSPLambda(this, [this] { return bPlaying; }));
+	Bindings->MapAction(Commands.Play, FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::TogglePlayback), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanControlPlayback), FIsActionChecked::CreateSPLambda(this, [this] { return bPlaying; }));
 	Bindings->MapAction(Commands.Grid, FExecuteAction::CreateSPLambda(this, [this]
 	{
 		bShowGrid = !bShowGrid;
@@ -766,7 +368,7 @@ void FVoxelAssetToolkit::BindCommands()
 		bSoloSelectedPart = !bSoloSelectedPart;
 		if (ViewportWidget)
 		{
-			ViewportWidget->SetData(GetDisplayedData(), Asset->GetRenderMode());
+			ViewportWidget->SetData(GetDisplayedData());
 		}
 	}), FCanExecuteAction(), FIsActionChecked::CreateSPLambda(this, [this] { return bSoloSelectedPart; }));
 	Bindings->MapAction(Commands.ShowWeights, FExecuteAction::CreateSPLambda(this, [this]
@@ -796,401 +398,403 @@ void FVoxelAssetToolkit::BindCommands()
 void FVoxelAssetToolkit::ExtendToolbar(FToolBarBuilder& InBuilder)
 {
 	const FVoxelAssetCommands& Commands = FVoxelAssetCommands::Get();
-	InBuilder.BeginSection(TEXT("Modeling"));
-	InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSPLambda(this, [this]()
+	using namespace AssetAuthoringToolbar;
+	AssetAuthoringToolbar::Build(InBuilder, [this, &Commands](FToolBarBuilder& InBuilder, ESection Section)
 	{
-		FMenuBuilder Menu(true, GetToolkitCommands());
-		const FVoxelAssetCommands& ToolCommands = FVoxelAssetCommands::Get();
-		Menu.BeginSection(TEXT("VoxelTools"), IsPixelMode() ? LOCTEXT("VoxelTools", "Voxel Tools") : LOCTEXT("PolygonTools", "Low Poly Tools"));
-		const FSlateIcon NoIcon(FCoreStyle::Get().GetStyleSetName(), "NoBrush");
-		Menu.AddMenuEntry(ToolCommands.Select, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-		if (IsPixelMode())
+		switch (Section)
 		{
-			Menu.AddMenuEntry(ToolCommands.Add, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Menu.AddMenuEntry(ToolCommands.Erase, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Menu.AddMenuEntry(ToolCommands.Paint, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Menu.AddMenuEntry(ToolCommands.Fill, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Menu.AddMenuEntry(ToolCommands.Box, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Menu.AddMenuEntry(ToolCommands.Line, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
+		case ESection::Tools:
+			AddToolModeMenu(InBuilder, FUIAction(), FOnGetContent::CreateSPLambda(this, [this]()
+			{
+				const FVoxelAssetCommands& ToolCommands = FVoxelAssetCommands::Get();
+				return MakeToolModeMenu(GetToolkitCommands(), LOCTEXT("VoxelTools", "Voxel Tools"),
+					[&ToolCommands](FMenuBuilder& Menu, const FSlateIcon& NoIcon)
+					{
+						for (const TSharedPtr<FUICommandInfo>& Command : {ToolCommands.Select, ToolCommands.Add, ToolCommands.Erase,
+							ToolCommands.Paint, ToolCommands.Fill, ToolCommands.Box, ToolCommands.Line, ToolCommands.Weight})
+						{
+							Menu.AddMenuEntry(Command, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
+						}
+					});
+			}), TAttribute<FText>::CreateLambda([this]
+			{
+				const FVoxelAssetCommands& ToolCommands = FVoxelAssetCommands::Get();
+				switch (Tool)
+				{
+				case EVoxelAssetTool::Select: return ToolCommands.Select->GetLabel();
+				case EVoxelAssetTool::Add: return ToolCommands.Add->GetLabel();
+				case EVoxelAssetTool::Erase: return ToolCommands.Erase->GetLabel();
+				case EVoxelAssetTool::Paint: return ToolCommands.Paint->GetLabel();
+				case EVoxelAssetTool::Fill: return ToolCommands.Fill->GetLabel();
+				case EVoxelAssetTool::Box: return ToolCommands.Box->GetLabel();
+				case EVoxelAssetTool::Line: return ToolCommands.Line->GetLabel();
+				case EVoxelAssetTool::Weight: return ToolCommands.Weight->GetLabel();
+				default: return LOCTEXT("ModelingModes", "Voxel Modes");
+				}
+			}), TAttribute<FSlateIcon>::CreateLambda([this]
+			{
+				const FName Style = FAppStyle::GetAppStyleSetName();
+				switch (Tool)
+				{
+				case EVoxelAssetTool::Erase: return FSlateIcon(Style, "FoliageEditMode.Erase");
+				case EVoxelAssetTool::Fill: return FSlateIcon(Style, "FoliageEditMode.SetPaintBucket");
+				case EVoxelAssetTool::Box: return FSlateIcon(Style, "EditorViewport.ScaleMode");
+				case EVoxelAssetTool::Line: return FSlateIcon(Style, "EditorViewport.TranslateMode");
+				case EVoxelAssetTool::Add:
+				case EVoxelAssetTool::Weight:
+				case EVoxelAssetTool::Paint: return FSlateIcon(Style, "FoliageEditMode.SetPaint");
+				default: return FSlateIcon(Style, "EditorViewport.SelectMode");
+				}
+			}));
+			AddToolSettingsMenu(InBuilder, FCanExecuteAction::CreateSPLambda(this, [this]
+			{
+				return Tool != EVoxelAssetTool::Select;
+			}), FOnGetContent::CreateSP(this, &FVoxelAssetToolkit::BuildModelingSettings));
+			InBuilder.AddToolBarButton(FUIAction(FExecuteAction::CreateSPLambda(this, [this]
+			{
+				SVoxelAssetGeometryTools::Open(*Asset, FSimpleDelegate::CreateSP(this, &FVoxelAssetToolkit::Refresh, true));
+			}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)), NAME_None,
+				LOCTEXT("GeometryTools", "Geometry & LOD"),
+				LOCTEXT("GeometryToolsTip", "Inspect disconnected geometry, compare candidates and configure static mesh LODs."),
+				FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Geometry"));
+			break;
+		case ESection::Transfer:
+			InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSP(this, &FVoxelAssetToolkit::BuildTransferMenu),
+				LOCTEXT("Transfer", "Transfer"), LOCTEXT("TransferTip", "Import or export source packages and import UE skeletons or animations."),
+				FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Import"));
+			break;
+		case ESection::Preview:
+			AssetAuthoringToolbar::AddCaptureMenu(InBuilder, FOnGetContent::CreateSPLambda(this, [this]() -> TSharedRef<SWidget>
+			{
+				return ViewportWidget ? ViewportWidget->BuildCaptureMenu() : SNullWidget::NullWidget;
+			}));
+			break;
+		case ESection::Build:
+			InBuilder.AddToolBarButton(Commands.Validate, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Validate"));
+			InBuilder.AddToolBarButton(Commands.Bake, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Build"));
+			break;
 		}
-		else
-		{
-			Menu.AddMenuEntry(ToolCommands.Paint, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-		}
-		Menu.AddMenuEntry(ToolCommands.Weight, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-		Menu.EndSection();
-		return Menu.MakeWidget();
-	}), TAttribute<FText>::CreateLambda([this]
-	{
-		const FVoxelAssetCommands& ToolCommands = FVoxelAssetCommands::Get();
-		switch (Tool)
-		{
-		case EVoxelAssetTool::Select: return ToolCommands.Select->GetLabel();
-		case EVoxelAssetTool::Add: return ToolCommands.Add->GetLabel();
-		case EVoxelAssetTool::Erase: return ToolCommands.Erase->GetLabel();
-		case EVoxelAssetTool::Paint: return ToolCommands.Paint->GetLabel();
-		case EVoxelAssetTool::Fill: return ToolCommands.Fill->GetLabel();
-		case EVoxelAssetTool::Box: return ToolCommands.Box->GetLabel();
-		case EVoxelAssetTool::Line: return ToolCommands.Line->GetLabel();
-		case EVoxelAssetTool::Weight: return ToolCommands.Weight->GetLabel();
-		default: return LOCTEXT("ModelingModes", "Voxel Modes");
-		}
-	}), IsPixelMode() ? LOCTEXT("ModelingModeTip", "Choose a voxel editing mode.") : LOCTEXT("PolygonModeTip", "Choose a low-poly editing mode."), TAttribute<FSlateIcon>::CreateLambda([this]
-	{
-		const FName Style = FAppStyle::GetAppStyleSetName();
-		switch (Tool)
-		{
-		case EVoxelAssetTool::Erase: return FSlateIcon(Style, "FoliageEditMode.Erase");
-		case EVoxelAssetTool::Fill: return FSlateIcon(Style, "FoliageEditMode.SetPaintBucket");
-		case EVoxelAssetTool::Box: return FSlateIcon(Style, "EditorViewport.ScaleMode");
-		case EVoxelAssetTool::Line: return FSlateIcon(Style, "EditorViewport.TranslateMode");
-		case EVoxelAssetTool::Add:
-		case EVoxelAssetTool::Weight:
-		case EVoxelAssetTool::Paint: return FSlateIcon(Style, "FoliageEditMode.SetPaint");
-		default: return FSlateIcon(Style, "EditorViewport.SelectMode");
-		}
-	}));
-	InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSP(this, &FVoxelAssetToolkit::BuildModelingSettings),
-		LOCTEXT("ModelingSettings", "Tool Settings"), IsPixelMode() ? LOCTEXT("ModelingSettingsTip", "Configure the active voxel tool.") : LOCTEXT("PolygonSettingsTip", "View settings for the active low-poly tool."),
-		FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Settings"));
-	const bool bPixel = IsPixelMode();
-	InBuilder.AddToolBarButton(FUIAction(FExecuteAction::CreateSPLambda(this, [this]
-	{
-		SVoxelAssetGeometryTools::Open(*Asset, FSimpleDelegate::CreateSP(this, &FVoxelAssetToolkit::Refresh, true));
-	}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)), NAME_None,
-		LOCTEXT("GeometryTools", "Geometry & LOD"),
-		bPixel ? LOCTEXT("GeometryToolsTip", "Inspect disconnected geometry, compare candidates and configure static mesh LODs.") :
-			LOCTEXT("LowPolyLODTip", "Configure optional static mesh LODs for the next build."), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Geometry"));
-	InBuilder.EndSection();
-
-	InBuilder.BeginSection(TEXT("Create"));
-	InBuilder.AddToolBarButton(Commands.NewPart, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.NewPart"));
-	InBuilder.AddToolBarButton(Commands.NewBone, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.NewBone"));
-	InBuilder.AddToolBarButton(Commands.NewClip, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.NewAnimation"));
-	InBuilder.EndSection();
-
-	InBuilder.BeginSection(TEXT("Transfer"));
-	InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSP(this, &FVoxelAssetToolkit::BuildTransferMenu),
-		LOCTEXT("Transfer", "Transfer"), LOCTEXT("TransferTip", "Import or export source packages and import UE skeletons or animations."),
-		FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Import"));
-	InBuilder.EndSection();
-
-	InBuilder.BeginSection(TEXT("Preview"));
-	InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSPLambda(this, [this]() -> TSharedRef<SWidget>
-	{
-		return ViewportWidget ? ViewportWidget->BuildCaptureMenu() : SNullWidget::NullWidget;
-	}), LOCTEXT("Screenshot", "Screenshot"), LOCTEXT("ScreenshotTip", "Choose screenshot settings and capture the preview."), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Screenshot"));
-	InBuilder.AddComboButton(FUIAction(), FOnGetContent::CreateSPLambda(this, [this]() -> TSharedRef<SWidget>
-	{
-		return ViewportWidget ? ViewportWidget->BuildLightingMenu() : SNullWidget::NullWidget;
-	}), LOCTEXT("Lighting", "Lighting"), LOCTEXT("LightingTip", "Adjust preview lighting."), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Lighting"));
-	InBuilder.EndSection();
-
-	InBuilder.BeginSection(TEXT("Build"));
-	InBuilder.AddToolBarButton(Commands.Validate, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Validate"));
-	InBuilder.AddToolBarButton(Commands.Bake, NAME_None, TAttribute<FText>(), TAttribute<FText>(), FSlateIcon(FWHFrameworkEditorStyle::GetStyleSetName(), "VoxelAsset.Build"));
-	InBuilder.EndSection();
+	});
 }
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnObjects(const FSpawnTabArgs& InArgs)
 {
-	TSharedPtr<SVoxelHierarchyTree> Hierarchy;
-	const TSharedRef<SDockTab> Tab = SNew(SDockTab)
-	[
-		SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SSearchBox).OnTextChanged_Lambda([this](const FText& InText)
+	using FItemPtr = TSharedPtr<FVoxelAssetTreeItem>;
+	const TSharedRef<SAssetAuthoringOutlinerTree<FItemPtr>> Hierarchy = SNew(SAssetAuthoringOutlinerTree<FItemPtr>)
+		.TreeItemsSource(&Roots)
+		.SelectionMode(ESelectionMode::SingleToggle)
+		.ClearSelectionOnClick(true)
+		.OnGenerateRow_Lambda([this](FItemPtr InItem, const TSharedRef<STableViewBase>& InOwner)
+		{
+			const bool bGroup = InItem->Kind == EVoxelAssetTreeKind::None;
+			const EVoxelAssetTreeKind Kind = bGroup ? InItem->GroupKind : InItem->Kind;
+			EAssetOutlinerIcon Icon = EAssetOutlinerIcon::None;
+			switch (Kind)
 			{
-				Search = InText.ToString();
+			case EVoxelAssetTreeKind::Part: Icon = EAssetOutlinerIcon::Mesh; break;
+			case EVoxelAssetTreeKind::Bone: Icon = EAssetOutlinerIcon::Bone; break;
+			case EVoxelAssetTreeKind::Clip: Icon = EAssetOutlinerIcon::Animation; break;
+			case EVoxelAssetTreeKind::Palette: Icon = EAssetOutlinerIcon::Material; break;
+			case EVoxelAssetTreeKind::Socket: Icon = EAssetOutlinerIcon::Socket; break;
+			case EVoxelAssetTreeKind::Collision: Icon = EAssetOutlinerIcon::Collision; break;
+			case EVoxelAssetTreeKind::Reference: Icon = EAssetOutlinerIcon::Image; break;
+			case EVoxelAssetTreeKind::Pose: Icon = EAssetOutlinerIcon::Pose; break;
+			default: break;
+			}
+			const FSlateBrush* Brush = Kind == EVoxelAssetTreeKind::RuntimeIK
+				? FWHFrameworkEditorStyle::Get().GetBrush("VoxelAsset.IK") : SAssetAuthoringOutliner::GetIcon(Icon);
+			const FVoxelAssetData& Data = GetDisplayedData();
+			const FVoxelAssetPart* Part = InItem->Kind == EVoxelAssetTreeKind::Part
+				? Data.Parts.FindByPredicate([&](const FVoxelAssetPart& Entry) { return Entry.Id == InItem->Id; }) : nullptr;
+			const FVoxelAssetReference* Reference = InItem->Kind == EVoxelAssetTreeKind::Reference
+				? Data.References.FindByPredicate([&](const FVoxelAssetReference& Entry) { return Entry.Id == InItem->Id; }) : nullptr;
+			const bool bVisible = Part ? Part->bVisible : Reference && Reference->bVisible;
+			TSharedPtr<SInlineEditableTextBlock> EditableLabel;
+			if (!bGroup && !InItem->bLocked)
+			{
+				const TWeakPtr<FVoxelAssetToolkit> Weak = SharedThis(this);
+				EditableLabel = SAssetAuthoringOutliner::MakeRenameEditor(InItem->Label,
+					TAttribute<bool>::CreateLambda([Weak]
+					{
+						const auto Toolkit = Weak.Pin();
+						return !Toolkit || !Toolkit->CanModify();
+					}),
+					[Weak, Kind, Id = InItem->Id](FName Name, FText& Error, bool bCommit)
+					{
+						const auto Toolkit = Weak.Pin();
+						return Toolkit && Toolkit->RenameTreeItem(Kind, Id, Name, Error, bCommit);
+					});
+				InItem->RenameEditor = EditableLabel;
+			}
+			const TSharedRef<SWidget> Actions = SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.Visibility(Part || Reference ? EVisibility::Visible : EVisibility::Collapsed)
+					.IsEnabled_Lambda([this, InItem] { return CanModify() && !InItem->bLocked; })
+					.ToolTipText(bVisible ? LOCTEXT("HideTreeItem", "Hide") : LOCTEXT("ShowTreeItem", "Show"))
+					.OnClicked_Lambda([this, InItem]
+					{
+						FVoxelAssetEdit Edit;
+						const FVoxelAssetData& Current = GetDisplayedData();
+						if (InItem->Kind == EVoxelAssetTreeKind::Part)
+						{
+							const FVoxelAssetPart* Source = Current.Parts.FindByPredicate([&](const FVoxelAssetPart& Entry) { return Entry.Id == InItem->Id; });
+							const FText Label = LOCTEXT("TogglePartVisibility", "Toggle Mesh Visibility");
+							bool bChanged = false;
+							if (Source && CanModify())
+							{
+								TGuardValue<bool> Guard(bRefreshing, true);
+								bChanged = FVoxelAssetEditing::SetPartVisibility(*Asset, Source->Id, !Source->bVisible, Label);
+							}
+							if (bChanged)
+							{
+								Refresh();
+								Report(Label.ToString());
+								SaveRecovery();
+							}
+							return FReply::Handled();
+						}
+						else
+						{
+							const FVoxelAssetReference* Source = Current.References.FindByPredicate([&](const FVoxelAssetReference& Entry) { return Entry.Id == InItem->Id; });
+							if (!Source) return FReply::Handled();
+							Edit.Type = EVoxelAssetEdit::SetReference;
+							Edit.Reference = *Source;
+							Edit.Reference.bVisible = !Source->bVisible;
+						}
+						ApplyEdits({Edit}, LOCTEXT("ToggleTreeVisibility", "Toggle Visibility"));
+						return FReply::Handled();
+					})
+					[SNew(SImage).Image(FAppStyle::GetBrush(bVisible ? "Level.VisibleIcon16x" : "Level.NotVisibleIcon16x"))]
+				];
+			return SNew(SAssetAuthoringOutlinerRow<FItemPtr>, InOwner, bGroup)
+			.OnDragDetected_Lambda([this, InItem](const FGeometry&, const FPointerEvent& Event)
+			{
+				return Event.IsMouseButtonDown(EKeys::LeftMouseButton) && CanModify() && !InItem->bLocked &&
+					(InItem->Kind == EVoxelAssetTreeKind::Part || InItem->Kind == EVoxelAssetTreeKind::Bone)
+					? FReply::Handled().BeginDragDrop(FVoxelHierarchyDrag::New(InItem)) : FReply::Unhandled();
+			})
+			.OnCanAcceptDrop_Lambda([](const FDragDropEvent& Event, EItemDropZone, TSharedPtr<FVoxelAssetTreeItem> Target) -> TOptional<EItemDropZone>
+			{
+				const TSharedPtr<FVoxelHierarchyDrag> Drag = Event.GetOperationAs<FVoxelHierarchyDrag>();
+				return Drag && Drag->Item != Target && (Drag->Item->Kind == Target->Kind || Drag->Item->Kind == Target->GroupKind) && !Target->bLocked
+					? TOptional<EItemDropZone>(EItemDropZone::OntoItem) : TOptional<EItemDropZone>();
+			})
+			.OnAcceptDrop_Lambda([this](const FDragDropEvent& Event, EItemDropZone, TSharedPtr<FVoxelAssetTreeItem> Target)
+			{
+				const TSharedPtr<FVoxelHierarchyDrag> Drag = Event.GetOperationAs<FVoxelHierarchyDrag>();
+				return Drag && ReparentTreeItem(Drag->Item, Target) ? FReply::Handled() : FReply::Unhandled();
+			})
+			[SAssetAuthoringOutliner::MakeRowContent(Brush, InItem->Label, bGroup, FText::GetEmpty(), Actions, EditableLabel)];
+		})
+		.OnGetChildren_Lambda([](FItemPtr InItem, TArray<FItemPtr>& OutChildren) { OutChildren = InItem->Children; })
+		.OnSelectionChanged(this, &FVoxelAssetToolkit::SelectItem);
+	Tree = Hierarchy;
+	Hierarchy->BuildMenu = [this](FItemPtr Item) { return BuildObjectMenu(*Item); };
+	const TArray<FAssetOutlinerFilter> Filters = {
+		{0, LOCTEXT("FilterAll", "All types")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Part), LOCTEXT("FilterParts", "Meshes")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Bone), LOCTEXT("FilterBones", "Bones")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Clip), LOCTEXT("FilterClips", "Animations")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Palette), LOCTEXT("FilterPalette", "Palette")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Socket), LOCTEXT("FilterSockets", "Sockets")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Collision), LOCTEXT("FilterCollision", "Collision")},
+		{static_cast<int32>(EVoxelAssetTreeKind::RuntimeIK), LOCTEXT("FilterRuntimeIK", "IKs")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Reference), LOCTEXT("FilterReferences", "Images")},
+		{static_cast<int32>(EVoxelAssetTreeKind::Pose), LOCTEXT("FilterPoses", "Poses")}
+	};
+	return SNew(SDockTab)
+	[
+		SNew(SAssetAuthoringOutliner).Tree(Hierarchy).Filters(Filters)
+			.Search_Lambda([this] { return FText::FromString(Search); })
+			.Filter_Lambda([this] { return static_cast<int32>(HierarchyFilter); })
+			.OnSearchChanged_Lambda([this](const FText& Text)
+			{
+				const FString NextSearch = Text.ToString();
+				if (Search != NextSearch)
+				{
+					Search = NextSearch;
+					RebuildTree();
+				}
+			})
+			.OnFilterChanged([this](int32 Type)
+			{
+				HierarchyFilter = static_cast<EVoxelAssetTreeKind>(Type);
 				RebuildTree();
 			})
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4, 0, 4, 4)
-		[
-			SNew(SComboButton).OnGetMenuContent_Lambda([this]
-			{
-				FMenuBuilder Menu(true, nullptr);
-				for (const TPair<EVoxelAssetTreeKind, FText>& Entry : {
-					TPair<EVoxelAssetTreeKind, FText>(EVoxelAssetTreeKind::None, LOCTEXT("FilterAll", "All types")),
-					{EVoxelAssetTreeKind::Part, LOCTEXT("FilterParts", "Parts")}, {EVoxelAssetTreeKind::Bone, LOCTEXT("FilterBones", "Bones")},
-					{EVoxelAssetTreeKind::Clip, LOCTEXT("FilterClips", "Animations")}, {EVoxelAssetTreeKind::Palette, LOCTEXT("FilterPalette", "Palette")},
-					{EVoxelAssetTreeKind::Socket, LOCTEXT("FilterSockets", "Sockets")}, {EVoxelAssetTreeKind::Collision, LOCTEXT("FilterCollision", "Collision")},
-					{EVoxelAssetTreeKind::RuntimeIK, LOCTEXT("FilterRuntimeIK", "IKs")},
-					{EVoxelAssetTreeKind::Reference, LOCTEXT("FilterReferences", "Images")}, {EVoxelAssetTreeKind::Pose, LOCTEXT("FilterPoses", "Poses")}})
-				{
-					const EVoxelAssetTreeKind Kind = Entry.Key;
-					Menu.AddMenuEntry(Entry.Value, FText::GetEmpty(), FSlateIcon(), FUIAction(
-						FExecuteAction::CreateSPLambda(this, [this, Kind] { HierarchyFilter = Kind; RebuildTree(); }), FCanExecuteAction(),
-						FIsActionChecked::CreateSPLambda(this, [this, Kind] { return HierarchyFilter == Kind; })), NAME_None, EUserInterfaceActionType::RadioButton);
-				}
-				return Menu.MakeWidget();
-			}).ButtonContent()[SNew(STextBlock).Text(LOCTEXT("HierarchyFilter", "Filter types"))]
-		]
-		+ SVerticalBox::Slot().FillHeight(1)
-		[
-			SAssignNew(Hierarchy, SVoxelHierarchyTree).TreeItemsSource(&Roots)
-			.SelectionMode(ESelectionMode::SingleToggle)
-			.ClearSelectionOnClick(true)
-			.OnGenerateRow_Lambda([this](TSharedPtr<FVoxelAssetTreeItem> InItem, const TSharedRef<STableViewBase>& InOwner)
-			{
-				const EVoxelAssetTreeKind Kind = InItem->Kind == EVoxelAssetTreeKind::None ? InItem->GroupKind : InItem->Kind;
-				const TCHAR* Icon = TEXT("ContentBrowser.AssetTreeFolderClosed");
-				switch (Kind)
-				{
-				case EVoxelAssetTreeKind::Part: Icon = TEXT("ClassIcon.StaticMesh"); break;
-				case EVoxelAssetTreeKind::Bone: Icon = TEXT("ClassIcon.Skeleton"); break;
-				case EVoxelAssetTreeKind::Clip: Icon = TEXT("ClassIcon.AnimSequence"); break;
-				case EVoxelAssetTreeKind::Palette: Icon = TEXT("ClassIcon.Material"); break;
-				case EVoxelAssetTreeKind::Socket: Icon = TEXT("StaticMeshEditor.Tabs.SocketManager"); break;
-				case EVoxelAssetTreeKind::RuntimeIK: Icon = TEXT("ClassIcon.IKRigDefinition"); break;
-				case EVoxelAssetTreeKind::Collision: Icon = TEXT("ClassIcon.BoxComponent"); break;
-				case EVoxelAssetTreeKind::Reference: Icon = TEXT("ClassIcon.Texture2D"); break;
-				case EVoxelAssetTreeKind::Pose: Icon = TEXT("ClassIcon.PoseAsset"); break;
-				default: break;
-				}
-				const FVoxelAssetData& Data = GetDisplayedData();
-				const FVoxelAssetPart* Part = InItem->Kind == EVoxelAssetTreeKind::Part
-					? Data.Parts.FindByPredicate([&](const FVoxelAssetPart& Entry) { return Entry.Id == InItem->Id; }) : nullptr;
-				const FVoxelAssetReference* Reference = InItem->Kind == EVoxelAssetTreeKind::Reference
-					? Data.References.FindByPredicate([&](const FVoxelAssetReference& Entry) { return Entry.Id == InItem->Id; }) : nullptr;
-				const bool bVisible = Part ? Part->bVisible : Reference && Reference->bVisible;
-				const bool bCanLock = InItem->Kind != EVoxelAssetTreeKind::None && InItem->Kind != EVoxelAssetTreeKind::Reference &&
-					InItem->Kind != EVoxelAssetTreeKind::Pose;
-				return SNew(STableRow<TSharedPtr<FVoxelAssetTreeItem>>, InOwner)
-				.ShowWires(true).Padding(FMargin(5, InItem->Kind == EVoxelAssetTreeKind::None ? 5 : 2))
-				.OnDragDetected_Lambda([this, InItem](const FGeometry&, const FPointerEvent& Event)
-				{
-					return Event.IsMouseButtonDown(EKeys::LeftMouseButton) && CanModify() && !InItem->bLocked &&
-						(InItem->Kind == EVoxelAssetTreeKind::Part || InItem->Kind == EVoxelAssetTreeKind::Bone)
-						? FReply::Handled().BeginDragDrop(FVoxelHierarchyDrag::New(InItem)) : FReply::Unhandled();
-				})
-				.OnCanAcceptDrop_Lambda([](const FDragDropEvent& Event, EItemDropZone, TSharedPtr<FVoxelAssetTreeItem> Target) -> TOptional<EItemDropZone>
-				{
-					const TSharedPtr<FVoxelHierarchyDrag> Drag = Event.GetOperationAs<FVoxelHierarchyDrag>();
-					return Drag && Drag->Item != Target && (Drag->Item->Kind == Target->Kind || Drag->Item->Kind == Target->GroupKind) && !Target->bLocked
-						? TOptional<EItemDropZone>(EItemDropZone::OntoItem) : TOptional<EItemDropZone>();
-				})
-				.OnAcceptDrop_Lambda([this](const FDragDropEvent& Event, EItemDropZone, TSharedPtr<FVoxelAssetTreeItem> Target)
-				{
-					const TSharedPtr<FVoxelHierarchyDrag> Drag = Event.GetOperationAs<FVoxelHierarchyDrag>();
-					return Drag && ReparentTreeItem(Drag->Item, Target) ? FReply::Handled() : FReply::Unhandled();
-				})
-				[
-					SNew(SHorizontalBox)
-					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-					[SNew(SBox).WidthOverride(16).HeightOverride(16)[SNew(SImage).Image(Kind == EVoxelAssetTreeKind::RuntimeIK ? FWHFrameworkEditorStyle::Get().GetBrush("VoxelAsset.IK") : FAppStyle::GetBrush(Icon))]]
-					+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-					[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle(InItem->Kind == EVoxelAssetTreeKind::None ? "Bold" : "Regular", 10))
-					.Text(InItem->Label)]
-					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-					[
-						SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
-						.Visibility(Part || Reference ? EVisibility::Visible : EVisibility::Collapsed)
-						.IsEnabled_Lambda([this, InItem] { return CanModify() && !InItem->bLocked; })
-						.ToolTipText(bVisible ? LOCTEXT("HideTreeItem", "Hide") : LOCTEXT("ShowTreeItem", "Show"))
-						.OnClicked_Lambda([this, InItem]
-						{
-							FVoxelAssetEdit Edit;
-							const FVoxelAssetData& Current = GetDisplayedData();
-							if (InItem->Kind == EVoxelAssetTreeKind::Part)
-							{
-								const FVoxelAssetPart* Source = Current.Parts.FindByPredicate([&](const FVoxelAssetPart& Entry) { return Entry.Id == InItem->Id; });
-								if (!Source) return FReply::Handled();
-								Edit.Type = EVoxelAssetEdit::SetPart;
-								Edit.Part = *Source;
-								Edit.Part.bVisible = !Source->bVisible;
-								ApplyEdits({Edit}, LOCTEXT("TogglePartVisibility", "Toggle Part Visibility"), false, {},
-									FVoxelAssetPresentationEdit{Edit.Type, Source->Id, GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, bVisible)});
-								return FReply::Handled();
-							}
-							else
-							{
-								const FVoxelAssetReference* Source = Current.References.FindByPredicate([&](const FVoxelAssetReference& Entry) { return Entry.Id == InItem->Id; });
-								if (!Source) return FReply::Handled();
-								Edit.Type = EVoxelAssetEdit::SetReference;
-								Edit.Reference = *Source;
-								Edit.Reference.bVisible = !Source->bVisible;
-							}
-							ApplyEdits({Edit}, LOCTEXT("ToggleTreeVisibility", "Toggle Visibility"));
-							return FReply::Handled();
-						})
-						[SNew(SImage).Image(FAppStyle::GetBrush(bVisible ? "Level.VisibleIcon16x" : "Level.NotVisibleIcon16x"))]
-					]
-					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-					[
-						SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
-						.Visibility(bCanLock ? EVisibility::Visible : EVisibility::Collapsed)
-						.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
-						.ToolTipText(InItem->bLocked ? LOCTEXT("UnlockTreeItem", "Unlock") : LOCTEXT("LockTreeItem", "Lock"))
-						.OnClicked_Lambda([this, InItem]
-						{
-							Tree->SetSelection(InItem, ESelectInfo::OnMouseClick);
-							ToggleLock();
-							return FReply::Handled();
-						})
-						[SNew(SImage).Image(FAppStyle::GetBrush(InItem->bLocked ? "Icons.Lock" : "Icons.Unlock"))]
-					]
-				];
-			})
-			.OnGetChildren_Lambda([](TSharedPtr<FVoxelAssetTreeItem> InItem, TArray<TSharedPtr<FVoxelAssetTreeItem>>& OutChildren) { OutChildren = InItem->Children; })
-			.OnSelectionChanged(this, &FVoxelAssetToolkit::SelectItem)
-		]
 	];
-	Tree = Hierarchy;
-	Hierarchy->BuildMenu = [this](const FVoxelAssetTreeItem& Item) { return BuildObjectMenu(Item); };
-	return Tab;
 }
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnViewport(const FSpawnTabArgs& InArgs)
 {
 	return SNew(SDockTab)
 	[
-		SNew(SOverlay)
-		+ SOverlay::Slot()
-		[
-			SAssignNew(ViewportWidget, SVoxelAssetViewport).Toolkit(StaticCastSharedRef<FVoxelAssetToolkit>(AsShared()))
-		]
-		+ SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(10, 42, 10, 0)
-		[
-			SNew(STextBlock).ColorAndOpacity(FLinearColor::White)
-			.ShadowColorAndOpacity(FLinearColor::Black).ShadowOffset(FVector2D(1, 1))
-			.AutoWrapText(true).Text_Lambda([this]
+		AssetAuthoringPreviewScene::MakeViewportPanel(ViewportWidget.ToSharedRef(), TAttribute<FText>::CreateLambda([this]
+		{
+			const FVoxelAssetPart* Part = FindPart();
+			FString Brush;
+			if (Tool == EVoxelAssetTool::Add || Tool == EVoxelAssetTool::Line)
 			{
-				const FVoxelAssetPart* Part = FindPart();
-				FString Brush;
-				if (Tool == EVoxelAssetTool::Add || Tool == EVoxelAssetTool::Line)
+				const FVector Size = GetBrushVoxelSize();
+				Brush = bVariableSizeBrush
+					? FText::Format(LOCTEXT("VariableBrushSize", "Brush: Variable Size · {0} × {1} × {2} cm"),
+						FText::AsNumber(Size.X), FText::AsNumber(Size.Y), FText::AsNumber(Size.Z)).ToString()
+					: LOCTEXT("FixedBrushSize", "Brush: Fixed Grid").ToString();
+				if (Part)
 				{
-					const FVector Size = GetBrushVoxelSize();
-					Brush = bVariableSizeBrush
-						? FText::Format(LOCTEXT("VariableBrushSize", "Brush: Variable Size · {0} × {1} × {2} cm"),
-							FText::AsNumber(Size.X), FText::AsNumber(Size.Y), FText::AsNumber(Size.Z)).ToString()
-						: LOCTEXT("FixedBrushSize", "Brush: Fixed Grid").ToString();
-					if (Part)
-					{
-						Brush += FText::Format(LOCTEXT("PartModeInViewport", " | Part: {0}"),
-							VoxelModeLabel(Part->bVariableSizeVoxels || !Part->Cuboids.IsEmpty())).ToString();
-					}
-					Brush = TEXT("\n") + Brush;
+					Brush += FText::Format(LOCTEXT("PartModeInViewport", " | Mesh: {0}"),
+						VoxelModeLabel(Part->bVariableSizeVoxels || !Part->Cuboids.IsEmpty())).ToString();
 				}
-				if (!IsPixelMode())
-				{
-					return FText::Format(LOCTEXT("LowPolyViewportStatus", "Low Poly\n{0}"),
-						FText::FromString(ViewportWidget ? ViewportWidget->GetStatus() : FString()));
-				}
-				return FText::FromString(FString::Printf(TEXT("%d selected | %s | %s%s\n%s"), Selection.Num(),
-					bAnimationPreview ? TEXT("Animation Preview") : TEXT("Reference Pose"), Candidate.IsSet() ? TEXT("Preview") : TEXT("Source"),
-					*Brush,
-					ViewportWidget ? *ViewportWidget->GetStatus() : TEXT("")));
+				Brush = TEXT("\n") + Brush;
+			}
+			return FText::FromString(FString::Printf(TEXT("%d selected | %s | %s%s\n%s"), Selection.Num(),
+				bAnimationPreview ? TEXT("Animation Preview") : TEXT("Reference Pose"), Candidate.IsSet() ? TEXT("Preview") : TEXT("Source"),
+				*Brush,
+				ViewportWidget ? *ViewportWidget->GetStatus() : TEXT("")));
+		}))
+	];
+}
+
+TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnWorld(const FSpawnTabArgs& InArgs)
+{
+	return SNew(SDockTab)[ViewportWidget->MakeWorldSettings()];
+}
+
+TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnToolOperation(const FSpawnTabArgs& InArgs)
+{
+	Details->SetObject(Operation);
+	const TSharedRef<SWidget> Footer = SNew(SVerticalBox)
+	+ SVerticalBox::Slot().AutoHeight().Padding(4)
+	[
+		SNew(SComboButton)
+		.Visibility_Lambda([this] { return Operation->Edit.Type == EVoxelAssetEdit::AutoBind ? EVisibility::Visible : EVisibility::Collapsed; })
+		.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
+		.OnGetMenuContent(this, &FVoxelAssetToolkit::BuildAutoBindBoneMenu)
+		.ButtonContent()
+		[
+			SNew(STextBlock).Text_Lambda([this]
+			{
+				const int32 Count = Operation->Edit.InfluenceBones.Num();
+				return Count == 0 ? LOCTEXT("AutoBindAllBones", "Influence Bones: All") :
+					FText::Format(LOCTEXT("AutoBindBoneCount", "Influence Bones: {0} selected"), FText::AsNumber(Count));
 			})
 		]
+	]
+	+ SVerticalBox::Slot().AutoHeight().Padding(4)
+	[
+		SNew(SButton).Text(LOCTEXT("RunOperation", "Run Operation"))
+			.Visibility_Lambda([this]
+			{
+				return Operation->Edit.Type != EVoxelAssetEdit::None && !IsEditingDetailsProperty()
+					? EVisibility::Visible : EVisibility::Collapsed;
+			})
+			.IsEnabled_Lambda([this]
+			{
+				switch (Operation->Edit.Type)
+				{
+				case EVoxelAssetEdit::SetKey: return CanSetAnimationKey();
+				case EVoxelAssetEdit::RemoveKey: return CanRemoveAnimationKey();
+				case EVoxelAssetEdit::AutoBind: return CanModify();
+				default: return CanModify();
+				}
+			})
+			.OnClicked(this, &FVoxelAssetToolkit::ApplyOperation)
+	];
+
+	return SNew(SDockTab)
+	[
+		SNew(SAssetAuthoringDetailsPanel)
+		.Body(SNew(SBox).Visibility_Lambda([this]
+		{
+			return Operation->Edit.Type != EVoxelAssetEdit::None && !IsEditingDetailsProperty() ? EVisibility::Visible : EVisibility::Collapsed;
+		})[Details.ToSharedRef()])
+		.Footer(Footer)
 	];
 }
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnOperation(const FSpawnTabArgs& InArgs)
 {
-	return SNew(SDockTab)
+	const TSharedRef<SDockTab> Tab = SNew(SDockTab)
 	[
-		SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(8, 6)
-		[
-			SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold", 11))
-			.Text_Lambda([this]
+		SAssignNew(SelectionPanel, SAssetAuthoringDetailsPanel)
+		.Heading_Lambda([this]
+		{
+			const FVoxelAssetData& Data = GetDisplayedData();
+			auto Describe = [this](const auto& Items, const FText& Type)
 			{
-				const FVoxelAssetData& Data = GetDisplayedData();
-				auto Describe = [this](const auto& Items, const FText& Type)
+				const auto* Item = Items.FindByPredicate([this](const auto& Value) { return Value.Id == SelectedId; });
+				return Item ? FText::Format(LOCTEXT("SelectionHeading", "{0} · {1}"), Type, FText::FromName(Item->Name))
+					: LOCTEXT("SelectObjectHeading", "Select an object in the Outliner to view its details.");
+			};
+			switch (SelectedKind)
+			{
+			case EVoxelAssetTreeKind::Part:
+				if (const FVoxelAssetPart* Mesh = Data.Parts.FindByPredicate([this](const FVoxelAssetPart& Value) { return Value.Id == SelectedId; }))
 				{
-					const auto* Item = Items.FindByPredicate([this](const auto& Value) { return Value.Id == SelectedId; });
-					return Item ? FText::Format(LOCTEXT("SelectionHeading", "{0} · {1}"), Type, FText::FromName(Item->Name))
-						: LOCTEXT("SelectObjectHeading", "Select an object in the Outliner to view its details.");
-				};
-				switch (SelectedKind)
-				{
-				case EVoxelAssetTreeKind::Part: return Describe(Data.Parts, LOCTEXT("DetailPart", "Part"));
-				case EVoxelAssetTreeKind::Bone: return Describe(Data.Bones, LOCTEXT("DetailBone", "Bone"));
-				case EVoxelAssetTreeKind::Clip: return Describe(Data.Clips, LOCTEXT("DetailAnimation", "Animation"));
-				case EVoxelAssetTreeKind::Palette: return Describe(Data.Palette, LOCTEXT("DetailPalette", "Palette"));
-				case EVoxelAssetTreeKind::Socket: return Describe(Data.Sockets, LOCTEXT("DetailSocket", "Socket"));
-				case EVoxelAssetTreeKind::RuntimeIK:
-					if (const FVoxelAssetIKChain* Chain = Data.RuntimeIKChains.FindByPredicate([this](const FVoxelAssetIKChain& Entry) { return Entry.Id == SelectedId; }))
-						return FText::Format(LOCTEXT("DetailRuntimeIK", "IK · {0}"), FText::FromName(Chain->Goal));
-					return LOCTEXT("DetailRuntimeIKEmpty", "IK");
-				case EVoxelAssetTreeKind::Collision: return Describe(Data.Collision, LOCTEXT("DetailCollision", "Collision"));
-				case EVoxelAssetTreeKind::Pose: return Describe(Data.Poses, LOCTEXT("DetailPose", "Pose"));
-				case EVoxelAssetTreeKind::Reference:
-					if (const FVoxelAssetReference* Reference = Data.References.FindByPredicate([this](const FVoxelAssetReference& Value) { return Value.Id == SelectedId; }))
-					{
-						return FText::Format(LOCTEXT("DetailReference", "Reference Image · {0}"), FText::FromString(Reference->Texture.GetAssetName()));
-					}
-					break;
-				default: break;
+					const TOptional<int32> Count = ViewportWidget->GetDisplayedTriangleCount(SelectedId);
+					return Count.IsSet() ? FText::Format(LOCTEXT("MeshTriangles", "Mesh · {0} · {1} triangles"),
+						FText::FromName(Mesh->Name), FText::AsNumber(Count.GetValue())) :
+						FText::Format(LOCTEXT("MeshUpdating", "Mesh · {0}"), FText::FromName(Mesh->Name));
 				}
-				return LOCTEXT("SelectObjectHeading", "Select an object in the Outliner to view its details.");
-			})
-		]
-		+ SVerticalBox::Slot().FillHeight(1)
-		[
-			SNew(SBox).Visibility_Lambda([this] { return Operation->Edit.Type != EVoxelAssetEdit::None ? EVisibility::Visible : EVisibility::Collapsed; })
-			[Details.ToSharedRef()]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SHorizontalBox)
-			.Visibility_Lambda([this]
-			{
-				return !IsPixelMode() && Operation->Edit.Type == EVoxelAssetEdit::AutoBind
-					? EVisibility::Visible : EVisibility::Collapsed;
-			})
-			.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
-			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
-			[
-				SNew(STextBlock).Text(LOCTEXT("PolygonAutoBindInfluences", "Max Influences"))
-			]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SNumericEntryBox<int32>).AllowSpin(true).MinValue(1).MaxValue(4).MinSliderValue(1).MaxSliderValue(4)
-				.Value_Lambda([this] { return TOptional<int32>(Operation->Edit.Count); })
-				.OnValueChanged_Lambda([this](int32 Value) { Operation->Edit.Count = Value; })
-				.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) { Operation->Edit.Count = Value; })
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SComboButton)
-			.Visibility_Lambda([this] { return Operation->Edit.Type == EVoxelAssetEdit::AutoBind ? EVisibility::Visible : EVisibility::Collapsed; })
-			.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
-			.OnGetMenuContent(this, &FVoxelAssetToolkit::BuildAutoBindBoneMenu)
-			.ButtonContent()
-			[
-				SNew(STextBlock).Text_Lambda([this]
+				break;
+			case EVoxelAssetTreeKind::Bone: return Describe(Data.Bones, LOCTEXT("DetailBone", "Bone"));
+			case EVoxelAssetTreeKind::Clip: return Describe(Data.Clips, LOCTEXT("DetailAnimation", "Animation"));
+			case EVoxelAssetTreeKind::Palette: return Describe(Data.Palette, LOCTEXT("DetailPalette", "Palette"));
+			case EVoxelAssetTreeKind::Socket: return Describe(Data.Sockets, LOCTEXT("DetailSocket", "Socket"));
+			case EVoxelAssetTreeKind::RuntimeIK:
+				if (const FVoxelAssetIKChain* Chain = Data.RuntimeIKChains.FindByPredicate([this](const FVoxelAssetIKChain& Entry) { return Entry.Id == SelectedId; }))
+					return FText::Format(LOCTEXT("DetailRuntimeIK", "IK · {0}"), FText::FromName(Chain->Goal));
+				return LOCTEXT("DetailRuntimeIKEmpty", "IK");
+			case EVoxelAssetTreeKind::Collision: return Describe(Data.Collision, LOCTEXT("DetailCollision", "Collision"));
+			case EVoxelAssetTreeKind::Pose: return Describe(Data.Poses, LOCTEXT("DetailPose", "Pose"));
+			case EVoxelAssetTreeKind::Reference:
+				if (const FVoxelAssetReference* Reference = Data.References.FindByPredicate([this](const FVoxelAssetReference& Value) { return Value.Id == SelectedId; }))
 				{
-					const int32 Count = Operation->Edit.InfluenceBones.Num();
-					return Count == 0 ? LOCTEXT("AutoBindAllBones", "Influence Bones: All") :
-						FText::Format(LOCTEXT("AutoBindBoneCount", "Influence Bones: {0} selected"), FText::AsNumber(Count));
-				})
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SButton).Text(LOCTEXT("RunOperation", "Run Operation"))
-				.Visibility_Lambda([this]
-				{
-					return Operation->Edit.Type != EVoxelAssetEdit::None && !IsEditingDetailsProperty()
-						? EVisibility::Visible : EVisibility::Collapsed;
-				})
-				.IsEnabled_Lambda([this]
-				{
-					switch (Operation->Edit.Type)
-					{
-					case EVoxelAssetEdit::SetKey: return CanSetAnimationKey();
-					case EVoxelAssetEdit::RemoveKey: return CanRemoveAnimationKey();
-					case EVoxelAssetEdit::AutoBind: return IsPixelMode() ? CanModify() : CanAccessPolygonWeights(true);
-					default: return CanModify();
-					}
-				})
-				.OnClicked(this, &FVoxelAssetToolkit::ApplyOperation)
-		]
+					const FName ImageName = Reference->GetName();
+					return FText::Format(LOCTEXT("DetailReference", "Reference Image · {0}"), FText::FromName(ImageName));
+				}
+				break;
+			default: break;
+			}
+			return LOCTEXT("SelectObjectHeading", "Select an object in the Outliner to view its details.");
+		})
+		.Preview(SAssignNew(SelectionPreview, SAssetSourceImagePreview))
+		.Body(
+			SNew(SBox).Visibility_Lambda([this] { return SelectionProjection.IsValid() ? EVisibility::Visible : EVisibility::Collapsed; })
+			[SelectionDetails->GetWidget().ToSharedRef()])
 	];
+	RefreshSelectionPreview();
+	return Tab;
+}
+
+void FVoxelAssetToolkit::RefreshSelectionPreview()
+{
+	if (!SelectionPanel || !SelectionPreview) return;
+	const FVoxelAssetData& Data = GetDisplayedData();
+	if (SelectedKind == EVoxelAssetTreeKind::Reference)
+	{
+		const FVoxelAssetReference* Image = Data.References.FindByPredicate([this](const auto& Entry) { return Entry.Id == SelectedId; });
+		if (Image)
+		{
+			const FAssetSourceTexture* Embedded = Image->EmbeddedTexture.HasPixels() ? &Image->EmbeddedTexture : nullptr;
+			SelectionPreview->SetImage(Embedded, {}, {}, Embedded ? nullptr : Image->Texture.LoadSynchronous());
+			SelectionPanel->SetPreviewVisible(true);
+			return;
+		}
+	}
+	else if (SelectedKind == EVoxelAssetTreeKind::Palette)
+	{
+		const FVoxelAssetPalette* Palette = Data.Palette.FindByPredicate([this](const auto& Entry) { return Entry.Id == SelectedId; });
+		if (Palette)
+		{
+			SelectionPreview->SetImage(nullptr, Palette->Color, Palette->Material.ToSoftObjectPath());
+			SelectionPanel->SetPreviewVisible(true);
+			return;
+		}
+	}
+	SelectionPanel->SetPreviewVisible(false);
+	SelectionPreview->SetImage(nullptr);
 }
 
 TSharedRef<SWidget> FVoxelAssetToolkit::BuildModelingSettings()
@@ -1199,23 +803,10 @@ TSharedRef<SWidget> FVoxelAssetToolkit::BuildModelingSettings()
 	{
 		return BuildWeightBrushSettings();
 	}
-	if (!IsPixelMode())
-	{
-		if (Tool == EVoxelAssetTool::Paint)
-		{
-			return BuildPolygonColorSettings();
-		}
-		return SNew(STextBlock).Text(LOCTEXT("PolygonSelectionSettings", "Click a polygon surface to select its part. Select has no adjustable settings."));
-	}
 	const bool bDrawsVoxels = Tool == EVoxelAssetTool::Add || Tool == EVoxelAssetTool::Line;
 	const bool bBrush = Tool == EVoxelAssetTool::Add || Tool == EVoxelAssetTool::Erase ||
 		Tool == EVoxelAssetTool::Paint;
 	const bool bPalette = Tool != EVoxelAssetTool::Erase;
-	if (Tool == EVoxelAssetTool::Select)
-	{
-		return SNew(STextBlock).Text(LOCTEXT("NoVoxelSettings", "No settings for the current voxel mode."));
-	}
-
 	const TSharedRef<SHorizontalBox> Dimensions = SNew(SHorizontalBox);
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
@@ -1269,7 +860,7 @@ TSharedRef<SWidget> FVoxelAssetToolkit::BuildModelingSettings()
 			{
 				return bDrawsVoxels && !bVariableSizeBrush ? EVisibility::Visible : EVisibility::Collapsed;
 			})
-			.Text(LOCTEXT("FixedVoxelToolSize", "Fixed Grid uses the target part's cell size."))
+			.Text(LOCTEXT("FixedVoxelToolSize", "Fixed Grid uses the target mesh's cell size."))
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(4)
 		[
@@ -1326,63 +917,6 @@ TSharedRef<SWidget> FVoxelAssetToolkit::BuildModelingSettings()
 	];
 }
 
-TSharedRef<SWidget> FVoxelAssetToolkit::BuildPolygonColorSettings()
-{
-	return SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Text(LOCTEXT("PolygonPaintPalette", "Paint Color"))]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SAssignNew(PalettePicker, SComboBox<TSharedPtr<FVoxelAssetTreeItem>>).OptionsSource(&PaletteOptions)
-				.OnGenerateWidget_Lambda([](TSharedPtr<FVoxelAssetTreeItem> InItem) { return SNew(STextBlock).Text(InItem->Label); })
-				.OnSelectionChanged_Lambda([this](TSharedPtr<FVoxelAssetTreeItem> InItem, ESelectInfo::Type)
-				{
-					if (InItem)
-					{
-						SelectedPalette = InItem->Id;
-					}
-				})
-				.ToolTipText(LOCTEXT("PolygonPaletteTooltip", "The final surface color also uses the part's existing material tint."))
-				[
-					SNew(STextBlock).Text_Lambda([this]
-					{
-						const FVoxelAssetPalette* Palette = Asset->Data.Palette.FindByPredicate([this](const FVoxelAssetPalette& Entry) { return Entry.Id == SelectedPalette; });
-						return Palette ? FText::FromName(Palette->Name) : LOCTEXT("ChoosePaintColor", "Select Palette");
-					})
-				]
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Text(LOCTEXT("PolygonPaintRadius", "Radius (cm)"))]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SNumericEntryBox<double>).AllowSpin(true).MinValue(0.1).MaxValue(100.0).MinSliderValue(0.1).MaxSliderValue(25.0)
-				.Value_Lambda([this] { return TOptional<double>(PolygonColorBrushRadiusCm); })
-				.OnValueChanged_Lambda([this](double Value) { PolygonColorBrushRadiusCm = Value; })
-				.OnValueCommitted_Lambda([this](double Value, ETextCommit::Type) { PolygonColorBrushRadiusCm = Value; })
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(4)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Text(LOCTEXT("PolygonPaintStrength", "Strength"))]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SNumericEntryBox<float>).AllowSpin(true).MinValue(0.0f).MaxValue(1.0f).MinSliderValue(0.0f).MaxSliderValue(1.0f)
-				.Value_Lambda([this] { return TOptional<float>(PolygonColorBrushStrength); })
-				.OnValueChanged_Lambda([this](float Value) { PolygonColorBrushStrength = Value; })
-				.OnValueCommitted_Lambda([this](float Value, ETextCommit::Type) { PolygonColorBrushStrength = Value; })
-			]
-		];
-}
-
 TSharedRef<SWidget> FVoxelAssetToolkit::BuildWeightBrushSettings()
 {
 	const TSharedRef<SVerticalBox> Settings = SNew(SVerticalBox);
@@ -1403,336 +937,77 @@ TSharedRef<SWidget> FVoxelAssetToolkit::BuildWeightBrushSettings()
 	};
 	AddWeightSetting(LOCTEXT("WeightTarget", "Target Weight"), WeightTarget);
 	AddWeightSetting(LOCTEXT("WeightStrength", "Strength"), WeightStrength);
-	if (IsPixelMode())
-	{
-		Settings->AddSlot().AutoHeight().Padding(4)
+	Settings->AddSlot().AutoHeight().Padding(4)
+	[
+		SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+		[SNew(STextBlock).Text(LOCTEXT("WeightBrushRadius", "Radius (cells)"))]
+		+ SHorizontalBox::Slot().FillWidth(1)
 		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Text(LOCTEXT("WeightBrushRadius", "Radius (cells)"))]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SNumericEntryBox<int32>).AllowSpin(true).MinValue(0).MaxValue(16).MinSliderValue(0).MaxSliderValue(16)
-					.Value_Lambda([this] { return TOptional<int32>(WeightBrushRadius); })
-					.OnValueChanged_Lambda([this](int32 Value) { WeightBrushRadius = Value; })
-					.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) { WeightBrushRadius = Value; })
-			]
-		];
-	}
-	else
-	{
-		Settings->AddSlot().AutoHeight().Padding(4)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
-			[SNew(STextBlock).Text(LOCTEXT("PolygonWeightBrushRadius", "Radius (cm)"))]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SNumericEntryBox<double>).AllowSpin(true).MinValue(0.1).MaxValue(100.0).MinSliderValue(0.1).MaxSliderValue(20.0)
-					.Value_Lambda([this] { return TOptional<double>(PolygonWeightBrushRadiusCm); })
-					.OnValueChanged_Lambda([this](double Value) { PolygonWeightBrushRadiusCm = Value; })
-					.OnValueCommitted_Lambda([this](double Value, ETextCommit::Type) { PolygonWeightBrushRadiusCm = Value; })
-			]
-		];
-	}
+			SNew(SNumericEntryBox<int32>).AllowSpin(true).MinValue(0).MaxValue(16).MinSliderValue(0).MaxSliderValue(16)
+				.Value_Lambda([this] { return TOptional<int32>(WeightBrushRadius); })
+				.OnValueChanged_Lambda([this](int32 Value) { WeightBrushRadius = Value; })
+				.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) { WeightBrushRadius = Value; })
+		]
+	];
 	return SNew(SBox).WidthOverride(240)[Settings];
 }
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnTimeline(const FSpawnTabArgs& InArgs)
 {
-	TSharedRef<SVerticalBox> Body = SNew(SVerticalBox);
-	TSharedRef<SHorizontalBox> Playback = SNew(SHorizontalBox);
-	Playback->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)
-	[SNew(STextBlock).Text_Lambda([this] { const FAnimationAuthoringClip* Clip = FindClip(); return Clip ? FText::FromName(Clip->Name) : FText::GetEmpty(); })];
-	Playback->AddSlot().AutoWidth().Padding(4)[SNew(SButton).ToolTipText(LOCTEXT("PlayButton", "Play / Pause")).OnClicked_Lambda([this]
-	{
-		TogglePlayback();
-		return FReply::Handled();
-	})[SNew(SImage).Image_Lambda([this] { return FAppStyle::Get().GetBrush(bPlaying ? "Animation.Pause" : "Animation.Forward"); })]];
-	Playback->AddSlot().AutoWidth().Padding(4)[SNew(SButton).ToolTipText(LOCTEXT("PreviousFrame", "Previous frame")).OnClicked_Lambda([this]
-	{
-		bPlaying = false;
-		SetFrame(CurrentFrame - 1.0);
-		return FReply::Handled();
-	})[SNew(SImage).Image(FAppStyle::GetBrush("Animation.Backward_Step"))]];
-	Playback->AddSlot().AutoWidth().Padding(4)[SNew(SButton).ToolTipText(LOCTEXT("NextFrame", "Next frame")).OnClicked_Lambda([this]
+	FAssetAnimationTimelineBindings Timeline;
+	Timeline.ReadClip = [this] { return FindClip(); };
+	Timeline.ReadBones = [this](TArray<FAnimationAuthoringBone>& Bones) { Bones = GetDisplayedData().Bones; };
+	Timeline.ReadBone = [this] { return SelectedBone; };
+	Timeline.ReadFrame = [this] { return CurrentFrame; };
+	Timeline.ReadLayer = [this] { return AnimationKeyLayer; };
+	Timeline.ReadRevision = [this] { return Asset->Revision; };
+	Timeline.SelectBone = [this](FGuid Bone, double Frame, FGuid Layer) { SelectAnimationBone(Bone, Frame, Layer); };
+	Timeline.SelectLayer = [this](FGuid Layer) { AnimationKeyLayer = Layer; };
+	Timeline.Scrub = [this](double Frame)
 	{
 		bPlaying = false;
-		SetFrame(CurrentFrame + 1.0);
-		return FReply::Handled();
-	})[SNew(SImage).Image(FAppStyle::GetBrush("Animation.Forward_Step"))]];
-	Playback->AddSlot().FillWidth(0.2f).Padding(4)
-	[
-		SNew(SNumericEntryBox<double>).MinValue(0.0).Value_Lambda([this] { return TOptional<double>(CurrentFrame); })
-		.OnValueCommitted_Lambda([this](double InValue, ETextCommit::Type)
-		{
-			bPlaying = false;
-			SetFrame(InValue);
-		})
-	];
-
-	Playback->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0)
-	[
-		SNew(STextBlock).Text_Lambda([this]
-		{
-			const FAnimationAuthoringClip* Clip = FindClip();
-			const double Rate = Clip && Clip->FrameRate > 0 ? Clip->FrameRate : 1.0;
-			return FText::FromString(FString::Printf(TEXT("%.2f / %.2f s"), CurrentFrame / Rate, Clip ? Clip->NumFrames / Rate : 0.0));
-		})
-	];
-	Playback->AddSlot().AutoWidth().Padding(4)
-	[
-		SNew(SComboButton).OnGetMenuContent_Lambda([this]
-		{
-			FMenuBuilder Menu(true, nullptr);
-			for (const float Rate : {0.25f, 0.5f, 1.0f, 1.5f, 2.0f})
-			{
-				Menu.AddMenuEntry(FText::FromString(FString::Printf(TEXT("%.2gx"), Rate)), FText::GetEmpty(), FSlateIcon(),
-					FUIAction(FExecuteAction::CreateSPLambda(this, [this, Rate] { PlaybackRate = Rate; }), FCanExecuteAction(),
-					FIsActionChecked::CreateSPLambda(this, [this, Rate] { return PlaybackRate == Rate; })), NAME_None, EUserInterfaceActionType::RadioButton);
-			}
-			return Menu.MakeWidget();
-		}).ButtonContent()[SNew(STextBlock).Text_Lambda([this] { return FText::FromString(FString::Printf(TEXT("%.2gx"), PlaybackRate)); })]
-	];
-	Body->AddSlot().AutoHeight().Padding(8, 0)
-	[
-		SNew(SHorizontalBox)
-		+ SHorizontalBox::Slot().AutoWidth()
-		[
-			SNew(SBox).WidthOverride(160)
-			[
-				SNew(SSearchBox).HintText(LOCTEXT("FilterBoneTracks", "Filter bones"))
-				.InitialText(FText::FromString(AnimationTrackSearch))
-				.OnTextChanged_Lambda([this](const FText& Text)
-				{
-					AnimationTrackSearch = Text.ToString();
-					RebuildAnimationTracks();
-				})
-			]
-		]
-		+ SHorizontalBox::Slot().FillWidth(1)[SNew(SVoxelKeyRuler)
-		.ReadClip([this] { return FindClip(); })
-		.ReadFrame([this] { return CurrentFrame; })
-		.Scrub([this](double Frame) { bPlaying = false; SetFrame(Frame); })]
-	];
-	TSharedRef<SHorizontalBox> Timing = SNew(SHorizontalBox);
-	Timing->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)[SNew(STextBlock).Text(LOCTEXT("AnimationTiming", "Animation: start 0   end"))];
-	Timing->AddSlot().AutoWidth().Padding(4)[SNew(SBox).WidthOverride(72)[SNew(SNumericEntryBox<int32>).MinValue(1).MaxValue(18000)
-		.Value_Lambda([this]() -> TOptional<int32> { const FAnimationAuthoringClip* Clip = FindClip(); return Clip ? TOptional<int32>(Clip->NumFrames) : TOptional<int32>(); })
-		.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type)
-		{
-			const FAnimationAuthoringClip* Source = FindClip();
-			if (!Source || !CanModify()) return;
-			FAnimationAuthoringClip Clip = *Source;
-			FString Error;
-			if (!FAnimationAuthoring::Retime(Clip, Value, Error)) { Report(Error); return; }
-			FVoxelAssetEdit Edit; Edit.Type = EVoxelAssetEdit::SetClip; Edit.Clip = MoveTemp(Clip);
-			if (ApplyEdits({Edit}, LOCTEXT("RetimeClip", "Retime Animation"))) SetFrame(CurrentFrame);
-		})]];
-	Timing->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)[SNew(STextBlock).Text(LOCTEXT("FrameRateLabel", "fps"))];
-	Timing->AddSlot().AutoWidth().Padding(4)[SNew(SBox).WidthOverride(64)[SNew(SNumericEntryBox<int32>).MinValue(1).MaxValue(240)
-		.Value_Lambda([this]() -> TOptional<int32> { const FAnimationAuthoringClip* Clip = FindClip(); return Clip ? TOptional<int32>(Clip->FrameRate) : TOptional<int32>(); })
-		.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type)
-		{
-			const FAnimationAuthoringClip* Source = FindClip();
-			if (!Source || !CanModify()) return;
-			FVoxelAssetEdit Edit; Edit.Type = EVoxelAssetEdit::SetClip; Edit.Clip = *Source; Edit.Clip.FrameRate = FMath::Clamp(Value, 1, 240);
-			ApplyEdits({Edit}, LOCTEXT("SetClipFrameRate", "Set Animation Frame Rate"));
-		})]];
-	Timing->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)[SNew(STextBlock).Text(LOCTEXT("RetimeHint", "Changing end retimes keys"))];
-
-	TSharedRef<SHorizontalBox> KeyEditing = SNew(SHorizontalBox);
-	KeyEditing->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)
-	[SNew(STextBlock).Text_Lambda([this]
+		SetFrame(Frame);
+	};
+	Timeline.IsPlaying = [this] { return bPlaying; };
+	Timeline.CanControlPlayback = [this] { return CanControlPlayback(); };
+	Timeline.TogglePlayback = [this] { TogglePlayback(); };
+	Timeline.ReadPlaybackRate = [this] { return PlaybackRate; };
+	Timeline.SetPlaybackRate = [this](float Rate) { PlaybackRate = Rate; };
+	Timeline.CanEditClip = [this]
 	{
 		const FAnimationAuthoringClip* Clip = FindClip();
-		const FAnimationAuthoringLayer* Layer = Clip ? Clip->Layers.FindByPredicate(
-			[this](const FAnimationAuthoringLayer& Item) { return Item.Id == AnimationKeyLayer; }) : nullptr;
-		const FAnimationAuthoringBone* Bone = Asset->Data.Bones.FindByPredicate(
-			[this](const FAnimationAuthoringBone& Item) { return Item.Id == SelectedBone; });
-		return FText::Format(LOCTEXT("KeyEditingTarget", "{0} · {1} · Frame {2}"),
-			Bone ? FText::FromName(Bone->Name) : LOCTEXT("NoKeyBone", "Select bone"),
-			Layer ? FText::FromName(Layer->Name) : LOCTEXT("BaseKeyTrack", "Base track"),
-			FText::AsNumber(FMath::RoundToInt(CurrentFrame)));
-	})];
-	KeyEditing->AddSlot().AutoWidth().Padding(4)
-	[
-		SNew(SButton).ToolTipText(LOCTEXT("EditKeyPose", "Edit Pose"))
-		.IsEnabled(this, &FVoxelAssetToolkit::CanSetAnimationKey)
-		.OnClicked_Lambda([this]
-		{
-			bPlaying = false;
-			PrepareOperation(EVoxelAssetEdit::SetKey);
-			if (const TSharedPtr<FTabManager> Manager = GetAssociatedTabManager())
-			{
-				Manager->TryInvokeTab(VoxelAssetToolkitTabs::Operation);
-			}
-			return FReply::Handled();
-		})[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Edit"))]
-	];
-	KeyEditing->AddSlot().AutoWidth().Padding(4)[SNew(SButton).ToolTipText(LOCTEXT("KeyButton", "Set Key")).IsEnabled(this, &FVoxelAssetToolkit::CanSetAnimationKey).OnClicked_Lambda([this]
-	{
-		SetKey();
-		return FReply::Handled();
-	})[SNew(SImage).Image(FAppStyle::GetBrush("Sequencer.Outliner.AddKey"))]];
-	KeyEditing->AddSlot().AutoWidth().Padding(4)[SNew(SButton).ToolTipText(LOCTEXT("RemoveKeyButton", "Delete Key")).IsEnabled(this, &FVoxelAssetToolkit::CanRemoveAnimationKey).OnClicked_Lambda([this]
-	{
-		RemoveKey();
-		return FReply::Handled();
-	})[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Delete"))]];
-	TSharedRef<SHorizontalBox> KeyRange = SNew(SHorizontalBox);
-	KeyRange->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(4)[SNew(STextBlock).Text(LOCTEXT("KeyRange", "Key Range: Start / End / Offset"))];
-	auto AddRangeValue = [&KeyRange](TAttribute<TOptional<int32>> InValue, SNumericEntryBox<int32>::FOnValueCommitted InChanged)
-	{
-		KeyRange->AddSlot().FillWidth(0.15f).Padding(4)[SNew(SNumericEntryBox<int32>).Value(InValue).OnValueCommitted(InChanged)];
+		return Clip && !Clip->bLocked && CanModify();
 	};
-	AddRangeValue(TAttribute<TOptional<int32>>::CreateLambda([this] { return TOptional<int32>(KeyFirst); }), SNumericEntryBox<int32>::FOnValueCommitted::CreateLambda([this](int32 InValue, ETextCommit::Type) { KeyFirst = InValue; }));
-	AddRangeValue(TAttribute<TOptional<int32>>::CreateLambda([this] { return TOptional<int32>(KeyLast); }), SNumericEntryBox<int32>::FOnValueCommitted::CreateLambda([this](int32 InValue, ETextCommit::Type) { KeyLast = InValue; }));
-	AddRangeValue(TAttribute<TOptional<int32>>::CreateLambda([this] { return TOptional<int32>(KeyOffset); }), SNumericEntryBox<int32>::FOnValueCommitted::CreateLambda([this](int32 InValue, ETextCommit::Type) { KeyOffset = InValue; }));
-	KeyRange->AddSlot().AutoWidth().Padding(4)[SNew(SButton).Text(LOCTEXT("MoveKeys", "Move Keys")).IsEnabled(this, &FVoxelAssetToolkit::CanEditAnimationTrack).OnClicked_Lambda([this]
+	Timeline.CanEditTrack = [this] { return CanEditAnimationTrack(); };
+	Timeline.CommitClip = [this](const FAnimationAuthoringClip& Clip, const FGuid& Revision, const FText& Transaction)
 	{
-		MoveKeys(false);
-		return FReply::Handled();
-	})];
-	KeyRange->AddSlot().AutoWidth().Padding(4)[SNew(SButton).Text(LOCTEXT("CopyKeys", "Copy Keys")).IsEnabled(this, &FVoxelAssetToolkit::CanEditAnimationTrack).OnClicked_Lambda([this]
-	{
-		MoveKeys(true);
-		return FReply::Handled();
-	})];
-	KeyRange->AddSlot().AutoWidth().Padding(4)[SNew(SButton).Text(LOCTEXT("CreatePoseButton", "New Pose")).OnClicked_Lambda([this]
-	{
-		SavePose();
-		return FReply::Handled();
-	})];
-	const TSharedRef<SWidget> Curves =
-		SNew(SVoxelAnimationTimeline)
-		.ReadClip([this]() -> TOptional<FAnimationAuthoringClip>
+		if (!CanModify() || Revision != Asset->Revision)
 		{
-			const FAnimationAuthoringClip* Clip = FindClip();
-			return Clip ? TOptional<FAnimationAuthoringClip>(*Clip) : TOptional<FAnimationAuthoringClip>();
-		})
-		.ReadBone([this] { return SelectedBone; })
-		.ReadFrame([this] { return CurrentFrame; })
-		.ReadLayer([this] { return AnimationKeyLayer; })
-		.SelectLayer([this](FGuid InLayer) { AnimationKeyLayer = InLayer; })
-		.CanEditTrack([this] { return CanEditAnimationTrack(); })
-		.ReadReference([this]
-		{
-			const FAnimationAuthoringBone* Bone = Asset->Data.Bones.FindByPredicate([this](const FAnimationAuthoringBone& InBone) { return InBone.Id == SelectedBone; });
-			return Bone ? Bone->LocalTransform : FTransform::Identity;
-		})
-		.ReadRevision([this] { return Asset->Revision; })
-		.CommitClip([this](const FAnimationAuthoringClip& InClip, const FGuid& InRevision)
-		{
-			if (!CanModify() || InRevision != Asset->Revision)
-			{
-				Report(LOCTEXT("TimelineConflict", "The source changed or another edit is pending. The timeline edit was not applied."));
-				return false;
-			}
-			FVoxelAssetEdit Edit;
-			Edit.Type = EVoxelAssetEdit::SetClip;
-			Edit.Clip = InClip;
-			return ApplyEdits({Edit}, LOCTEXT("TimelineEdit", "Edit Animation Layers and Curves"));
-		})
-		.Scrub([this](double InFrame)
-		{
-			bPlaying = false;
-			SetFrame(InFrame);
-		});
-
-	Playback->AddSlot().AutoWidth().Padding(2)
-	[
-		SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text(LOCTEXT("AnimationTimingMenu", "Timing"))]
-		.MenuContent()[Timing]
-	];
-	Playback->AddSlot().AutoWidth().Padding(2)
-	[
-		SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text(LOCTEXT("KeyRangeMenu", "Keys"))]
-		.MenuContent()[SNew(SBox).WidthOverride(650)[KeyRange]]
-	];
-	Playback->AddSlot().AutoWidth().Padding(2)
-	[
-		SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text(LOCTEXT("CurvesMenu", "Curves"))]
-		.MenuContent()[SNew(SBox).WidthOverride(620).MaxDesiredHeight(440)[SNew(SScrollBox) + SScrollBox::Slot()[Curves]]]
-	];
-
-	Body->InsertSlot(0).AutoHeight()[SNew(SScrollBox).Orientation(Orient_Horizontal) + SScrollBox::Slot()[Playback]];
-	Body->InsertSlot(1).AutoHeight()[SNew(SScrollBox).Orientation(Orient_Horizontal) + SScrollBox::Slot()[KeyEditing]];
-	Body->AddSlot().FillHeight(1).Padding(8, 0)
-	[
-		SNew(SBox).MaxDesiredHeight(160)
-		[
-			SNew(SScrollBox).Clipping(EWidgetClipping::ClipToBounds)
-			+ SScrollBox::Slot()[SAssignNew(AnimationTracks, SVerticalBox)]
-		]
-	];
-	AnimationTrackBones.Reset();
-	RebuildAnimationTracks();
-	return SNew(SDockTab)
-	[
-		SNew(SOverlay)
-		+ SOverlay::Slot()[SNew(STextBlock).Text(LOCTEXT("SelectAnimationHint", "Select or create an animation in the Outliner."))
-			.Visibility_Lambda([this] { return FindClip() ? EVisibility::Collapsed : EVisibility::Visible; })]
-		+ SOverlay::Slot()[SNew(SBox).Clipping(EWidgetClipping::ClipToBounds)
-			.Visibility_Lambda([this] { return FindClip() ? EVisibility::Visible : EVisibility::Collapsed; })[Body]]
-	];
-}
-
-void FVoxelAssetToolkit::RebuildAnimationTracks()
-{
-	if (!AnimationTracks || !Asset)
-	{
-		return;
-	}
-	TArray<FGuid> Bones;
-	for (const FAnimationAuthoringBone& Bone : GetDisplayedData().Bones)
-	{
-		if (AnimationTrackSearch.IsEmpty() || Bone.Name.ToString().Contains(AnimationTrackSearch))
-		{
-			Bones.Add(Bone.Id);
+			Report(LOCTEXT("TimelineConflict", "The source changed or another edit is pending. The timeline edit was not applied."));
+			return false;
 		}
-	}
-	if (Bones == AnimationTrackBones)
+		FVoxelAssetEdit Edit;
+		Edit.Type = EVoxelAssetEdit::SetClip;
+		Edit.Clip = Clip;
+		return ApplyEdits({Edit}, Transaction);
+	};
+	Timeline.ReportError = [this](const FString& Error) { Report(Error); };
+	Timeline.CanSetKey = [this] { return CanSetAnimationKey(); };
+	Timeline.CanRemoveKey = [this] { return CanRemoveAnimationKey(); };
+	Timeline.EditPose = [this]
 	{
-		return;
-	}
-	AnimationTrackBones = Bones;
-	AnimationTracks->ClearChildren();
-	if (AnimationTrackBones.IsEmpty())
-	{
-		AnimationTracks->AddSlot().AutoHeight().Padding(4)
-		[SNew(STextBlock).Text(LOCTEXT("NoMatchingBones", "No matching bone tracks"))];
-	}
-	for (const FGuid BoneId : AnimationTrackBones)
-	{
-		AnimationTracks->AddSlot().AutoHeight()
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().AutoWidth()
-			[
-				SNew(SBox).WidthOverride(160).HeightOverride(24)
-				[
-					SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
-					.OnClicked_Lambda([this, BoneId] { SelectAnimationBone(BoneId, CurrentFrame); return FReply::Handled(); })
-					[
-						SNew(STextBlock).Text_Lambda([this, BoneId]
-						{
-							const FAnimationAuthoringBone* Bone = GetDisplayedData().Bones.FindByPredicate([BoneId](const FAnimationAuthoringBone& Value) { return Value.Id == BoneId; });
-							return Bone ? FText::FromName(Bone->Name) : FText::GetEmpty();
-						})
-						.ColorAndOpacity_Lambda([this, BoneId] { return SelectedBone == BoneId ? FSlateColor(FLinearColor(0.3f, 0.75f, 1.f)) : FSlateColor::UseForeground(); })
-					]
-				]
-			]
-			+ SHorizontalBox::Slot().FillWidth(1)
-			[
-				SNew(SVoxelBoneTrack).Bone(BoneId)
-				.ReadClip([this] { return FindClip(); })
-				.ReadFrame([this] { return CurrentFrame; })
-				.Select([this](FGuid InBone, double InFrame, FGuid InLayer) { SelectAnimationBone(InBone, InFrame, InLayer); })
-			]
-		];
-	}
+		bPlaying = false;
+		PrepareOperation(EVoxelAssetEdit::SetKey);
+		if (const TSharedPtr<FTabManager> Manager = GetAssociatedTabManager())
+		{
+			Manager->TryInvokeTab(VoxelAssetToolkitTabs::Operation);
+		}
+	};
+	Timeline.SetKey = [this] { SetKey(); };
+	Timeline.RemoveKey = [this] { RemoveKey(); };
+	Timeline.SavePose = [this] { SavePose(); };
+	return SNew(SDockTab)[SAssignNew(AnimationTimeline, SAssetAnimationTimelinePanel).Bindings(MoveTemp(Timeline))];
 }
 
 void FVoxelAssetToolkit::SelectAnimationBone(FGuid InBone, double InFrame, FGuid InLayer)
@@ -1773,10 +1048,30 @@ TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnOutput(const FSpawnTabArgs& InArgs
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnExtension(const FSpawnTabArgs& InArgs)
 {
-	return SNew(SDockTab)
-	[
-		ExtensionWidget.IsValid() ? ExtensionWidget.ToSharedRef() : StaticCastSharedRef<SWidget>(SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("NoProjectExtension", "No project extension is available for this asset.")))
-	];
+	AssetDetails = SAssetAuthoringDetailsPanel::CreateDetailsView();
+	FVoxelAssetReferences::Register(*AssetDetails, Asset.Get(), TDelegate<bool()>::CreateSP(this, &FVoxelAssetToolkit::CanEditSettings),
+		TDelegate<void(const FText&)>::CreateSPLambda(this, [this](const FText& Error)
+		{
+			if (!Error.IsEmpty())
+			{
+				Report(Error);
+				AssetDetails->RequestForceRefresh();
+			}
+			else
+			{
+				SaveRecovery();
+				Refresh(false);
+			}
+		}));
+	AssetDetails->SetIsPropertyReadOnlyDelegate(FIsPropertyReadOnly::CreateSPLambda(this, [this](const FPropertyAndParent& Entry)
+	{
+		return !SAssetAuthoringDetailsPanel::IsGuidProperty(Entry.Property) && !CanEditSettings();
+	}));
+	AssetDetailsRevision = Asset->Revision;
+	AssetDetailsBuild = Asset->LastBuild.Id;
+	bAssetDetailsBuildSaved = Asset->LastBuild.bSaved;
+	AssetDetails->SetObject(Asset.Get());
+	return SNew(SDockTab)[SNew(SAssetAuthoringDetailsPanel).Body(AssetDetails)];
 }
 
 TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnAI(const FSpawnTabArgs& InArgs)
@@ -1787,9 +1082,99 @@ TSharedRef<SDockTab> FVoxelAssetToolkit::SpawnAI(const FSpawnTabArgs& InArgs)
 	];
 }
 
+bool FVoxelAssetToolkit::RenameTreeItem(EVoxelAssetTreeKind Kind, FGuid Id, FName Name, FText& Error, bool bCommit)
+{
+	if (!CanModify() || Name.IsNone())
+	{
+		Error = LOCTEXT("CannotRename", "This item cannot be renamed.");
+		return false;
+	}
+	if (Kind == EVoxelAssetTreeKind::Part)
+	{
+		const FGuid PreviousRevision = Asset->Revision;
+		const FText Label = LOCTEXT("RenameMesh", "Rename Mesh");
+		{
+			TGuardValue<bool> Guard(bRefreshing, true);
+			if (!FVoxelAssetEditing::RenameMesh(*Asset, Id, Name, bCommit, Label, Error)) return false;
+		}
+		if (Asset->Revision != PreviousRevision)
+		{
+			Refresh(false);
+			Report(Label);
+			SaveRecovery();
+		}
+		return true;
+	}
+	FVoxelAssetEdit Edit;
+	Edit.Target = Id;
+	TOptional<FVoxelAssetPresentationEdit> Presentation;
+	const auto Rename = [&Edit, &Presentation, Id, Name, &Error, bCommit](const auto& Entries, auto Member, auto& Candidate, EVoxelAssetEdit Type)
+	{
+		const auto* Entry = Entries.FindByPredicate([Id](const auto& Value) { return Value.Id == Id; });
+		if (!Entry) return false;
+		if constexpr (requires { Entry->bLocked; })
+		{
+			if (Entry->bLocked) return false;
+		}
+		if (Entries.ContainsByPredicate([Id, Name, Member](const auto& Value) { return Value.Id != Id && Value.*Member == Name; }))
+		{
+			Error = LOCTEXT("DuplicateName", "Choose a unique name for this type of item.");
+			return false;
+		}
+		if (bCommit && Entry->*Member != Name)
+		{
+			Edit.Type = Type;
+			Candidate = *Entry;
+			Candidate.*Member = Name;
+			using EntryType = std::remove_reference_t<decltype(Candidate)>;
+			const FProperty* NameProperty = FindFProperty<FProperty>(EntryType::StaticStruct(), TEXT("Name"));
+			if (NameProperty && FVoxelAssetEditing::IsPresentationProperty(Type, *NameProperty))
+			{
+				Presentation.Emplace(FVoxelAssetPresentationEdit{Type, Id, TEXT("Name")});
+			}
+		}
+		return true;
+	};
+	const FVoxelAssetData& Data = Asset->Data;
+	bool bValid = false;
+	switch (Kind)
+	{
+	case EVoxelAssetTreeKind::Bone:
+		bValid = Rename(Data.Bones, &FAnimationAuthoringBone::Name, Edit.Bone, EVoxelAssetEdit::SetBone);
+		break;
+	case EVoxelAssetTreeKind::Clip:
+		bValid = Rename(Data.Clips, &FAnimationAuthoringClip::Name, Edit.Clip, EVoxelAssetEdit::SetClip);
+		break;
+	case EVoxelAssetTreeKind::Palette:
+		bValid = Rename(Data.Palette, &FVoxelAssetPalette::Name, Edit.Palette, EVoxelAssetEdit::SetPalette);
+		break;
+	case EVoxelAssetTreeKind::Socket:
+		bValid = Rename(Data.Sockets, &FVoxelAssetSocket::Name, Edit.Socket, EVoxelAssetEdit::SetSocket);
+		break;
+	case EVoxelAssetTreeKind::RuntimeIK:
+		bValid = Rename(Data.RuntimeIKChains, &FVoxelAssetIKChain::Goal, Edit.RuntimeIKChain, EVoxelAssetEdit::SetRuntimeIKChain);
+		break;
+	case EVoxelAssetTreeKind::Collision:
+		bValid = Rename(Data.Collision, &FVoxelAssetCollision::Name, Edit.Collision, EVoxelAssetEdit::SetCollision);
+		break;
+	case EVoxelAssetTreeKind::Reference:
+		bValid = Rename(Data.References, &FVoxelAssetReference::Name, Edit.Reference, EVoxelAssetEdit::SetReference);
+		break;
+	case EVoxelAssetTreeKind::Pose:
+		bValid = Rename(Data.Poses, &FVoxelAssetPose::Name, Edit.Pose, EVoxelAssetEdit::SetPose);
+		break;
+	default:
+		break;
+	}
+	if (!bValid && Error.IsEmpty()) Error = LOCTEXT("CannotRename", "This item cannot be renamed.");
+	if (!bValid || !bCommit || Edit.Type == EVoxelAssetEdit::None) return bValid;
+	return ApplyEdits({MoveTemp(Edit)}, LOCTEXT("RenameItem", "Rename Voxel Item"), false, {}, Presentation);
+}
+
 TSharedPtr<SWidget> FVoxelAssetToolkit::BuildObjectMenu(const FVoxelAssetTreeItem& InItem)
 {
 	FMenuBuilder Menu(true, GetToolkitCommands());
+	SAssetAuthoringOutliner::AddRenameAction(Menu, InItem.RenameEditor);
 	const FVoxelAssetCommands& Commands = FVoxelAssetCommands::Get();
 	const FGenericCommands& Generic = FGenericCommands::Get();
 	const FSlateIcon NoIcon(FCoreStyle::Get().GetStyleSetName(), "NoBrush");
@@ -1843,9 +1228,41 @@ TSharedPtr<SWidget> FVoxelAssetToolkit::BuildObjectMenu(const FVoxelAssetTreeIte
 						[this, Id] { SelectedKind = EVoxelAssetTreeKind::Palette; SelectedId = Id; SelectedPalette = Id; });
 				}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
 			break;
-		case EVoxelAssetTreeKind::Socket: Edit(EVoxelAssetEdit::SetSocket, LOCTEXT("NewSocket", "New Socket")); break;
-		case EVoxelAssetTreeKind::Collision: Edit(EVoxelAssetEdit::SetCollision, LOCTEXT("NewCollision", "New Collision")); break;
-		case EVoxelAssetTreeKind::Reference: Edit(EVoxelAssetEdit::SetReference, LOCTEXT("NewReference", "New Image")); break;
+		case EVoxelAssetTreeKind::Socket:
+		case EVoxelAssetTreeKind::Collision:
+		{
+			const bool bSocket = InItem.GroupKind == EVoxelAssetTreeKind::Socket;
+			const FText Label = bSocket ? LOCTEXT("NewSocket", "New Socket") : LOCTEXT("NewCollision", "New Collision");
+			Menu.AddMenuEntry(Label, FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this, bSocket, Label]
+			{
+				const FGuid Id = FGuid::NewGuid();
+				FVoxelAssetEdit Change;
+				Change.Type = bSocket ? EVoxelAssetEdit::SetSocket : EVoxelAssetEdit::SetCollision;
+				auto Init = [this, Id](auto& Value, const auto& Existing, const TCHAR* Prefix)
+				{
+					Value.Id = Id;
+					Value.Part = SelectedPart;
+					int32 Index = 0;
+					do { Value.Name = FName(*FString::Printf(TEXT("%s_%02d"), Prefix, ++Index)); }
+					while (Existing.ContainsByPredicate([&Value](const auto& Entry) { return Entry.Name == Value.Name; }));
+				};
+				if (bSocket) Init(Change.Socket, Asset->Data.Sockets, TEXT("Socket"));
+				else Init(Change.Collision, Asset->Data.Collision, TEXT("Collision"));
+				ApplyEdits({Change}, Label, false, [this, bSocket, Id, Type = Change.Type]
+				{
+					SelectedKind = bSocket ? EVoxelAssetTreeKind::Socket : EVoxelAssetTreeKind::Collision;
+					SelectedId = Id;
+					PrepareOperation(Type);
+				});
+			}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
+			break;
+		}
+		case EVoxelAssetTreeKind::Reference:
+			Menu.AddMenuEntry(LOCTEXT("ImportReferenceImage", "Import Image…"), FText(), FSlateIcon(),
+				FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportReferenceImage, FGuid()),
+					FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
+			Edit(EVoxelAssetEdit::SetReference, LOCTEXT("NewReference", "Add Texture Asset"));
+			break;
 		case EVoxelAssetTreeKind::Pose:
 			Menu.AddMenuEntry(LOCTEXT("NewPoseFromOutliner", "New Pose"), FText(), FSlateIcon(),
 				FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::SavePose), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
@@ -1858,22 +1275,19 @@ TSharedPtr<SWidget> FVoxelAssetToolkit::BuildObjectMenu(const FVoxelAssetTreeIte
 	switch (InItem.Kind)
 	{
 	case EVoxelAssetTreeKind::Part:
-		if (const FVoxelAssetPart* Part = FindPart(); IsPixelMode() && Part && Part->Cuboids.IsEmpty() && !Part->bVariableSizeVoxels)
+		if (const FVoxelAssetPart* Part = FindPart(); Part && Part->Cuboids.IsEmpty() && !Part->bVariableSizeVoxels)
 		{
 			Menu.AddMenuEntry(Generic.Copy, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
 			Menu.AddMenuEntry(Generic.Paste, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-			Edit(EVoxelAssetEdit::PackPartCuboids, LOCTEXT("PackPartCuboids", "Merge Part Voxels"));
+			Edit(EVoxelAssetEdit::PackPartCuboids, LOCTEXT("PackPartCuboids", "Merge Mesh Voxels"));
 		}
 		Menu.AddMenuEntry(Generic.Duplicate, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-		if (IsPixelMode())
-		{
-			Edit(EVoxelAssetEdit::AddCuboid, LOCTEXT("AddCuboid", "Add Variable-Size Voxel"));
-		}
-		Menu.AddMenuEntry(LOCTEXT("AutoBind", "Auto Bind Part"),
-			IsPixelMode() ? FText() : LOCTEXT("AutoBindPolygonTip", "Recalculate this part's vertex weights from the selected reference-pose bones."),
+		Edit(EVoxelAssetEdit::AddCuboid, LOCTEXT("AddCuboid", "Add Variable-Size Voxel"));
+		Menu.AddMenuEntry(LOCTEXT("AutoBind", "Auto Bind Mesh"),
+			FText(),
 			FSlateIcon(),
 			FUIAction(FExecuteAction::CreateSPLambda(this, [this] { PrepareOperation(EVoxelAssetEdit::AutoBind); }),
-				FCanExecuteAction::CreateSPLambda(this, [this] { return IsPixelMode() || CanAccessPolygonWeights(true); })));
+				FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
 		break;
 	case EVoxelAssetTreeKind::Bone:
 		Menu.AddMenuEntry(Commands.NewBone, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
@@ -1887,25 +1301,21 @@ TSharedPtr<SWidget> FVoxelAssetToolkit::BuildObjectMenu(const FVoxelAssetTreeIte
 	case EVoxelAssetTreeKind::Socket:
 	case EVoxelAssetTreeKind::Collision:
 		break;
-	case EVoxelAssetTreeKind::RuntimeIK:
-		if (!InItem.bLocked) Menu.AddMenuEntry(LOCTEXT("RemoveRuntimeIKChain", "Remove IK"), FText(), FSlateIcon(),
-			FUIAction(FExecuteAction::CreateSPLambda(this, [this, Id = InItem.Id]
-			{
-				FVoxelAssetEdit Change;
-				Change.Type = EVoxelAssetEdit::RemoveRuntimeIKChain;
-				Change.Target = Id;
-				ApplyEdits({Change}, LOCTEXT("RemoveRuntimeIKChainTransaction", "Remove Runtime IK Chain"), false,
-					[this] { SelectedKind = EVoxelAssetTreeKind::None; SelectedId.Invalidate(); });
-			}), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
-		Menu.AddMenuEntry(InItem.bLocked ? LOCTEXT("UnlockIK", "Unlock") : LOCTEXT("LockIK", "Lock"), FText(), FSlateIcon(),
-			FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ToggleLock), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
-		return Menu.MakeWidget();
 	case EVoxelAssetTreeKind::Reference:
 		if (InItem.bLocked)
 		{
 			return nullptr;
 		}
+		Menu.AddMenuEntry(LOCTEXT("ReplaceReferenceImage", "Replace with Image File…"), FText(), FSlateIcon(),
+			FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportReferenceImage, InItem.Id),
+				FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
 		break;
+	case EVoxelAssetTreeKind::RuntimeIK:
+		if (!InItem.bLocked)
+		{
+			Menu.AddMenuEntry(Generic.Delete, NAME_None, LOCTEXT("RemoveRuntimeIKChain", "Remove IK"), TAttribute<FText>(), NoIcon);
+		}
+		return Menu.MakeWidget();
 	case EVoxelAssetTreeKind::Pose:
 		Menu.AddMenuEntry(LOCTEXT("UpdatePoseFromCurrent", "Update to Current Pose"), FText(), FSlateIcon(),
 			FUIAction(FExecuteAction::CreateSPLambda(this, [this, Id = InItem.Id] { CapturePose(Id); }), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
@@ -1919,12 +1329,6 @@ TSharedPtr<SWidget> FVoxelAssetToolkit::BuildObjectMenu(const FVoxelAssetTreeIte
 	if (!InItem.bLocked)
 	{
 		Menu.AddMenuEntry(Generic.Delete, NAME_None, TAttribute<FText>(), TAttribute<FText>(), NoIcon);
-	}
-	if (InItem.Kind != EVoxelAssetTreeKind::Reference && InItem.Kind != EVoxelAssetTreeKind::Pose)
-	{
-		Menu.AddMenuEntry(InItem.bLocked ? LOCTEXT("UnlockItem", "Unlock") : LOCTEXT("LockItem", "Lock"), FText(),
-			FSlateIcon(),
-			FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ToggleLock), FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify)));
 	}
 	return Menu.MakeWidget();
 }
@@ -1940,9 +1344,10 @@ void FVoxelAssetToolkit::ApplyPartVoxelMode(bool bInVariable, FGuid InPart)
 	FVoxelAssetEdit Edit;
 	Edit.Type = bInVariable ? EVoxelAssetEdit::PackPartCuboids : EVoxelAssetEdit::UnpackPartCuboids;
 	Edit.Target = Part->Id;
-	if (!ApplyEdits({Edit}, LOCTEXT("ChangePartVoxelMode", "Change Part Voxel Mode")))
+	if (!ApplyEdits({Edit}, LOCTEXT("ChangePartVoxelMode", "Change Mesh Voxel Mode")))
 	{
-		Details->ForceRefresh();
+		SelectionDetailsRevision.Invalidate();
+		RefreshSelectionDetails();
 	}
 }
 
@@ -1950,8 +1355,7 @@ TSharedRef<SWidget> FVoxelAssetToolkit::BuildAutoBindBoneMenu()
 {
 	FMenuBuilder Menu(false, nullptr);
 	Menu.AddMenuEntry(LOCTEXT("AutoBindSelectAll", "Select All"),
-		IsPixelMode() ? LOCTEXT("AutoBindSelectAllHelp", "Allow every bone to influence the selected cells.") :
-			LOCTEXT("AutoBindSelectAllPolygonHelp", "Allow every bone to influence this part's vertices."), FSlateIcon(),
+		LOCTEXT("AutoBindSelectAllHelp", "Allow every bone to influence the selected cells."), FSlateIcon(),
 		FUIAction(FExecuteAction::CreateSPLambda(this, [this] { Operation->Edit.InfluenceBones.Reset(); })));
 	Menu.AddSeparator();
 	TArray<const FAnimationAuthoringBone*> Bones;
@@ -2054,24 +1458,19 @@ void FVoxelAssetToolkit::RebuildTree()
 			? InItem->Label.ToString()
 			: FString::Printf(TEXT("%d:%s"), static_cast<int32>(InItem->Kind), *InItem->Id.ToString(EGuidFormats::Digits));
 	};
-	if (Tree && bTreeExpansionInitialized && !bTreeWasSearching)
+	if (Tree && !bTreeWasSearching)
 	{
-		ExpandedTreeItems.Reset();
-		TFunction<void(const TSharedPtr<FVoxelAssetTreeItem>&)> Capture = [this, &Capture, &ExpansionKey](const TSharedPtr<FVoxelAssetTreeItem>& InItem)
+		SAssetAuthoringOutliner::VisitBranches(Roots, [this, &ExpansionKey](const TSharedPtr<FVoxelAssetTreeItem>& InItem)
 		{
 			if (Tree->IsItemExpanded(InItem))
 			{
 				ExpandedTreeItems.Add(ExpansionKey(InItem));
 			}
-			for (const TSharedPtr<FVoxelAssetTreeItem>& Child : InItem->Children)
+			else
 			{
-				Capture(Child);
+				ExpandedTreeItems.Remove(ExpansionKey(InItem));
 			}
-		};
-		for (const TSharedPtr<FVoxelAssetTreeItem>& Root : Roots)
-		{
-			Capture(Root);
-		}
+		});
 	}
 	Roots.Reset();
 	PaletteOptions.Reset();
@@ -2089,27 +1488,21 @@ void FVoxelAssetToolkit::RebuildTree()
 		Item->Id = InId;
 		Item->Label = FText::FromName(InName);
 		Item->bLocked = bInLocked;
-		if (Search.IsEmpty() || InName.ToString().Contains(Search))
-		{
-			InParent->Children.Add(Item);
-		}
+		InParent->Children.Add(Item);
 		return Item;
 	};
-	const TSharedPtr<FVoxelAssetTreeItem> Parts = Group(LOCTEXT("Parts", "Parts"));
+	const TSharedPtr<FVoxelAssetTreeItem> Parts = Group(LOCTEXT("Parts", "Meshes"));
 	TMap<FGuid, TSharedPtr<FVoxelAssetTreeItem>> PartItems;
 	for (const FVoxelAssetPart& Part : Asset->Data.Parts)
 	{
 		PartItems.Add(Part.Id, Add(Parts, EVoxelAssetTreeKind::Part, Part.Id, Part.Name, Part.bLocked));
 	}
-	if (Search.IsEmpty())
+	for (const FVoxelAssetPart& Part : Asset->Data.Parts)
 	{
-		for (const FVoxelAssetPart& Part : Asset->Data.Parts)
+		if (const TSharedPtr<FVoxelAssetTreeItem>* Parent = PartItems.Find(Part.Parent))
 		{
-			if (const TSharedPtr<FVoxelAssetTreeItem>* Parent = PartItems.Find(Part.Parent))
-			{
-				Parts->Children.Remove(PartItems[Part.Id]);
-				(*Parent)->Children.Add(PartItems[Part.Id]);
-			}
+			Parts->Children.Remove(PartItems[Part.Id]);
+			(*Parent)->Children.Add(PartItems[Part.Id]);
 		}
 	}
 	const TSharedPtr<FVoxelAssetTreeItem> Bones = Group(LOCTEXT("Bones", "Bones"));
@@ -2118,15 +1511,12 @@ void FVoxelAssetToolkit::RebuildTree()
 	{
 		BoneItems.Add(Bone.Id, Add(Bones, EVoxelAssetTreeKind::Bone, Bone.Id, Bone.Name, Bone.bLocked));
 	}
-	if (Search.IsEmpty())
+	for (const FAnimationAuthoringBone& Bone : Asset->Data.Bones)
 	{
-		for (const FAnimationAuthoringBone& Bone : Asset->Data.Bones)
+		if (const TSharedPtr<FVoxelAssetTreeItem>* Parent = BoneItems.Find(Bone.Parent))
 		{
-			if (const TSharedPtr<FVoxelAssetTreeItem>* Parent = BoneItems.Find(Bone.Parent))
-			{
-				Bones->Children.Remove(BoneItems[Bone.Id]);
-				(*Parent)->Children.Add(BoneItems[Bone.Id]);
-			}
+			Bones->Children.Remove(BoneItems[Bone.Id]);
+			(*Parent)->Children.Add(BoneItems[Bone.Id]);
 		}
 	}
 	const TSharedPtr<FVoxelAssetTreeItem> Clips = Group(LOCTEXT("Clips", "Animations"));
@@ -2158,7 +1548,7 @@ void FVoxelAssetToolkit::RebuildTree()
 	const TSharedPtr<FVoxelAssetTreeItem> References = Group(LOCTEXT("References", "Images"));
 	for (const FVoxelAssetReference& Reference : Asset->Data.References)
 	{
-		Add(References, EVoxelAssetTreeKind::Reference, Reference.Id, FName(*Reference.Texture.GetAssetName()), false);
+		Add(References, EVoxelAssetTreeKind::Reference, Reference.Id, Reference.GetName(), false);
 	}
 	const TSharedPtr<FVoxelAssetTreeItem> Poses = Group(LOCTEXT("Poses", "Poses"));
 	for (const FVoxelAssetPose& Pose : Asset->Data.Poses)
@@ -2174,14 +1564,9 @@ void FVoxelAssetToolkit::RebuildTree()
 	RuntimeIK->GroupKind = EVoxelAssetTreeKind::RuntimeIK;
 	Collision->GroupKind = EVoxelAssetTreeKind::Collision;
 	References->GroupKind = EVoxelAssetTreeKind::Reference;
-	if (HierarchyFilter != EVoxelAssetTreeKind::None)
-	{
-		const TSharedPtr<FVoxelAssetTreeItem> Filtered = HierarchyFilter == EVoxelAssetTreeKind::Part ? Parts :
-			HierarchyFilter == EVoxelAssetTreeKind::Bone ? Bones : HierarchyFilter == EVoxelAssetTreeKind::Clip ? Clips :
-			HierarchyFilter == EVoxelAssetTreeKind::Palette ? Palette : HierarchyFilter == EVoxelAssetTreeKind::Socket ? Sockets :
-			HierarchyFilter == EVoxelAssetTreeKind::RuntimeIK ? RuntimeIK : HierarchyFilter == EVoxelAssetTreeKind::Collision ? Collision : HierarchyFilter == EVoxelAssetTreeKind::Reference ? References : Poses;
-		Roots.RemoveAll([&Filtered](const TSharedPtr<FVoxelAssetTreeItem>& Item) { return Item != Filtered; });
-	}
+	SAssetAuthoringOutliner::FilterBranches(Roots, Search, static_cast<int32>(HierarchyFilter),
+		[](const TSharedPtr<FVoxelAssetTreeItem>& Item) { return static_cast<int32>(Item->GroupKind); },
+		[](const TSharedPtr<FVoxelAssetTreeItem>& Item) { return Item->Id; });
 	if (SelectedKind == EVoxelAssetTreeKind::Part && PartItems.Contains(SelectedId))
 	{
 		SelectedPart = SelectedId;
@@ -2222,25 +1607,27 @@ void FVoxelAssetToolkit::RebuildTree()
 	if (Tree)
 	{
 		Tree->RequestTreeRefresh();
-		TFunction<void(const TSharedPtr<FVoxelAssetTreeItem>&)> Expand = [this, &Expand, &ExpansionKey](const TSharedPtr<FVoxelAssetTreeItem>& InItem)
+		const bool bRestoreObjectSelection = SelectedKind != EVoxelAssetTreeKind::None && SelectedId.IsValid();
+		const bool bRestoreGroupSelection = SelectedKind == EVoxelAssetTreeKind::None && SelectedGroupKind != EVoxelAssetTreeKind::None;
+		TSharedPtr<FVoxelAssetTreeItem> SelectedItem;
+		SAssetAuthoringOutliner::VisitBranches(Roots, [&](const TSharedPtr<FVoxelAssetTreeItem>& InItem)
 		{
-			const bool bExpand = !Search.IsEmpty() || ExpandedTreeItems.Contains(ExpansionKey(InItem)) ||
-				(!bTreeExpansionInitialized && InItem->Kind == EVoxelAssetTreeKind::None);
+			const bool bExpand = !Search.IsEmpty() || ExpandedTreeItems.Contains(ExpansionKey(InItem));
 			Tree->SetItemExpansion(InItem, bExpand);
-			if (InItem->Kind == SelectedKind && InItem->Id == SelectedId)
+			if ((bRestoreObjectSelection && InItem->Kind == SelectedKind && InItem->Id == SelectedId)
+				|| (bRestoreGroupSelection && InItem->Kind == EVoxelAssetTreeKind::None && InItem->GroupKind == SelectedGroupKind))
 			{
-				Tree->SetSelection(InItem, ESelectInfo::Direct);
+				SelectedItem = InItem;
 			}
-			for (const TSharedPtr<FVoxelAssetTreeItem>& Child : InItem->Children)
-			{
-				Expand(Child);
-			}
-		};
-		for (const TSharedPtr<FVoxelAssetTreeItem>& Root : Roots)
+		});
+		if (SelectedItem)
 		{
-			Expand(Root);
+			Tree->SetSelection(SelectedItem, ESelectInfo::Direct);
 		}
-		bTreeExpansionInitialized = true;
+		else
+		{
+			Tree->ClearSelection();
+		}
 		bTreeWasSearching = !Search.IsEmpty();
 	}
 }
@@ -2260,6 +1647,7 @@ void FVoxelAssetToolkit::SelectItem(TSharedPtr<FVoxelAssetTreeItem> InItem, ESel
 	EndStroke(true);
 	EndBoneWidget(true);
 	SelectedKind = InItem ? InItem->Kind : EVoxelAssetTreeKind::None;
+	SelectedGroupKind = InItem ? InItem->GroupKind : EVoxelAssetTreeKind::None;
 	AnimationKeyLayer.Invalidate();
 	SelectedId = InItem ? InItem->Id : FGuid();
 	if (SelectedKind != EVoxelAssetTreeKind::Clip && SelectedKind != EVoxelAssetTreeKind::Pose && !(InItem && InItem->GroupKind == EVoxelAssetTreeKind::Pose))
@@ -2318,7 +1706,7 @@ void FVoxelAssetToolkit::SelectItem(TSharedPtr<FVoxelAssetTreeItem> InItem, ESel
 	{
 		if (bSoloSelectedPart && SelectedKind == EVoxelAssetTreeKind::Part)
 		{
-			ViewportWidget->SetData(GetDisplayedData(), Asset->GetRenderMode());
+			ViewportWidget->SetData(GetDisplayedData());
 		}
 		ViewportWidget->RequestRedraw();
 	}
@@ -2326,28 +1714,21 @@ void FVoxelAssetToolkit::SelectItem(TSharedPtr<FVoxelAssetTreeItem> InItem, ESel
 
 void FVoxelAssetToolkit::PrepareOperation(EVoxelAssetEdit InType)
 {
-	if (!FVoxelAssetEditing::SupportsEdit(Asset->GetRenderMode(), InType))
-	{
-		return;
-	}
 	if (Operation && Operation->Edit.Type == EVoxelAssetEdit::SetKey && InType != EVoxelAssetEdit::SetKey && ViewportWidget)
 	{
 		ViewportWidget->SetPose(bAnimationPreview ? SelectedClip : FGuid(), bAnimationPreview ? CurrentFrame : 0.0);
 	}
+	if (PrepareSelectionOperation(InType)) return;
 	FVoxelAssetEdit Edit;
 	Edit.Type = InType;
 	Edit.Target = SelectedPart;
 	Edit.Secondary = SelectedPalette;
 	Edit.Cuboid.Palette = SelectedPalette;
 	Edit.Selection = Selection;
-	if (InType == EVoxelAssetEdit::AutoBind && !IsPixelMode())
-	{
-		Edit.Count = 4;
-	}
 	Edit.Frame = FMath::RoundToInt(CurrentFrame);
 	Edit.Key.Frame = Edit.Frame;
 	Edit.Part.Id = FGuid::NewGuid();
-	Edit.Part.Name = FName(*FString::Printf(TEXT("Part_%s"), *Edit.Part.Id.ToString(EGuidFormats::Digits).Left(8)));
+	Edit.Part.Name = FName(*FString::Printf(TEXT("Mesh_%s"), *Edit.Part.Id.ToString(EGuidFormats::Digits).Left(8)));
 	Edit.Palette.Id = FGuid::NewGuid();
 	Edit.Palette.Name = FName(*FString::Printf(TEXT("Color_%s"), *Edit.Palette.Id.ToString(EGuidFormats::Digits).Left(8)));
 	Edit.Bone.Id = FGuid::NewGuid();
@@ -2446,7 +1827,7 @@ void FVoxelAssetToolkit::PrepareOperation(EVoxelAssetEdit InType)
 	}
 	else if (InType == EVoxelAssetEdit::ReplaceCuboid)
 	{
-		Report(LOCTEXT("SelectCuboidPart", "Select the part containing the variable-size voxel first."));
+		Report(LOCTEXT("SelectCuboidPart", "Select the mesh containing the variable-size voxel first."));
 		return;
 	}
 	if (const FAnimationAuthoringBone* Bone = Asset->Data.Bones.FindByPredicate([this](const FAnimationAuthoringBone& InBone) { return InBone.Id == SelectedBone; }))
@@ -2475,7 +1856,19 @@ void FVoxelAssetToolkit::PrepareOperation(EVoxelAssetEdit InType)
 			Edit.Clip.bRootMotion = Clip->bRootMotion;
 			Edit.Clip.bIncludeInBuild = Clip->bIncludeInBuild;
 			Edit.Clip.bLocked = Clip->bLocked;
-			Edit.Clip.Layers = Clip->Layers;
+			Edit.Clip.Layers.Reserve(Clip->Layers.Num());
+			for (const FAnimationAuthoringLayer& Layer : Clip->Layers)
+			{
+				FAnimationAuthoringLayer& Metadata = Edit.Clip.Layers.AddDefaulted_GetRef();
+				Metadata.Id = Layer.Id;
+				Metadata.Name = Layer.Name;
+				Metadata.Blend = Layer.Blend;
+				Metadata.Weight = Layer.Weight;
+				Metadata.bMuted = Layer.bMuted;
+				Metadata.bSolo = Layer.bSolo;
+				Metadata.bLocked = Layer.bLocked;
+				Metadata.BoneMask = Layer.BoneMask;
+			}
 			Edit.Clip.bUsePlaybackRange = Clip->bUsePlaybackRange;
 			Edit.Clip.PlaybackStartFrame = Clip->PlaybackStartFrame;
 			Edit.Clip.PlaybackEndFrame = Clip->PlaybackEndFrame;
@@ -2584,7 +1977,15 @@ void FVoxelAssetToolkit::PrepareOperation(EVoxelAssetEdit InType)
 	{
 		UpdatePoseParameters();
 	}
-	Details->ForceRefresh();
+	RefreshSelectionDetails();
+	if (InType != EVoxelAssetEdit::None && !IsEditingDetailsProperty())
+	{
+		if (!bRefreshing)
+		{
+			if (const TSharedPtr<FTabManager> Manager = GetAssociatedTabManager()) Manager->TryInvokeTab(VoxelAssetToolkitTabs::Command);
+		}
+		Details->ForceRefresh();
+	}
 	if (!bRefreshing)
 	{
 		UpdateTimelineSummary();
@@ -2594,10 +1995,6 @@ void FVoxelAssetToolkit::PrepareOperation(EVoxelAssetEdit InType)
 bool FVoxelAssetToolkit::IsPartFieldVisible(FName InName) const
 {
 	const bool bCellSize = InName == GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, CellSizeCm);
-	if (!IsPixelMode() && (bCellSize || InName == GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, bSmoothWeights)))
-	{
-		return false;
-	}
 	if (Operation->Edit.Type == EVoxelAssetEdit::ResamplePart)
 	{
 		return bCellSize;
@@ -2622,8 +2019,8 @@ bool FVoxelAssetToolkit::IsOperationPropertyVisible(const FPropertyAndParent& In
 			(Owner == FVoxelAssetReference::StaticStruct() && Name == GET_MEMBER_NAME_CHECKED(FVoxelAssetReference, bVisible)) ||
 			(Name == TEXT("bLocked") && (Owner == FAnimationAuthoringBone::StaticStruct() || Owner == FAnimationAuthoringClip::StaticStruct() ||
 				Owner == FVoxelAssetSocket::StaticStruct() || Owner == FVoxelAssetCollision::StaticStruct() || Owner == FVoxelAssetPalette::StaticStruct())) ||
-			(Operation->Edit.Type == EVoxelAssetEdit::SetClip && InField.GetOwnerStruct() == FAnimationAuthoringClip::StaticStruct() &&
-			InField.GetFName() == GET_MEMBER_NAME_CHECKED(FAnimationAuthoringClip, Tracks));
+			(Operation->Edit.Type == EVoxelAssetEdit::SetClip && Name == TEXT("Tracks") &&
+				(Owner == FAnimationAuthoringClip::StaticStruct() || Owner == FAnimationAuthoringLayer::StaticStruct()));
 	};
 	if (IsHiddenCollection(InProperty.Property))
 	{
@@ -2691,7 +2088,7 @@ bool FVoxelAssetToolkit::IsOperationPropertyVisible(const FPropertyAndParent& In
 	case EVoxelAssetEdit::BindCells:
 		return Name == TEXT("Target") || Name == TEXT("Selection") || Name == TEXT("Weights");
 	case EVoxelAssetEdit::AutoBind:
-		return IsPixelMode() && (Name == TEXT("Target") || Name == TEXT("Selection") || Name == TEXT("Count"));
+		return (Name == TEXT("Target") || Name == TEXT("Selection") || Name == TEXT("Count"));
 	case EVoxelAssetEdit::SetClip:
 		return Name == TEXT("Clip");
 	case EVoxelAssetEdit::SetKey:
@@ -2742,83 +2139,23 @@ bool FVoxelAssetToolkit::IsOperationPropertyVisible(const FPropertyAndParent& In
 	}
 }
 
-void FVoxelAssetToolkit::FinishOperationParameters(const FPropertyChangedEvent& InEvent)
-{
-	if (InEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetEdit, Type))
-	{
-		PrepareOperation(Operation->Edit.Type);
-		return;
-	}
-	const FProperty* Property = InEvent.Property;
-	if (bRefreshing || OperationRevision != Asset->Revision || !Property ||
-		Property->GetOwnerStruct() == FVoxelAssetPartVoxelDetails::StaticStruct() || !IsEditingDetailsProperty())
-	{
-		return;
-	}
-
-	if (Operation->Edit.Type == EVoxelAssetEdit::SetKey)
-	{
-		SetKey();
-	}
-	else
-	{
-		FVoxelAssetEdit Edit = Operation->Edit;
-		// The details panel excludes geometry and base tracks. Keep their current values on commit.
-		if (Edit.Type == EVoxelAssetEdit::SetPart)
-		{
-			const FVoxelAssetPart* Part = FindPart();
-			if (!Part || Part->Id != Edit.Target)
-			{
-				return;
-			}
-			Edit.Part.Cells = Part->Cells;
-			Edit.Part.Cuboids = Part->Cuboids;
-			Edit.Part.PolygonSurface = Part->PolygonSurface;
-		}
-		else if (Edit.Type == EVoxelAssetEdit::SetClip)
-		{
-			const FAnimationAuthoringClip* Clip = FindClip();
-			if (!Clip || Clip->Id != Edit.Target)
-			{
-				return;
-			}
-			Edit.Clip.Tracks = Clip->Tracks;
-		}
-		TOptional<FVoxelAssetPresentationEdit> Presentation;
-		if (FVoxelAssetEditing::IsPresentationProperty(Edit.Type, *Property))
-		{
-			Presentation.Emplace(FVoxelAssetPresentationEdit{Edit.Type, Edit.Target, Property->GetFName()});
-		}
-		if (!ApplyEdits({Edit}, LOCTEXT("EditDetailProperty", "Edit Voxel Asset Property"), false,
-			{}, Presentation))
-		{
-			PrepareOperation(Operation->Edit.Type);
-		}
-	}
-}
-
 bool FVoxelAssetToolkit::IsEditingDetailsProperty() const
 {
 	const FVoxelAssetEdit& Edit = Operation->Edit;
+	if (Edit.Type == EVoxelAssetEdit::SetKey) return true;
+	if (!SelectedId.IsValid() || Edit.Target != SelectedId) return false;
 	switch (Edit.Type)
 	{
-	case EVoxelAssetEdit::SetPart:
-	case EVoxelAssetEdit::SetBone:
-	case EVoxelAssetEdit::SetClip:
-	case EVoxelAssetEdit::SetPalette:
-	case EVoxelAssetEdit::SetSocket:
-	case EVoxelAssetEdit::SetCollision:
-	case EVoxelAssetEdit::SetReference:
-	case EVoxelAssetEdit::SetPose:
-		return Edit.Target.IsValid();
-	case EVoxelAssetEdit::SetKey:
-	case EVoxelAssetEdit::SetPaths:
-	case EVoxelAssetEdit::SetSkeleton:
-		return true;
-	case EVoxelAssetEdit::SetRuntimeIKChain:
-		return SelectedKind == EVoxelAssetTreeKind::RuntimeIK;
-	default:
-		return false;
+	case EVoxelAssetEdit::SetPart: return SelectedKind == EVoxelAssetTreeKind::Part;
+	case EVoxelAssetEdit::SetBone: return SelectedKind == EVoxelAssetTreeKind::Bone;
+	case EVoxelAssetEdit::SetClip: return SelectedKind == EVoxelAssetTreeKind::Clip;
+	case EVoxelAssetEdit::SetPalette: return SelectedKind == EVoxelAssetTreeKind::Palette;
+	case EVoxelAssetEdit::SetSocket: return SelectedKind == EVoxelAssetTreeKind::Socket;
+	case EVoxelAssetEdit::SetCollision: return SelectedKind == EVoxelAssetTreeKind::Collision;
+	case EVoxelAssetEdit::SetReference: return SelectedKind == EVoxelAssetTreeKind::Reference;
+	case EVoxelAssetEdit::SetPose: return SelectedKind == EVoxelAssetTreeKind::Pose;
+	case EVoxelAssetEdit::SetRuntimeIKChain: return SelectedKind == EVoxelAssetTreeKind::RuntimeIK;
+	default: return false;
 	}
 }
 
@@ -2828,10 +2165,6 @@ FReply FVoxelAssetToolkit::ApplyOperation()
 	{
 	case EVoxelAssetEdit::SetKey: SetKey(); break;
 	case EVoxelAssetEdit::RemoveKey: RemoveKey(); break;
-	case EVoxelAssetEdit::SetPart:
-	case EVoxelAssetEdit::SetClip:
-		// These are committed by FinishOperationParameters.
-		break;
 	default: ApplyEdits({Operation->Edit}, LOCTEXT("ApplyTransaction", "Edit Voxel Asset")); break;
 	}
 	return FReply::Handled();
@@ -2846,15 +2179,10 @@ bool FVoxelAssetToolkit::ApplyEdits(const TArray<FVoxelAssetEdit>& InEdits, cons
 		Report(LOCTEXT("FinishCurrentOperation", "Finish the current stroke, background edit or candidate preview first."));
 		return false;
 	}
-	if (InEdits.ContainsByPredicate([this](const FVoxelAssetEdit& Edit) { return !FVoxelAssetEditing::SupportsEdit(Asset->GetRenderMode(), Edit.Type); }))
-	{
-		Report(LOCTEXT("ModeEditMismatch", "This edit is unavailable in the asset's creation mode."));
-		return false;
-	}
 	int64 SourceElementCount = 0;
 	for (const FVoxelAssetPart& Part : Asset->Data.Parts)
 	{
-		SourceElementCount += int64(Part.Cells.Num()) + Part.Cuboids.Num() + Part.PolygonSurface.Vertices.Num();
+		SourceElementCount += int64(Part.Cells.Num()) + Part.Cuboids.Num();
 	}
 	const bool bLargeOperation = SourceElementCount >= 10000 || InEdits.ContainsByPredicate([](const FVoxelAssetEdit& InEdit)
 	{
@@ -2966,22 +2294,6 @@ bool FVoxelAssetToolkit::Tick(float InDeltaSeconds)
 {
 	PollEdits();
 	PollRecovery();
-	if (PolygonWeightStroke && bPolygonWeightPreviewPending && ViewportWidget)
-	{
-		const double Now = FPlatformTime::Seconds();
-		if (Now - LastPolygonWeightPreviewAt >= (1.0 / 30.0))
-		{
-			bPolygonWeightPreviewPending = false;
-			LastPolygonWeightPreviewAt = Now;
-			ViewportWidget->PreviewPolygonWeights(PolygonWeightStroke->Part, PolygonWeightStroke->GetWeights(), PolygonWeightStroke->Bone);
-		}
-	}
-	if (PolygonColorStroke && bPolygonColorPreviewPending && ViewportWidget && FPlatformTime::Seconds() - LastPolygonColorPreviewAt >= (1.0 / 30.0))
-	{
-		bPolygonColorPreviewPending = false;
-		LastPolygonColorPreviewAt = FPlatformTime::Seconds();
-		ViewportWidget->PreviewPolygonColors(PolygonColorStroke->Part, PolygonColorStroke->GetColors());
-	}
 	return true;
 }
 
@@ -2990,8 +2302,8 @@ void FVoxelAssetToolkit::CreatePart()
 	FVoxelAssetEdit Edit;
 	Edit.Type = EVoxelAssetEdit::SetPart;
 	Edit.Part.Id = FGuid::NewGuid();
-	Edit.Part.Name = FName(*FString::Printf(TEXT("Part_%s"), *Edit.Part.Id.ToString(EGuidFormats::Digits).Left(8)));
-	ApplyEdits({Edit}, LOCTEXT("CreatePart", "Create Part"), false, [this, Id = Edit.Part.Id]()
+	Edit.Part.Name = FName(*FString::Printf(TEXT("Mesh_%s"), *Edit.Part.Id.ToString(EGuidFormats::Digits).Left(8)));
+	ApplyEdits({Edit}, LOCTEXT("CreatePart", "Create Mesh"), false, [this, Id = Edit.Part.Id]()
 	{
 		SelectedPart = Id;
 		SelectedKind = EVoxelAssetTreeKind::Part;
@@ -3023,20 +2335,7 @@ void FVoxelAssetToolkit::CreateClip()
 {
 	FVoxelAssetEdit Edit;
 	Edit.Type = EVoxelAssetEdit::SetClip;
-	Edit.Clip.Id = FGuid::NewGuid();
-	Edit.Clip.Name = FName(*FString::Printf(TEXT("Motion_%s"), *Edit.Clip.Id.ToString(EGuidFormats::Digits).Left(8)));
-	for (const FAnimationAuthoringBone& Bone : Asset->Data.Bones)
-	{
-		FAnimationAuthoringTrack Track;
-		Track.Bone = Bone.Id;
-		FAnimationAuthoringKey Start;
-		Start.LocalTransform = Bone.LocalTransform;
-		Track.Keys.Add(Start);
-		FAnimationAuthoringKey End = Start;
-		End.Frame = Edit.Clip.NumFrames;
-		Track.Keys.Add(End);
-		Edit.Clip.Tracks.Add(Track);
-	}
+	Edit.Clip = FAnimationAuthoring::MakeReferenceClip(Asset->Data.Bones);
 	ApplyEdits({Edit}, LOCTEXT("CreateClip", "Create Animation"), false, [this, Id = Edit.Clip.Id]()
 	{
 		SelectedClip = Id;
@@ -3106,6 +2405,16 @@ void FVoxelAssetToolkit::DeleteSelection()
 	case EVoxelAssetTreeKind::Pose:
 		Edit.Type = EVoxelAssetEdit::RemovePose;
 		break;
+	case EVoxelAssetTreeKind::RuntimeIK:
+		Edit.Type = EVoxelAssetEdit::RemoveRuntimeIKChain;
+		ApplyEdits({Edit}, LOCTEXT("RemoveRuntimeIKChainTransaction", "Remove Runtime IK Chain"), false,
+			[this]
+			{
+				SelectedKind = EVoxelAssetTreeKind::None;
+				SelectedGroupKind = EVoxelAssetTreeKind::None;
+				SelectedId.Invalidate();
+			});
+		return;
 	default:
 		Report(LOCTEXT("ChooseDeletion", "Select an item to delete."));
 		return;
@@ -3116,7 +2425,7 @@ void FVoxelAssetToolkit::DeleteSelection()
 bool FVoxelAssetToolkit::CanCopyPartSelection() const
 {
 	const FVoxelAssetPart* Part = SelectedKind == EVoxelAssetTreeKind::Part && SelectedId == SelectedPart ? FindPart() : nullptr;
-	return IsPixelMode() && Part && !Part->bVariableSizeVoxels && Part->Cuboids.IsEmpty();
+	return Part && !Part->bVariableSizeVoxels && Part->Cuboids.IsEmpty();
 }
 
 bool FVoxelAssetToolkit::CanPastePartSelection() const
@@ -3185,7 +2494,7 @@ void FVoxelAssetToolkit::DuplicateSelection()
 	}
 	else
 	{
-		Report(LOCTEXT("DuplicateSupportedTypes", "Duplicate supports parts, cells and animations. Use Details to create other items."));
+		Report(LOCTEXT("DuplicateSupportedTypes", "Duplicate supports meshes, cells and animations. Use Details to create other items."));
 		return;
 	}
 	ApplyEdits({Edit}, LOCTEXT("Duplicate", "Duplicate"));
@@ -3200,7 +2509,7 @@ void FVoxelAssetToolkit::CopySelection()
 	const FVoxelAssetPart* Part = FindPart();
 	if (!Part)
 	{
-		Report(LOCTEXT("ChoosePartOrCells", "Select a part or cells first."));
+		Report(LOCTEXT("ChoosePartOrCells", "Select a mesh or cells first."));
 		return;
 	}
 	if (!Part->Cuboids.IsEmpty())
@@ -3250,62 +2559,6 @@ void FVoxelAssetToolkit::PasteSelection()
 	ApplyEdits({Paste}, LOCTEXT("PasteCells", "Paste Cells"));
 }
 
-void FVoxelAssetToolkit::ToggleLock()
-{
-	FVoxelAssetEdit Edit;
-	switch (SelectedKind)
-	{
-	case EVoxelAssetTreeKind::Part:
-		if (const FVoxelAssetPart* Part = FindPart())
-		{
-			Edit.Type = EVoxelAssetEdit::SetPartLock;
-			Edit.Target = Part->Id;
-			Edit.bValue = !Part->bLocked;
-		}
-		break;
-	case EVoxelAssetTreeKind::Bone:
-		PrepareOperation(EVoxelAssetEdit::SetBone);
-		Edit = Operation->Edit;
-		Edit.Bone.bLocked = !Edit.Bone.bLocked;
-		break;
-	case EVoxelAssetTreeKind::Clip:
-		PrepareOperation(EVoxelAssetEdit::SetClip);
-		Edit = Operation->Edit;
-		Edit.Clip.bLocked = !Edit.Clip.bLocked;
-		break;
-	case EVoxelAssetTreeKind::Palette:
-		PrepareOperation(EVoxelAssetEdit::SetPalette);
-		Edit = Operation->Edit;
-		Edit.Palette.bLocked = !Edit.Palette.bLocked;
-		break;
-	case EVoxelAssetTreeKind::Socket:
-		PrepareOperation(EVoxelAssetEdit::SetSocket);
-		Edit = Operation->Edit;
-		Edit.Socket.bLocked = !Edit.Socket.bLocked;
-		break;
-	case EVoxelAssetTreeKind::Collision:
-		PrepareOperation(EVoxelAssetEdit::SetCollision);
-		Edit = Operation->Edit;
-		Edit.Collision.bLocked = !Edit.Collision.bLocked;
-		break;
-	case EVoxelAssetTreeKind::RuntimeIK:
-	{
-		Edit.Type = EVoxelAssetEdit::SetRuntimeIKChain;
-		const FVoxelAssetIKChain* Chain = Asset->Data.RuntimeIKChains.FindByPredicate([this](const FVoxelAssetIKChain& Entry) { return Entry.Id == SelectedId; });
-		if (!Chain) return;
-		Edit.RuntimeIKChain = *Chain;
-		Edit.RuntimeIKChain.bLocked = !Chain->bLocked;
-		ApplyEdits({Edit}, LOCTEXT("ToggleIKLock", "Toggle IK Lock"), true);
-		return;
-	}
-	default:
-		Report(LOCTEXT("NoLockField", "The selected item has no lock state."));
-		return;
-	}
-	ApplyEdits({Edit}, LOCTEXT("ToggleLock", "Toggle Lock"), true, {},
-		FVoxelAssetPresentationEdit{Edit.Type, Edit.Target, GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, bLocked)});
-}
-
 void FVoxelAssetToolkit::SelectConnected()
 {
 	const FVoxelAssetPart* Part = FindPart();
@@ -3320,8 +2573,11 @@ void FVoxelAssetToolkit::SelectConnected()
 	{
 		Selection = MoveTemp(Connected);
 		RememberSelection();
-		Operation->Edit.Selection = Selection;
-		Details->ForceRefresh();
+		if (!IsEditingDetailsProperty())
+		{
+			Operation->Edit.Selection = Selection;
+			Details->ForceRefresh();
+		}
 		ViewportWidget->RequestRedraw();
 	}
 	else
@@ -3417,37 +2673,6 @@ void FVoxelAssetToolkit::RemoveKey()
 	ApplyEdits({Edit}, LOCTEXT("RemoveKey", "Delete Animation Key"));
 }
 
-void FVoxelAssetToolkit::MoveKeys(bool bInCopy)
-{
-	if (!CanEditAnimationTrack())
-	{
-		return;
-	}
-	const FText Label = bInCopy ? LOCTEXT("CopyKeysTransaction", "Copy Keys") : LOCTEXT("MoveKeysTransaction", "Move Keys");
-	FVoxelAssetEdit Edit;
-	if (AnimationKeyLayer.IsValid())
-	{
-		Edit.Type = EVoxelAssetEdit::SetClip;
-		Edit.Clip = *FindClip();
-		FString Error;
-		if (!FAnimationAuthoring::MoveKeys(Edit.Clip, SelectedBone, KeyFirst, KeyLast, KeyOffset, bInCopy, Error, AnimationKeyLayer))
-		{
-			Report(Error);
-			return;
-		}
-	}
-	else
-	{
-		Edit.Type = bInCopy ? EVoxelAssetEdit::CopyKeys : EVoxelAssetEdit::MoveKeys;
-		Edit.Target = SelectedClip;
-		Edit.Secondary = SelectedBone;
-		Edit.Minimum.X = KeyFirst;
-		Edit.Maximum.X = KeyLast;
-		Edit.Count = KeyOffset;
-	}
-	ApplyEdits({Edit}, Label);
-}
-
 void FVoxelAssetToolkit::SavePose()
 {
 	CapturePose(FGuid());
@@ -3528,32 +2753,34 @@ void FVoxelAssetToolkit::SetFrame(double InFrame)
 void FVoxelAssetToolkit::AdvancePreview(float InDeltaSeconds)
 {
 	PollEdits();
+	if (GEditor && GEditor->PlayWorld)
+	{
+		bPlaying = false;
+		return;
+	}
 	const FAnimationAuthoringClip* Clip = FindClip();
 	if (!bPlaying || !Clip)
 	{
 		return;
 	}
-	const double EndFrame = Clip->bUsePlaybackRange ? Clip->PlaybackEndFrame : Clip->NumFrames;
-	const double RequestedFrame = CurrentFrame + static_cast<double>(InDeltaSeconds) * Clip->FrameRate * PlaybackRate;
-	const double NextFrame = FAnimationAuthoring::MapPlaybackFrame(*Clip, RequestedFrame);
-	if (!Clip->bLoop && RequestedFrame >= EndFrame)
-	{
-		bPlaying = false;
-	}
-	SetFrame(NextFrame);
+	SetFrame(FAnimationAuthoring::AdvancePlayback(*Clip, CurrentFrame, InDeltaSeconds, PlaybackRate, bPlaying));
+}
+
+bool FVoxelAssetToolkit::CanControlPlayback() const
+{
+	return GEditor && !GEditor->PlayWorld && !bStroke && !bBoneWidget && FindClip() != nullptr;
 }
 
 void FVoxelAssetToolkit::TogglePlayback()
 {
-	if (FindClip() && !bStroke && !bBoneWidget)
+	if (CanControlPlayback())
 	{
 		bPlaying = !bPlaying;
 		const FAnimationAuthoringClip* Clip = FindClip();
 		if (bPlaying && Clip)
 		{
-			const double StartFrame = Clip->bUsePlaybackRange ? Clip->PlaybackStartFrame : 0;
-			const double EndFrame = Clip->bUsePlaybackRange ? Clip->PlaybackEndFrame : Clip->NumFrames;
-			if (CurrentFrame < StartFrame || CurrentFrame >= EndFrame)
+			const double StartFrame = FAnimationAuthoring::GetPlaybackStartFrame(*Clip, CurrentFrame);
+			if (CurrentFrame != StartFrame)
 			{
 				SetFrame(StartFrame);
 			}
@@ -3577,10 +2804,17 @@ void FVoxelAssetToolkit::UpdatePoseParameters()
 	const int32 BoneIndex = Asset->Data.Bones.IndexOfByPredicate([this](const FAnimationAuthoringBone& InBone) { return InBone.Id == SelectedBone; });
 	if (BoneIndex != INDEX_NONE && FAnimationAuthoring::Evaluate(Asset->Data.Bones, FindClip(), CurrentFrame, Local, Component, Error))
 	{
-		Operation->Edit.Key.Frame = FMath::RoundToInt(CurrentFrame);
+		const int32 Frame = FMath::RoundToInt(CurrentFrame);
+		const FAnimationAuthoringClip* Clip = FindClip();
+		const FAnimationAuthoringTrack* Track = Clip ? Clip->Tracks.FindByPredicate(
+			[this](const FAnimationAuthoringTrack& Value) { return Value.Bone == SelectedBone; }) : nullptr;
+		const FAnimationAuthoringKey* Key = Track ? Track->Keys.FindByPredicate(
+			[Frame](const FAnimationAuthoringKey& Value) { return Value.Frame == Frame; }) : nullptr;
+		Operation->Edit.Key = Key ? *Key : FAnimationAuthoringKey();
+		Operation->Edit.Key.Frame = Frame;
 		Operation->Edit.Key.LocalTransform = Local[BoneIndex];
 		Operation->Edit.Frame = Operation->Edit.Key.Frame;
-		Details->ForceRefresh();
+		if (Operation->Edit.Type == EVoxelAssetEdit::SetKey) RefreshSelectionDetails();
 	}
 }
 
@@ -3620,7 +2854,7 @@ void FVoxelAssetToolkit::UpdateTimelineSummary()
 void FVoxelAssetToolkit::Validate()
 {
 	FString Error;
-	const bool bValid = FVoxelAssetEditing::ValidateForMode(Asset->Data, Asset->GetRenderMode(), Error) && FVoxelAssetEditing::ValidateManagedPaths(*Asset, Error);
+	const bool bValid = FVoxelAssetEditing::Validate(Asset->Data, Error) && FVoxelAssetEditing::ValidateManagedPaths(*Asset, Error);
 	Report(bValid ? LOCTEXT("SourceValidated", "Source validation passed.") : FText::FromString(Error));
 }
 
@@ -3661,7 +2895,7 @@ void FVoxelAssetToolkit::Build()
 	FVoxelAssetBuild BuildResult;
 	FString Error;
 	if (!FVoxelAssetBaker::Build(Asset->Data, Hash, FGuid::NewGuid(), [&Progress] { return Progress.ShouldCancel(); },
-		BuildResult, Error, Asset->GetRenderMode(), Asset->ThumbnailFraming))
+		BuildResult, Error, Asset->ThumbnailFraming))
 	{
 		Report(FText::Format(LOCTEXT("BuildIncomplete", "Build did not complete: {0}"), FText::FromString(Error)));
 		for (const FVoxelAssetProduct& Product : BuildResult.Products)
@@ -3700,6 +2934,7 @@ void FVoxelAssetToolkit::Build()
 		Report(FText::FromString(CleanupWarning));
 	}
 	SaveRecovery();
+	if (AssetDetails) AssetDetails->RequestForceRefresh();
 	Report(LOCTEXT("BuildCompleted", "Products and source build manifest saved."));
 	for (const FString& Warning : Asset->LastBuild.Warnings)
 	{
@@ -3722,7 +2957,7 @@ void FVoxelAssetToolkit::SaveAsset_Execute()
 		return;
 	}
 	FString Error;
-	if (!FVoxelAssetEditing::ValidateForMode(Asset->Data, Asset->GetRenderMode(), Error))
+	if (!FVoxelAssetEditing::Validate(Asset->Data, Error))
 	{
 		Report(Error);
 		return;
@@ -3779,6 +3014,7 @@ void FVoxelAssetToolkit::SaveAsset_Execute()
 		Asset->MarkPackageDirty();
 		Report(LOCTEXT("SourceSaveIncomplete", "Source save failed or was cancelled. You can continue editing and retry."));
 	}
+	if (AssetDetails) AssetDetails->RequestForceRefresh();
 }
 
 void FVoxelAssetToolkit::SaveAssetAs_Execute()
@@ -3791,7 +3027,7 @@ void FVoxelAssetToolkit::SaveAssetAs_Execute()
 		return;
 	}
 	FString Error;
-	if (!FVoxelAssetEditing::ValidateForMode(Asset->Data, Asset->GetRenderMode(), Error))
+	if (!FVoxelAssetEditing::Validate(Asset->Data, Error))
 	{
 		Report(Error);
 		return;
@@ -3814,21 +3050,48 @@ bool FVoxelAssetToolkit::IsSaveAssetAsVisible() const
 	return true;
 }
 
+UObject* FVoxelAssetToolkit::ChooseTransferAsset(UClass& Type, const FText& Title)
+{
+	if (!CanModify()) return nullptr;
+	const FGuid Revision = Asset->Revision;
+	const FString Filename = AssetAuthoringTransfer::ChooseImportFile(Title, FPaths::ProjectContentDir(),
+		TEXT("Unreal Asset (*.uasset)|*.uasset"));
+	if (Filename.IsEmpty() || !CanModify() || Revision != Asset->Revision) return nullptr;
+	FString PackageName;
+	if (!FPackageName::TryConvertFilenameToLongPackageName(Filename, PackageName) ||
+		!FPackageName::DoesPackageExist(PackageName))
+	{
+		Report(LOCTEXT("InvalidTransferAssetPackage", "Select an Unreal asset from this project's mounted Content folders."));
+		return nullptr;
+	}
+	TArray<FAssetData> PackageAssets;
+	FAssetRegistryModule::GetRegistry().GetAssetsByPackageName(FName(*PackageName), PackageAssets);
+	const FAssetData* Entry = PackageAssets.FindByPredicate([&Type](const FAssetData& Candidate)
+	{
+		return Candidate.AssetClassPath == Type.GetClassPathName();
+	});
+	UObject* Object = Entry ? Entry->GetAsset() : nullptr;
+	if (!Object)
+	{
+		Report(FText::Format(LOCTEXT("WrongTransferAssetClass", "The selected file does not contain a {0} asset."), Type.GetDisplayNameText()));
+	}
+	return Object;
+}
+
 void FVoxelAssetToolkit::ImportSkeleton()
 {
-	if (!SkeletonImport || !CanModify())
-	{
-		Report(LOCTEXT("ChooseImportSkeleton", "Select a Skeleton asset to import."));
-		return;
-	}
+	if (!CanModify()) return;
 	if (!Asset->Data.Bones.IsEmpty())
 	{
 		Report(LOCTEXT("ImportNeedsEmptySkeleton", "Skeleton import requires an empty source skeleton. Edit existing bones and dependencies individually."));
 		return;
 	}
+	USkeleton* Skeleton = Cast<USkeleton>(ChooseTransferAsset(*USkeleton::StaticClass(),
+		LOCTEXT("ChooseSkeletonFile", "Select an Unreal Skeleton")));
+	if (!Skeleton) return;
 	TArray<FAnimationAuthoringBone> Bones;
 	FString Error;
-	if (!FVoxelAssetBaker::ImportSkeleton(*SkeletonImport, Bones, Error))
+	if (!FVoxelAssetBaker::ImportSkeleton(*Skeleton, Bones, Error))
 	{
 		Report(Error);
 		return;
@@ -3843,22 +3106,20 @@ void FVoxelAssetToolkit::ImportSkeleton()
 	}
 	FVoxelAssetEdit SkeletonEdit;
 	SkeletonEdit.Type = EVoxelAssetEdit::SetSkeleton;
-	SkeletonEdit.Skeleton = SkeletonImport;
+	SkeletonEdit.Skeleton = Skeleton;
 	Edits.Add(SkeletonEdit);
 	ApplyEdits(Edits, LOCTEXT("ImportSkeletonTransaction", "Import Skeleton"));
 }
 
 void FVoxelAssetToolkit::ImportSequence()
 {
-	if (!SequenceImport || !CanModify())
-	{
-		Report(LOCTEXT("ChooseImportSequence", "Select an animation to import as an editable copy."));
-		return;
-	}
+	UAnimSequence* Sequence = Cast<UAnimSequence>(ChooseTransferAsset(*UAnimSequence::StaticClass(),
+		LOCTEXT("ChooseAnimationFile", "Select an Unreal Animation Sequence")));
+	if (!Sequence) return;
 	FVoxelAssetEdit Edit;
 	Edit.Type = EVoxelAssetEdit::SetClip;
 	FString Error;
-	if (!FVoxelAssetBaker::ImportSequence(*SequenceImport, Asset->Data.Bones, Edit.Clip, Error))
+	if (!FVoxelAssetBaker::ImportSequence(*Sequence, Asset->Data.Bones, Edit.Clip, Error))
 	{
 		Report(Error);
 		return;
@@ -3866,124 +3127,111 @@ void FVoxelAssetToolkit::ImportSequence()
 	ApplyEdits({Edit}, LOCTEXT("ImportAnimationTransaction", "Import Animation"));
 }
 
-bool FVoxelAssetToolkit::CanAccessPolygonWeights(bool bInModify) const
-{
-	const FVoxelAssetPart* Part = FindPart();
-	return !IsPixelMode() && SelectedKind == EVoxelAssetTreeKind::Part && Part && !Part->PolygonSurface.Indices.IsEmpty() &&
-		!Asset->Data.Bones.IsEmpty() && (!bInModify || CanEditPart());
-}
-
 TSharedRef<SWidget> FVoxelAssetToolkit::BuildTransferMenu()
 {
 	FMenuBuilder Menu(true, nullptr);
 	const FCanExecuteAction CanEdit = FCanExecuteAction::CreateSP(this, &FVoxelAssetToolkit::CanModify);
-	
-	Menu.AddMenuEntry(LOCTEXT("ImportPackage", "Import Package…"), LOCTEXT("ImportPackageTip", "Choose a folder containing manifest.json."),
-		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportTransfer, true), CanEdit));
+	AssetAuthoringTransfer::BeginImport(Menu);
+	Menu.AddMenuEntry(LOCTEXT("ImportPackage", "Import Package…"),
+		LOCTEXT("ImportPackageTip", "Import a .voxelpkg file, a legacy voxel snapshot, or a voxel transfer manifest."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportTransfer), CanEdit));
+	Menu.AddMenuEntry(LOCTEXT("ImportSkeleton", "Import Skeleton…"), LOCTEXT("ImportSkeletonTip", "Select an Unreal Skeleton file."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportSkeleton), CanEdit));
+	Menu.AddMenuEntry(LOCTEXT("ImportSequence", "Import Animation…"), LOCTEXT("ImportSequenceTip", "Select an Unreal Animation Sequence file."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportSequence), CanEdit));
+	Menu.AddMenuEntry(LOCTEXT("ImportReferenceImageMenu", "Import Image…"), LOCTEXT("ImportReferenceImageTip", "Select a PNG or JPEG reference image."),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportReferenceImage, FGuid()), CanEdit));
+	Menu.EndSection();
+
+	AssetAuthoringTransfer::BeginExport(Menu);
 	const FVoxelAssetPart* Part = SelectedKind == EVoxelAssetTreeKind::Part ? FindPart() : nullptr;
-	if (Part && (IsPixelMode() ? !Part->Cells.IsEmpty() || !Part->Cuboids.IsEmpty() : !Part->PolygonSurface.Indices.IsEmpty()))
+	if (Part && (!Part->Cells.IsEmpty() || !Part->Cuboids.IsEmpty()))
 	{
-		Menu.AddMenuEntry(LOCTEXT("ExportPartPackage", "Export Selected Part…"), LOCTEXT("ExportPartPackageTip", "Write a package for this part in its local coordinates."),
+		Menu.AddMenuEntry(LOCTEXT("ExportPartPackage", "Export Selected Mesh…"), LOCTEXT("ExportPartPackageTip", "Write a package for this mesh in its local coordinates."),
 			FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ExportTransfer, false)));
 	}
-	Menu.AddMenuEntry(LOCTEXT("ExportWholePackage", "Export Whole Asset…"), LOCTEXT("ExportWholePackageTip", "Write a package containing the asset's authoring data."),
+	Menu.AddMenuEntry(LOCTEXT("ExportWholePackage", "Export Whole Asset…"), LOCTEXT("ExportWholePackageTip", "Write the full authoring source to one .voxelpkg file."),
 		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ExportTransfer, true)));
-	Menu.AddMenuEntry(LOCTEXT("ImportLegacyFile", "Import Legacy File…"),
-		LOCTEXT("ImportLegacyFileTip", "Read an older source file, or a surface or weight file for the selected part."),
-		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FVoxelAssetToolkit::ImportTransfer, false), CanEdit));
-
-	Menu.BeginSection(TEXT("UEAssets"), LOCTEXT("ImportUEAssets", "UE Assets"));
-	Menu.AddWidget(
-		SNew(SBox).MinDesiredWidth(480.0f)
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().FillWidth(1.0f)
-				[
-					SNew(SObjectPropertyEntryBox).AllowedClass(USkeleton::StaticClass())
-					.ObjectPath_Lambda([this] { return GetPathNameSafe(SkeletonImport); })
-					.OnObjectChanged_Lambda([this](const FAssetData& InAssetData) { SkeletonImport = Cast<USkeleton>(InAssetData.GetAsset()); })
-				]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
-				[
-					SNew(SButton).Text(LOCTEXT("ImportSkeleton", "Import Skeleton"))
-					.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
-					.OnClicked_Lambda([this]
-					{
-						ImportSkeleton();
-						return FReply::Handled();
-					})
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().FillWidth(1.0f)
-				[
-					SNew(SObjectPropertyEntryBox).AllowedClass(UAnimSequence::StaticClass())
-					.ObjectPath_Lambda([this] { return GetPathNameSafe(SequenceImport); })
-					.OnObjectChanged_Lambda([this](const FAssetData& InAssetData) { SequenceImport = Cast<UAnimSequence>(InAssetData.GetAsset()); })
-				]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
-				[
-					SNew(SButton).Text(LOCTEXT("ImportSequence", "Import Animation"))
-					.IsEnabled(this, &FVoxelAssetToolkit::CanModify)
-					.OnClicked_Lambda([this]
-					{
-						ImportSequence();
-						return FReply::Handled();
-					})
-				]
-			]
-		], FText::GetEmpty());
 	Menu.EndSection();
+
 	return Menu.MakeWidget();
 }
 
-void FVoxelAssetToolkit::ImportTransfer(bool bInPackage)
+void FVoxelAssetToolkit::ImportReferenceImage(FGuid InReference)
+{
+	if (!CanModify()) return;
+	IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+	if (!Desktop)
+	{
+		Report(LOCTEXT("ReferenceDialogUnavailable", "File dialog is unavailable."));
+		return;
+	}
+	const FGuid Revision = Asset->Revision;
+	TArray<FString> Files;
+	if (!Desktop->OpenFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr),
+		LOCTEXT("SelectReferenceImage", "Select a reference image").ToString(), FString(), FString(),
+		TEXT("Image (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg"), 0, Files) || Files.IsEmpty() || !CanModify() || Revision != Asset->Revision)
+	{
+		return;
+	}
+	FVoxelAssetEdit Edit;
+	Edit.Type = EVoxelAssetEdit::SetReference;
+	if (InReference.IsValid())
+	{
+		const FVoxelAssetReference* Existing = Asset->Data.References.FindByPredicate([InReference](const FVoxelAssetReference& Reference)
+		{
+			return Reference.Id == InReference;
+		});
+		if (!Existing) return;
+		Edit.Reference = *Existing;
+	}
+	else
+	{
+		Edit.Reference.Id = FGuid::NewGuid();
+	}
+
+	FString Error;
+	if (!AssetSourceTextureEditor::ReadImageFile(Files[0], Edit.Reference.EmbeddedTexture, Error))
+	{
+		Report(Error);
+		return;
+	}
+	Edit.Reference.Texture.Reset();
+	if (!InReference.IsValid())
+	{
+		const FAssetSourceTexture& Image = Edit.Reference.EmbeddedTexture;
+		const double Scale = 100.0 / FMath::Max(Image.Width, Image.Height);
+		Edit.Reference.SizeCm = FVector2D(Image.Width * Scale, Image.Height * Scale);
+	}
+	const FGuid Id = Edit.Reference.Id;
+	ApplyEdits({Edit}, LOCTEXT("ImportReferenceImageTransaction", "Import Reference Image"), false,
+		[this, Id]
+		{
+			SelectedKind = EVoxelAssetTreeKind::Reference;
+			SelectedId = Id;
+		});
+}
+
+void FVoxelAssetToolkit::ImportTransfer()
 {
 	if (!CanModify())
 	{
 		return;
 	}
-	IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
-	if (!Desktop)
+	if (!FDesktopPlatformModule::Get())
 	{
 		Report(LOCTEXT("TransferDialogUnavailable", "File dialog is unavailable."));
 		return;
 	}
 	const FGuid Revision = Asset->Revision;
-	const FGuid Part = SelectedKind == EVoxelAssetTreeKind::Part ? SelectedId : FGuid();
-	const FString Directory = GetTransferDirectory();
-	const void* Parent = FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr);
-	FString Input;
-	if (bInPackage)
-	{
-		if (!Desktop->OpenDirectoryDialog(Parent, LOCTEXT("ChooseTransferPackage", "Choose a package folder").ToString(), Directory, Input))
-		{
-			return;
-		}
-	}
-	else
-	{
-		TArray<FString> Files;
-		if (!Desktop->OpenFileDialog(Parent, LOCTEXT("ChooseLegacyFile", "Choose an older source or part file").ToString(),
-			Directory, FString(), TEXT("Older voxel files (*.json;*.vxsnap)|*.json;*.vxsnap"), 0, Files) || Files.IsEmpty())
-		{
-			return;
-		}
-		Input = Files[0];
-	}
-	if (!CanModify())
+	const FString Input = AssetAuthoringTransfer::ChooseImportFile(LOCTEXT("ChooseTransferPackage", "Import Voxel Package"),
+		GetTransferDirectory(), TEXT("Voxel Packages and Legacy Files (*.voxelpkg;*.vxsnap;*.json)|*.voxelpkg;*.vxsnap;*.json"));
+	if (Input.IsEmpty() || !CanModify())
 	{
 		return;
 	}
 	FString Error;
-	const bool bImported = bInPackage ? FVoxelAssetEditing::ImportTransferPackage(*Asset, Revision, Input, Error)
-		: FVoxelAssetEditing::ImportTransferFile(*Asset, Revision, Part, Input, Error);
-	if (!bImported)
+	if (!FVoxelAssetEditing::ImportTransferFile(*Asset, Revision, Input, Error))
 	{
 		Report(Error);
 		return;
@@ -4004,15 +3252,45 @@ void FVoxelAssetToolkit::ExportTransfer(bool bInWholeAsset)
 		Report(LOCTEXT("TransferDialogUnavailable", "File dialog is unavailable."));
 		return;
 	}
-	const FVoxelAssetPart* Part = !bInWholeAsset && SelectedKind == EVoxelAssetTreeKind::Part ? FindPart() : nullptr;
-	if (!bInWholeAsset && (!Part || (IsPixelMode() ? Part->Cells.IsEmpty() && Part->Cuboids.IsEmpty() : Part->PolygonSurface.Indices.IsEmpty())))
+	const void* Parent = FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr);
+	if (bInWholeAsset)
+	{
+		FString Base = FPaths::MakeValidFileName(Asset->Data.Name.ToString());
+		if (Base.IsEmpty())
+		{
+			Base = TEXT("VoxelAsset");
+		}
+		TArray<FString> Files;
+		if (!Desktop->SaveFileDialog(Parent, LOCTEXT("SaveWholePackage", "Export Voxel Package").ToString(), GetTransferDirectory(),
+			Base + TEXT(".voxelpkg"), TEXT("Voxel Package (*.voxelpkg)|*.voxelpkg"), 0, Files) || Files.IsEmpty())
+		{
+			return;
+		}
+		FString Filename = Files[0];
+		if (FPaths::GetExtension(Filename).IsEmpty())
+		{
+			Filename += TEXT(".voxelpkg");
+		}
+		FString Error;
+		if (!FVoxelAssetEditing::ExportWholeAssetPackage(*Asset, Filename, Error))
+		{
+			Report(Error);
+			return;
+		}
+		LastTransferDirectory = FPaths::GetPath(FPaths::ConvertRelativePathToFull(Filename));
+		Report(FText::Format(LOCTEXT("TransferExported", "Package exported to {0}."), FText::FromString(Filename)));
+		return;
+	}
+
+	const FVoxelAssetPart* Part = SelectedKind == EVoxelAssetTreeKind::Part ? FindPart() : nullptr;
+	if (!Part || (Part->Cells.IsEmpty() && Part->Cuboids.IsEmpty()))
 	{
 		return;
 	}
-	const FGuid PartId = Part ? Part->Id : FGuid();
-	const FString Name = Part ? Asset->Data.Name.ToString() + TEXT("-") + Part->Name.ToString() : Asset->Data.Name.ToString();
+	const FGuid PartId = Part->Id;
+	const FString Name = Asset->Data.Name.ToString() + TEXT("-") + Part->Name.ToString();
 	FString ParentDirectory;
-	if (!Desktop->OpenDirectoryDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr),
+	if (!Desktop->OpenDirectoryDialog(Parent,
 		LOCTEXT("ChooseTransferDestination", "Choose where to create the package").ToString(), GetTransferDirectory(), ParentDirectory))
 	{
 		return;
@@ -4049,6 +3327,13 @@ void FVoxelAssetToolkit::Refresh(bool bInRefreshViewport)
 		return;
 	}
 	TGuardValue<bool> Guard(bRefreshing, true);
+	if (AssetDetails && (AssetDetailsRevision != Asset->Revision || AssetDetailsBuild != Asset->LastBuild.Id || bAssetDetailsBuildSaved != Asset->LastBuild.bSaved))
+	{
+		AssetDetailsRevision = Asset->Revision;
+		AssetDetailsBuild = Asset->LastBuild.Id;
+		bAssetDetailsBuildSaved = Asset->LastBuild.bSaved;
+		AssetDetails->RequestForceRefresh();
+	}
 	if (Candidate.IsSet() && CandidateSourceRevision != Asset->Revision)
 	{
 		Candidate.Reset();
@@ -4056,7 +3341,10 @@ void FVoxelAssetToolkit::Refresh(bool bInRefreshViewport)
 		CandidateSourceRevision.Invalidate();
 	}
 	RebuildTree();
-	RebuildAnimationTracks();
+	if (AnimationTimeline)
+	{
+		AnimationTimeline->RefreshTracks();
+	}
 	Selection = PreferredSelectionPart == SelectedPart ? PreferredSelection : TArray<FIntVector>();
 	if (const FVoxelAssetPart* Part = FindPart())
 	{
@@ -4085,7 +3373,7 @@ void FVoxelAssetToolkit::Refresh(bool bInRefreshViewport)
 	UpdateTimelineSummary();
 	if (ViewportWidget && bInRefreshViewport)
 	{
-		ViewportWidget->SetData(GetDisplayedData(), Asset->GetRenderMode());
+		ViewportWidget->SetData(GetDisplayedData());
 		ViewportWidget->RefreshWeights();
 		ViewportWidget->SetPose(bAnimationPreview ? SelectedClip : FGuid(), bAnimationPreview ? CurrentFrame : 0.0);
 	}
@@ -4354,7 +3642,7 @@ bool FVoxelAssetToolkit::ApplyBoneWidgetDelta(const FVector& InDrag, const FRota
 	}
 	BoneWidgetTransform = NextTransform;
 	BoneWidgetCandidate = MoveTemp(Preview);
-	ViewportWidget->SetData(BoneWidgetCandidate.GetValue(), Asset->GetRenderMode());
+	ViewportWidget->SetData(BoneWidgetCandidate.GetValue());
 	ViewportWidget->SetPose(BoneWidgetClip, CurrentFrame);
 	return true;
 }
@@ -4391,11 +3679,6 @@ bool FVoxelAssetToolkit::CanModify() const
 bool FVoxelAssetToolkit::CanEditSettings() const
 {
 	return Asset && !bStroke && !bBoneWidget && !bBuilding && !EditTask;
-}
-
-bool FVoxelAssetToolkit::IsPixelMode() const
-{
-	return Asset && Asset->GetRenderMode() == EVoxelAssetRenderMode::Pixel;
 }
 
 bool FVoxelAssetToolkit::CanEditPart() const
@@ -4473,38 +3756,6 @@ void FVoxelAssetToolkit::BeginStroke(const FVector& InOrigin, const FVector& InD
 			return;
 		}
 	}
-	if (!IsPixelMode())
-	{
-		if (Tool == EVoxelAssetTool::Weight || Tool == EVoxelAssetTool::Paint)
-		{
-			if (!bInBoxSelect)
-			{
-				if (Tool == EVoxelAssetTool::Weight)
-				{
-					BeginPolygonWeightStroke(InOrigin, InDirection);
-				}
-				else
-				{
-					BeginPolygonColorStroke(InOrigin, InDirection);
-				}
-			}
-			return;
-		}
-		const FGuid Part = ViewportWidget->PickPolygonSurface(InOrigin, InDirection).Part;
-		if (Part.IsValid())
-		{
-			SelectedPart = Part;
-			SelectedKind = EVoxelAssetTreeKind::Part;
-			SelectedId = Part;
-			AnimationKeyLayer.Invalidate();
-			Selection.Reset();
-			RememberSelection();
-			RebuildTree();
-			PrepareOperation(EVoxelAssetEdit::SetPart);
-			ViewportWidget->RequestRedraw();
-		}
-		return;
-	}
 	if (bAnimationPreview)
 	{
 		Report(LOCTEXT("AnimationPreviewModeling", "Animation preview is active. Select a modeling tool to edit voxels in the reference pose."));
@@ -4530,7 +3781,7 @@ void FVoxelAssetToolkit::BeginStroke(const FVector& InOrigin, const FVector& InD
 		const bool bTargetVariable = Target->bVariableSizeVoxels || !Target->Cuboids.IsEmpty();
 		if (bVariableSizeBrush != bTargetVariable)
 		{
-			const FText Message = FText::Format(LOCTEXT("BrushPartModeMismatch", "The brush uses {0}. Part {1} uses {2}. Change the brush mode to draw on this part."),
+			const FText Message = FText::Format(LOCTEXT("BrushPartModeMismatch", "The brush uses {0}. Mesh {1} uses {2}. Change the brush mode to draw on this mesh."),
 				VoxelModeLabel(bVariableSizeBrush), FText::FromName(Target->Name), VoxelModeLabel(bTargetVariable));
 			Report(Message);
 			FNotificationInfo Notification(Message);
@@ -4564,7 +3815,7 @@ void FVoxelAssetToolkit::BeginStroke(const FVector& InOrigin, const FVector& InD
 	{
 		if (Part->bVariableSizeVoxels || !Part->Cuboids.IsEmpty())
 		{
-			Report(LOCTEXT("WeightRequiresFixedGrid", "Weight Paint requires a fixed-grid part."));
+			Report(LOCTEXT("WeightRequiresFixedGrid", "Weight Paint requires a fixed-grid mesh."));
 			return;
 		}
 		const FAnimationAuthoringBone* Bone = Asset->Data.Bones.FindByPredicate([this](const FAnimationAuthoringBone& InBone) { return InBone.Id == SelectedBone; });
@@ -4576,7 +3827,7 @@ void FVoxelAssetToolkit::BeginStroke(const FVector& InOrigin, const FVector& InD
 	}
 	if (Part->bLocked && !bInBoxSelect)
 	{
-		Report(LOCTEXT("PartLocked", "The part is locked. Unlock it before editing."));
+		Report(LOCTEXT("PartLocked", "The mesh is locked. Unlock it before editing."));
 		return;
 	}
 	bStroke = true;
@@ -4607,16 +3858,6 @@ void FVoxelAssetToolkit::ContinueStroke(const FVector& InOrigin, const FVector& 
 	if (!bStroke || Asset->Revision != StrokeRevision)
 	{
 		EndStroke(true);
-		return;
-	}
-	if (PolygonWeightStroke)
-	{
-		ContinuePolygonWeightStroke(InOrigin, InDirection);
-		return;
-	}
-	if (PolygonColorStroke)
-	{
-		bPolygonColorPreviewPending |= PolygonColorStroke->Paint(ViewportWidget->PickPolygonSurface(InOrigin, InDirection));
 		return;
 	}
 	FGuid PartId;
@@ -4771,7 +4012,7 @@ void FVoxelAssetToolkit::StageStroke(bool bInFinal)
 		if (bStrokeValid)
 		{
 			StrokeCandidate = MoveTemp(Preview);
-			ViewportWidget->SetData(StrokeCandidate.GetValue(), Asset->GetRenderMode());
+			ViewportWidget->SetData(StrokeCandidate.GetValue());
 		}
 		else Report(FText::FromString(Error));
 		return;
@@ -4862,44 +4103,8 @@ void FVoxelAssetToolkit::StageStroke(bool bInFinal)
 					}
 				}
 				const float NewWeight = FMath::Lerp(OldWeight, WeightTarget, WeightStrength * StrokeWeightFalloff.FindRef(Position));
-				Cell.Weights.RemoveAll([this](const FVoxelAssetWeight& InWeight) { return InWeight.Bone == SelectedBone; });
-				Cell.Weights.Sort([](const FVoxelAssetWeight& Left, const FVoxelAssetWeight& Right)
-				{
-					return Left.Weight == Right.Weight ? Left.Bone.ToString() < Right.Bone.ToString() : Left.Weight > Right.Weight;
-				});
-				if (Cell.Weights.Num() > 3)
-				{
-					Cell.Weights.SetNum(3);
-				}
-				float OtherTotal = 0.0f;
-				for (const FVoxelAssetWeight& Weight : Cell.Weights)
-				{
-					OtherTotal += Weight.Weight;
-				}
-				if (OtherTotal <= UE_SMALL_NUMBER)
-				{
-					// No second influence exists to receive removed weight. Preserve a valid binding.
-					Cell.Weights.Reset();
-					FVoxelAssetWeight Weight;
-					Weight.Bone = SelectedBone;
-					Weight.Weight = 1.0f;
-					Cell.Weights.Add(Weight);
-				}
-				else
-				{
-					for (FVoxelAssetWeight& Weight : Cell.Weights)
-					{
-						Weight.Weight *= (1.0f - NewWeight) / OtherTotal;
-					}
-					Cell.Weights.RemoveAll([](const FVoxelAssetWeight& InWeight) { return InWeight.Weight <= UE_SMALL_NUMBER; });
-					if (NewWeight > UE_SMALL_NUMBER)
-					{
-						FVoxelAssetWeight Weight;
-						Weight.Bone = SelectedBone;
-						Weight.Weight = NewWeight;
-						Cell.Weights.Add(Weight);
-					}
-				}
+				AssetWeightBrush::Redistribute(Cell.Weights, SelectedBone, NewWeight, 3, UE_SMALL_NUMBER,
+					[](const FGuid& Left, const FGuid& Right) { return Left.ToString() < Right.ToString(); });
 			}
 			else
 			{
@@ -4923,7 +4128,7 @@ void FVoxelAssetToolkit::StageStroke(bool bInFinal)
 	if (bStrokeValid)
 	{
 		StrokeCandidate = MoveTemp(Preview);
-		ViewportWidget->SetData(StrokeCandidate.GetValue(), Asset->GetRenderMode());
+		ViewportWidget->SetData(StrokeCandidate.GetValue());
 	}
 	else
 	{
@@ -4936,16 +4141,6 @@ void FVoxelAssetToolkit::EndStroke(bool bInCancel)
 {
 	if (!bStroke)
 	{
-		return;
-	}
-	if (PolygonWeightStroke)
-	{
-		EndPolygonWeightStroke(bInCancel);
-		return;
-	}
-	if (PolygonColorStroke)
-	{
-		EndPolygonColorStroke(bInCancel);
 		return;
 	}
 	if (!bInCancel && !bBoxSelect && Asset && Asset->Revision == StrokeRevision)
@@ -5007,8 +4202,11 @@ void FVoxelAssetToolkit::EndStroke(bool bInCancel)
 			}
 		}
 		RememberSelection();
-		Operation->Edit.Selection = Selection;
-		Details->ForceRefresh();
+		if (!IsEditingDetailsProperty())
+		{
+			Operation->Edit.Selection = Selection;
+			Details->ForceRefresh();
+		}
 	}
 	else if (!bInCancel && bRevisionMatches && bStrokeValid)
 	{
@@ -5047,157 +4245,11 @@ void FVoxelAssetToolkit::EndStroke(bool bInCancel)
 	bBoxSelect = false;
 	if (ViewportWidget && Asset)
 	{
-		ViewportWidget->SetData(GetDisplayedData(), Asset->GetRenderMode());
+		ViewportWidget->SetData(GetDisplayedData());
 		ViewportWidget->RefreshWeights();
 		ViewportWidget->RequestRedraw();
 	}
 	RebuildTree();
-}
-
-void FVoxelAssetToolkit::BeginPolygonWeightStroke(const FVector& InOrigin, const FVector& InDirection)
-{
-	if (bAnimationPreview)
-	{
-		Report(LOCTEXT("PolygonBrushReferencePose", "Choose Weight Paint again to return to the reference pose before painting."));
-		return;
-	}
-	const FVoxelAssetPart* Part = FindPart();
-	if (!Part || Part->bLocked || Part->PolygonSurface.Indices.IsEmpty())
-	{
-		Report(LOCTEXT("PolygonBrushPart", "Select an unlocked polygon part before painting vertex weights."));
-		return;
-	}
-	const FAnimationAuthoringBone* Bone = Asset->Data.Bones.FindByPredicate([this](const FAnimationAuthoringBone& Entry) { return Entry.Id == SelectedBone; });
-	if (!Bone || Bone->bLocked)
-	{
-		Report(LOCTEXT("WeightBoneLocked", "Select an unlocked bone before painting weights."));
-		return;
-	}
-	const FVoxelAssetPolygonHit Hit = ViewportWidget->PickPolygonSurface(InOrigin, InDirection);
-	FTransform PartTransform;
-	if (Hit.Part != Part->Id || !ViewportWidget->GetPartTransform(Part->Id, PartTransform))
-	{
-		return;
-	}
-	TSet<FGuid> LockedBones;
-	for (const FAnimationAuthoringBone& Entry : Asset->Data.Bones)
-	{
-		if (Entry.bLocked)
-		{
-			LockedBones.Add(Entry.Id);
-		}
-	}
-	PolygonWeightStroke = MakeUnique<FVoxelAssetPolygonWeightStroke>(Part->PolygonSurface, PartTransform, Part->Id, Bone->Id,
-		MoveTemp(LockedBones), PolygonWeightBrushRadiusCm, WeightTarget, WeightStrength);
-	bStroke = true;
-	StrokeRevision = Asset->Revision;
-	LastPolygonWeightPreviewAt = 0.0;
-	bPolygonWeightPreviewPending = PolygonWeightStroke->Paint(Hit);
-}
-
-void FVoxelAssetToolkit::ContinuePolygonWeightStroke(const FVector& InOrigin, const FVector& InDirection)
-{
-	const FVoxelAssetPolygonHit Hit = ViewportWidget->PickPolygonSurface(InOrigin, InDirection);
-	bPolygonWeightPreviewPending |= PolygonWeightStroke->Paint(Hit);
-}
-
-void FVoxelAssetToolkit::EndPolygonWeightStroke(bool bInCancel)
-{
-	TUniquePtr<FVoxelAssetPolygonWeightStroke> Stroke = MoveTemp(PolygonWeightStroke);
-	bStroke = false;
-	bPolygonWeightPreviewPending = false;
-	if (!bInCancel && Asset && Asset->Revision == StrokeRevision && !Stroke->GetWeights().IsEmpty())
-	{
-		FVoxelAssetData CandidateData = Asset->Data;
-		FVoxelAssetPart* Part = CandidateData.Parts.FindByPredicate([&Stroke](const FVoxelAssetPart& Entry) { return Entry.Id == Stroke->Part; });
-		if (Part)
-		{
-			Stroke->Apply(Part->PolygonSurface);
-			Stroke.Reset();
-			FString Error;
-			bool bCommitted = false;
-			{
-				TGuardValue<bool> Guard(bRefreshing, true);
-				bCommitted = FVoxelAssetEditing::Commit(*Asset, StrokeRevision, CandidateData, LOCTEXT("PolygonWeightStroke", "Paint Vertex Weights"), Error);
-			}
-			if (bCommitted)
-			{
-				SaveRecovery();
-				Refresh();
-				return;
-			}
-			Report(Error);
-		}
-	}
-	if (ViewportWidget)
-	{
-		ViewportWidget->RefreshWeights();
-	}
-}
-
-void FVoxelAssetToolkit::BeginPolygonColorStroke(const FVector& InOrigin, const FVector& InDirection)
-{
-	if (bAnimationPreview)
-	{
-		Report(LOCTEXT("PolygonColorReferencePose", "Choose Paint again to return to the reference pose before painting."));
-		return;
-	}
-	const FVoxelAssetPart* Part = FindPart();
-	if (!Part || Part->bLocked || Part->PolygonSurface.Indices.IsEmpty())
-	{
-		Report(LOCTEXT("PolygonColorPart", "Select an unlocked polygon part before painting colors."));
-		return;
-	}
-	const FVoxelAssetPalette* Palette = Asset->Data.Palette.FindByPredicate([this](const FVoxelAssetPalette& Entry) { return Entry.Id == SelectedPalette; });
-	if (!Palette)
-	{
-		Report(LOCTEXT("PolygonColorMissingPalette", "Select a paint color in Tool Settings."));
-		return;
-	}
-	const FVoxelAssetPolygonHit Hit = ViewportWidget->PickPolygonSurface(InOrigin, InDirection);
-	FTransform Transform;
-	if (Hit.Part != Part->Id || !ViewportWidget->GetPartTransform(Part->Id, Transform))
-	{
-		return;
-	}
-	PolygonColorStroke = MakeUnique<FVoxelAssetPolygonColorStroke>(Part->PolygonSurface, Transform, Part->Id,
-		PolygonColorBrushRadiusCm, PolygonColorBrushStrength, Palette->Color);
-	bStroke = true;
-	StrokeRevision = Asset->Revision;
-	LastPolygonColorPreviewAt = 0.0;
-	bPolygonColorPreviewPending = PolygonColorStroke->Paint(Hit);
-}
-
-void FVoxelAssetToolkit::EndPolygonColorStroke(bool bInCancel)
-{
-	TUniquePtr<FVoxelAssetPolygonColorStroke> Stroke = MoveTemp(PolygonColorStroke);
-	bStroke = false;
-	bPolygonColorPreviewPending = false;
-	if (!bInCancel && Asset && Asset->Revision == StrokeRevision && !Stroke->GetColors().IsEmpty())
-	{
-		FString Error;
-		bool bCommitted;
-		{
-			TGuardValue<bool> Guard(bRefreshing, true);
-			bCommitted = FVoxelAssetEditing::CommitPolygonColors(*Asset, StrokeRevision, Stroke->Part,
-				Stroke->GetColors(), LOCTEXT("PolygonColorStroke", "Paint Vertex Colors"), Error);
-		}
-		if (bCommitted)
-		{
-			SaveRecovery();
-			Refresh();
-			if (ViewportWidget)
-			{
-				ViewportWidget->PreviewPolygonColors(Stroke->Part, Stroke->GetColors());
-			}
-			return;
-		}
-		Report(Error);
-	}
-	if (ViewportWidget)
-	{
-		ViewportWidget->RefreshWeights();
-	}
 }
 
 #undef LOCTEXT_NAMESPACE

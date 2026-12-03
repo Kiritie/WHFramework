@@ -100,6 +100,8 @@ public:
 
 	bool AdvanceHydrologyComponent(const FVoxelHydrologyRegionKey& InKey, EVoxelHydrologyChannelDetail InDetail,
 		FString& OutError, const TAtomic<bool>* InCancel) const;
+	bool AdvanceScheduledHydrologyRegion(const FVoxelHydrologyRegionKey& InKey, EVoxelGenerationPlanKind InKind,
+		FString& OutError, const TAtomic<bool>* InCancel) const;
 	bool CrossesRiverPath(const FIntPoint& From, const FIntPoint& To, bool& OutCrosses, FString& OutError) const;
 	bool SampleRoutePlanningColumn(int32 InX, int32 InY, FVoxelColumnSample& OutColumn, FString& OutError) const;
 	bool EnsureHydrologyTopology(const FVoxelHydrologyRegionKey& InKey,
@@ -258,6 +260,9 @@ public:
 	void VisitRequiredSources(FVoxelGenerationRequiredSourceScope::FVisit InVisit, bool bInIncludeCallerOutput = true) const;
 
 private:
+	bool AdvanceHydrologyRegion(const FVoxelHydrologyRegionKey& InKey, TOptional<EVoxelHydrologyChannelDetail> InDetail,
+		bool bInScheduleGraphs, FString& OutError, const TAtomic<bool>* InCancel) const;
+
 	struct FPreparedState
 	{
 		FPreparedState();

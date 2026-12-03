@@ -66,6 +66,6 @@ public:
 		TEXT("/StructUtils"), TEXT("/WHFrameworkUtilities")};
 	virtual FName GetCategoryName() const override
 	{
-		return TEXT("WHFramework");
+		return TEXT("Widget");
 	}
 };

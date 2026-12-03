@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "FSM/Blueprint/FiniteStateBlueprintActions.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 
 #include "FSM/FSMEditor.h"
 #include "FSM/Base/FiniteStateBlueprint.h"
@@ -13,6 +14,7 @@ FFiniteStateBlueprintActions::FFiniteStateBlueprintActions(EAssetTypeCategories:
 	AssetName = NSLOCTEXT("AssetTypeActions", "FiniteStateBlueprintActions", "FiniteState Blueprint");
 	AssetColor = FColor(0, 96, 128);
 	AssetClass = UFiniteStateBlueprint::StaticClass();
+	SubMenus = {FrameworkAssetCategories::Flow()};
 	FactoryClass = UFiniteStateBlueprintFactory::StaticClass();
 }
 

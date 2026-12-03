@@ -87,9 +87,26 @@ const FVoxelSectionCollisionResult* FVoxelFineShardGeometry::FindBlockingGeometr
 	return BlockingGeometry[Offset.X + Span * (Offset.Y + Span * Offset.Z)].Get();
 }
 
+bool FVoxelFineShardEvidence::TryIsFluid(const FIntVector& InCell, bool& bOutFluid) const
+{
+	bOutFluid = false;
+	const FVoxelFineShardKey& Shard = Attempt.Input.Shard;
+	if (!bCoverageValidated || !Shard.Bounds().Contains(InCell)) return false;
+	if (FluidMask)
+	{
+		const FIntVector Local = InCell - Shard.Min;
+		const int32 Side = Shard.SideCells;
+		const int32 Index = Local.X + Side * (Local.Y + Side * Local.Z);
+		if (!FluidMask->Words.IsValidIndex(Index / 32)) return false;
+		bOutFluid = (FluidMask->Words[Index / 32] & (uint32(1) << (Index % 32))) != 0;
+	}
+	return true;
+}
+
 uint64 FVoxelFineShardGeometry::GetResourceAccountedBytes() const
 {
 	uint64 Bytes = MetadataLease ? MetadataLease->Bytes() : 0;
+	if (FluidMask) Bytes += FluidMask->ResourceLease->Bytes();
 	for (const FVoxelFineMeshPiece& Piece : Pieces)
 	{
 		// 每个 Piece 在提交时取得独立租约；这里不再临时创建 GT 去重表。
@@ -109,6 +126,7 @@ bool FVoxelFineShardGeometry::TransferResources(const EVoxelTerrainResourcePool 
 {
 	bResidentResourcesReady.Store(false);
 	bool bTransferred = MetadataLease && MetadataLease->Transfer(InPool);
+	if (FluidMask) bTransferred &= FluidMask->ResourceLease->Transfer(InPool);
 	for (const FVoxelFineMeshPiece& Piece : Pieces)
 	{
 		bTransferred &= Piece.Mesh && Piece.Mesh->ResourceLease && Piece.Mesh->ResourceLease->Transfer(InPool);
@@ -844,6 +862,10 @@ const TArray<FIntVector>& FVoxelFineShardSampler::GetRequiredSections() const
 uint64 FVoxelFineShardGeometry::GetAllocatedBytes() const
 {
 	uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineShardGeometry>() + Pieces.GetAllocatedSize();
+	if (FluidMask)
+	{
+		Bytes += VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineFluidMask>() + FluidMask->Words.GetAllocatedSize();
+	}
 	for (const auto& Blocking : BlockingGeometry)
 	{
 		if (Blocking) Bytes += Blocking->Bytes();

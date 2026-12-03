@@ -104,6 +104,8 @@ struct WHFRAMEWORK_API FVoxelHydrologyRegionGraph
 	int32 Width = 0;
 	int32 Height = 0;
 	int32 CellSize = 0;
+	// 已正式保留节点的面位并集，供调度读取。
+	uint8 RetainedBoundaryFaces = 0;
 	uint64 Generation = 0;
 	uint64 InputFingerprint = 0;
 	uint64 Fingerprint = 0;

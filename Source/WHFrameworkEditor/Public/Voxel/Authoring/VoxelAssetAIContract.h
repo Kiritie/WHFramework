@@ -16,7 +16,7 @@ enum class EVoxelAssetAIScope : uint8
 {
 	None = 0,
 	Content,
-	Part,
+	Part UMETA(DisplayName = "Mesh"),
 	Clip,
 	Bone,
 	Palette,
@@ -57,7 +57,8 @@ class WHFRAMEWORKEDITOR_API FVoxelAssetAIContract
 public:
 	static constexpr int32 MaxSelectionCells = 8192;
 
-	static FString BuildSchema(bool bInLowPoly = false);
+	static FString BuildSchema();
+	static TSharedPtr<FJsonObject> DescribeSourceData(const FVoxelAssetData& Data);
 	static bool BuildInput(const UVoxelAsset& InAsset, const UVoxelAssetAIOptions& InOptions, const FString& InPrompt, FAIRequestInput& OutInput, FString& OutError);
 	static bool Parse(const FString& InJson, TArray<TSharedPtr<FVoxelAssetAIGroup>>& OutGroups, FString& OutSummary, FString& OutError);
 	static bool CheckScope(const FVoxelAssetData& InBefore, const FVoxelAssetData& InAfter, EVoxelAssetAIScope InScope, const FGuid& InId, FString& OutError, const TArray<FIntVector>& InSelection = {});

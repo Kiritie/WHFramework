@@ -9,6 +9,7 @@
 #include "Misc/IQueuedWork.h"
 #include "Misc/QueuedThreadPool.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "ProfilingDebugging/MiscTrace.h"
 #include "Voxel/Generation/VoxelGenerationPlanningRead.h"
 
 #include "Voxel/Geometry/VoxelCollisionBuilder.h"
@@ -28,14 +29,23 @@ namespace
 	thread_local FQueuedThreadPool* CurrentTerrainPool = nullptr;
 	// 专用池中的外层任务和已预留的行批共用名额，避免多个区段同时向同一批空闲线程投递。
 	std::atomic<int32> TerrainOccupiedLanes{0};
+	std::atomic<int32> TerrainQueuedOuterTasks{0};
 
 	struct FTerrainRangeTask : FNonAbandonableTask
 	{
-		TFunctionRef<void(int32, int32)> Body;
-		int32 Begin, End;
-		FTerrainRangeTask(TFunctionRef<void(int32, int32)> InBody, int32 InBegin, int32 InEnd)
-			: Body(InBody), Begin(InBegin), End(InEnd) {}
-		void DoWork() { Body(Begin, End); }
+		TFunctionRef<void()> RunBatches;
+
+		explicit FTerrainRangeTask(TFunctionRef<void()> InRunBatches)
+			: RunBatches(InRunBatches)
+		{
+		}
+
+		void DoWork()
+		{
+			RunBatches();
+			TerrainOccupiedLanes.fetch_sub(1, std::memory_order_relaxed);
+		}
+
 		TStatId GetStatId() const { RETURN_QUICK_DECLARE_CYCLE_STAT(FTerrainRangeTask, STATGROUP_ThreadPoolAsyncTasks); }
 	};
 }
@@ -54,17 +64,30 @@ void VoxelTerrainParallel::ForRanges(int32 Count, int32 MinimumBatch, TFunctionR
 		HelperCount = FMath::Min(DesiredHelpers, PoolSize - Occupied);
 		if (HelperCount <= 0) { Body(0, Count); return; }
 	} while (!TerrainOccupiedLanes.compare_exchange_weak(Occupied, Occupied + HelperCount, std::memory_order_relaxed));
-	const int32 Lanes = 1 + HelperCount;
-	TOptional<FAsyncTask<FTerrainRangeTask>> Helpers[MaxLanes - 1];
-	for (int32 Lane = 1; Lane < Lanes; ++Lane)
+	// 高度缓存命中和重算的行成本不同。各线程领完一批继续领取，已完成的线程可服务其他区段。
+	const int32 BatchCount = FMath::Min(Count / MinimumBatch, (1 + HelperCount) * 4);
+	std::atomic<int32> NextBatch{0};
+	const auto RunBatches = [&]()
 	{
-		auto& Work = Helpers[Lane - 1].Emplace(Body, int32(int64(Count) * Lane / Lanes), int32(int64(Count) * (Lane + 1) / Lanes));
+		for (int32 Batch = NextBatch.fetch_add(1, std::memory_order_relaxed); Batch < BatchCount;
+			Batch = NextBatch.fetch_add(1, std::memory_order_relaxed))
+		{
+			const int32 Begin = int32(int64(Count) * Batch / BatchCount);
+			const int32 End = int32(int64(Count) * (Batch + 1) / BatchCount);
+			Body(Begin, End);
+		}
+	};
+	TOptional<FAsyncTask<FTerrainRangeTask>> Helpers[MaxLanes - 1];
+	for (int32 Index = 0; Index < HelperCount; ++Index)
+	{
+		auto& Work = Helpers[Index].Emplace(RunBatches);
 		Work.StartBackgroundTask(CurrentTerrainPool, EQueuedWorkPriority::Low);
 	}
-	Body(0, Count / Lanes);
-	// Full pools still make progress: the producer executes any helper that has not started.
-	for (int32 Index = 0; Index < Lanes - 1; ++Index) Helpers[Index]->EnsureCompletion(true);
-	TerrainOccupiedLanes.fetch_sub(HelperCount, std::memory_order_relaxed);
+	RunBatches();
+	for (int32 Index = 0; Index < HelperCount; ++Index)
+	{
+		Helpers[Index]->EnsureCompletion(true);
+	}
 }
 
 struct FVoxelTaskExecutionReservation
@@ -74,6 +97,7 @@ struct FVoxelTaskExecutionReservation
 		FQueuedTerrainWork(FVoxelTaskScheduler::FTaskBody InBody, FQueuedThreadPool* InPool)
 			: Pool(InPool), Body(MoveTemp(InBody)), Completion(TEXT("Voxel terrain worker completion"))
 		{
+			TerrainQueuedOuterTasks.fetch_add(1, std::memory_order_relaxed);
 		}
 
 		virtual void DoThreadedWork() override
@@ -81,6 +105,7 @@ struct FVoxelTaskExecutionReservation
 			{
 				TGuardValue<FQueuedThreadPool*> WorkerScope(CurrentTerrainPool, Pool);
 				TerrainOccupiedLanes.fetch_add(1, std::memory_order_relaxed);
+				TerrainQueuedOuterTasks.fetch_sub(1, std::memory_order_relaxed);
 				Body();
 				TerrainOccupiedLanes.fetch_sub(1, std::memory_order_relaxed);
 			}
@@ -423,14 +448,22 @@ void FVoxelTaskScheduler::FTaskBody::operator()() const
 		});
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_TaskExecute);
 	const double Start = FPlatformTime::Seconds();
+	[[maybe_unused]] bool bExtendedImmediate = false;
 	if (!Slot->Cancel.Load())
 	{
-		do
+		for (;;)
 		{
 			Slot->Result = Request.Execute(Slot->Cancel);
-		} while (Request.bResumable && Slot->Result.bSuccess && Slot->Result.bContinue &&
-			Slot->Result.bContinueImmediately && !Slot->Result.bCanceled && !Slot->Cancel.Load() &&
-			FPlatformTime::Seconds() < Start + 0.008);
+			if (!Request.bResumable || !Slot->Result.bSuccess || !Slot->Result.bContinue ||
+				!Slot->Result.bContinueImmediately || Slot->Result.bCanceled || Slot->Cancel.Load()) break;
+			const double Now = FPlatformTime::Seconds();
+			if (Now < Start + 0.008) continue;
+			// 仅以本任务自己的即时进展续跑；GT 有新工作或共享专用池繁忙时重新参与公平选择。
+			if (Now >= Start + 0.016 || !InitialPlanSpareCapacity || !InitialPlanSpareCapacity->Load() ||
+				TerrainQueuedOuterTasks.load(std::memory_order_relaxed) != 0 ||
+				TerrainOccupiedLanes.load(std::memory_order_relaxed) >= CurrentTerrainPool->GetNumThreads()) break;
+			bExtendedImmediate = true;
+		}
 	}
 	const double End = FPlatformTime::Seconds();
 	Slot->Result.Stamp = Stamp;
@@ -469,6 +502,44 @@ void FVoxelTaskScheduler::FTaskBody::operator()() const
 	}
 	const bool bContinue = Request.bResumable && Slot->Result.bSuccess && Slot->Result.bContinue &&
 		!Slot->Result.bCanceled && !Slot->Cancel.Load();
+#if CPUPROFILERTRACE_ENABLED
+	if (Request.Kind == EVoxelTaskKind::BuildGenerationPlan && UE_TRACE_CHANNELEXPR_IS_ENABLED(CpuChannel))
+	{
+		const TCHAR* Outcome;
+		if (bContinue && Slot->Result.bContinueImmediately)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceImmediateAtDeadline);
+			Outcome = TEXT("ImmediateAtDeadline");
+		}
+		else if (bContinue)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceNeedsRetry);
+			Outcome = TEXT("NeedsRetry");
+		}
+		else if (Slot->Result.Error.StartsWith(TEXT("DependencyNotReady")))
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceMissingDependencies);
+			Outcome = TEXT("MissingDependencies");
+		}
+		else if (Slot->Result.bSuccess && !Slot->Result.bCanceled)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceReadyToApply);
+			Outcome = TEXT("ReadyToApply");
+		}
+		else
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceFailedOrCanceled);
+			Outcome = TEXT("FailedOrCanceled");
+		}
+		if (bExtendedImmediate)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PlanSliceUsedSpareCapacity);
+		}
+		TRACE_BOOKMARK(TEXT("VoxelPlanSlice epoch=%llu owner=%08x%08x%08x%08x incarnation=%llu plan=%u key=(%d,%d,%d) attempt=%llu outcome=%s extended=%d"),
+			Stamp.WorldEpoch, Stamp.OwnerId.A, Stamp.OwnerId.B, Stamp.OwnerId.C, Stamp.OwnerId.D, uint64(Stamp.OwnerIncarnation),
+			uint32(Stamp.Revision), Stamp.Section.X, Stamp.Section.Y, Stamp.Section.Z, Stamp.Token, Outcome, int32(bExtendedImmediate));
+	}
+#endif
 	if (!bContinue)
 	{
 		// 最终结果持有自身正文；后台计算结束即释放仅供执行的捕获与工作区。
@@ -985,6 +1056,7 @@ uint64 FVoxelTaskScheduler::GetQueueAdmissionVersion() const
 
 void FVoxelTaskScheduler::ChangedQueueAdmission()
 {
+	bInitialPlanSpareCapacity.Store(false);
 	checkf(QueueAdmissionVersion != MAX_uint64, TEXT("Voxel task queue admission version exhausted"));
 	++QueueAdmissionVersion;
 }
@@ -1529,13 +1601,16 @@ void FVoxelTaskScheduler::SetPaused(bool bInPaused)
 
 void FVoxelTaskScheduler::Tick(
 	TFunctionRef<void(FVoxelTaskResult&&)> InApply,
-	const double InMaxApplyMilliseconds)
+	const double InMaxApplyMilliseconds,
+	const bool bInInitialGeneration)
 {
 	check(IsInGameThread());
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_TaskSchedulerTick);
 	if (bTicking || bPaused) return;
 	TGuardValue<bool> TickGuard(bTicking, true);
+	bInitialGeneration = bInInitialGeneration;
+	if (!bInitialGeneration) bInitialPlanSpareCapacity.Store(false);
 	Diagnostics.LastAdmissionMilliseconds = 0.0;
 	Diagnostics.LastResultApplyMilliseconds = 0.0;
 	const auto LogFailure = [this](const FVoxelTaskResult& InResult)
@@ -1582,17 +1657,71 @@ void FVoxelTaskScheduler::Tick(
 
 	const double EndTime = FrameContext ? FrameContext->Deadline(InMaxApplyMilliseconds) :
 		FPlatformTime::Seconds() + FMath::Max(0.0, InMaxApplyMilliseconds) / 1000.0;
+	const int32 InitialWorkerCount = bInInitialGeneration && FrameContext ?
+		FMath::Min(Budget.MaxConcurrentTasks, FrameContext->GetAllocation().MaximumWorkers) : 0;
+	if (FrameContext && (Running.IsEmpty() || Running.Num() < InitialWorkerCount) && !Pending.IsEmpty() && !AwaitingApply.IsEmpty())
+	{
+		// 初始生成即使仍有长任务，也要利用其余空位，让后台计算与主线程提交重叠。
+		const double DispatchStart = FPlatformTime::Seconds();
+		const double EarlyDeadline = DispatchStart + FMath::Max(0.0, EndTime - DispatchStart) * 0.25;
+		if (EarlyDeadline > DispatchStart)
+		{
+			Pump(EarlyDeadline);
+			Diagnostics.LastAdmissionMilliseconds += (FPlatformTime::Seconds() - DispatchStart) * 1000.0;
+		}
+	}
+	const double DispatchReserveStart = FrameContext
+		? FMath::Min(EndTime, FPlatformTime::Seconds() + FrameContext->RemainingMilliseconds() * 0.00075)
+		: EndTime;
+	const auto CanApplyBeforeDispatch = [&]()
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (Now > EndTime) return false;
+		if (Applied == 0 || Now < DispatchReserveStart || (!Running.IsEmpty() && Running.Num() >= InitialWorkerCount)) return true;
+		// 至少先提交一个结果。线程池空闲且队列有可派发任务时，留出共享帧时间给 Pump。
+		return !Pending.ContainsByPredicate([this](const FVoxelTaskRequest& Request)
+		{
+			return Request.Blocked == EVoxelTaskBlockReason::None ||
+				(Budget.bBorrowIdleKindSlots && Request.Blocked == EVoxelTaskBlockReason::LaneSlots);
+		});
+	};
 	{
 		const int32 ApplyLimit = Budget.MaxCompletedResultsPerFrame;
 		const int32 HeavyLimit = Budget.MaxHeavyCompletedResultsPerFrame;
+		const double MidApplyTime = FMath::Lerp(FPlatformTime::Seconds(), EndTime, 0.5);
+		bool bCanRefill = InitialWorkerCount > 0;
 		Applied = 0;
 		HeavyApplied = 0;
-		while (Applied < ApplyLimit && !AwaitingApply.IsEmpty() && FPlatformTime::Seconds() <= EndTime)
+		while (!AwaitingApply.IsEmpty() && CanApplyBeforeDispatch())
 		{
+			// 已提交一批结果后，短任务可能已结束但仍登记在 Running 中。在原提交时间窗内仅补派一轮。
+			if (bCanRefill && Applied > 0 && !Pending.IsEmpty() &&
+				(Applied >= InitialWorkerCount || FPlatformTime::Seconds() >= MidApplyTime) &&
+				(Running.Num() < InitialWorkerCount || Running.ContainsByPredicate([](const FRunning& Task) { return Task.Task.CanRetire(); })))
+			{
+				bCanRefill = false;
+				const double RefillStarted = FPlatformTime::Seconds();
+				if (RefillStarted >= EndTime) break;
+				Diagnostics.InitialMidApplyDispatches += Pump(FMath::Lerp(RefillStarted, EndTime, 0.25));
+				const double RefillEnded = FPlatformTime::Seconds();
+				Diagnostics.LastAdmissionMilliseconds += (RefillEnded - RefillStarted) * 1000.0;
+				if (RefillEnded >= EndTime || bStopped) break;
+			}
+			// 初始生成时池中有空位，可在同一期限内多接收一批输入结果，放行依赖它们的任务。
+			const bool bProducerOnly = Applied >= ApplyLimit;
+			if (bProducerOnly && (Running.Num() >= InitialWorkerCount || Applied - ApplyLimit >= InitialWorkerCount))
+			{
+				break;
+			}
 			CompletedCandidates.Reset();
 			for (int32 CandidateIndex = 0; CandidateIndex < AwaitingApply.Num(); ++CandidateIndex)
 			{
 				const FRunning& Task = AwaitingApply[CandidateIndex];
+				if (bProducerOnly && Task.Kind != EVoxelTaskKind::GenerateExactBase &&
+					Task.Kind != EVoxelTaskKind::BuildGenerationPlan && !IsRepresentationDataKind(Task.Kind))
+				{
+					continue;
+				}
 				const FVoxelTaskResult& CandidateResult = Task.Slot->Result;
 				const bool bHeavy = CandidateResult.HasHeavyApply();
 				if (!CanApplyTerrainKind(Task.Kind, bHeavy) || (HeavyApplied >= HeavyLimit && bHeavy))
@@ -1757,10 +1886,11 @@ void FVoxelTaskScheduler::Tick(
 			RecordCompletedResult(
 				Sample);
 
+			if (bProducerOnly) ++Diagnostics.InitialProducerResultsAppliedAboveLimit;
 			++Applied;
 		}
 
-		while (!bStopped && !Canceled.IsEmpty() && Applied < ApplyLimit && FPlatformTime::Seconds() <= EndTime)
+		while (!bStopped && !Canceled.IsEmpty() && Applied < ApplyLimit && CanApplyBeforeDispatch())
 		{
 			FCompleted Completed = Canceled.Pop(EAllowShrinking::No);
 
@@ -1807,7 +1937,7 @@ void FVoxelTaskScheduler::Tick(
 
 	const double AdmissionStart = FPlatformTime::Seconds();
 	Pump();
-	Diagnostics.LastAdmissionMilliseconds = (FPlatformTime::Seconds() - AdmissionStart) * 1000.0;
+	Diagnostics.LastAdmissionMilliseconds += (FPlatformTime::Seconds() - AdmissionStart) * 1000.0;
 	FlushSectionIdleNotifications();
 	LogAdmissionStall(FPlatformTime::Seconds());
 }
@@ -2149,6 +2279,7 @@ void FVoxelTaskScheduler::SetBudget(
 		}
 	}
 	const int32 PreviousPending = Budget.MaxPendingTasks;
+	const int32 PreviousWorkers = Budget.MaxConcurrentTasks;
 	const int32 PreviousCoarse = Budget.MaxPendingCoarseTerrainTasks;
 	const uint64 PreviousInput = Budget.MaxInputBytes;
 
@@ -2221,6 +2352,7 @@ void FVoxelTaskScheduler::SetBudget(
 			Budget.MaxPendingTasks);
 	Budget.MaxWaitingDependencyTasks = FMath::Max(0, InBudget.MaxWaitingDependencyTasks);
 	Budget.bBorrowIdleKindSlots = InBudget.bBorrowIdleKindSlots;
+	if (PreviousWorkers != Budget.MaxConcurrentTasks) bInitialPlanSpareCapacity.Store(false);
 	if (PreviousPending != Budget.MaxPendingTasks || PreviousCoarse != Budget.MaxPendingCoarseTerrainTasks ||
 		PreviousInput != Budget.MaxInputBytes) ChangedQueueAdmission();
 }
@@ -2258,6 +2390,8 @@ FVoxelTaskScheduler::GetDiagnostics() const
 	for (const FVoxelTaskRequest& Request : Pending)
 	{
 		Result.CriticalPending += Request.WorkClass == EVoxelWorkClass::Critical ? 1 : 0;
+		if (Request.Blocked == EVoxelTaskBlockReason::None && !HasCompletionCapacity(ResolveServicePriority(Request).Band))
+			++Result.RunnablePendingAtCompletionCapacity;
 		Result.PendingWithoutWorkReceipt += !Request.WorkReceipt ? 1 : 0;
 		Result.ReceiptCapacityBlockedRequests += Request.bReceiptCapacityBlocked ? 1 : 0;
 		Result.ReceiptRegistrationBlockedRequests += Request.bReceiptRegistrationBlocked ? 1 : 0;
@@ -2288,7 +2422,7 @@ FVoxelTaskScheduler::GetDiagnostics() const
 	{
 		if (Pair.Value.Blocked == EVoxelTaskBlockReason::None) continue;
 		++Result.AdmissionBlockedRequests;
-		for (uint16 Flag = 1; Flag <= static_cast<uint16>(EVoxelTaskBlockReason::Oversized); Flag <<= 1)
+		for (uint16 Flag = 1; Flag <= static_cast<uint16>(EVoxelTaskBlockReason::CompletionBackpressure); Flag <<= 1)
 		{
 			if (static_cast<uint16>(Pair.Value.Blocked) & Flag)
 				++Result.AdmissionBlockedByKind.FindOrAdd(Pair.Key.Kind).FindOrAdd(static_cast<EVoxelTaskBlockReason>(Flag));
@@ -2302,7 +2436,7 @@ FVoxelTaskScheduler::GetDiagnostics() const
 	{
 		if (Request.Blocked == EVoxelTaskBlockReason::None) continue;
 		++Result.BlockedRequests;
-		for (uint16 Flag = 1; Flag <= static_cast<uint16>(EVoxelTaskBlockReason::Oversized); Flag <<= 1)
+		for (uint16 Flag = 1; Flag <= static_cast<uint16>(EVoxelTaskBlockReason::CompletionBackpressure); Flag <<= 1)
 		{
 			if (static_cast<uint16>(Request.Blocked) & Flag)
 				++Result.BlockedByKind.FindOrAdd(Request.Kind).FindOrAdd(static_cast<EVoxelTaskBlockReason>(Flag));
@@ -2318,6 +2452,7 @@ FVoxelTaskScheduler::GetDiagnostics() const
 	{
 		if (Task.Task.CanRetire())
 		{
+			++Result.CompletedAwaitingRetirement;
 			++Result.CompletedAwaitingApply;
 			++Result.CompletedAwaitingApplyByKind.FindOrAdd(Task.Kind);
 		}
@@ -2545,22 +2680,22 @@ void FVoxelTaskScheduler::RetireCompletedTasks()
 	}
 }
 
-void FVoxelTaskScheduler::Pump()
+int32 FVoxelTaskScheduler::Pump(const double InDispatchDeadline)
 {
-	if (bPaused) return;
+	if (bPaused) return 0;
 	if (EnqueueBatchDepth > 0)
 	{
 		bBatchPumpRequested = true;
-		return;
+		return 0;
 	}
-	if (bPumping) return;
+	if (bPumping) return 0;
 	TGuardValue<bool> PumpGuard(bPumping, true);
 	RetireCompletedTasks();
 	const int32 MaximumWorkers = FrameContext ? FMath::Min(Budget.MaxConcurrentTasks, FrameContext->GetAllocation().MaximumWorkers) : Budget.MaxConcurrentTasks;
-	const double Deadline = FrameContext ? FrameContext->Deadline() : MAX_dbl;
+	const double Deadline = FrameContext ? FMath::Min(InDispatchDeadline, FrameContext->Deadline()) : InDispatchDeadline;
 	TArray<uint64, TFixedAllocator<64>> ReceiptBlocked;
 	bool bUnframedOverdueOpportunityAvailable = true;
-	if (!PrepareQueues(0)) return;
+	if (!PrepareQueues(0)) return 0;
 	if (!bStopped && Running.Num() < MaximumWorkers && !Pending.IsEmpty() && FPlatformTime::Seconds() < Deadline)
 	{
 		RefreshBlockReasons();
@@ -2569,6 +2704,7 @@ void FVoxelTaskScheduler::Pump()
 		FReceiptDeleter, ESPMode::ThreadSafe>;
 	const uint64 ReceiptBytes = FMemory::QuantizeSize(sizeof(FVoxelTerrainWorkReceipt), alignof(FVoxelTerrainWorkReceipt)) +
 		FMemory::QuantizeSize(sizeof(FReceiptController), alignof(FReceiptController));
+	int32 Dispatched = 0;
 	while (!bStopped && Running.Num() < MaximumWorkers && !Pending.IsEmpty() && FPlatformTime::Seconds() < Deadline)
 	{
 		const double Now = FPlatformTime::Seconds();
@@ -2584,6 +2720,9 @@ void FVoxelTaskScheduler::Pump()
 			Capacity.RunningNearWorkers += Task.bServiceNear ? 1 : 0;
 		}
 		WorkerCandidates.Reset();
+		// 同一轮选取过程中正在运行的任务不变，每种任务只计算一次并发门槛。
+		TOptional<bool> KindSlots[FVoxelTaskDiagnostics::KindCapacity];
+		bool bHasRunnableCandidate = false;
 		double OldestRunnableWaitSeconds = 0.0;
 		for (int32 Index = 0; Index < Pending.Num(); ++Index)
 		{
@@ -2611,7 +2750,9 @@ void FVoxelTaskScheduler::Pump()
 			}
 			if (ReceiptBlocked.Contains(Request.Sequence) || (ReceiptBlocked.Num() == 64 && !Request.WorkReceipt))
 				Request.Blocked = EVoxelTaskBlockReason::Memory;
-			if (!CanStartKind(Request.Kind))
+			auto& KindSlot = KindSlots[static_cast<uint8>(Request.Kind)];
+			if (!KindSlot.IsSet()) KindSlot = CanStartKind(Request.Kind);
+			if (!KindSlot.GetValue())
 			{
 				Request.Blocked |= EVoxelTaskBlockReason::LaneSlots;
 			}
@@ -2630,12 +2771,17 @@ void FVoxelTaskScheduler::Pump()
 				Request.Blocked = EVoxelTaskBlockReason::RetryDelay;
 			}
 			const bool bRunnable = Request.Blocked == EVoxelTaskBlockReason::None;
+			if (!bRunnable && (!Budget.bBorrowIdleKindSlots || Request.Blocked != EVoxelTaskBlockReason::LaneSlots))
+			{
+				continue;
+			}
 			if (bRunnable && Request.FirstRunnableSeconds < 0.0)
 			{
 				Request.FirstRunnableSeconds = Now;
 			}
 			if (bRunnable)
 			{
+				bHasRunnableCandidate = true;
 				OldestRunnableWaitSeconds = FMath::Max(OldestRunnableWaitSeconds, Now - Request.FirstRunnableSeconds);
 			}
 			FVoxelTerrainServiceCandidate& Candidate = WorkerCandidates.AddDefaulted_GetRef();
@@ -2651,19 +2797,11 @@ void FVoxelTaskScheduler::Pump()
 		FVoxelTerrainServiceCharge Charge;
 		bool bBorrowedKindSlot = false;
 		int32 BestIndex = WorkerSelection.Select(WorkerCandidates, Capacity, Now, Charge);
-		if (BestIndex == INDEX_NONE && Budget.bBorrowIdleKindSlots &&
-			!WorkerCandidates.ContainsByPredicate([](const FVoxelTerrainServiceCandidate& Candidate)
-			{
-				return Candidate.bRunnable;
-			}))
+		if (BestIndex == INDEX_NONE && Budget.bBorrowIdleKindSlots && !bHasRunnableCandidate)
 		{
 			for (FVoxelTerrainServiceCandidate& Candidate : WorkerCandidates)
 			{
 				FVoxelTaskRequest& Request = Pending[Candidate.Index];
-				if (Request.Blocked != EVoxelTaskBlockReason::LaneSlots)
-				{
-					continue;
-				}
 				Candidate.bRunnable = true;
 				if (Request.FirstRunnableSeconds < 0.0)
 				{
@@ -2797,6 +2935,8 @@ void FVoxelTaskScheduler::Pump()
 		FTaskBody Body{RunningTask.Slot, RunningTask.Stamp};
 		if (RunningTask.ExecutionReservation && RunningTask.ExecutionReservation->bUseDedicatedWorker)
 		{
+			if (bInitialGeneration && RunningTask.Kind == EVoxelTaskKind::BuildGenerationPlan)
+				Body.InitialPlanSpareCapacity = &bInitialPlanSpareCapacity;
 			const auto& Pool = GetSchedulerAllocation(*this).TerrainWorkers;
 			check(Pool);
 			auto* Work = new FVoxelTaskExecutionReservation::FQueuedTerrainWork(MoveTemp(Body), Pool.Get());
@@ -2814,7 +2954,12 @@ void FVoxelTaskScheduler::Pump()
 		check(Running.Num() < Running.Max());
 		Running.Add(
 			MoveTemp(RunningTask));
+		++Dispatched;
 	}
+	// 只发布当前调度器已清空待派队列且仍留有执行名额的观察；工作线程不读取 GT 容器。
+	bInitialPlanSpareCapacity.Store(bInitialGeneration && FrameContext && !bStopped &&
+		Pending.IsEmpty() && Running.Num() < MaximumWorkers);
+	return Dispatched;
 }
 
 void FVoxelTaskScheduler::BeginEnqueueBatch()

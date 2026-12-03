@@ -688,6 +688,27 @@ bool FVoxelGenerationQuery::EnsureHydrologyPlan(
 bool FVoxelGenerationQuery::AdvanceHydrologyComponent(const FVoxelHydrologyRegionKey& InKey,
 	const EVoxelHydrologyChannelDetail InDetail, FString& OutError, const TAtomic<bool>* InCancel) const
 {
+	return AdvanceHydrologyRegion(InKey, InDetail, false, OutError, InCancel);
+}
+
+bool FVoxelGenerationQuery::AdvanceScheduledHydrologyRegion(const FVoxelHydrologyRegionKey& InKey,
+	const EVoxelGenerationPlanKind InKind, FString& OutError, const TAtomic<bool>* InCancel) const
+{
+	TOptional<EVoxelHydrologyChannelDetail> Detail;
+	switch (InKind)
+	{
+	case EVoxelGenerationPlanKind::HydrologyPath: Detail = EVoxelHydrologyChannelDetail::Connectivity; break;
+	case EVoxelGenerationPlanKind::HydrologyWaterProfile: Detail = EVoxelHydrologyChannelDetail::WaterProfile; break;
+	case EVoxelGenerationPlanKind::HydrologyRegionGraph: break;
+	default: OutError = TEXT("Invalid scheduled hydrology region fact"); return false;
+	}
+	return AdvanceHydrologyRegion(InKey, Detail, true, OutError, InCancel);
+}
+
+bool FVoxelGenerationQuery::AdvanceHydrologyRegion(const FVoxelHydrologyRegionKey& InKey,
+	const TOptional<EVoxelHydrologyChannelDetail> InDetail, const bool bInScheduleGraphs,
+	FString& OutError, const TAtomic<bool>* InCancel) const
+{
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_HydrologyComponentBatch);
 	if (!ValidateConsumer(OutError)) return false;
 	FVoxelGenerationRequiredSourceScope Sources(Resources.Get(), this, EnumerateQueryRequiredSources);
@@ -715,9 +736,29 @@ bool FVoxelGenerationQuery::AdvanceHydrologyComponent(const FVoxelHydrologyRegio
 	};
 	// 同一工作批次复用已固定的拓扑。真实输入缺失或共享事实被占用时立即归还执行槽。
 	const double Deadline = FPlatformTime::Seconds() + 0.002;
-	TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Component;
-	if (Cache->AdvanceHydrologyComponent(InKey, Config.ToSharedRef(), Lookup, Request, Component, OutError, InCancel, InDetail, Deadline))
-		return true;
+	if (!InDetail.IsSet())
+	{
+		FVoxelHydrologyRegionGraphPtr Graph;
+		if (Cache->AdvanceHydrologyGraph(InKey, Config.ToSharedRef(), Lookup, Request, Graph, OutError, InCancel)) return true;
+	}
+	else
+	{
+		bool bNeedsGraph = false;
+		const auto RequireGraph = [&](const FVoxelHydrologyRegionKey& Key, FString& Error)
+		{
+			if (InCancel && InCancel->Load()) { Error = TEXT("Canceled"); return false; }
+			FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyRegionGraph,
+				FIntVector(Key.Coordinate.X, Key.Coordinate.Y, 0));
+			bNeedsGraph = true;
+			return true;
+		};
+		const FVoxelHydrologyMacroInput::FRequestTile GraphObserver(RequireGraph);
+		TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> Component;
+		if (Cache->AdvanceHydrologyComponent(InKey, Config.ToSharedRef(), Lookup, Request, Component, OutError, InCancel,
+			InDetail.GetValue(), Deadline, bInScheduleGraphs ? &GraphObserver : nullptr)) return true;
+		if (bNeedsGraph && OutError.StartsWith(TEXT("Yielded")))
+			OutError = TEXT("DependencyNotReady: hydrology region graph");
+	}
 	if (bNeedsTopology && OutError.StartsWith(TEXT("Yielded")))
 		OutError = TEXT("DependencyNotReady: hydrology component topology");
 	return false;

@@ -430,26 +430,24 @@ namespace
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	};
 
-	uint8 CoarseBranch(const FVoxelTerrainSpatialKey& Key, const FGuid& SourceId, const int32 Bit)
+	struct FCoarseTreeAddress
 	{
-		// 先按完整 3D 世界 Atom 坐标分支；随机 SourceId 只能放在空间叶子内部。
-		// GUID 前缀会让每个高层节点横跨全世界，局部查询退化成遍历所有粗表示。
-		if (Bit >= 46)
+		static constexpr int32 LastBranch = 77;
+
+		FCoarseTreeAddress(const FVoxelTerrainSpatialKey& Key, const FGuid& SourceId)
+			: WorldAtom(ScaleCoordinate(Key.Coordinate.X, Key.Level), ScaleCoordinate(Key.Coordinate.Y, Key.Level),
+				ScaleCoordinate(Key.Coordinate.Z, Key.Level)), Representation(uint8(Key.Representation)), Level(Key.Level),
+				Words{SourceId.A, SourceId.B, SourceId.C, SourceId.D}
 		{
-			FIntVector WorldAtom;
-			for (int32 Axis = 0; Axis < 3; ++Axis)
-			{
-				const int64 Coordinate = int64(Key.Coordinate[Axis]) * (1ll << Key.Level);
-				check(Coordinate >= MIN_int32 && Coordinate <= MAX_int32);
-				WorldAtom[Axis] = int32(Coordinate);
-			}
-			return Branch(WorldAtom, Bit - 46);
 		}
-		if (Bit == 45) return uint8(Key.Representation);
-		if (Bit == 44) return Key.Level >> 3;
-		if (Bit == 43) return Key.Level & 7;
+
+		uint8 Child(const int32 Bit) const
 		{
-			const uint32 Words[4] = {SourceId.A, SourceId.B, SourceId.C, SourceId.D};
+			// 先按世界坐标分支，最后在空间叶子内按完整源 ID 分支。
+			if (Bit >= 46) return Branch(WorldAtom, Bit - 46);
+			if (Bit == 45) return Representation;
+			if (Bit == 44) return Level >> 3;
+			if (Bit == 43) return Level & 7;
 			uint8 Out = 0;
 			for (int32 Index = 0; Index < 3; ++Index)
 			{
@@ -458,9 +456,22 @@ namespace
 			}
 			return Out;
 		}
-	}
 
-	FCoarseNodePtr SetCoarse(const FCoarseNodePtr& Base, const FVoxelTerrainSpatialKey& Key, const FGuid& SourceId,
+	private:
+		static int32 ScaleCoordinate(const int32 Coordinate, const uint8 Level)
+		{
+			const int64 Scaled = int64(Coordinate) * (1ll << Level);
+			check(Scaled >= MIN_int32 && Scaled <= MAX_int32);
+			return int32(Scaled);
+		}
+
+		FIntVector WorldAtom;
+		uint8 Representation;
+		uint8 Level;
+		uint32 Words[4];
+	};
+
+	FCoarseNodePtr SetCoarse(const FCoarseNodePtr& Base, const FCoarseTreeAddress& Address,
 		const FCoarsePtr& Item, const int32 Bit,
 		const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& PathLease)
 	{
@@ -484,8 +495,8 @@ namespace
 		}
 		else
 		{
-			const uint8 Child = CoarseBranch(Key, SourceId, Bit);
-			Node->Children[Child] = SetCoarse(Node->Children[Child], Key, SourceId, Item, Bit - 1, PathLease);
+			const uint8 Child = Address.Child(Bit);
+			Node->Children[Child] = SetCoarse(Node->Children[Child], Address, Item, Bit - 1, PathLease);
 			for (const auto& Other : Node->Children)
 			{
 				if (!Other) continue;
@@ -566,7 +577,7 @@ namespace
 			if (Node->Item)
 			{
 				const auto& Item = *Node->Item;
-				if (Item.Owns(Box, bAfterFineHandoff) &&
+				if (Item.bProvidesTerrainCoverage && Item.Owns(Box, bAfterFineHandoff) &&
 					(!Best || FinerCoarse(Item.Geometry->Stamp.GeometryIdentity, Best->Geometry->Stamp.GeometryIdentity))) Best = &Item;
 			}
 			else for (const auto& Child : Node->Children) Self(Self, Child);
@@ -584,9 +595,17 @@ namespace
 
 	FCoarsePtr FindCoarseItem(const FCoarseNodePtr& Root, const FVoxelTerrainSpatialKey& Key, const FGuid& SourceId)
 	{
+		const FCoarseTreeAddress Address(Key, SourceId);
 		const FCoarseTreeNode* Node = Root.Get();
-		for (int32 Bit = 77; Bit >= 0 && Node; --Bit) Node = Node->Children[CoarseBranch(Key, SourceId, Bit)].Get();
-		return Node ? Node->Item : nullptr;
+		for (int32 Bit = FCoarseTreeAddress::LastBranch; Bit >= 0 && Node; --Bit) Node = Node->Children[Address.Child(Bit)].Get();
+		if (!Node || !Node->Item) return nullptr;
+		const auto& Item = Node->Item;
+		const auto& ItemKey = Item->Geometry->Stamp.GeometryIdentity.Key;
+		if (Item->SourceId == SourceId && ItemKey == Key) return Item;
+		UE_LOG(LogTemp, VeryVerbose, TEXT("Voxel coarse tree lookup mismatch: expected=%d (%d,%d,%d):%d id=%s actual=%d (%d,%d,%d):%d id=%s"),
+			int32(Key.Representation), Key.Coordinate.X, Key.Coordinate.Y, Key.Coordinate.Z, Key.Level, *SourceId.ToString(),
+			int32(ItemKey.Representation), ItemKey.Coordinate.X, ItemKey.Coordinate.Y, ItemKey.Coordinate.Z, ItemKey.Level, *Item->SourceId.ToString());
+		return nullptr;
 	}
 
 	bool SameCoarseGeometry(const FCoarsePtr& Current, const FCoarsePtr& Expected)
@@ -594,6 +613,117 @@ namespace
 		return Current && Expected && Current->SourceId == Expected->SourceId &&
 			Current->Geometry->GeometryIdentity == Expected->Geometry->GeometryIdentity &&
 			Current->Geometry->Stamp == Expected->Geometry->Stamp;
+	}
+
+	bool CanRemoveCoarse(const FCoarseNodePtr& Root, const FCoarsePtr& Expected)
+	{
+		const auto Current = FindCoarseItem(Root, Expected->Geometry->Stamp.GeometryIdentity.Key, Expected->SourceId);
+		// 渲染器的视域退休可先完成。同一源已消失时仍允许本批完成，但不能删除更新的几何。
+		return !Current || SameCoarseGeometry(Current, Expected);
+	}
+
+	// 粗层之间移交的是列。精细区段的局部 Z 裁切仍由同一呈现根中的 Atom 负责。
+	using EColumnOwnership = VoxelCoarseFootprint::EOwnership;
+
+	FBox CoarseColumnBounds(const FVoxelTerrainSpatialKey& Key)
+	{
+		const double Side = double(Key.SideCells());
+		const FVector Min(Key.Coordinate.X * Side, Key.Coordinate.Y * Side, -1.e12);
+		return FBox(Min, FVector(Min.X + Side, Min.Y + Side, 1.e12));
+	}
+
+	EColumnOwnership ClassifyCoarseColumns(const FVoxelTerrainRenderCoarse& Item, const FBox& Area)
+	{
+		if (!Item.bProvidesTerrainCoverage) return EColumnOwnership::Outside;
+		FPresentedColumnCursor Cursor;
+		Cursor.Begin(Item, Area);
+		FBox Span;
+		if (!Cursor.Next(Item, Span)) return EColumnOwnership::Outside;
+		return Span.Min.X <= Area.Min.X && Span.Min.Y <= Area.Min.Y && Span.Max.X >= Area.Max.X && Span.Max.Y >= Area.Max.Y
+			? EColumnOwnership::Full : EColumnOwnership::Partial;
+	}
+
+	bool IsCoarseColumnRequested(const FVoxelInterestSet& Interest, const FVoxelTerrainSpatialKey& Column, const FBox& Bounds)
+	{
+		const auto Needs = [&](const auto& Keys, const EVoxelTerrainRepresentation Kind)
+		{
+			const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(Kind);
+			for (const auto& Key : Keys)
+			{
+				const FVoxelTerrainSpatialKey Requested{Kind, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level};
+				const FBox Area = CoarseColumnBounds(Requested);
+				if (Area.Min.X >= Bounds.Max.X || Area.Max.X <= Bounds.Min.X || Area.Min.Y >= Bounds.Max.Y || Area.Max.Y <= Bounds.Min.Y) continue;
+				// 同一网格的四叉树区间相交，交集即其中较小者。
+				const auto& Overlap = Column.Level < Requested.Level ? Column : Requested;
+				if (VoxelCoarseFootprint::Classify(Overlap, Interest.Sources, [Stage](const auto& Pair)
+					{ return VoxelCoarseFootprint::GetDisk(Pair.Value, Stage); }) != EColumnOwnership::Outside) return true;
+			}
+			return false;
+		};
+		return Needs(Interest.Surface, EVoxelTerrainRepresentation::Surface) || Needs(Interest.Macro, EVoxelTerrainRepresentation::Macro);
+	}
+
+	bool CanReleaseCoarseColumns(const FCoarseNodePtr& Presented, const FCoarseNodePtr& Before, const FCoarseNodePtr& After,
+		const TConstArrayView<FVoxelTerrainCoarseMutation> Changes, const FVoxelInterestSet& Current, const FVoxelInterestSet* Desired,
+		const bool bProjectChanges)
+	{
+		for (const auto& Change : Changes)
+		{
+			const auto& Proposed = *Change.Item;
+			const auto& Key = Proposed.Geometry->Stamp.GeometryIdentity.Key;
+			const auto Old = FindCoarseItem(Before, Key, Proposed.SourceId);
+			if (!Old || !Old->bProvidesTerrainCoverage) continue;
+			const auto New = Change.bRemove ? FCoarsePtr{} : (bProjectChanges ? Change.Item : FindCoarseItem(After, Key, Proposed.SourceId));
+			if (New)
+			{
+				// 数据更新可以合法产生空区段；只复核来源主动让出的列。
+				if (!New->bProvidesTerrainCoverage) continue;
+				const auto& OldCuts = Old->bFinalPartition ? Old->InitialStageExclusions : Old->CoverageExclusions;
+				const auto& NewCuts = New->bFinalPartition ? New->InitialStageExclusions : New->CoverageExclusions;
+				if (NewCuts.IsEmpty() || OldCuts == NewCuts) continue;
+			}
+			const auto Check = [&](auto&& Self, const FVoxelTerrainSpatialKey& Column) -> bool
+			{
+				const FBox Bounds = CoarseColumnBounds(Column);
+				const auto Remaining = New ? ClassifyCoarseColumns(*New, Bounds) : EColumnOwnership::Outside;
+				const auto Previous = ClassifyCoarseColumns(*Old, Bounds);
+				if (Remaining == EColumnOwnership::Full || Previous == EColumnOwnership::Outside) return true;
+				EColumnOwnership Coverage = EColumnOwnership::Outside;
+				const auto Visit = [&](auto&& Walk, const FCoarseNodePtr& Node) -> void
+				{
+					if (!Node || Coverage == EColumnOwnership::Full ||
+						Node->CellBounds.Min.X >= Bounds.Max.X || Node->CellBounds.Max.X <= Bounds.Min.X ||
+						Node->CellBounds.Min.Y >= Bounds.Max.Y || Node->CellBounds.Max.Y <= Bounds.Min.Y) return;
+					if (!Node->Item)
+					{
+						for (const auto& Child : Node->Children) Walk(Walk, Child);
+						return;
+					}
+					const auto& Witness = *Node->Item;
+					if (Witness.SourceId == Proposed.SourceId) return;
+					const auto Was = ClassifyCoarseColumns(Witness, Bounds);
+					if (Was == EColumnOwnership::Outside) return;
+					const auto* Staged = bProjectChanges ? Changes.FindByPredicate([&](const auto& Other)
+						{ return Other.Item->SourceId == Witness.SourceId; }) : nullptr;
+					const auto Next = Staged ? (Staged->bRemove ? FCoarsePtr{} : Staged->Item) :
+						FindCoarseItem(After, Witness.Geometry->Stamp.GeometryIdentity.Key, Witness.SourceId);
+					if (!Next) return;
+					const auto Now = ClassifyCoarseColumns(*Next, Bounds);
+					if (Now != EColumnOwnership::Outside)
+						Coverage = Was == EColumnOwnership::Full && Now == EColumnOwnership::Full ? EColumnOwnership::Full : EColumnOwnership::Partial;
+				};
+				Visit(Visit, Presented);
+				if (Coverage == EColumnOwnership::Full || (!IsCoarseColumnRequested(Current, Column, Bounds) &&
+					(!Desired || &Current == Desired || !IsCoarseColumnRequested(*Desired, Column, Bounds)))) return true;
+				if (!Column.Level || (Coverage == EColumnOwnership::Outside && Remaining == EColumnOwnership::Outside &&
+					Previous == EColumnOwnership::Full)) return false;
+				for (int32 Child = 0; Child < 4; ++Child)
+					if (!Self(Self, VoxelCoarseFootprint::Child(Column, Child))) return false;
+				return true;
+			};
+			if (!Check(Check, Key)) return false;
+		}
+		return true;
 	}
 
 	struct FPresentedSnapshot final : IVoxelTerrainPresentedSnapshot
@@ -614,6 +744,16 @@ namespace
 		virtual int32 GetCoarseOwnerCount(const EVoxelFineOwnerKind InKind) const override
 		{
 			return CoarseRoot && uint8(InKind) < UE_ARRAY_COUNT(CoarseRoot->OwnerCounts) ? CoarseRoot->OwnerCounts[uint8(InKind)] : 0;
+		}
+		virtual void AppendCoarseColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
+			const FBox& InArea, TArray<FBox>& OutSpans) const override
+		{
+			const auto Item = FindCoarseItem(CoarseRoot, InKey, InSource);
+			if (!Item || !Item->bProvidesTerrainCoverage) return;
+			FPresentedColumnCursor Cursor;
+			Cursor.Begin(*Item, InArea);
+			FBox Span;
+			while (Cursor.Next(*Item, Span)) OutSpans.Add(Span);
 		}
 		virtual const FVoxelFineOwnerEvidence* Find(const FIntVector& InSection) const override
 		{
@@ -879,6 +1019,27 @@ namespace
 		TFunction<bool(const FIntVector&, const FVoxelFineOwnerEvidence&)> IsCollisionCurrent;
 		TFunction<void()> OnSubmitted;
 		TFunction<bool()> IsCoarseCurrent;
+		// 跨帧的封存预算可以在校验后用尽。仅复用同一输入、输出及视域的成功证明。
+		TWeakPtr<const FCoarseTreeNode, ESPMode::ThreadSafe> VerifiedPresented, VerifiedSealed, VerifiedOutput;
+		TWeakPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> VerifiedInterest, VerifiedDesired;
+		bool ValidateCoarseRelease(const FCoarseNodePtr& Presented, const FCoarseNodePtr& Sealed, const FCoarseNodePtr& Output,
+			const UVoxelModule& Module)
+		{
+			if (!Resources->bDynamicFineHandoff || !Sealed) return true;
+			const auto Interest = Module.GetCurrentInterestSnapshot();
+			const auto Desired = Module.GetDesiredInterestSnapshot();
+			if (!Interest) return false;
+			if (Presented && Output && Desired && VerifiedPresented.Pin() == Presented &&
+				VerifiedSealed.Pin() == Sealed && VerifiedOutput.Pin() == Output &&
+				VerifiedInterest.Pin() == Interest && VerifiedDesired.Pin() == Desired) return true;
+			if (!CanReleaseCoarseColumns(Presented, Sealed, Output, Resources->CoarseChanges, *Interest, Desired.Get(), false)) return false;
+			VerifiedPresented = Presented;
+			VerifiedSealed = Sealed;
+			VerifiedOutput = Output;
+			VerifiedInterest = Interest;
+			VerifiedDesired = Desired;
+			return true;
+		}
 		TSharedPtr<struct FRootPreparation, ESPMode::ThreadSafe> Preparation;
 		TSharedPtr<FRootMerge, ESPMode::ThreadSafe> SuspendedMerge;
 		FVoxelGenerationConsumerKey PreparationConsumer;
@@ -1102,9 +1263,13 @@ FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
 					{
 						const auto& Change = Publication->CoarseChanges[CoarseCursor++];
 						const auto& Item = Change.Item;
-						CoarseRoot = SetCoarse(CoarseRoot, Item->Geometry->Stamp.GeometryIdentity.Key, Item->SourceId,
-							Change.bRemove ? nullptr : Item, 77, PrimaryPathLease);
-						ChangedBounds.Add(Item->OwnershipBounds);
+						const auto& Key = Item->Geometry->Stamp.GeometryIdentity.Key;
+						if (!Change.bRemove || FindCoarseItem(CoarseRoot, Key, Item->SourceId))
+						{
+							CoarseRoot = SetCoarse(CoarseRoot, FCoarseTreeAddress(Key, Item->SourceId),
+								Change.bRemove ? nullptr : Item, FCoarseTreeAddress::LastBranch, PrimaryPathLease);
+							ChangedBounds.Add(Item->OwnershipBounds);
+						}
 						continue;
 					}
 					if (CoarseRoot && (CoarseRoot->bContainsNonFinalPartition || bDynamicFineHandoff || !Publication->CoarseChanges.IsEmpty()))
@@ -1174,7 +1339,8 @@ FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
 						continue;
 					}
 					const auto& Finer = *Frame.Node->Item;
-					if (FinerCoarse(Finer.Geometry->Stamp.GeometryIdentity, Current->Geometry->Stamp.GeometryIdentity))
+					// 独立水面只覆盖河道，不能用整块区段的范围裁掉底层地面。
+					if (Finer.bProvidesTerrainCoverage && FinerCoarse(Finer.Geometry->Stamp.GeometryIdentity, Current->Geometry->Stamp.GeometryIdentity))
 					{
 						if (!bWalkingFinerFootprint) FinerFootprint.Begin(Finer, Current->OwnershipBounds);
 						bWalkingFinerFootprint = true;
@@ -1248,6 +1414,7 @@ FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
 				auto& Item = *Prepared->Item;
 				Item.SourceId = Current->SourceId;
 				Item.bFinalPartition = Current->bFinalPartition && !bPromotingFinal;
+				Item.bProvidesTerrainCoverage = Current->bProvidesTerrainCoverage;
 				Item.CoverageExclusions.Reserve(ExplicitExclusions.Num());
 				Item.CoverageExclusions.Append(ExplicitExclusions);
 				if (Item.bFinalPartition)
@@ -1460,6 +1627,7 @@ FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
 				MergedItem->MetadataLease = MoveTemp(ItemLease);
 				MergedItem->SourceId = Prepared->Item->SourceId;
 				MergedItem->bFinalPartition = Prepared->Item->bFinalPartition;
+				MergedItem->bProvidesTerrainCoverage = Prepared->Item->bProvidesTerrainCoverage;
 				MergedItem->CoverageExclusions.Reserve(Prepared->Item->CoverageExclusions.Num());
 				MergedItem->CoverageExclusions.Append(Prepared->Item->CoverageExclusions);
 				MergedItem->InitialStageExclusions.Reserve(Prepared->Item->InitialStageExclusions.Num());
@@ -1536,7 +1704,9 @@ FAtomPtr FindFineAtom(const FAtomNodePtr& Root, const FIntVector& Section)
 			TSharedPtr<FCoarseTreeNode, ESPMode::ThreadSafe> Node;
 			if (!AllocateNode(Node, &FCoarseTreeNode::Lease)) return EVoxelPersistentMergeProgress::CapacityBlocked;
 			MergedItem->UpdateDrawMetrics();
-			Node->Item = MoveTemp(MergedItem);
+			// 冻结本叶并移出可写暂存，否则下一空间叶会沿用本叶的来源与绘制根。
+			Node->Item = StaticCastSharedPtr<const FVoxelTerrainRenderCoarse>(MoveTemp(MergedItem));
+			check(!MergedItem);
 			MergedPatch.Reset();
 			FinishCoarse(*Node);
 			OutNode = MoveTemp(Node);
@@ -1787,7 +1957,6 @@ struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, 
 	double CellSize = 1.0;
 	uint64 NextPresentation = 0;
 	uint64 NextMetadataSerial = 0;
-	uint64 NextCoarseAttemptSerial = 0;
 	uint64 NativeFrontendRevision = 0;
 	void AdvanceCoarseAdmissionVersion()
 	{
@@ -1847,8 +2016,6 @@ struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, 
 	double PromotionEstimateMilliseconds = 0.02;
 	TSharedPtr<const FPresentedSnapshot, ESPMode::ThreadSafe> RetirementSnapshot;
 	TArray<FRetirementWalkFrame, TInlineAllocator<33>> RetirementWalk;
-	TSharedPtr<const FPresentedSnapshot, ESPMode::ThreadSafe> CoarseRetirementSnapshot;
-	TArray<FCoarseWalk, TInlineAllocator<79>> CoarseRetirementWalk;
 	TAtomic<bool> bActive{true};
 };
 
@@ -3093,8 +3260,8 @@ bool FVoxelTerrainRendererState::AdvanceRootUpload(FVoxelTerrainRenderer& Render
 			{
 				Item.UpdateDrawMetrics();
 				if (!Transfer(Item.MetadataLease) || !Transfer(Item.Patch->MetadataLease)) return false;
-				Work.CoarseRoot = SetCoarse(Work.CoarseRoot, Item.Geometry->Stamp.GeometryIdentity.Key, Item.SourceId,
-					Work.Upload->Item, 77, Work.Upload->PathLease);
+				Work.CoarseRoot = SetCoarse(Work.CoarseRoot, FCoarseTreeAddress(Item.Geometry->Stamp.GeometryIdentity.Key, Item.SourceId),
+					Work.Upload->Item, FCoarseTreeAddress::LastBranch, Work.Upload->PathLease);
 				Work.Upload = Work.Upload->Next;
 				Work.UploadRoot = 0;
 				continue;
@@ -3777,12 +3944,13 @@ FSnapshotPtr FVoxelTerrainRendererState::SealFrameSnapshot(const uint64 InFrameC
 		FString Error;
 		const bool bRemoveCurrent = !Pending.Resources->CoarseChanges.ContainsByPredicate([this](const FVoxelTerrainCoarseMutation& Change)
 		{
-			return Change.bRemove && (!LastSealedSnapshot || !SameCoarseGeometry(FindCoarseItem(LastSealedSnapshot->CoarseRoot,
-				Change.Item->Geometry->Stamp.GeometryIdentity.Key, Change.Item->SourceId), Change.Item));
+			return Change.bRemove && !CanRemoveCoarse(LastSealedSnapshot ? LastSealedSnapshot->CoarseRoot : FCoarseNodePtr(), Change.Item);
 		});
 		const auto* Transaction = Pending.Resources->CoarseChanges.IsEmpty() ? Handoff.FindTransaction(Pending.Id) : nullptr;
 		const bool bCurrent = !Pending.Resources->CoarseChanges.IsEmpty() ?
-			bRemoveCurrent && Pending.IsCoarseCurrent && Pending.IsCoarseCurrent() :
+			bRemoveCurrent && Pending.IsCoarseCurrent && Pending.IsCoarseCurrent() &&
+				Pending.ValidateCoarseRelease(PresentedSnapshot ? PresentedSnapshot->CoarseRoot : FCoarseNodePtr{},
+					LastSealedSnapshot ? LastSealedSnapshot->CoarseRoot : FCoarseNodePtr{}, Entry.CoarseRoot, Module) :
 			Transaction && Handoff.ValidateBeforeSeal(Pending.Id, Pending.IsCurrent, Pending.IsCollisionCurrent, Error) &&
 			InterfacesCurrent(Pending, *Transaction, *Pending.Resources);
 		if (!bCurrent)
@@ -4061,144 +4229,6 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 	if (!State || !State->bActive.Load() || !State->PresentedSnapshot) return;
 	const double Deadline = FMath::Min(InDeadline, State->Module.GetTerrainFrameContext().Deadline(0.05));
 	if (FPlatformTime::Seconds() >= Deadline) return;
-	if (!State->CoarseRetirementSnapshot)
-	{
-		State->CoarseRetirementSnapshot = State->PresentedSnapshot;
-		if (State->CoarseRetirementSnapshot->CoarseRoot) State->CoarseRetirementWalk.Add({State->CoarseRetirementSnapshot->CoarseRoot, 0});
-	}
-	const double CoarseDeadline = FMath::Min(Deadline, State->Module.GetTerrainFrameContext().Deadline(0.025));
-	for (int32 Step = 0; Step < 32 && !State->CoarseRetirementWalk.IsEmpty() && FPlatformTime::Seconds() < CoarseDeadline; ++Step)
-	{
-		auto& Walk = State->CoarseRetirementWalk.Last();
-		if (!Walk.Node->Item)
-		{
-			if (Walk.Child == 8) State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-			else if (const auto Child = Walk.Node->Children[Walk.Child++]) State->CoarseRetirementWalk.Add({Child, 0});
-			continue;
-		}
-		const auto Item = Walk.Node->Item;
-		const auto Key = Item->Geometry->Stamp.GeometryIdentity.Key;
-		const auto IsDemanded = [this, Key, Bounds = Item->OwnershipBounds]
-		{
-			const auto SnapshotNeeds = [&Key, &Bounds](const FVoxelInterestSet& Interest)
-			{
-				if (Interest.Geometry.Contains(Key)) return true;
-				for (const auto& Pair : Interest.Sources)
-				{
-					// Within an active coarse disk the view retires old columns after RT-confirmed replacement.
-					for (int32 Stage = 0; Stage < VoxelStreamingGeometry::CoarseStageCount; ++Stage)
-					{
-						const VoxelCoarseFootprint::FDisk Disk[] = {VoxelCoarseFootprint::GetDisk(Pair.Value, Stage)};
-						if (Disk[0].Radius > 0 && VoxelCoarseFootprint::Classify(Key, Disk, [](const auto& Value) { return Value; }) !=
-							VoxelCoarseFootprint::EOwnership::Outside) return true;
-					}
-					if (!EnumHasAnyFlags(Pair.Value.Source.Capabilities, EVoxelStreamingCapability::FineVisual)) continue;
-					const auto& Source = Pair.Value;
-					if (Source.GetCurrentWindow().Serial && Bounds.Intersect(FBox(FVector(Source.GetCurrentWindow().Bounds.Min), FVector(Source.GetCurrentWindow().Bounds.Max)))) return true;
-					if (Source.GetPendingWindow().IsSet() && Bounds.Intersect(FBox(FVector(Source.GetPendingWindow()->Bounds.Min), FVector(Source.GetPendingWindow()->Bounds.Max)))) return true;
-				}
-				return false;
-			};
-			return SnapshotNeeds(State->Module.GetCurrentInterest()) || SnapshotNeeds(*State->Module.GetDesiredInterestSnapshot());
-		};
-		auto& Attempt = Item->RetirementAttempt;
-		if (Attempt.Transaction.IsValid())
-		{
-			if (ConsumeTransactionFailure(Attempt.Transaction))
-			{
-				Attempt.Transaction.Invalidate();
-				Attempt.Admission = EVoxelTerrainResourceAdmission::CapacityUnachievable;
-			}
-			else if (IsTransactionPending(Attempt.Transaction))
-			{
-				State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-				continue;
-			}
-			else
-			{
-				Attempt.Transaction.Invalidate();
-				Attempt.Admission = EVoxelTerrainResourceAdmission::None;
-			}
-		}
-		if (IsDemanded()) Attempt = {};
-		else if (!State->PendingCoarseSources.Contains(Item->SourceId))
-		{
-			// 遍历期间呈现根可能已换代；旧版本不能删除同 Source 的新几何。
-			if (!State->LastSealedSnapshot || !SameCoarseGeometry(FindCoarseItem(State->LastSealedSnapshot->CoarseRoot,
-				Key, Item->SourceId), Item))
-			{
-				State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-				continue;
-			}
-			const auto Limits = State->Resources->Snapshot().Limits;
-			const bool bSameLimits = Attempt.Limits.InputBytes == Limits.InputBytes && Attempt.Limits.WorkingBytes == Limits.WorkingBytes &&
-				Attempt.Limits.StagedBytes == Limits.StagedBytes && Attempt.Limits.ResidentBytes == Limits.ResidentBytes &&
-				Attempt.Limits.OverlapBytes == Limits.OverlapBytes;
-			if (Attempt.Consumer.IsValid() && !bSameLimits) Attempt = {};
-			const bool bTerminal = Attempt.Admission == EVoxelTerrainResourceAdmission::CapacityUnachievable ||
-				Attempt.Admission == EVoxelTerrainResourceAdmission::InvalidRequest;
-			if (bTerminal || (Attempt.Admission == EVoxelTerrainResourceAdmission::CapacityBlocked &&
-				GetCoarseAdmissionVersion() == Attempt.FrontendVersion &&
-				!RendererHasExternalRelease(State->Resources, Attempt.Consumer, Attempt.CapacityVersion)))
-			{
-				State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-				continue;
-			}
-			if (FPlatformTime::Seconds() >= CoarseDeadline) break;
-			if (!Attempt.Consumer.IsValid())
-			{
-				if (State->NextCoarseAttemptSerial == MAX_uint64)
-				{
-					Attempt.Admission = EVoxelTerrainResourceAdmission::CapacityUnachievable;
-					State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-					continue;
-				}
-				Attempt.Consumer = FVoxelGenerationConsumerKey::Section(State->Epoch, State->OwnerId, 1,
-					FIntVector(MIN_int32, 13, 0), ++State->NextCoarseAttemptSerial);
-				Attempt.FirstQueuedSeconds = FPlatformTime::Seconds();
-			}
-			Attempt.Limits = Limits;
-			Attempt.CapacityVersion = State->Resources->ReleaseVersionExcludingOwner(Attempt.Consumer);
-			Attempt.FrontendVersion = GetCoarseAdmissionVersion();
-			const auto MakeCurrent = [&](TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> InLease)
-			{
-				return [IsDemanded, Lease = MoveTemp(InLease)] { return !IsDemanded(); };
-			};
-			auto CurrentPrototype = MakeCurrent(nullptr);
-			const uint64 CallbackBytes = VoxelBoundedAllocation::FunctionBytes<decltype(CurrentPrototype), false>();
-			const FVoxelTerrainCoarseMutation Change{Item, true};
-			const FVoxelRendererCoarseSources SourceContext{*this, State->Resources.Get(), MakeArrayView(&Change, 1)};
-			const FVoxelGenerationRequiredSourceScope SourceScope(&State->Resources.Get(), &SourceContext, &FVoxelRendererCoarseSources::Enumerate);
-			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CallbackLease;
-			if (CallbackBytes)
-			{
-				FVoxelGenerationRequiredCapacity Required;
-				FString Error;
-				if (!FVoxelGenerationRequiredSourceScope::Collect(State->Resources.Get(), nullptr, Required, Error))
-				{
-					Attempt.Admission = EVoxelTerrainResourceAdmission::CapacityUnachievable;
-					State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-					continue;
-				}
-				Attempt.Admission = State->Resources->TryAcquire(Attempt.Consumer, EVoxelTerrainResourcePool::Input, CallbackBytes,
-					CallbackLease, 0, Required.Bytes[static_cast<int32>(EVoxelTerrainResourcePool::Input)], Required.LeaseCount);
-				if (Attempt.Admission != EVoxelTerrainResourceAdmission::Granted)
-				{
-					State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-					continue;
-				}
-			}
-			FVoxelTerrainServicePriority Priority;
-			Priority.Band = EVoxelTerrainServiceBand::P6;
-			PrepareCoarseTransaction(Item, true, TFunction<bool()>(MakeCurrent(CallbackLease)), {}, Attempt.Transaction,
-				Priority, Attempt.FirstQueuedSeconds, &Attempt.Admission, Attempt.Consumer, CallbackLease);
-		}
-		State->CoarseRetirementWalk.Pop(EAllowShrinking::No);
-	}
-	if (State->CoarseRetirementWalk.IsEmpty())
-	{
-		State->CoarseRetirementSnapshot.Reset();
-	}
 	const auto IsDemanded = [this](const FIntVector& Section)
 	{
 		const auto SnapshotDemands = [&Section](const FVoxelInterestSet& Interest)
@@ -4659,16 +4689,16 @@ TSharedPtr<const IVoxelTerrainPresentedSnapshot, ESPMode::ThreadSafe> FVoxelTerr
 	return State ? State->PresentedSnapshot : nullptr;
 }
 
+FCoarsePtr FVoxelTerrainRenderer::FindSealedCoarseSource(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource) const
+{
+	return State && State->LastSealedSnapshot ? FindCoarseItem(State->LastSealedSnapshot->CoarseRoot, InKey, InSource) : nullptr;
+}
+
 void FVoxelTerrainRenderer::AppendPresentedColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
 	const FBox& InArea, TArray<FBox>& OutSpans) const
 {
-	if (!State || !State->PresentedSnapshot || State->PresentedSnapshot->WorldEpoch != State->Epoch) return;
-	const auto Item = FindCoarseItem(State->PresentedSnapshot->CoarseRoot, InKey, InSource);
-	if (!Item) return;
-	FPresentedColumnCursor Cursor;
-	Cursor.Begin(*Item, InArea);
-	FBox Span;
-	while (Cursor.Next(*Item, Span)) OutSpans.Add(Span);
+	if (State && State->PresentedSnapshot && State->PresentedSnapshot->WorldEpoch == State->Epoch)
+		State->PresentedSnapshot->AppendCoarseColumnFootprint(InKey, InSource, InArea, OutSpans);
 }
 
 bool FVoxelTerrainRenderer::GetPresentedCoarseTriangles(const FVoxelTaskStamp& InStamp, const FGuid& InSourceId,
@@ -5006,8 +5036,6 @@ bool FVoxelTerrainRenderer::TryResetForWorldStop(FString& OutError)
 		State->PresentedSnapshot.Reset();
 		State->RetirementSnapshot.Reset();
 		State->RetirementWalk.Reset();
-		State->CoarseRetirementSnapshot.Reset();
-		State->CoarseRetirementWalk.Reset();
 		bStopPrepared = true;
 	}
 	if (auto* Component = State->Component.Get())

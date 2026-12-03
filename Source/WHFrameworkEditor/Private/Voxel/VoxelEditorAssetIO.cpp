@@ -1,4 +1,5 @@
 #include "Voxel/VoxelEditorAssetIO.h"
+#include "Asset/Creator/AssetBuildFiles.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -27,18 +28,9 @@ UObject* FVoxelEditorAssetIO::LoadOrCreate(UClass* Class,const FString& PackageN
     if(!Asset){Error=TEXT("NewObject failed: ")+ObjectPath;return nullptr;}
     FAssetRegistryModule::AssetCreated(Asset);Asset->MarkPackageDirty();return Asset;
 }
-bool FVoxelEditorAssetIO::Save(UObject* Asset,FString& Error)
+bool FVoxelEditorAssetIO::Save(UObject* Asset, FString& Error)
 {
-    if(!Asset){Error=TEXT("Cannot save a null asset");return false;}
-    UPackage* Package=Asset->GetOutermost();
-    const FString Extension = Package->ContainsMap() ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension();
-    const FString File=FPackageName::LongPackageNameToFilename(Package->GetName(),Extension);
-    if(!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File),true))
-    {Error=TEXT("Cannot create asset output directory: ")+File;return false;}
-    FSavePackageArgs Args;Args.TopLevelFlags=RF_Public|RF_Standalone;Args.SaveFlags=SAVE_NoError;
-    Asset->MarkPackageDirty();
-    if(!UPackage::SavePackage(Package,Asset,*File,Args)){Error=TEXT("Package save failed: ")+File;return false;}
-    return true;
+    return FAssetBuildFiles::Save(Asset, Error);
 }
 
 bool FVoxelEditorAssetIO::SaveTextAtomically(const FString& Text, const FString& Filename, FString& Error)

@@ -192,9 +192,9 @@ struct FVoxelAssetThumbnailState
 			Entry.Job->Revision = InAsset.Revision;
 			Entry.Job->Data = InAsset.Data;
 			const TSharedPtr<FVoxelAssetThumbnailJob, ESPMode::ThreadSafe> Job = Entry.Job;
-			Job->Future = Async(EAsyncExecution::ThreadPool, [Job, Mode = InAsset.GetRenderMode()]
+			Job->Future = Async(EAsyncExecution::ThreadPool, [Job]
 			{
-				Job->bSuccess = FVoxelAssetMesh::Build(Job->Data, Job->Mesh, Job->Error, &Job->bCancelled, FGuid(), true, Mode);
+				Job->bSuccess = FVoxelAssetMesh::Build(Job->Data, Job->Mesh, Job->Error, &Job->bCancelled, FGuid(), true);
 				Job->bDone.Store(true);
 			});
 			if (!Ticker.IsValid()) Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FVoxelAssetThumbnailState::Tick), 0.1f);

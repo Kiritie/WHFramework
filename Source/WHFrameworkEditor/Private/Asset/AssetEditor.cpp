@@ -66,7 +66,7 @@ void FAssetEditorModule::RegisterToolsets()
 void FAssetEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 {
 	GAssetEditorIni = GConfig->GetDestIniFilename(TEXT("AssetModifierEditor"), *UGameplayStatics::GetPlatformName(), *FPaths::GeneratedConfigDir());
-	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(FName("Project"), FName("WHFramework"), FName("Asset Modifier Editor"), FText::FromString(TEXT("Asset Modifier Editor")), FText::FromString(TEXT("Configure the asset modifier editor plugin")), GetMutableDefault<UAssetModifierEditorSettings>());
+	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(TEXT("Project"), TEXT("Asset"), TEXT("Asset Modifier Editor"), FText::FromString(TEXT("Asset Modifier Editor")), FText::FromString(TEXT("Configure the asset modifier editor plugin")), GetMutableDefault<UAssetModifierEditorSettings>());
 	if(SettingsSection.IsValid())
 	{
 		SettingsSection->OnModified().BindRaw(this, &FAssetEditorModule::HandleSettingsSaved);
@@ -75,7 +75,7 @@ void FAssetEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 
 void FAssetEditorModule::UnRegisterSettings(ISettingsModule* SettingsModule)
 {
-	SettingsModule->UnregisterSettings(FName("Project"), FName("Plugins"), FName("Module Editor"));
+	SettingsModule->UnregisterSettings(TEXT("Project"), TEXT("Asset"), TEXT("Asset Modifier Editor"));
 }
 
 bool FAssetEditorModule::HandleSettingsSaved()
@@ -94,18 +94,14 @@ void FAssetEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comm
 	Commands->MapAction(
 		FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow,
 		FExecuteAction::CreateLambda([] { FAssetCreator::OpenWindow(); }));
-	Commands->MapAction(
-		FAssetModifierEditorCommands::Get().OpenAssetReferencesWindow,
-		FExecuteAction::CreateLambda([] { FAssetCreator::OpenReferencesWindow(); }));
 }
 
 void FAssetEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
-	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands);
+	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands, TEXT("Asset"), NSLOCTEXT("FrameworkWindowMenu", "Asset", "Asset"));
 	
 	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands);
 	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow, Commands);
-	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetReferencesWindow, Commands);
 }
 
 void FAssetEditorModule::RegisterAssetTypeAction(IAssetTools& AssetTools, EAssetTypeCategories::Type AssetCategory, TArray<TSharedPtr<IAssetTypeActions>>& AssetTypeActions)

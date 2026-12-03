@@ -50,7 +50,17 @@
 		}
 	],
 	"Plugins": [
+		{
+			"Name": "Interchange",
+			"Enabled": true
+		},
+		{
+			"Name": "SkeletalMeshModelingTools",
+			"Enabled": true,
+			"TargetAllowList": ["Editor"]
+		},
 		{"Name": "IKRig", "Enabled": true, "TargetAllowList": ["Editor"]},
+		{"Name": "ControlRig", "Enabled": true, "TargetAllowList": ["Editor"]},
 		{
 			"Name": "GeometryProcessing",
 			"Enabled": true,

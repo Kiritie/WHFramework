@@ -6,8 +6,7 @@
 bool FVoxelWorldModelBuilder::Build(const UVoxelAsset& InSource, TArray<FVoxelBakedModelSection>& OutSections, FString& OutError)
 {
 	FVoxelAssetMeshResult Mesh;
-	if (!FVoxelAssetMesh::Build(InSource.Data, Mesh, OutError, nullptr, FGuid(), true,
-		InSource.GetRenderMode())) return false;
+	if (!FVoxelAssetMesh::Build(InSource.Data, Mesh, OutError, nullptr, FGuid(), true)) return false;
 
 	TArray<FVoxelBakedModelSection> Sections;
 	Sections.Reserve(Mesh.Sections.Num());

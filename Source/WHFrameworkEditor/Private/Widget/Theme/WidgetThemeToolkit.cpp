@@ -1,4 +1,5 @@
 #include "Widget/Theme/WidgetThemeToolkit.h"
+#include "Common/Asset/FrameworkAssetCategories.h"
 #include "Widget/Theme/WidgetThemeEditorService.h"
 #include "Widget/Theme/WidgetThemePreviewButton.h"
 #include "Widget/Theme/WidgetTheme.h"
@@ -79,6 +80,11 @@ namespace
 		{
 			return FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get().FindAdvancedAssetCategory(TEXT("WHFramework"));
 		}
+		virtual const TArray<FText>& GetSubMenus() const override
+		{
+			static const TArray<FText> Menus{FrameworkAssetCategories::Interface()};
+			return Menus;
+		}
 		virtual void OpenAssetEditor(const TArray<UObject*>& Assets, TSharedPtr<IToolkitHost> Host) override
 		{
 			for (UObject* A : Assets)
@@ -98,8 +104,8 @@ void RegisterWidgetThemeAssetEditor()
 		[]
 		{
 			FToolMenuOwnerScoped Owner(TEXT("WidgetThemeEditor"));
-			UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
-			FToolMenuSection& Section = Menu->FindOrAddSection("WidgetTheme");
+			UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window.WHFramework");
+			FToolMenuSection& Section = Menu->FindOrAddSection("Interface", FrameworkAssetCategories::Interface());
 			Section.AddMenuEntry("OpenDefaultWidgetTheme", LOCTEXT("OpenDefaultTheme", "Open project widget theme"), FText(), FSlateIcon(),
 								 FUIAction(FExecuteAction::CreateLambda(
 									 []
@@ -109,7 +115,8 @@ void RegisterWidgetThemeAssetEditor()
 											 MakeShared<FWidgetThemeToolkit>()->Open(Default, nullptr);
 										 }
 									 })));
-			Section.AddMenuEntry("ShowExternalAssetFolders", LOCTEXT("ShowExternalAssetFolders", "Show external asset folders in Content Browser"), FText(), FSlateIcon(),
+			FToolMenuSection& AssetSection = Menu->FindOrAddSection("Asset", LOCTEXT("AssetTools", "Asset"));
+			AssetSection.AddMenuEntry("ShowExternalAssetFolders", LOCTEXT("ShowExternalAssetFolders", "Show External Asset Folders in Content Browser"), FText(), FSlateIcon(),
 								 FUIAction(FExecuteAction::CreateLambda(
 											   []
 											   {

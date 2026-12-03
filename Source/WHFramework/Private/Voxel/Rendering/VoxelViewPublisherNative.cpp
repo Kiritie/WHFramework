@@ -208,7 +208,7 @@ bool FVoxelViewPublisher::IsNativeUpdateCurrent(const FUpdate& InUpdate) const
 	if (!CurrentInterest || !Runtime || !Registry || !Shapes ||
 		(Stamp.OwnerId != NativeOwnerId && (!RetainedGeometryOwnerValidator || !RetainedGeometryOwnerValidator(Stamp)))) return false;
 	const FEntry* Entry = Entries.Find(InUpdate.SourceId);
-	if (!Entry || !Entry->bPresented || Entry->bHidden || Entry->bRetiring || !Entry->NativeMesh ||
+	if (!Entry || !Entry->bPresented || Entry->bHidden || !Entry->NativeMesh ||
 		Entry->PresentedSource != InUpdate.Source || Entry->PresentedNativeStamp != Stamp ||
 		(InUpdate.NativeMesh && InUpdate.NativeMesh != Entry->NativeMesh) ||
 		Entry->NativeMesh->Source != InUpdate.Source || Entry->NativeMesh->Stamp != Stamp ||
@@ -262,7 +262,7 @@ bool FVoxelViewPublisher::HasPresentedClippingGeometry(const FUpdate& InUpdate) 
 			return !Box.IsValid || Box.Min.X >= Box.Max.X || Box.Min.Y >= Box.Max.Y;
 		})) return false;
 	const FEntry* Entry = Entries.Find(InUpdate.SourceId);
-	return Entry && Entry->bPresented && !Entry->bHidden && !Entry->bRetiring && Entry->NativeMesh &&
+	return Entry && Entry->bPresented && !Entry->bHidden && Entry->NativeMesh &&
 		Entry->NativeMesh == InUpdate.NativeMesh && Entry->PresentedSource == InUpdate.Source &&
 		Entry->PresentedNativeStamp == InUpdate.NativeStamp && Entry->NativeMesh->Source == InUpdate.Source &&
 		Entry->NativeMesh->Stamp == InUpdate.NativeStamp &&
@@ -276,10 +276,11 @@ FVoxelViewPublisher::ENativeUpdateWork FVoxelViewPublisher::GetNativeUpdateWork(
 	if (!Entry) return ENativeUpdateWork::None;
 	const bool* Hidden = InPublication.Visibility.Find(InUpdate.SourceId);
 	// 未声明显隐变化时继承当前状态；保留源正文变化不能复活已隐藏/退休几何。
-	const bool bHidden = Entry->bRetiring || (Hidden ? *Hidden : Entry->bHidden);
+	const bool bHidden = Hidden ? *Hidden : Entry->bHidden;
 	if (bHidden)
 	{
-		return Entry->bPresented && !Entry->bHidden ? ENativeUpdateWork::Remove : ENativeUpdateWork::None;
+		const auto& Key = Entry->bPresented ? Entry->PresentedNativeStamp.GeometryIdentity.Key : Entry->NativeStamp.GeometryIdentity.Key;
+		return TerrainRenderer->FindSealedCoarseSource(Key, InUpdate.SourceId.Value) ? ENativeUpdateWork::Remove : ENativeUpdateWork::None;
 	}
 	const bool bPresentedMatches = Entry->bPresented && !Entry->bHidden && Entry->NativeMesh &&
 		Entry->PresentedSource == InUpdate.Source && Entry->PresentedNativeStamp == InUpdate.NativeStamp &&
@@ -288,7 +289,9 @@ FVoxelViewPublisher::ENativeUpdateWork FVoxelViewPublisher::GetNativeUpdateWork(
 		Entry->NativeMesh->Source == InUpdate.Source && Entry->NativeMesh->Stamp == InUpdate.NativeStamp &&
 		Entry->NativeMesh->WorldCellOrigin == InUpdate.Location / Module.BlockSize() &&
 		Entry->NativeMesh->CellScale == InUpdate.Scale / Module.BlockSize();
-	return !bPresentedMatches || !InUpdate.bUnchanged ? ENativeUpdateWork::Upload : ENativeUpdateWork::None;
+	if (!bPresentedMatches || !InUpdate.bUnchanged) return ENativeUpdateWork::Upload;
+	const auto Current = TerrainRenderer->FindSealedCoarseSource(InUpdate.NativeStamp.GeometryIdentity.Key, InUpdate.SourceId.Value);
+	return Current && Current->Geometry == Entry->NativeMesh ? ENativeUpdateWork::None : ENativeUpdateWork::Upload;
 }
 
 bool FVoxelViewPublisher::HasNativeGroupWork(const FPublication& InPublication, const FGroup& InGroup) const
@@ -677,7 +680,8 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		bOutAdvanced = true;
 	}
 	const auto RejectNativeAdmission = [&](const EVoxelTerrainResourceAdmission Admission,
-		const FVoxelGenerationConsumerKey& Consumer, const uint64 BeforeAdmission, const bool bBootstrap, const TCHAR* InStage)
+		const FVoxelGenerationConsumerKey& Consumer, const uint64 BeforeAdmission, const bool bBootstrap, const TCHAR* InStage,
+		const TCHAR* InInvalidReason = TEXT(""))
 	{
 		if (Admission == EVoxelTerrainResourceAdmission::CapacityBlocked)
 		{
@@ -703,11 +707,11 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 				Admission == EVoxelTerrainResourceAdmission::None ? TEXT("None") : TEXT("Unknown");
 			DiscardGroup(InPublication, InGroup, TEXT("NativeControlAdmission"), false);
 			bOutAdvanced = true;
-			UE_LOG(LogTemp, Warning, TEXT("Voxel native publication attempt discarded: epoch=%llu serial=%llu group=%d stage=%s admission=%s(%d) bootstrap=%d retry=0 owners=%d first=%d:(%d,%d,%d):%d publisherSourceError=%s"),
+			UE_LOG(LogTemp, Warning, TEXT("Voxel native publication attempt discarded: epoch=%llu serial=%llu group=%d stage=%s admission=%s(%d) bootstrap=%d retry=0 owners=%d first=%d:(%d,%d,%d):%d invalidReason=%s publisherSourceError=%s"),
 				CurrentEpoch, PublicationSerial, GroupIndex, InStage, AdmissionName, int32(Admission), bBootstrap ? 1 : 0,
 				OwnerCount, bHasOwner ? int32(FirstOwner.Representation) : -1,
 				FirstOwner.Coordinate.X, FirstOwner.Coordinate.Y, FirstOwner.Coordinate.Z,
-				bHasOwner ? int32(FirstOwner.Level) : -1, *SourceMeasureError);
+				bHasOwner ? int32(FirstOwner.Level) : -1, InInvalidReason, *SourceMeasureError);
 		}
 	};
 	if (InGroup.NativeTransaction.IsValid())
@@ -754,6 +758,14 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 	if (!InGroup.UpdateIndices.IsValidIndex(InGroup.NativeSourceCursor))
 	{
 		if (InGroup.NativeChanges.IsEmpty()) return true;
+		// 同一发布组按源排序。隐藏的是该源在渲染根里的当前版本，解析后仍由封存校验保护。
+		for (auto& Change : InGroup.NativeChanges)
+		{
+			if (!Change.bRemove) continue;
+			const auto& Item = *Change.Item;
+			if (auto Current = TerrainRenderer->FindSealedCoarseSource(Item.Geometry->Stamp.GeometryIdentity.Key, Item.SourceId))
+				Change.Item = MoveTemp(Current);
+		}
 		const int32 GroupIndex = int32(&InGroup - InPublication->Groups.GetData());
 		FGuid Transaction;
 		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, NativeOwnerId, InPublication->Serial,
@@ -766,6 +778,13 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 				const auto Publication = WeakPublication.Pin();
 				if (!Publication || Publication->bCanceled || !Publication->Groups.IsValidIndex(GroupIndex) ||
 					Publication->Groups[GroupIndex].bCommitted) return false;
+				const auto& Group = Publication->Groups[GroupIndex];
+				if (Group.NativeChanges.ContainsByPredicate([](const auto& Change) { return Change.bRemove; }))
+				{
+					for (const auto& Key : Group.Keys)
+						if (const auto Validation = Publication->Validations.FindRef(Key); Validation && *Validation && !(*Validation)())
+							return false;
+				}
 				for (const int32 Index : Publication->Groups[GroupIndex].UpdateIndices)
 				{
 					if (!Publication->Updates.IsValidIndex(Index)) return false;
@@ -814,29 +833,57 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 			}
 		}
 		EVoxelTerrainResourceAdmission Admission = EVoxelTerrainResourceAdmission::InvalidRequest;
+		const TCHAR* InvalidReason = TEXT("");
 		if (TerrainRenderer->PrepareCoarseTransaction(InGroup.NativeChanges,
 			TFunction<bool()>(MakeCurrent(CallbackLease)), TFunction<void()>(MakeSubmitted(CallbackLease)),
-			Transaction, InGroup.Priority.Service, InGroup.FirstQueuedAt, &Admission, Consumer, CallbackLease))
+			Transaction, InGroup.Priority.Service, InGroup.FirstQueuedAt, &Admission, Consumer, CallbackLease, &InvalidReason))
 		{
 			InGroup.NativeTransaction = Transaction;
 			bOutAdvanced = true;
 		}
+		else if (FCString::Strcmp(InvalidReason, TEXT("CoarseReplacementPending")) == 0)
+		{
+			DiscardGroup(InPublication, InGroup, TEXT("CoarseReplacementPending"));
+			bOutAdvanced = true;
+		}
 		else RejectNativeAdmission(Admission, Consumer, BeforeAdmission,
-			TerrainRenderer->GetNativeStateAdmission() == EVoxelTerrainResourceAdmission::CapacityBlocked, TEXT("CoarseTransaction"));
+			TerrainRenderer->GetNativeStateAdmission() == EVoxelTerrainResourceAdmission::CapacityBlocked, TEXT("CoarseTransaction"), InvalidReason);
 		return false;
 	}
 	const int32 UpdateIndex = InGroup.UpdateIndices[InGroup.NativeSourceCursor];
 	const auto& Update = InPublication->Updates[UpdateIndex];
 	const ENativeUpdateWork Work = GetNativeUpdateWork(InPublication.Get(), Update);
-	if (Work == ENativeUpdateWork::None)
+	const auto StageMutation = [&InGroup, &Update](const TSharedPtr<const FVoxelTerrainRenderCoarse, ESPMode::ThreadSafe>& Item, const bool bRemove)
 	{
+		check(Item && Item->SourceId == Update.SourceId.Value);
+		const auto Existing = InGroup.NativeChanges.FindByPredicate([&Update](const FVoxelTerrainCoarseMutation& Change)
+		{
+			return Change.Item->SourceId == Update.SourceId.Value;
+		});
+		if (Existing) *Existing = {Item, bRemove};
+		else InGroup.NativeChanges.Add({Item, bRemove});
+	};
+	const auto ResetSource = [&InGroup]
+	{
+		InGroup.NativeCoarse.Reset();
+		InGroup.NativeLastChunk.Reset();
+		InGroup.NativeBatchCursor = InGroup.NativeTriangleCursor = 0;
+	};
+	const auto AdvanceSource = [&]
+	{
+		ResetSource();
 		++InGroup.NativeSourceCursor;
 		bOutAdvanced = true;
+	};
+	if (Work == ENativeUpdateWork::None)
+	{
+		AdvanceSource();
 		return false;
 	}
 	if (Work == ENativeUpdateWork::Upload && !Update.NativeMesh)
 	{
 		// 前代回执可能改变显隐基线；重新进入准备，不能在已完成准备的游标上死等。
+		ResetSource();
 		InGroup.PreparedUpdates = FMath::Min(InGroup.PreparedUpdates, InGroup.NativeSourceCursor);
 		bOutAdvanced = true;
 		return false;
@@ -849,20 +896,22 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		bOutAdvanced = true;
 		return false;
 	}
-	if (bRemove && (!Entry->bPresented || Entry->bHidden))
+	if (bRemove)
 	{
-		++InGroup.NativeSourceCursor;
-		bOutAdvanced = true;
+		const auto& Key = Entry->bPresented ? Entry->PresentedNativeStamp.GeometryIdentity.Key : Entry->NativeStamp.GeometryIdentity.Key;
+		if (const auto Item = TerrainRenderer->FindSealedCoarseSource(Key, Update.SourceId.Value))
+			StageMutation(Item, true);
+		AdvanceSource();
 		return false;
 	}
-	// 移除当前根中的旧几何；本代新源只保留为下一次显示的不可变正文。
-	const auto RenderGeometry = bRemove ? Entry->NativeMesh : Update.NativeMesh;
+	const auto& RenderGeometry = Update.NativeMesh;
 	if (!RenderGeometry || !RenderGeometry->Source)
 	{
 		DiscardGroup(InPublication, InGroup, TEXT("NativeGeometryMissing"), false);
 		bOutAdvanced = true;
 		return false;
 	}
+	if (InGroup.NativeCoarse && InGroup.NativeCoarse->Geometry != RenderGeometry) ResetSource();
 	const auto& RenderSource = RenderGeometry->Source;
 	const auto& RenderStamp = RenderGeometry->Stamp;
 	const auto Resources = Scheduler.GetTerrainResources();
@@ -908,9 +957,9 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 			(RenderSource->FrozenSurface && !Retain(RenderSource->FrozenSurface->ResourceLease)) ||
 			(RenderSource->FrozenMacro && !Retain(RenderSource->FrozenMacro->ResourceLease)) ||
 			(RenderSource->FrozenWater && !Retain(RenderSource->FrozenWater->ResourceLease))) return false;
-		const TArray<FBox>& CoverageExclusions = bRemove ? Entry->Exclusions : Update.Exclusions;
-		const bool bFinalPartition = bRemove ? Entry->bPresentedFinalPartition : Update.bFinalPartition;
-		const TArray<FBox>& StageExclusions = bRemove ? Entry->LocalWorldBoxes : Update.LocalWorldBoxes;
+		const TArray<FBox>& CoverageExclusions = Update.Exclusions;
+		const bool bFinalPartition = Update.bFinalPartition;
+		const TArray<FBox>& StageExclusions = Update.LocalWorldBoxes;
 		const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderCoarse>() +
 			VoxelBoundedAllocation::ArrayBytes<FBox>(CoverageExclusions.Num()) +
 			(bFinalPartition ? VoxelBoundedAllocation::ArrayBytes<FBox>(StageExclusions.Num()) : 0) +
@@ -942,6 +991,10 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		Item->MetadataLease = MoveTemp(Lease);
 		Item->SourceId = Update.SourceId.Value;
 		Item->bFinalPartition = bFinalPartition;
+		Item->bProvidesTerrainCoverage = RenderSource->Batches.ContainsByPredicate([](const FVoxelRenderBatch& Batch)
+		{
+			return Batch.Group != EVoxelRenderGroup::Water && !Batch.Mesh.Triangles.IsEmpty();
+		});
 		if (bFinalPartition)
 		{
 			Item->InitialStageExclusions.Reserve(StageExclusions.Num());
@@ -954,7 +1007,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		Item->Geometry = RenderGeometry;
 		Item->SourceChunks.Reserve(RenderSource->Batches.Num());
 		Item->SourceChunks.SetNum(RenderSource->Batches.Num());
-		if (!bRemove && TerrainRenderer->ReusePresentedSourceChunks(*Item))
+		if (TerrainRenderer->ReusePresentedSourceChunks(*Item))
 			InGroup.NativeBatchCursor = RenderSource->Batches.Num();
 		const auto& Input = RenderStamp;
 		Item->OwnershipBounds = OwnershipBounds;
@@ -971,7 +1024,7 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		bOutAdvanced = true;
 		return false;
 	}
-	if (!bRemove && Update.Source->Batches.IsValidIndex(InGroup.NativeBatchCursor))
+	if (Update.Source->Batches.IsValidIndex(InGroup.NativeBatchCursor))
 	{
 		const int32 Batch = InGroup.NativeBatchCursor;
 		const int32 Triangles = Update.Source->Batches[Batch].Mesh.Triangles.Num() / 3;
@@ -999,13 +1052,9 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		bOutAdvanced = true;
 		return false;
 	}
-	if (!bRemove && !InGroup.NativeCoarse->IsResourceReady()) return false;
+	if (!InGroup.NativeCoarse->IsResourceReady()) return false;
 	if (!Retain(InGroup.NativeCoarse->MetadataLease)) return false;
-	InGroup.NativeChanges.Add({InGroup.NativeCoarse, bRemove});
-	InGroup.NativeCoarse.Reset();
-	InGroup.NativeLastChunk.Reset();
-	InGroup.NativeBatchCursor = InGroup.NativeTriangleCursor = 0;
-	++InGroup.NativeSourceCursor;
-	bOutAdvanced = true;
+	StageMutation(InGroup.NativeCoarse, false);
+	AdvanceSource();
 	return false;
 }

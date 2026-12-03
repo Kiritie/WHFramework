@@ -32,11 +32,11 @@
 
 namespace VoxelAssetEditorToolsetPrivate
 {
-	bool CanImportPolygonData(UVoxelAsset& InAsset, FString& OutError)
+	bool CanEditSource(UVoxelAsset& InAsset, FString& OutError)
 	{
 		if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
 		{
-			OutError = TEXT("Import polygon data with PIE and simulation stopped.");
+			OutError = TEXT("Edit a voxel source with PIE and simulation stopped.");
 			return false;
 		}
 		if (UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
@@ -60,7 +60,7 @@ FString UVoxelAssetEditorToolset::MigrateIKIdentities(const FString& SourcePath,
 	FGuid Revision;
 	FString Error;
 	if (!Source || !FGuid::Parse(ExpectedRevision, Revision) || Revision != Source->Revision ||
-		!VoxelAssetEditorToolsetPrivate::CanImportPolygonData(*Source, Error))
+		!VoxelAssetEditorToolsetPrivate::CanEditSource(*Source, Error))
 	{
 		return TEXT("Error: the source or revision is invalid, or editing is unavailable: ") + Error;
 	}
@@ -336,16 +336,11 @@ FString UVoxelAssetEditorToolset::SetPreviewLighting(const FString& SourcePath, 
 #include "UObject/StrongObjectPtr.h"
 #endif
 
-FString UVoxelAssetEditorToolset::CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath, const FString& RenderMode)
+FString UVoxelAssetEditorToolset::CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath)
 {
 	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
 	{
 		return TEXT("Error: create voxel sources with PIE and simulation stopped.");
-	}
-	const int64 Mode = StaticEnum<EVoxelAssetRenderMode>()->GetValueByNameString(RenderMode);
-	if (Mode != static_cast<int64>(EVoxelAssetRenderMode::Pixel) && Mode != static_cast<int64>(EVoxelAssetRenderMode::LowPoly))
-	{
-		return TEXT("Error: choose Pixel or LowPoly when creating the source.");
 	}
 	const FString PackageName = FolderPath / AssetName;
 	if (!AssetName.StartsWith(TEXT("VA_"), ESearchCase::CaseSensitive) || AssetName.Len() <= 3 ||
@@ -364,7 +359,6 @@ FString UVoxelAssetEditorToolset::CreateSource(const FString& FolderPath, const 
 	}
 	UVoxelAssetFactory* Factory = NewObject<UVoxelAssetFactory>();
 	Factory->PickedClass = AssetClass;
-	Factory->InitialRenderMode = static_cast<EVoxelAssetRenderMode>(Mode);
 	UVoxelAsset* Asset = Cast<UVoxelAsset>(FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().CreateAsset(AssetName, FolderPath, AssetClass, Factory));
 	if (!Asset) return TEXT("Error: the voxel source could not be created.");
 	return TEXT("Created unsaved voxel source: ") + Asset->GetPathName();
@@ -377,37 +371,31 @@ FString UVoxelAssetEditorToolset::DescribeEdits(const FString& SourcePath)
 	{
 		return TEXT("Error: voxel source not found.");
 	}
-	const EVoxelAssetRenderMode Mode = Source ? Source->GetRenderMode() : EVoxelAssetRenderMode::Pixel;
 	const UEnum* Types = StaticEnum<EVoxelAssetEdit>();
 	TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
 	TArray<TSharedPtr<FJsonValue>> Names;
 	for (int32 Index = 0; Index < Types->NumEnums() - 1; ++Index)
 	{
 		const EVoxelAssetEdit Type = static_cast<EVoxelAssetEdit>(Types->GetValueByIndex(Index));
-		if (Type != EVoxelAssetEdit::None && FVoxelAssetEditing::SupportsEdit(Mode, Type))
+		if (Type != EVoxelAssetEdit::None)
 		{
 			Names.Add(MakeShared<FJsonValueString>(Types->GetNameStringByIndex(Index)));
 		}
 	}
 	Result->SetArrayField(TEXT("types"), Names);
-	if (Mode == EVoxelAssetRenderMode::LowPoly)
-	{
-		Result->SetStringField(TEXT("usage"), TEXT("Use ImportPolygonAssembly for a manifest of separate part files or ImportPolygonSurface for one local vertex and triangle file up to 128 MiB. ApplyEdits accepts supported edit operations and the current revision."));
-	}
-	Result->SetObjectField(TEXT("fields"), FJsonObjectConverter::UStructToJsonObject(FVoxelAssetEdit()));
+	const TSharedPtr<FJsonObject> Fields = FJsonObjectConverter::UStructToJsonObject(FVoxelAssetEdit());
+	const TSharedPtr<FJsonObject>* Part = nullptr;
+	if (Fields->TryGetObjectField(TEXT("part"), Part)) (*Part)->RemoveField(TEXT("polygonSurface"));
+	const TSharedPtr<FJsonObject>* Reference = nullptr;
+	if (Fields->TryGetObjectField(TEXT("reference"), Reference)) (*Reference)->RemoveField(TEXT("embeddedTexture"));
+	Result->SetObjectField(TEXT("fields"), Fields);
 	TSharedPtr<FJsonObject> ModelSchema;
 	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(FVoxelAssetAIContract::BuildSchema()), ModelSchema) || !ModelSchema.IsValid())
 	{
 		return TEXT("Error: cannot describe the model response schema.");
 	}
-	if (Mode == EVoxelAssetRenderMode::Pixel)
-	{
-		Result->SetObjectField(TEXT("modelResponseSchema"), ModelSchema);
-	}
-	if (Mode == EVoxelAssetRenderMode::Pixel)
-	{
-		Result->SetStringField(TEXT("usage"), TEXT("Submit either a JSON array of operations or an object matching modelResponseSchema; all groups in an object are applied. Read the source revision immediately before editing; unspecified fields retain their default values. Locked data cannot be changed."));
-	}
+	Result->SetObjectField(TEXT("modelResponseSchema"), ModelSchema);
+	Result->SetStringField(TEXT("usage"), TEXT("Submit either a JSON array of operations or an object matching modelResponseSchema; all groups in an object are applied. Read the source revision immediately before editing; unspecified fields retain their default values. Locked data cannot be changed."));
 	FString Json;
 	if (!FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json))) return TEXT("Error: cannot describe voxel edit operations.");
 	return Json;
@@ -419,8 +407,7 @@ FString UVoxelAssetEditorToolset::GetSource(const FString& SourcePath)
 	if (!Source) return TEXT("Error: voxel source not found.");
 	TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
 	Result->SetStringField(TEXT("revision"), Source->Revision.ToString(EGuidFormats::DigitsWithHyphens));
-	Result->SetStringField(TEXT("renderMode"), StaticEnum<EVoxelAssetRenderMode>()->GetNameStringByValue(static_cast<int64>(Source->GetRenderMode())));
-	Result->SetObjectField(TEXT("data"), FJsonObjectConverter::UStructToJsonObject(Source->Data));
+	Result->SetObjectField(TEXT("data"), FVoxelAssetAIContract::DescribeSourceData(Source->Data));
 	FString Json;
 	if (!FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json))) return TEXT("Error: cannot serialize voxel source.");
 	return Json;
@@ -434,7 +421,7 @@ FString UVoxelAssetEditorToolset::CopySourceData(const FString& SourcePath, cons
 	FGuid TargetRevision;
 	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor || !Source || !Target || Source == Target ||
 		!FGuid::Parse(ExpectedSourceRevision, SourceRevision) || !FGuid::Parse(ExpectedTargetRevision, TargetRevision) ||
-		Source->GetRenderMode() != Target->GetRenderMode() || Source->Revision != SourceRevision || Target->Revision != TargetRevision || Source->GetOutermost()->IsDirty() ||
+		Source->Revision != SourceRevision || Target->Revision != TargetRevision || Source->GetOutermost()->IsDirty() ||
 		Target->LastBuild.Id.IsValid() || Target->GenericPublication.TargetAsset)
 	{
 		return TEXT("Error: use a saved source and an unbound target with current revisions and PIE stopped.");
@@ -446,7 +433,7 @@ FString UVoxelAssetEditorToolset::CopySourceData(const FString& SourcePath, cons
 	Candidate.Id = Target->Data.Id;
 	Candidate.Name = Target->GetFName();
 	Target->SetManagedPaths(Candidate);
-	if (!FVoxelAssetEditing::ValidateForMode(Candidate, Target->GetRenderMode(), Error) || !FVoxelAssetEditing::ValidateManagedPaths(*Target, Candidate, Error))
+	if (!FVoxelAssetEditing::Validate(Candidate, Error) || !FVoxelAssetEditing::ValidateManagedPaths(*Target, Candidate, Error))
 		return TEXT("Error: copied source failed validation: ") + Error;
 	const FScopedTransaction Transaction(NSLOCTEXT("VoxelAssetEditorToolset", "CopySourceData", "Copy voxel source data"));
 	Target->Modify();
@@ -494,92 +481,6 @@ FString UVoxelAssetEditorToolset::ImportSnapshot(const FString& SourcePath, cons
 	return FVoxelAssetEditing::ImportJson(*Source, Filename, Error)
 		? TEXT("Snapshot imported; save the source. Revision: ") + Source->Revision.ToString(EGuidFormats::DigitsWithHyphens)
 		: TEXT("Error: ") + Error;
-}
-
-FString UVoxelAssetEditorToolset::ImportPolygonAssembly(const FString& SourcePath, const FString& ExpectedRevision, const FString& Filename)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Revision;
-	if (!Source || !FGuid::Parse(ExpectedRevision, Revision) || Filename.IsEmpty())
-	{
-		return TEXT("Error: provide a source, current revision and assembly manifest filename.");
-	}
-	FString Error;
-	if (!VoxelAssetEditorToolsetPrivate::CanImportPolygonData(*Source, Error))
-	{
-		return TEXT("Error: ") + Error;
-	}
-	return FVoxelAssetEditing::ImportPolygonAssembly(*Source, Revision, Filename, Error)
-		? TEXT("Polygon assembly imported; save the source. Revision: ") + Source->Revision.ToString(EGuidFormats::DigitsWithHyphens)
-		: TEXT("Error: ") + Error;
-}
-
-FString UVoxelAssetEditorToolset::ImportPolygonSurface(const FString& SourcePath, const FString& ExpectedRevision, const FString& PartId,
-	const FString& Filename, const FString& PaletteId)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Revision;
-	FGuid Part;
-	FGuid Palette;
-	if (!Source || !FGuid::Parse(ExpectedRevision, Revision) || !FGuid::Parse(PartId, Part) ||
-		(!PaletteId.IsEmpty() && (!FGuid::Parse(PaletteId, Palette) || !Palette.IsValid())))
-	{
-		return TEXT("Error: provide a source, current revision, part GUID and optional palette GUID.");
-	}
-	FString Error;
-	if (!VoxelAssetEditorToolsetPrivate::CanImportPolygonData(*Source, Error))
-	{
-		return TEXT("Error: ") + Error;
-	}
-	return FVoxelAssetEditing::ImportPolygonSurface(*Source, Revision, Part, Filename, Palette, Error)
-		? TEXT("Polygon surface imported; save and build the source. Revision: ") + Source->Revision.ToString(EGuidFormats::DigitsWithHyphens)
-		: TEXT("Error: ") + Error;
-}
-
-FString UVoxelAssetEditorToolset::ExportPolygonSurface(const FString& SourcePath, const FString& PartId, const FString& Filename)
-{
-	const UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Part;
-	if (!Source || !FGuid::Parse(PartId, Part) || Filename.IsEmpty())
-	{
-		return TEXT("Error: provide a source, part GUID and output filename.");
-	}
-	FString Error;
-	return FVoxelAssetEditing::ExportPolygonSurface(*Source, Part, Filename, Error)
-		? TEXT("Polygon surface exported: ") + Filename : TEXT("Error: ") + Error;
-}
-
-FString UVoxelAssetEditorToolset::ImportPolygonWeights(const FString& SourcePath, const FString& ExpectedRevision,
-	const FString& PartId, const FString& Filename)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Revision;
-	FGuid Part;
-	if (!Source || !FGuid::Parse(ExpectedRevision, Revision) || !FGuid::Parse(PartId, Part) || Filename.IsEmpty())
-	{
-		return TEXT("Error: provide a source, current revision, part GUID and weights filename.");
-	}
-	FString Error;
-	if (!VoxelAssetEditorToolsetPrivate::CanImportPolygonData(*Source, Error))
-	{
-		return TEXT("Error: ") + Error;
-	}
-	return FVoxelAssetEditing::ImportPolygonWeights(*Source, Revision, Part, Filename, Error)
-		? TEXT("Vertex weights imported; save and build the source. Revision: ") + Source->Revision.ToString(EGuidFormats::DigitsWithHyphens)
-		: TEXT("Error: ") + Error;
-}
-
-FString UVoxelAssetEditorToolset::ExportPolygonWeights(const FString& SourcePath, const FString& PartId, const FString& Filename)
-{
-	const UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Part;
-	if (!Source || !FGuid::Parse(PartId, Part) || Filename.IsEmpty())
-	{
-		return TEXT("Error: provide a source, part GUID and output filename.");
-	}
-	FString Error;
-	return FVoxelAssetEditing::ExportPolygonWeights(*Source, Part, Filename, Error)
-		? TEXT("Vertex weights exported: ") + Filename : TEXT("Error: ") + Error;
 }
 
 FString UVoxelAssetEditorToolset::FindSourceByGuid(const FString& SourceGuid)
@@ -656,10 +557,6 @@ FString UVoxelAssetEditorToolset::ApplyEdits(const FString& SourcePath, const FS
 		}
 	}
 	FVoxelAssetData Candidate;
-	if (Edits.ContainsByPredicate([Source](const FVoxelAssetEdit& Edit) { return !FVoxelAssetEditing::SupportsEdit(Source->GetRenderMode(), Edit.Type); }))
-	{
-		return TEXT("Error: the edit is unavailable in this asset's creation mode.");
-	}
 	if (!FVoxelAssetEditing::Stage(Source->Data, Edits, Candidate, Error) ||
 		(bModelProposal && !FVoxelAssetAIContract::CheckScope(Source->Data, Candidate, EVoxelAssetAIScope::Content, FGuid(), Error)) ||
 		!FVoxelAssetEditing::Commit(*Source, Revision, Candidate, FText::FromString(TEXT("Edit voxel asset")), Error))
@@ -693,9 +590,22 @@ FString UVoxelAssetEditorToolset::SetStaticLOD(const FString& SourcePath, const 
 			}
 		}
 	}
+	if (TriangleRatios.Num() != ScreenSizes.Num())
+	{
+		return TEXT("Error: each LOD needs a triangle ratio and screen size.");
+	}
+	if (bEnableStaticFoliageWind && !Source->Data.Bones.IsEmpty())
+	{
+		return TEXT("Error: Static Foliage Wind can only be enabled on a voxel asset without a skeleton.");
+	}
 	FVoxelAssetData Candidate = Source->Data;
-	Candidate.LOD.StaticTriangleRatios = TriangleRatios;
-	Candidate.LOD.StaticScreenSizes = ScreenSizes;
+	Candidate.LOD.Levels.Reset(TriangleRatios.Num());
+	for (int32 Index = 0; Index < TriangleRatios.Num(); ++Index)
+	{
+		FAssetMeshLODLevel& Level = Candidate.LOD.Levels.AddDefaulted_GetRef();
+		Level.TriangleRatio = TriangleRatios[Index];
+		Level.ScreenSize = ScreenSizes[Index];
+	}
 	Candidate.bStaticFoliageWind |= bEnableStaticFoliageWind;
 	FString Error;
 	if (!FVoxelAssetGeometryTools::ValidateLOD(Candidate.LOD, Error) ||

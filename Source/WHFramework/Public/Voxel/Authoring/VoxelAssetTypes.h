@@ -2,19 +2,13 @@
 
 #include "CoreMinimal.h"
 #include "Animation/Authoring/AnimationAuthoringTypes.h"
+#include "Asset/Authoring/AssetSourceTexture.h"
+#include "Asset/Creator/AssetBuild.h"
 #include "VoxelAssetTypes.generated.h"
 
 class UMaterialInterface;
 class USkeleton;
 class UTexture2D;
-
-UENUM()
-enum class EVoxelAssetRenderMode : uint8
-{
-	None = 0 UMETA(Hidden),
-	Pixel,
-	LowPoly UMETA(DisplayName = "Low Poly")
-};
 
 UENUM()
 enum class EVoxelAssetSurface : uint8
@@ -192,7 +186,7 @@ struct WHFRAMEWORK_API FVoxelAssetPart
 	UPROPERTY(EditAnywhere)
 	TArray<FVoxelAssetCuboid> Cuboids;
 
-	// 低多边形源的部件局部顶点，坐标单位为厘米。
+	// 保留旧包的原始表面数据，供识别和迁移已有角色。
 	UPROPERTY()
 	FVoxelAssetPolygonSurface PolygonSurface;
 };
@@ -202,19 +196,19 @@ struct WHFRAMEWORK_API FVoxelAssetSocket
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Default", meta = (DisplayName = "ID"))
 	FGuid Id;
 
 	UPROPERTY(EditAnywhere)
 	FName Name;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Socket")
 	FGuid Bone;
 
 	UPROPERTY(EditAnywhere)
 	FGuid Part;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Socket")
 	FTransform LocalTransform = FTransform::Identity;
 
 	UPROPERTY(EditAnywhere)
@@ -226,22 +220,22 @@ struct WHFRAMEWORK_API FVoxelAssetCollision
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Default", meta = (DisplayName = "ID"))
 	FGuid Id;
 
 	UPROPERTY(EditAnywhere)
 	FName Name = TEXT("Collision");
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Collision")
 	FGuid Bone;
 
 	UPROPERTY(EditAnywhere)
 	FGuid Part;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Collision")
 	FTransform LocalTransform = FTransform::Identity;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Collision")
 	FVector ExtentCm = FVector(10.0);
 
 	UPROPERTY(EditAnywhere)
@@ -256,8 +250,14 @@ struct WHFRAMEWORK_API FVoxelAssetReference
 	UPROPERTY(EditAnywhere)
 	FGuid Id;
 
+	UPROPERTY()
+	FName Name;
+
 	UPROPERTY(EditAnywhere)
 	TSoftObjectPtr<UTexture2D> Texture;
+
+	UPROPERTY()
+	FAssetSourceTexture EmbeddedTexture;
 
 	UPROPERTY(EditAnywhere)
 	FTransform LocalTransform = FTransform::Identity;
@@ -267,6 +267,12 @@ struct WHFRAMEWORK_API FVoxelAssetReference
 
 	UPROPERTY(EditAnywhere)
 	bool bVisible = true;
+
+	FName GetName() const
+	{
+		if (!Name.IsNone()) return Name;
+		return EmbeddedTexture.HasPixels() ? EmbeddedTexture.Name : FName(*Texture.GetAssetName());
+	}
 };
 
 USTRUCT()
@@ -274,13 +280,13 @@ struct WHFRAMEWORK_API FVoxelAssetPose
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Default", meta = (DisplayName = "ID"))
 	FGuid Id;
 
 	UPROPERTY(EditAnywhere)
 	FName Name;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "Pose")
 	TArray<FAnimationAuthoringTrack> Tracks;
 };
 
@@ -314,14 +320,14 @@ struct WHFRAMEWORK_API FVoxelAssetLOD
 {
 	GENERATED_BODY()
 
-	// LOD0 is retained. Derived triangle ratios relative to LOD0 must strictly decrease.
-	UPROPERTY(EditAnywhere)
+private:
+	UPROPERTY()
 	TArray<float> StaticTriangleRatios;
 
-	// Screen size thresholds corresponding to the ratios; must strictly decrease.
-	UPROPERTY(EditAnywhere)
+	UPROPERTY()
 	TArray<float> StaticScreenSizes;
 
+public:
 	UPROPERTY(EditAnywhere, meta = (ClampMin = "1", ClampMax = "10000"))
 	int32 ExpectedInstances = 1;
 
@@ -330,6 +336,30 @@ struct WHFRAMEWORK_API FVoxelAssetLOD
 
 	UPROPERTY(EditAnywhere, meta = (ClampMin = "1"))
 	int32 SectionBudget = 1000;
+
+	/** Each entry adds one LOD, starting at LOD 1. Both values decrease as detail decreases. */
+	UPROPERTY(EditAnywhere, meta = (DisplayName = "LOD Levels"))
+	TArray<FAssetMeshLODLevel> Levels;
+
+	void UpgradeLegacyLevels() { FAssetMeshLODLevel::UpgradeLegacy(Levels, StaticTriangleRatios, StaticScreenSizes); }
+	void PostSerialize(const FArchive& Ar) { if (Ar.IsLoading()) UpgradeLegacyLevels(); }
+
+	void PrepareLegacyFingerprint()
+	{
+		StaticTriangleRatios.Reset(Levels.Num());
+		StaticScreenSizes.Reset(Levels.Num());
+		for (const FAssetMeshLODLevel& Level : Levels)
+		{
+			StaticTriangleRatios.Add(Level.TriangleRatio);
+			StaticScreenSizes.Add(Level.ScreenSize);
+		}
+	}
+};
+
+template<>
+struct TStructOpsTypeTraits<FVoxelAssetLOD> : TStructOpsTypeTraitsBase2<FVoxelAssetLOD>
+{
+	enum { WithPostSerialize = true };
 };
 
 UENUM()
@@ -344,20 +374,20 @@ struct WHFRAMEWORK_API FVoxelAssetIKChain
 {
 	GENERATED_BODY()
 
-	UPROPERTY(VisibleAnywhere)
+	UPROPERTY(VisibleAnywhere, Category = "Default", meta = (DisplayName = "ID"))
 	FGuid Id;
 
 	UPROPERTY(EditAnywhere, meta = (DisplayName = "Name"))
 	FName Goal;
 
 	// BoneTransform drives EndBone directly; Limb solves the chain from StartBone to EndBone.
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "IK")
 	EVoxelRuntimeIKSolver Solver = EVoxelRuntimeIKSolver::Limb;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "IK")
 	FGuid StartBone;
 
-	UPROPERTY(EditAnywhere)
+	UPROPERTY(EditAnywhere, Category = "IK")
 	FGuid EndBone;
 
 	UPROPERTY(EditAnywhere)
@@ -369,7 +399,9 @@ struct WHFRAMEWORK_API FVoxelAssetData
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere)
+	void ClearLegacyOutlinerLocks();
+
+	UPROPERTY(VisibleAnywhere, meta=(DisplayName="Asset ID"))
 	FGuid Id;
 
 	UPROPERTY(EditAnywhere)
@@ -440,74 +472,6 @@ struct WHFRAMEWORK_API FVoxelAssetThumbnailFraming
 
 	UPROPERTY(EditAnywhere, Category="Framing", meta=(Units="deg"))
 	float YawOffset = 0.0f;
-};
-
-USTRUCT()
-struct WHFRAMEWORK_API FVoxelAssetProduct
-{
-	GENERATED_BODY()
-
-	// Stable source, part or animation identity. Kind identifies the product type.
-	UPROPERTY(VisibleAnywhere)
-	FGuid Source;
-
-	UPROPERTY(VisibleAnywhere)
-	FName Kind;
-
-	UPROPERTY(VisibleAnywhere)
-	FSoftObjectPath Asset;
-
-	// Hash of generated packages and sidecars; empty for reused external assets.
-	UPROPERTY(VisibleAnywhere)
-	FString PackageHash;
-};
-
-USTRUCT()
-struct WHFRAMEWORK_API FVoxelAssetBuild
-{
-	GENERATED_BODY()
-
-	UPROPERTY(VisibleAnywhere)
-	FGuid SourceId;
-
-	UPROPERTY(VisibleAnywhere)
-	FGuid Id;
-
-	UPROPERTY(VisibleAnywhere)
-	FString SourceHash;
-
-	UPROPERTY(VisibleAnywhere)
-	TArray<FVoxelAssetProduct> Products;
-
-	// Generated products removed from the active build retain their identity for later reuse.
-	UPROPERTY()
-	TArray<FVoxelAssetProduct> RetiredProducts;
-
-	// Persistent source files relative to the project directory, including the icon PNG.
-	UPROPERTY(VisibleAnywhere)
-	TArray<FString> SourceFiles;
-
-	UPROPERTY(VisibleAnywhere)
-	TMap<FString, FString> SourceHashes;
-
-	UPROPERTY(VisibleAnywhere)
-	TArray<FString> Warnings;
-
-	UPROPERTY(VisibleAnywhere)
-	bool bSaved = false;
-
-	const FVoxelAssetProduct* FindProduct(const FGuid& InSource, FName InKind) const
-	{
-		return Products.FindByPredicate([&InSource, InKind](const FVoxelAssetProduct& Product)
-		{
-			return Product.Source == InSource && Product.Kind == InKind;
-		});
-	}
-
-	FVoxelAssetProduct* FindProduct(const FGuid& InSource, FName InKind)
-	{
-		return const_cast<FVoxelAssetProduct*>(static_cast<const FVoxelAssetBuild*>(this)->FindProduct(InSource, InKind));
-	}
 };
 
 USTRUCT()

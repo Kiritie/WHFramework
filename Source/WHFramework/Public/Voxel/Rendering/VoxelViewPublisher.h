@@ -90,7 +90,7 @@ public:
 	void Tick(FVoxelPublishBudget& InBudget, bool bInAllowCommit = true, double InDeadlineSeconds = 0.0);
 	void InvalidatePriorities();
 	void Forget(FVoxelViewSourceId InSourceId);
-	bool Retire(FVoxelViewSourceId InSourceId);
+	bool Retire(FVoxelViewSourceId InSourceId, TFunction<bool()> InStillUnwanted = {});
 	void Reset();
 	void BeginWorldStop();
 	bool TryResetForWorldStop(FString& OutError);
@@ -185,7 +185,6 @@ private:
 		bool bDirty = true;
 		bool bPresented = false;
 		bool bHidden = false;
-		bool bRetiring = false;
 	};
 
 	struct FUpdate

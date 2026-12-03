@@ -54,7 +54,7 @@ public:
 
 	/** 使用标准工厂创建未保存的体素源资产；ClassPath 为空时使用框架基础类。 */
 	UFUNCTION(meta = (AICallable))
-	static FString CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath, const FString& RenderMode = TEXT("Pixel"));
+	static FString CreateSource(const FString& FolderPath, const FString& AssetName, const FString& ClassPath);
 
 	/** 将源数据复制到独立的体素资产，保留目标资产的身份和管理路径；需单独保存。 */
 	UFUNCTION(meta = (AICallable))
@@ -75,26 +75,6 @@ public:
 	/** 按当前版本恢复同一源资产的快照；操作可撤销，资产需单独保存。 */
 	UFUNCTION(meta = (AICallable))
 	static FString ImportSnapshot(const FString& SourcePath, const FString& ExpectedRevision, const FString& Filename);
-
-	/** 从主文件与独立部件文件一次导入低多边形表面、厘米偏移和可选顶点权重。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ImportPolygonAssembly(const FString& SourcePath, const FString& ExpectedRevision, const FString& Filename);
-
-	/** 导入低多边形部件的顶点、三角索引、顶点色和权重。PaletteId 为空时沿用已有绑定或首项。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ImportPolygonSurface(const FString& SourcePath, const FString& ExpectedRevision, const FString& PartId, const FString& Filename, const FString& PaletteId = TEXT(""));
-
-	/** 导出可重新导入的低多边形部件顶点、三角索引、顶点色和权重；完整资产使用快照。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ExportPolygonSurface(const FString& SourcePath, const FString& PartId, const FString& Filename);
-
-	/** 按顶点索引和骨骼名导入权重，校验当前网格、参考骨架和源版本。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ImportPolygonWeights(const FString& SourcePath, const FString& ExpectedRevision, const FString& PartId, const FString& Filename);
-
-	/** 导出当前部件的顶点权重和绑定模板。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ExportPolygonWeights(const FString& SourcePath, const FString& PartId, const FString& Filename);
 
 	/** 按源资产 GUID 查询其路径及所属挂载点下的外部资产目录。 */
 	UFUNCTION(meta = (AICallable))

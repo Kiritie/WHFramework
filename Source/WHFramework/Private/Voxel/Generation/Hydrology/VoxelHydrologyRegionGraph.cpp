@@ -708,14 +708,20 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 		{
 			if (Cursor < CellCount)
 			{
+				FCell& Cell = Cells[Cursor];
 				if (KeepNode(Cursor))
 				{
-					++NodeCount;
-					SummaryHalfEdges += Cells[Cursor].Degree;
+					Cell.Node = NodeCount++;
+					SummaryHalfEdges += Cell.Degree;
 				}
-				else if (!Cells[Cursor].bRemoved && Cells[Cursor].Degree == 2) ++InteriorCells;
-				// 根格索引与稍后发布的节点索引一一对应，RLE 切分数可在此同步精确统计。
-				const int32 Anchor = Cells[Cursor].Sample.IsReceiver() ? INDEX_NONE : FindRoot(Cursor);
+				else if (!Cell.bRemoved && Cell.Degree == 2) ++InteriorCells;
+				// 森林已经定型。固化干格的最终根，根格的节点编号在本轮结束时全部确定。
+				int32 Anchor = INDEX_NONE;
+				if (!Cell.Sample.IsReceiver())
+				{
+					Anchor = FindRoot(Cursor);
+					Cell.Parent = Anchor;
+				}
 				if (Anchor != PreviousAnchor) { ++AnchorCount; PreviousAnchor = Anchor; }
 				++Cursor;
 				continue;
@@ -730,25 +736,23 @@ EVoxelHydrologyRegionStep FVoxelHydrologyRegionGraphBuild::Advance(const uint64 
 		}
 		else if (Stage == EStage::Nodes)
 		{
-			if (Cursor == CellCount) { Cursor = 0; Stage = EStage::CellAnchors; continue; }
-			if (KeepNode(Cursor))
-			{
-				FCell& Cell = Cells[Cursor];
-				Cell.Node = Result.Nodes.Add({Position(Cursor), Cell.Sample.GroundZ, Cell.Sample.WaterZ,
-					Cell.Sample.WaterId, Cell.RainWeight, BoundaryFaces(Cursor)});
-				Result.CellLocations[Cursor] = uint32(Cell.Node);
-			}
-			++Cursor;
-		}
-		else if (Stage == EStage::CellAnchors)
-		{
 			if (Cursor == CellCount)
 			{
 				Cursor = 0;
 				Stage = EStage::Edges;
 				continue;
 			}
-			const int32 Anchor = Cells[Cursor].Sample.IsReceiver() ? INDEX_NONE : Cells[FindRoot(Cursor)].Node;
+			const FCell& Cell = Cells[Cursor];
+			if (Cell.Node != INDEX_NONE)
+			{
+				check(Cell.Node == Result.Nodes.Num());
+				const uint8 Faces = BoundaryFaces(Cursor);
+				Result.Nodes.Add({Position(Cursor), Cell.Sample.GroundZ, Cell.Sample.WaterZ,
+					Cell.Sample.WaterId, Cell.RainWeight, Faces});
+				Result.RetainedBoundaryFaces |= Faces;
+				Result.CellLocations[Cursor] = uint32(Cell.Node);
+			}
+			const int32 Anchor = Cell.Sample.IsReceiver() ? INDEX_NONE : Cells[Cell.Parent].Node;
 			if (Result.AnchorRuns.IsEmpty() || Result.AnchorRuns.Last().Node != Anchor)
 			{
 				Result.AnchorRuns.Add({uint32(Cursor + 1), Anchor});

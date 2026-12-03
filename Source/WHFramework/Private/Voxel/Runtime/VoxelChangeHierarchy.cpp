@@ -184,7 +184,6 @@ void FVoxelChangeHierarchy::BindResources(TSharedRef<FVoxelTerrainResources, ESP
 bool FVoxelChangeHierarchy::RegisterGeometry(const FVoxelTerrainGeometry& InGeometry, FString& OutError, bool* OutChanged)
 {
 	FWriteScopeLock Scope(Lock);
-	if (!PrepareStorageRequirements(OutError)) return false;
 	if (!InGeometry.Validate(OutError)) return Storage.Fail(EVoxelTerrainResourceAdmission::InvalidRequest, OutError);
 	const auto Previous = GeometryIndex.Find(InGeometry.Key);
 	if (Previous && Previous->Geometry == InGeometry)
@@ -194,6 +193,7 @@ bool FVoxelChangeHierarchy::RegisterGeometry(const FVoxelTerrainGeometry& InGeom
 		OutError.Reset();
 		return true;
 	}
+	if (!PrepareStorageRequirements(OutError)) return false;
 	FVoxelCoverageRecord Record;
 	Record.Geometry = InGeometry;
 	if (!InGeometry.Key.TryBounds(InGeometry.WorldMinZ, InGeometry.WorldMaxZ, Record.Min, Record.Max))

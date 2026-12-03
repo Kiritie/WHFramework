@@ -210,7 +210,6 @@ bool FVoxelAssetCuboidRoundTripTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Switching rejects dimensions that cannot be represented exactly"), FVoxelAssetEditing::Stage(OffGrid, {Unpack}, FixedGrid, Error));
 	FVoxelAssetMeshResult PackedPixel;
 	if (!TestTrue(TEXT("Build packed pixel mesh"), FVoxelAssetMesh::Build(Candidate, PackedPixel, Error))) { AddError(Error); return false; }
-	TestFalse(TEXT("Low Poly does not reconstruct a packed pixel model"), FVoxelAssetMesh::Build(Candidate, PackedPixel, Error, nullptr, {}, false, EVoxelAssetRenderMode::LowPoly));
 	FVoxelAssetEdit Carve;
 	Carve.Type = EVoxelAssetEdit::EraseCuboidRegion;
 	Carve.Target = PartId;

@@ -43,6 +43,6 @@ UVoxelAssetPreset* FVoxelAssetPresetCreation::CreateWithDialog(UVoxelAsset& InSo
 			Editors->OpenEditorForAsset(Preset);
 		}
 	}
-	OutMessage = TEXT("Preset created. Configure and save it, then apply it to a different source. Changes to its template source affect the preset.");
+	OutMessage = TEXT("Starting template created. Configure and save its defaults for future assets.");
 	return Preset;
 }

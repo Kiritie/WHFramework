@@ -14,6 +14,7 @@ struct WHFRAMEWORK_API FAnimationAuthoringRig
 class WHFRAMEWORK_API FAnimationAuthoring
 {
 public:
+	static FAnimationAuthoringClip MakeReferenceClip(const TArray<FAnimationAuthoringBone>& InBones);
 	static bool CompileRig(const TArray<FAnimationAuthoringBone>& InBones, FAnimationAuthoringRig& OutRig, FString& OutError);
 	static bool Validate(const TArray<FAnimationAuthoringBone>& InBones, const TArray<FAnimationAuthoringClip>& InClips, FString& OutError);
 	// 连续采样复用已 CompileRig 的 rig 与已 Validate 的 clip，不在每个预览帧重新扫描源关键帧。
@@ -31,6 +32,8 @@ public:
 	static bool MoveLayerKeys(FAnimationAuthoringClip& InOutClip, const FGuid& InLayer, const FGuid& InBone, int32 InFirstFrame, int32 InLastFrame, int32 InOffset, bool bInCopy, FString& OutError);
 	static bool SetPlaybackRange(FAnimationAuthoringClip& InOutClip, bool bInEnabled, int32 InStartFrame, int32 InEndFrame, FString& OutError);
 	static double MapPlaybackFrame(const FAnimationAuthoringClip& InClip, double InFrame);
+	static double AdvancePlayback(const FAnimationAuthoringClip& InClip, double InFrame, float InDeltaSeconds, float InPlaybackRate, bool& bInOutPlaying);
+	static double GetPlaybackStartFrame(const FAnimationAuthoringClip& InClip, double InCurrentFrame);
 	// Requires a validated, ordered track. Shared by the curve view and pose evaluator.
 	static FTransform SampleTrack(const FAnimationAuthoringTrack& InTrack, double InFrame, const FTransform& InReference);
 	static bool IsFiniteKey(const FAnimationAuthoringKey& InKey);
