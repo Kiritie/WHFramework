@@ -1,4 +1,4 @@
-﻿#include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
+#include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Async/Async.h"
@@ -169,9 +169,7 @@ bool FVoxelCoarseCompletedCapacityTest::RunTest(const FString& Parameters)
 		Result.Surface->DistantCells[0].Min == FIntVector(7, -13, 91) && Result.SurfaceMesh->bValidated && Result.MacroMesh->bValidated);
 	TestTrue(TEXT("原容量内接纳下一发布而保留当前全部正文"),
 		Resources->Acquire(External, EVoxelTerrainResourcePool::Staged, 128 * 1024, Next));
-	Result.SurfaceMesh.Reset();
 	Result.WaterMesh.Reset();
-	Result.MacroMesh.Reset();
 	TestTrue(TEXT("别名引用消失仍可幂等结算"), Storage.SettleCompleted(Result,
 		Payload->Mesh.Get(), VoxelBoundedAllocation::WorkerSharedBytes<FCoarseCompletedTestPayload>()));
 	TestEqual(TEXT("同一正文对象只收费一次"), Storage.GeometryLease->Bytes(), Settled);

@@ -220,26 +220,28 @@ bool FVoxelPublisherStageAndIndexTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("Newer publication eligibility is checked separately from its local dependency"),
 		Publisher.CanPublishGroup(Future->Groups[0]));
 	Publisher.Reset();
+	FVoxelViewPublisher LogicalPublisher(*Module, Scheduler, 1);
+	LogicalPublisher.SetObservers(Observers);
 	bool bLogicalCommitted = false;
-	Publisher.SetCommitCallbacks({}, [&bLogicalCommitted](TConstArrayView<FVoxelPublishGroupKey>)
+	LogicalPublisher.SetCommitCallbacks({}, [&bLogicalCommitted](TConstArrayView<FVoxelPublishGroupKey>)
 	{
 		bLogicalCommitted = true;
 	});
-	const FGuid LogicalGroup = Publisher.BeginGroup({1, FIntPoint::ZeroValue, 1});
-	TestTrue(TEXT("Empty Proxy seam records its actual Fine dependency stage"), Publisher.SetTerrainStage(LogicalGroup, 0));
-	Publisher.CommitGroup(LogicalGroup);
+	const FGuid LogicalGroup = LogicalPublisher.BeginGroup({1, FIntPoint::ZeroValue, 1});
+	TestTrue(TEXT("Empty Proxy seam records its actual Fine dependency stage"), LogicalPublisher.SetTerrainStage(LogicalGroup, 0));
+	LogicalPublisher.CommitGroup(LogicalGroup);
 	int32 LogicalFrames = 0;
-	while (Publisher.IsBusy() && ++LogicalFrames < 256)
+	while (LogicalPublisher.IsBusy() && ++LogicalFrames < 256)
 	{
 		auto& Frame = Module->GetTerrainFrameContext();
 		Frame.Begin(1, Frame.GetFrameCounter() + 1, FPlatformTime::Seconds(), {});
-		Publisher.Tick(Frame.GetPublishBudget());
+		LogicalPublisher.Tick(Frame.GetPublishBudget());
 		Frame.End(FPlatformTime::Seconds());
 	}
 	TestTrue(TEXT("Logical seam completes across bounded shared-budget frames"), LogicalFrames < 256);
 	TestTrue(TEXT("Logical empty seam commits through the Fine gate without an SourceId or mesh"), bLogicalCommitted);
 	Scheduler.StopAndJoin();
-	Publisher.Reset();
+	LogicalPublisher.Reset();
 	World->DestroyWorld(false);
 	GEngine->DestroyWorldContext(World);
 	return true;

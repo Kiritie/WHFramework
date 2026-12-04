@@ -106,8 +106,6 @@ private:
 		FVoxelStreamingSource Source;
 		FIntVector ExactAnchor = FIntVector(MAX_int32);
 		FIntVector FineAnchor = FIntVector(MAX_int32);
-		FIntPoint SurfaceAnchor = FIntPoint(MAX_int32);
-		FIntPoint MacroAnchor = FIntPoint(MAX_int32);
 		FIntVector SurfacePlanCenter = FIntVector::ZeroValue;
 		FIntVector MacroPlanCenter = FIntVector::ZeroValue;
 		FIntVector PredictionAnchor = FIntVector(MAX_int32);
@@ -123,7 +121,6 @@ private:
 	};
 
 	static FIntVector Snap3D(const FIntVector& InCell, int32 InStep);
-	static FIntPoint Snap2D(const FIntVector& InCell, int32 InStep);
 	TSharedPtr<const FSourceRoot, ESPMode::ThreadSafe> SourceRoot;
 	TSharedPtr<const FVoxelFineResidencyLeases, ESPMode::ThreadSafe> FineLeases;
 	TSharedPtr<const FVoxelFinePageLayout, ESPMode::ThreadSafe> FineLayout;

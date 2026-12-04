@@ -1,5 +1,6 @@
 #include "Voxel/Rendering/VoxelViewManager.h"
 
+#include "Algo/BinarySearch.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "Hash/xxhash.h"
@@ -954,20 +955,20 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 	const bool bNewInputs = FineShardAdmissionInputs.Pin() != Interest.PublicationInputs;
 	if (bNewInputs)
 	{
-		// 游标只解释当前不可变列表；已发现的键在换窗后按新需求和优先级重新归队。
+		// 新快照可以只改变优先级。用空间键续接扫描，避免连续移动时反复从同一侧开始。
 		FineShardAdmissionInputs = Interest.PublicationInputs;
+		const auto ResumeLane = [](FFineShardAdmissionLane& Lane, TConstArrayView<FVoxelFineShardKey> LaneKeys)
+		{
+			Lane.ScanCursor = Lane.LastScanned.IsSet() ? Algo::UpperBound(LaneKeys, Lane.LastScanned.GetValue()) : 0;
+			Lane.Remaining = LaneKeys.Num();
+			Lane.PendingCursor = 0;
+		};
+		const auto AllKeys = MakeArrayView(Keys);
+		ResumeLane(CriticalFineShardAdmissions, AllKeys.Left(CriticalCount));
+		ResumeLane(BackgroundFineShardAdmissions, AllKeys.RightChop(CriticalCount));
 		TArray<FVoxelFineShardKey, TFixedAllocator<2 * FFineShardAdmissionLane::MaximumPending>> Previous;
 		Previous.Append(CriticalFineShardAdmissions.Pending);
 		Previous.Append(BackgroundFineShardAdmissions.Pending);
-		CriticalFineShardAdmissions.DiscoveryCursor = BackgroundFineShardAdmissions.DiscoveryCursor = 0;
-		CriticalFineShardAdmissions.PendingCursor = BackgroundFineShardAdmissions.PendingCursor = 0;
-		CriticalFineShardAdmissions.RefreshCursor = BackgroundFineShardAdmissions.RefreshCursor = 0;
-		if (Root.bInitialLayout && FineShardSlots.IsEmpty())
-		{
-			// 首次建槽会处理当前需求。空表没有需要随新输入重新核对的旧槽。
-			CriticalFineShardAdmissions.RefreshCursor = CriticalCount;
-			BackgroundFineShardAdmissions.RefreshCursor = BackgroundCount;
-		}
 		CriticalFineShardAdmissions.Pending.Reset();
 		BackgroundFineShardAdmissions.Pending.Reset();
 		for (const FVoxelFineShardKey& Key : Previous)
@@ -1204,53 +1205,37 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 				if (!FineShardSlots.Contains(Key)) CaptureCandidate(Key, nullptr, &Lane);
 				return Candidates.Num() != Before;
 			};
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionDiscovery);
+			const int32 RetainedVisits = FMath::Min(Lane.Pending.Num(), LaneLimit);
+			for (int32 Visit = 0; Visit < RetainedVisits && FPlatformTime::Seconds() < LaneDeadline; ++Visit)
 			{
-				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionDiscovery);
-				const bool bDiscoveryOnly = Root.bInitialLayout && Lane.RefreshCursor >= Count;
-				const double DiscoveryDeadline = bDiscoveryOnly ? LaneDeadline : FMath::Lerp(FPlatformTime::Seconds(), LaneDeadline, 0.5);
-				const int32 DiscoveryLimit = bDiscoveryOnly ? LaneLimit : LaneLimit / 2;
-				const int32 PendingLimit = FMath::Min(DiscoveryLimit, FFineShardAdmissionLane::MaximumPending);
-				const int32 RetainedVisits = FMath::Min(Lane.Pending.Num(), DiscoveryLimit);
-				for (int32 Visit = 0; Visit < RetainedVisits && FPlatformTime::Seconds() < DiscoveryDeadline; ++Visit)
-				{
-					if (Lane.PendingCursor >= Lane.Pending.Num()) Lane.PendingCursor = 0;
-					++Scans;
-					if (OfferMissing(Lane.Pending[Lane.PendingCursor])) ++Lane.PendingCursor;
-					else Lane.Pending.RemoveAt(Lane.PendingCursor, 1, EAllowShrinking::No);
-				}
-				// 首次遍历只向前。已发现但未建槽的项留到下一帧，包括授额不足的请求。
-				while (Lane.DiscoveryCursor < Count && Lane.Pending.Num() < PendingLimit &&
-					Scans < DiscoveryLimit && FPlatformTime::Seconds() < DiscoveryDeadline)
-				{
-					const FVoxelFineShardKey& Key = Keys[Start + Lane.DiscoveryCursor++];
-					++Scans;
-					if (!Lane.Pending.Contains(Key) && OfferMissing(Key)) Lane.Pending.Add(Key);
-				}
+				if (Lane.PendingCursor >= Lane.Pending.Num()) Lane.PendingCursor = 0;
+				++Scans;
+				if (OfferMissing(Lane.Pending[Lane.PendingCursor])) ++Lane.PendingCursor;
+				else Lane.Pending.RemoveAt(Lane.PendingCursor, 1, EAllowShrinking::No);
 			}
+			while (Lane.Remaining > 0 && Scans < LaneLimit &&
+				Lane.Pending.Num() < FFineShardAdmissionLane::MaximumPending &&
+				FPlatformTime::Seconds() < LaneDeadline)
 			{
-				TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineAdmissionRefresh);
-				// 接纳新输入时核对一次旧槽的越界模型、碰撞和表现；之后由实际事件唤醒。
-				const int32 RefreshLimit = FMath::Min(Count - Lane.RefreshCursor, LaneLimit - Scans);
-				for (int32 Step = 0; Step < RefreshLimit && FPlatformTime::Seconds() < LaneDeadline; ++Step)
+				if (Lane.ScanCursor >= Count) Lane.ScanCursor = 0;
+				const FVoxelFineShardKey& Key = Keys[Start + Lane.ScanCursor++];
+				Lane.LastScanned = Key;
+				--Lane.Remaining;
+				++Scans;
+				if (auto* Slot = FineShardSlots.Find(Key))
 				{
-					const FVoxelFineShardKey& Key = Keys[Start + Lane.RefreshCursor++];
-					++Scans;
-					if (auto* Slot = FineShardSlots.Find(Key))
-					{
-						CaptureCandidate(Key, Slot, nullptr);
-					}
-					else if (Lane.Pending.Num() < LaneLimit / 2 && !Lane.Pending.Contains(Key) && OfferMissing(Key))
-					{
-						// 仍有需求的纯碰撞槽可以在上次满足后退休，再由内容变更重新唤起。
-						Lane.Pending.Add(Key);
-					}
+					CaptureCandidate(Key, Slot, nullptr);
+				}
+				else if (!Lane.Pending.Contains(Key) && OfferMissing(Key))
+				{
+					Lane.Pending.Add(Key);
 				}
 			}
 			RemainingScans -= Scans;
 			FineShardAdmissionScans += Scans;
 		};
-		const bool bReserveBackgroundScan = BackgroundCount > 0 && (!Root.bInitialLayout ||
-			BackgroundFineShardAdmissions.DiscoveryCursor < BackgroundCount || BackgroundFineShardAdmissions.RefreshCursor < BackgroundCount ||
+		const bool bReserveBackgroundScan = BackgroundCount > 0 && (BackgroundFineShardAdmissions.Remaining > 0 ||
 			!BackgroundFineShardAdmissions.Pending.IsEmpty());
 		const double CriticalDeadline = bReserveBackgroundScan ? FMath::Lerp(FPlatformTime::Seconds(), ScanDeadline, 0.5) : ScanDeadline;
 		const int32 CriticalLimit = bReserveBackgroundScan ? (RemainingScans + 1) / 2 : RemainingScans;
@@ -1989,7 +1974,11 @@ void FVoxelViewManager::OnCollisionChanged(const FIntVector& InSection)
 				if (!Lane.Pending.Contains(Key))
 				{
 					if (Lane.Pending.Num() < FFineShardAdmissionLane::MaximumPending) Lane.Pending.Add(Key);
-					else Lane.DiscoveryCursor = 0;
+					else if (const auto& Inputs = Interest.PublicationInputs)
+					{
+						Lane.Remaining = &Lane == &CriticalFineShardAdmissions ? Inputs->CriticalFineShardCount :
+							Inputs->FineShards.Num() - Inputs->CriticalFineShardCount;
+					}
 				}
 			}
 			continue;
@@ -2165,7 +2154,13 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 		return true;
 	};
 	bool bMovementCandidate = false;
-	if (Module.HasMovementSectionDemands() && (!InBatches || InBatches->ConsecutiveMovementPreparations < 2))
+	const bool bHasMovementDemands = Module.HasMovementSectionDemands();
+	// 准备预算可能每帧只够推进一次。跨帧保留连续移动优先次数，让邻近可见区块也能进入发布。
+	constexpr int32 MaximumConsecutiveMovementPreparations = 2;
+	const bool bOfferNeighboringSections = InBatches && bHasMovementDemands &&
+		ConsecutiveFineMovementPreparations >= MaximumConsecutiveMovementPreparations;
+	TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_FineNeighborPresentation, bOfferNeighboringSections);
+	if (bHasMovementDemands && !bOfferNeighboringSections)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineMovementPresentation);
 		Module.VisitMovementSectionDemands([&](const FIntVector& Section, const FVoxelFineShardDemand& Demand)
@@ -2181,28 +2176,60 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 			return true;
 		});
 	}
+	if (bOfferNeighboringSections)
+	{
+		// 近邻轮次先检查角色身边已经排队的区段，再把余量交回原有的跨档轮询。
+		// 绕过障碍时，移动通道以外的区段也可能就在角色右前方。
+		const double NearbyDeadline = FMath::Lerp(FPlatformTime::Seconds(), ScanDeadline, 0.5);
+		constexpr int32 Offsets[] = {0, 1, -1};
+		constexpr int32 Width = UE_ARRAY_COUNT(Offsets);
+		for (const auto& Pair : Module.GetCurrentInterest().Sources)
+		{
+			const auto& Accepted = Pair.Value.Source;
+			const auto& Live = Module.GetSchedulingSource(Accepted);
+			FIntVector Origin;
+			if (&Live == &Accepted || !Live.bLocalView ||
+				!FVoxelFineSpatial::TrySnap(Live.Center, VoxelBlock::Size, Origin)) continue;
+			for (int32 Index = 0; Index < Width * Width * Width && FPlatformTime::Seconds() < NearbyDeadline; ++Index)
+			{
+				const FIntVector Offset(Offsets[Index % Width], Offsets[Index / Width % Width], Offsets[Index / (Width * Width)]);
+				const FVoxelFineShardKey Key{Origin + Offset * VoxelBlock::Size, VoxelBlock::Size};
+				const auto* Slot = FineShardSlots.Find(Key);
+				if (Slot && Slot->PresentationQueueIndex != INDEX_NONE && !Module.FindMovementFineDemand(Key)) Offer(Key);
+			}
+		}
+	}
 	const int32 BandCount = static_cast<int32>(EVoxelTerrainServiceBand::Count) - 1;
 	const int32 FirstBand = FineShardPresentationCursor;
 	FineShardPresentationCursor = (FineShardPresentationCursor + 1) % BandCount;
+	const bool bInitialLayout = GetInputRoot().bInitialLayout;
+	constexpr int32 InitialReadyCandidatesPerBand = 4;
 	for (int32 Offset = 0; !bMovementCandidate && Offset < BandCount && FPlatformTime::Seconds() < ScanDeadline; ++Offset)
 	{
 		const int32 Band = 1 + (FirstBand + Offset) % BandCount;
 		auto& Queue = FinePresentationQueues[Band];
 		const int32 ScanCount = Queue.GetMaxIndex();
+		int32 ReadyCandidates = 0;
 		for (int32 Scan = 0; Scan < ScanCount && !Queue.IsEmpty() && FPlatformTime::Seconds() < ScanDeadline; ++Scan)
 		{
 			FinePresentationQueueCursors[Band] %= Queue.GetMaxIndex();
 			const int32 Index = FinePresentationQueueCursors[Band]++;
-			if (Queue.IsValidIndex(Index)) Offer(Queue[Index]);
+			if (!Queue.IsValidIndex(Index)) continue;
+			const FVoxelFineShardKey& Key = Queue[Index];
+			// 启动布局的各档都有大量区段。同一量子从各档取少量可运行项，
+			// 下轮从原游标续跑，把剩余时间用于组装发布批次。
+			if ((!bOfferNeighboringSections || !Module.FindMovementFineDemand(Key)) && Offer(Key) &&
+				bInitialLayout && ++ReadyCandidates == InitialReadyCandidatesPerBand) break;
 		}
 	}
+	if (bOfferNeighboringSections || !bHasMovementDemands) ConsecutiveFineMovementPreparations = 0;
 	const auto Candidates = CandidateSet.GetCandidates();
 	// 轮询遍历了各档所有待发布项且没有可执行项时，同帧重复扫描也无法推进回执。
 	// 已用完扫描量子时继续下一轮，保留尚未访问的低优先级区段。
-	if (Candidates.IsEmpty()) return FPlatformTime::Seconds() >= ScanDeadline;
+	if (Candidates.IsEmpty()) return bOfferNeighboringSections || FPlatformTime::Seconds() >= ScanDeadline;
 	if (FPlatformTime::Seconds() >= Deadline) return true;
 	FVoxelTerrainServiceCapacity Capacity;
-	Capacity.bPreserveDistanceOrder = Module.HasMovementSectionDemands();
+	Capacity.bPreserveDistanceOrder = bHasMovementDemands;
 	Capacity.bAllowOverdueOpportunity = !bMovementCandidate && Module.GetTerrainFrameContext().IsOverdueOpportunityAvailable();
 	Capacity.MaximumWaitSeconds = Module.GetViewSettings().Fine.MaximumBackgroundWaitSeconds;
 	FVoxelTerrainServiceCharge Charge;
@@ -2214,7 +2241,7 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 		return true;
 	}
 	if (Charge.bOverdueOpportunity) Module.GetTerrainFrameContext().ConsumeOverdueOpportunity();
-	if (InBatches) InBatches->ConsecutiveMovementPreparations = bMovementCandidate ? InBatches->ConsecutiveMovementPreparations + 1 : 0;
+	if (InBatches) ConsecutiveFineMovementPreparations = bMovementCandidate ? ConsecutiveFineMovementPreparations + 1 : 0;
 	const double Started = FPlatformTime::Seconds();
 	const FVoxelFineShardKey Key = FineShardSlotOrder[Chosen];
 	FFineShardSlot& Slot = FineShardSlots.FindChecked(Key);

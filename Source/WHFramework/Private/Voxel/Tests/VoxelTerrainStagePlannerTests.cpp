@@ -1,5 +1,6 @@
 ﻿#if WITH_DEV_AUTOMATION_TESTS
 
+#include "Algo/AnyOf.h"
 #include "Misc/AutomationTest.h"
 #include "Voxel/Rendering/VoxelTerrainStagePlanner.h"
 #include "Voxel/Rendering/VoxelCoverageIndex.h"
@@ -10,6 +11,7 @@
 #include "Voxel/Streaming/VoxelInterest.h"
 #include "Voxel/Streaming/VoxelStreamingSource.h"
 #include "Voxel/Rendering/VoxelViewLod.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainFineSurfaceTest,
 	"WHFramework.Voxel.Rendering.Plan.FineSurfaceWithoutProxy", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -44,6 +46,92 @@ bool FVoxelTerrainFineSurfaceTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("Surface pages are scheduled"), Interest.Surface.IsEmpty());
 	for (const auto& Pair : Interest.Geometry)
 	{
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTerrainOuterDiskGenerationTest, "WHFramework.Voxel.Rendering.Plan.OuterDiskGeneration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelTerrainOuterDiskGenerationTest::RunTest(const FString& InParameters)
+{
+	FVoxelTerrainStageSource Source;
+	Source.Source.Center = FIntVector(-24, 40, 0);
+	Source.Source.VerticalFovDegrees = 90.0f;
+	Source.Source.ViewportHeightPixels = 64;
+	Source.OuterRadiusCells = 152;
+	Source.bClipColumnPagesToOuterDisk = true;
+	constexpr int32 Side = VoxelStreamingGeometry::SpatialBaseSideCells;
+	TSet<FIntPoint> Expected, Actual;
+	for (int32 Y = -256; Y < 256; Y += Side)
+	{
+		for (int32 X = -256; X < 256; X += Side)
+		{
+			const int32 DX = X + Side / 2 - Source.Source.Center.X;
+			const int32 DY = Y + Side / 2 - Source.Source.Center.Y;
+			if (DX * DX + DY * DY <= FMath::Square(Source.OuterRadiusCells)) Expected.Add({X, Y});
+		}
+	}
+	for (const auto Representation : {EVoxelTerrainRepresentation::Surface, EVoxelTerrainRepresentation::Macro})
+	{
+		FVoxelTerrainStagePlan Plan;
+		FString Error;
+		if (!FVoxelTerrainStagePlanner::Build(Representation, MakeArrayView(&Source, 1),
+			5, 64, -64, 128, 8.0, 17, 23, Plan, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		Actual.Reset();
+		bool bHasClippedLargePage = false;
+		bool bOverlaps = false;
+		bool bOutside = false;
+		const VoxelCoarseFootprint::FDisks Disks{{{-24, 40}, Source.OuterRadiusCells}};
+		TSet<FVoxelSurfaceTileKey> TileKeys;
+		for (const auto& Pair : Plan.Pages)
+		{
+			TileKeys.Add({FIntPoint(Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y), Pair.Key.Level});
+			const auto Ownership = VoxelCoarseFootprint::Classify(Pair.Key, Disks);
+			TestTrue(TEXT("A wholly outside page is rejected before generation"), Ownership != VoxelCoarseFootprint::EOwnership::Outside);
+			bHasClippedLargePage |= Pair.Key.Level > 0 && Ownership == VoxelCoarseFootprint::EOwnership::Partial;
+			TArray<FBox> Requested;
+			VoxelCoarseFootprint::Append(Pair.Key, Disks, true, Requested);
+			for (const FBox& Span : Requested)
+			{
+				for (int32 Y = int32(Span.Min.Y); Y < int32(Span.Max.Y); Y += Side)
+				{
+					for (int32 X = int32(Span.Min.X); X < int32(Span.Max.X); X += Side)
+					{
+						const FIntPoint Column(X, Y);
+						bOutside |= !Expected.Contains(Column);
+						bOverlaps |= Actual.Contains(Column);
+						Actual.Add(Column);
+					}
+				}
+			}
+		}
+		TestTrue(TEXT("The circle boundary retains large pages with internal clipping"), bHasClippedLargePage);
+		TestFalse(TEXT("Requested columns all lie inside the disk"), bOutside);
+		TestFalse(TEXT("Partitioning does not generate a column twice"), bOverlaps);
+		TestEqual(TEXT("Every column inside the disk has a generation page"), Actual.Num(), Expected.Num());
+		bool bDemandMatches = true;
+		for (uint8 Level = 0; Level <= 4; ++Level)
+		{
+			const int32 TileSide = Side << Level;
+			for (int32 Y = -256; Y < 256; Y += TileSide)
+			{
+				for (int32 X = -256; X < 256; X += TileSide)
+				{
+					const FVoxelTerrainSpatialKey Column{Representation, {X / TileSide, Y / TileSide, 0}, Level};
+					const bool bExpected = Algo::AnyOf(Expected, [&](const FIntPoint& Cell)
+					{
+						return Cell.X >= X && Cell.X < X + TileSide && Cell.Y >= Y && Cell.Y < Y + TileSide;
+					});
+					bDemandMatches &= VoxelCoarseFootprint::IsRequested(Column, Disks, TileKeys) == bExpected;
+				}
+			}
+		}
+		TestTrue(TEXT("Release demand matches the raster across ancestors, descendants and negative coordinates"), bDemandMatches);
 	}
 	return true;
 }

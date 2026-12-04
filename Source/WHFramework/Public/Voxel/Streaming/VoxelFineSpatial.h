@@ -34,6 +34,13 @@ struct WHFRAMEWORK_API FVoxelFineShardKey
 	int32 SideCells = 32;
 
 	bool operator==(const FVoxelFineShardKey& InOther) const = default;
+	bool operator<(const FVoxelFineShardKey& InOther) const
+	{
+		if (Min.X != InOther.Min.X) return Min.X < InOther.Min.X;
+		if (Min.Y != InOther.Min.Y) return Min.Y < InOther.Min.Y;
+		if (Min.Z != InOther.Min.Z) return Min.Z < InOther.Min.Z;
+		return SideCells < InOther.SideCells;
+	}
 	FVoxelGenerationBounds Bounds() const;
 	bool Validate(FString& OutError) const;
 };

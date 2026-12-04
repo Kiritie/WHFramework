@@ -101,9 +101,9 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	TArray<FVoxelCoverageRect> Bridged{
 		{{0, 0}, {10, 10}}, {{100, 100}, {110, 110}}, {{8, 12}, {18, 22}}, {{200, 200}, {210, 210}}};
 	FVoxelViewManager::MergeCoverageRect(Bridged, {{16, 0}, {20, 14}});
-	TestTrue(TEXT("A later intersection expands backwards to the earliest merged scope"),
-		Bridged.Num() == 3 && SameRect(Bridged[0], {{0, -1}, {21, 22}}) &&
-		SameRect(Bridged[1], {{100, 100}, {110, 110}}) && SameRect(Bridged[2], {{200, 200}, {210, 210}}));
+	TestTrue(TEXT("An offset intersection keeps earlier scopes ordered without expanding into the gap"),
+		Bridged.Num() == 5 && SameRect(Bridged[0], {{0, 0}, {10, 10}}) &&
+		SameRect(Bridged[2], {{8, 12}, {18, 22}}) && SameRect(Bridged[4], {{15, -1}, {21, 15}}));
 	TArray<FVoxelCoverageRect> Empty;
 	FVoxelViewManager::MergeCoverageRect(Empty, {{-64, -64}, {-48, -48}});
 	TestTrue(TEXT("An empty queue keeps the original one-cell halo, including negative coordinates"),
@@ -112,14 +112,17 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 	FVoxelViewManager::MergeCoverageRect(Touching, {{11, 0}, {20, 10}});
 	TestEqual(TEXT("Half-open scopes that only touch after the halo stay distinct"), Touching.Num(), 2);
 	FVoxelViewManager::MergeCoverageRect(Touching, {{10, 0}, {11, 10}});
-	TestTrue(TEXT("A halo intersection merges both adjacent scopes"), Touching.Num() == 1 &&
-		SameRect(Touching[0], {{0, -1}, {21, 11}}));
-	const auto RectLess = [](const FVoxelCoverageRect& Left, const FVoxelCoverageRect& Right)
+	TestTrue(TEXT("A halo intersection merges aligned scopes and preserves the narrower neighbor"),
+		Touching.Num() == 2 && SameRect(Touching[0], {{0, 0}, {10, 10}}) &&
+		SameRect(Touching[1], {{9, -1}, {21, 11}}));
+	const auto CollectCells = [](const TArray<FVoxelCoverageRect>& Rects)
 	{
-		if (Left.Min.X != Right.Min.X) return Left.Min.X < Right.Min.X;
-		if (Left.Min.Y != Right.Min.Y) return Left.Min.Y < Right.Min.Y;
-		if (Left.Max.X != Right.Max.X) return Left.Max.X < Right.Max.X;
-		return Left.Max.Y < Right.Max.Y;
+		TSet<FIntPoint> Cells;
+		for (const FVoxelCoverageRect& Rect : Rects)
+			for (int32 Y = Rect.Min.Y; Y < Rect.Max.Y; ++Y)
+				for (int32 X = Rect.Min.X; X < Rect.Max.X; ++X)
+					Cells.Add({X, Y});
+		return Cells;
 	};
 	FRandomStream Random(1975);
 	for (int32 Trial = 0; Trial < 128; ++Trial)
@@ -133,27 +136,13 @@ bool FVoxelManagerLocalCoverageTest::RunTest(const FString& InParameters)
 		TArray<FVoxelCoverageRect> Reference = Actual;
 		const FIntPoint Min(Random.RandRange(-64, 64), Random.RandRange(-64, 64));
 		const FVoxelCoverageRect Added{Min, Min + FIntPoint(Random.RandRange(1, 24), Random.RandRange(1, 24))};
-		FVoxelCoverageRect OldMerged{Added.Min - FIntPoint(1, 1), Added.Max + FIntPoint(1, 1)};
-		for (int32 Index = 0; Index < Reference.Num();)
-		{
-			const FVoxelCoverageRect& Existing = Reference[Index];
-			if (!OldMerged.Intersects(Existing)) { ++Index; continue; }
-			OldMerged.Min.X = FMath::Min(OldMerged.Min.X, Existing.Min.X);
-			OldMerged.Min.Y = FMath::Min(OldMerged.Min.Y, Existing.Min.Y);
-			OldMerged.Max.X = FMath::Max(OldMerged.Max.X, Existing.Max.X);
-			OldMerged.Max.Y = FMath::Max(OldMerged.Max.Y, Existing.Max.Y);
-			Reference.RemoveAtSwap(Index, 1, EAllowShrinking::No);
-			Index = 0;
-		}
-		Reference.Add(OldMerged);
+		Reference.Add({Added.Min - FIntPoint(1, 1), Added.Max + FIntPoint(1, 1)});
 		FVoxelViewManager::MergeCoverageRect(Actual, Added);
-		Reference.Sort(RectLess);
-		Actual.Sort(RectLess);
-		if (!TestEqual(TEXT("Stable merge preserves the previous coverage rectangle count"), Actual.Num(), Reference.Num())) return false;
-		for (int32 Index = 0; Index < Actual.Num(); ++Index)
-		{
-			if (!TestTrue(TEXT("Stable merge preserves every previous coverage rectangle"), SameRect(Actual[Index], Reference[Index]))) return false;
-		}
+		const TSet<FIntPoint> ExpectedCells = CollectCells(Reference);
+		const TSet<FIntPoint> ActualCells = CollectCells(Actual);
+		if (!TestEqual(TEXT("Stable merge keeps the dirty union area"), ActualCells.Num(), ExpectedCells.Num())) return false;
+		for (const FIntPoint& Cell : ExpectedCells)
+			if (!TestTrue(TEXT("Stable merge preserves each dirty cell"), ActualCells.Contains(Cell))) return false;
 	}
 	Manager.bCoverageDirty = false;
 	Manager.bCoverageDirtyFull = false;
@@ -417,13 +406,21 @@ bool FVoxelInterestInputBudgetTest::RunTest(const FString& InParameters)
 	Manager.FineRevisions.Add(RetiredKey, 1);
 	Manager.FineLastWanted.Add(RetiredKey, FPlatformTime::Seconds() - 1.0);
 	Manager.IndexCoverage(FVoxelViewKey{RetiredKey, 0});
+	const FVoxelPublishGroupKey BlockedRetirement{4, FIntVector::ZeroValue, 0};
+	Manager.QueueRetirement(BlockedRetirement);
 	Manager.QueueRetirement(Ticket);
 	for (int32 Frame = 0; Frame < 2048 && Manager.RetirementIndices.Contains(Ticket); ++Frame)
 	{
+		// 每个时间片先遇到相交的旧页，也应检查同批次的无关候选。
+		const int32* BlockedIndex = Manager.RetirementIndices.Find(BlockedRetirement);
+		if (!BlockedIndex) break;
+		Manager.RetirementCursor = *BlockedIndex;
 		verify(BeginFrame());
 		Manager.CleanupRetiredRepresentations(FPlatformTime::Seconds());
 		EndFrame();
 	}
+	TestTrue(TEXT("相交门禁内的候选继续等待"), Manager.RetirementIndices.Contains(BlockedRetirement));
+	Manager.RemoveRetirement(BlockedRetirement);
 	TestFalse(TEXT("局部覆盖存活时无关区域退休仍可完成"), Manager.RetirementIndices.Contains(Ticket));
 	TestFalse(TEXT("退休释放已无实际 Owner 的旧 Fine 准备状态"), Manager.FineReady.Contains(RetiredKey));
 	TestTrue(TEXT("退休不消费另一个覆盖续行"), Manager.CoverageContinuation.IsValid());

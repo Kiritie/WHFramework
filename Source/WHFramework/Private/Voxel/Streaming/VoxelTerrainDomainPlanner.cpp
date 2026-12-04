@@ -36,7 +36,8 @@ bool FVoxelTerrainDomainPlanner::ApplySourceDelta(const EVoxelTerrainRepresentat
 			Left.Source.ViewportHeightPixels == Right.Source.ViewportHeightPixels &&
 			Left.Source.GetSchedulingPriority() == Right.Source.GetSchedulingPriority() &&
 			Left.OuterRadiusCells == Right.OuterRadiusCells && Left.InnerRadiusCells == Right.InnerRadiusCells &&
-			Left.VerticalHalfExtentCells == Right.VerticalHalfExtentCells && Left.MinimumSamplingDistanceCells == Right.MinimumSamplingDistanceCells;
+			Left.VerticalHalfExtentCells == Right.VerticalHalfExtentCells && Left.MinimumSamplingDistanceCells == Right.MinimumSamplingDistanceCells &&
+			Left.bClipColumnPagesToOuterDisk == Right.bClipColumnPagesToOuterDisk;
 	};
 	bool bSameSources = Sources[Stage] && Sources[Stage]->Values.Num() == InSources.Num();
 	for (int32 Index = 0; bSameSources && Index < InSources.Num(); ++Index)
@@ -470,7 +471,7 @@ bool FVoxelTerrainDomainPlanner::Build(TConstArrayView<FVoxelStreamingSource> In
 				? (Source.Has(EVoxelStreamingCapability::FineVisual) ? Ranges.Fine : 0)
 				: PreviousOuter;
 			// Predecessor ownership supplies the inner cutout. Stage centers can move independently.
-			Sources.Add({Source, Outer, MAX_int32 / 2, 0, FMath::Min(Outer, SamplingFloor)});
+			Sources.Add({Source, Outer, MAX_int32 / 2, 0, FMath::Min(Outer, SamplingFloor), true});
 		}
 
 		const uint8 Maximum = bSurface ? InSettings.Lod.MaximumSurfaceSpatialLevel : InSettings.Lod.MaximumMacroSpatialLevel;

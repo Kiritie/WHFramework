@@ -711,11 +711,36 @@ void FVoxelEmergeManager::AdvanceNaturalConsumerWakes(const double InDeadline)
 	if (bResetting) return;
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_EmergeNaturalWakes);
 	PlanCoordinator->AdvanceConsumerWakes(InDeadline, 64);
+	if (EnvironmentColumnStates.IsEmpty() || FPlatformTime::Seconds() >= InDeadline) return;
+
+	const uint64 QueueVersion = Scheduler.GetQueueAdmissionVersion();
+	TOptional<FIntPoint> RetryCell;
+	uint64 OldestToken = MAX_uint64;
+	for (const auto& Pair : EnvironmentColumnStates)
+	{
+		const FEnvironmentColumnAttempt& Attempt = Pair.Value;
+		if (RetryCell && Attempt.Stamp.Token >= OldestToken) continue;
+		const bool bQueueUpdated = Attempt.PendingRequest && Attempt.PendingRequest->Blocked == EVoxelTaskBlockReason::PendingCapacity &&
+			Attempt.AdmissionCapacityVersion != QueueVersion;
+		const bool bResourcesReleased = Attempt.bWaitingCapacity &&
+			Attempt.AdmissionResources->ReleaseVersionExcludingOwner(Attempt.Consumer) > Attempt.AdmissionCapacityVersion;
+		if (bQueueUpdated || bResourcesReleased)
+		{
+			RetryCell = Pair.Key;
+			OldestToken = Attempt.Stamp.Token;
+		}
+	}
+	// 一次性查询可能没有下一次调用。队列变化后，按原请求顺序继续接纳。
+	if (RetryCell && FPlatformTime::Seconds() < InDeadline)
+	{
+		FVoxelEnvironmentSample Sample;
+		QueryEnvironment(RetryCell.GetValue(), Sample);
+	}
 }
 
 void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64 InInterestRevision, const double InNow,
 	const int32 InMaxBuildsPerFrame, const double InAdmissionMilliseconds,
-	const FVoxelTerrainFrameContext* InFrameContext, const bool bInNaturalWakesAdvanced)
+	const FVoxelTerrainFrameContext* InFrameContext, const bool bInNaturalWakesAdvanced, const bool bInInitialGeneration)
 {
 	if (bResetting)
 	{
@@ -868,10 +893,15 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	const int32 BuildLimit = FMath::Clamp(InMaxBuildsPerFrame, 1, 1024);
 	int32 Submitted = 0;
 	constexpr int32 ReadySteps = 16;
+	constexpr int32 MaxInitialBackgroundWakeSteps = 64;
 	constexpr int32 ExternalSteps = 32;
 	constexpr int32 LaneSteps = 32;
 	constexpr int32 BackgroundScanSteps = 8 * LaneSteps;
-	constexpr int32 CandidateLimit = ReadySteps + ExternalSteps + 2 * LaneSteps;
+	const bool bBatchInitialReadySections = bInInitialGeneration && InFrameContext &&
+		ReadyBackgroundSections.Num() > ReadySteps && BuildLimit > ReadySteps;
+	const int32 BackgroundReadySteps = bBatchInitialReadySections ? FMath::Clamp(
+		InFrameContext->GetAllocation().MaximumWorkers * 4, ReadySteps, FMath::Min(BuildLimit, MaxInitialBackgroundWakeSteps)) : ReadySteps;
+	const int32 CandidateLimit = ReadySteps + ExternalSteps + LaneSteps + FMath::Max(LaneSteps, BackgroundReadySteps);
 	FVoxelGenerationWorkspace Workspace(Resources, Consumer);
 	TArray<FVoxelTerrainServiceCandidate> Candidates;
 	TArray<FIntVector> CandidateKeys;
@@ -950,7 +980,7 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 	{
 		return FPlatformTime::Seconds() < (Candidates.IsEmpty() ? Deadline : ScanDeadline);
 	};
-	TArray<int32, TInlineAllocator<2 * ReadySteps>> WakeCandidates;
+	TArray<int32, TInlineAllocator<ReadySteps + MaxInitialBackgroundWakeSteps>> WakeCandidates;
 	ON_SCOPE_EXIT
 	{
 		for (const int32 Index : WakeCandidates)
@@ -973,7 +1003,7 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		if (Candidates.Num() != CandidateIndex) WakeCandidates.Add(CandidateIndex);
 	}
 	const int32 CriticalWakeCount = WakeCandidates.Num();
-	for (int32 Attempt = 0; Attempt < ReadySteps && CanScan() && ReadyBackgroundSections.Peek(Woken); ++Attempt)
+	for (int32 Attempt = 0; Attempt < BackgroundReadySteps && CanScan() && ReadyBackgroundSections.Peek(Woken); ++Attempt)
 	{
 		const int32 CandidateIndex = Candidates.Num();
 		if (!CaptureCandidate(Woken))
@@ -1003,7 +1033,7 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		const auto& Lane = AdmissionLanes[LaneIndex];
 		int32& Scan = NextAdmissionIndices[LaneIndex];
 		const bool bBackground = LaneIndex != 0;
-		const int32 CandidateEnd = Candidates.Num() + LaneSteps - (bBackground ? BackgroundWakeCount : 0);
+		const int32 CandidateEnd = Candidates.Num() + (bBackground ? FMath::Max(0, LaneSteps - BackgroundWakeCount) : LaneSteps);
 		// 已完成的源区块仍留在需求顺序中。尾段允许多看一些条目，候选额度与帧截止时间不变。
 		const int32 ScanLimit = FMath::Min(bBackground ? BackgroundScanSteps : LaneSteps, Lane.Num());
 		for (int32 Attempt = 0; Attempt < ScanLimit && Candidates.Num() < CandidateEnd &&
@@ -1018,6 +1048,8 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 			Scan = Index + 1;
 		}
 	}
+	TOptional<FVoxelTaskScheduler::FEnqueueBatch> InitialBatch;
+	if (bBatchInitialReadySections) InitialBatch.Emplace(Scheduler);
 	for (int32 Attempt = 0; Attempt < Candidates.Num() && Submitted < BuildLimit && FPlatformTime::Seconds() < Deadline; ++Attempt)
 	{
 		FVoxelTerrainServiceCapacity Capacity;
@@ -1045,6 +1077,8 @@ void FVoxelEmergeManager::Tick(const FVoxelInterestSet& InInterest, const uint64
 		if (bSubmitted)
 		{
 			AdmissionAges.Remove(Key);
+			// 先派出一批已经就绪的区段，再继续接纳剩余候选，让后台生成与主线程重叠。
+			if (InitialBatch) InitialBatch->DispatchInitialWave(Deadline);
 		}
 	}
 	LastResourceAdmission = EVoxelTerrainResourceAdmission::Granted;
@@ -1329,10 +1363,7 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 		{
 			const FVoxelTaskStamp Stamp = Current->Stamp;
 			EnvironmentColumnStates.Remove(InCell);
-			Scheduler.CancelMatching([Stamp](const EVoxelTaskKind Kind, const FVoxelTaskStamp& Candidate)
-			{
-				return Kind == EVoxelTaskKind::ProjectBackground && Candidate == Stamp;
-			});
+			Scheduler.CancelTask(EVoxelTaskKind::ProjectBackground, Stamp);
 		}
 		return {true, false, {}};
 	}
@@ -1357,21 +1388,14 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 		Attempt->Consumer = {EVoxelGenerationConsumerKind::Environment, Attempt->Stamp.WorldEpoch,
 			Attempt->Stamp.OwnerId, Attempt->Stamp.OwnerIncarnation, EVoxelGenerationSpatialKind::Column,
 			Attempt->Stamp.Section, Attempt->Stamp.Section, Attempt->Stamp.Token};
-		Attempt->PendingRequest.Emplace();
-		auto& Request = Attempt->PendingRequest.GetValue();
-		Request.Kind = EVoxelTaskKind::ProjectBackground;
-		Request.WorkClass = EVoxelWorkClass::Interactive;
-		Request.Stamp = Attempt->Stamp;
-		Request.GenerationConsumer = Attempt->Consumer;
-		Request.bResumable = true;
-		// 环境正文在原Fact账本接纳；此完成结果仅使用已授予Slot内联字段。
-		Request.ReservedBytes = 1;
 	}
 	if (Attempt->Stamp.WorldEpoch != Runtime.Epoch() || Attempt->Stamp.OwnerId != EnvironmentTaskOwnerId ||
 		Attempt->Stamp.OwnerIncarnation != EnvironmentTaskIncarnation) return {false, true, TEXT("InvalidRequest: environment attempt identity")};
 	if (Attempt->bSubmitted) return {};
 	if (Attempt->bWaitingCapacity && Attempt->AdmissionResources->ReleaseVersionExcludingOwner(Attempt->Consumer) <=
 		Attempt->AdmissionCapacityVersion) return {};
+	if (Attempt->PendingRequest && Attempt->PendingRequest->Blocked == EVoxelTaskBlockReason::PendingCapacity &&
+		Attempt->AdmissionCapacityVersion == Scheduler.GetQueueAdmissionVersion()) return {};
 	Attempt->bWaitingCapacity = false;
 	const FVoxelTaskStamp Stamp = Attempt->Stamp;
 	const FVoxelGenerationConsumerKey Consumer = Attempt->Consumer;
@@ -1387,6 +1411,7 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 			Attempt->Failure = ClassifyEnvironmentFailure(Status.Error);
 			UE_LOG(LogTemp, Error, TEXT("Environment column (%d,%d) request serial=%llu failed: %s"),
 				InCell.X, InCell.Y, Consumer.RequestSerial, *Status.Error);
+			Scheduler.CancelTask(EVoxelTaskKind::ProjectBackground, Stamp);
 			PlanCoordinator->ReleaseEnvironment(InCell);
 		}
 		return Status;
@@ -1427,7 +1452,18 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 			return DeferEnvironmentAdmission(InCell, *Attempt, FactResources, BeforeRetention, Error);
 		}
 	}
+	if (!Attempt->PendingRequest) Attempt->PendingRequest.Emplace();
 	auto& Request = Attempt->PendingRequest.GetValue();
+	if (Request.Kind == EVoxelTaskKind::None)
+	{
+		Request.Kind = EVoxelTaskKind::ProjectBackground;
+		Request.WorkClass = EVoxelWorkClass::Interactive;
+		Request.Stamp = Stamp;
+		Request.GenerationConsumer = Consumer;
+		Request.bResumable = true;
+		// 环境正文在原 Fact 账本接纳，完成结果仅占已授予的 Slot 内联字段。
+		Request.ReservedBytes = 1;
+	}
 	Request.InputBytes = Work->MetadataLease->Bytes();
 	Request.SetRequiredBindingInput(EnvironmentStorageLease->Bytes() + Work->MetadataLease->Bytes(), 2);
 	if (!Request.bBlockBound)
@@ -1452,6 +1488,14 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 				if (!Current || Current->Stamp != Result.Stamp || Current->Consumer != Consumer ||
 					Result.Stamp.WorldEpoch != Runtime.Epoch() || Result.Stamp.OwnerId != EnvironmentTaskOwnerId ||
 					Result.Stamp.OwnerIncarnation != EnvironmentTaskIncarnation) return;
+				if (Result.bAdmissionDisplaced)
+				{
+					Current->bSubmitted = false;
+					Current->PendingRequest.Emplace().Blocked = EVoxelTaskBlockReason::PendingCapacity;
+					// 当前队列可能已在投递结果前腾出位置，下一次唤醒即可重试。
+					Current->AdmissionCapacityVersion = 0;
+					return;
+				}
 				if (!Result.bSuccess && !Result.bCanceled && !Result.Error.StartsWith(TEXT("DependencyNotReady")) &&
 					!Result.Error.StartsWith(TEXT("CapacityBlocked")))
 				{
@@ -1473,6 +1517,7 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 	Attempt->PendingRequest.Reset();
 	Attempt->bSubmitted = true;
 	BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
+	const uint64 BeforeQueueAdmission = Scheduler.GetQueueAdmissionVersion();
 	const bool bEnqueued = Scheduler.Enqueue(MoveTemp(Submitted));
 	Attempt = EnvironmentColumnStates.Find(InCell);
 	if (!Attempt || Attempt->Stamp != Stamp || Attempt->Consumer != Consumer) return {};
@@ -1496,6 +1541,11 @@ FVoxelGenerationDependencyStatus FVoxelEmergeManager::QueryEnvironment(const FIn
 		Attempt->AdmissionResources = Resources;
 		Attempt->AdmissionCapacityVersion = BeforeAdmission;
 		Attempt->bWaitingCapacity = true;
+	}
+	else if (Reason == EVoxelTaskBlockReason::PendingCapacity)
+	{
+		Attempt->AdmissionResources.Reset();
+		Attempt->AdmissionCapacityVersion = BeforeQueueAdmission;
 	}
 	return {};
 }

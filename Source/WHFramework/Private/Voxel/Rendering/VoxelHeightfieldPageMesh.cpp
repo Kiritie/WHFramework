@@ -47,6 +47,15 @@ bool FVoxelHeightfieldPageMesh::SplitWindow(FString& OutError)
 	return true;
 }
 
+void FVoxelHeightfieldPageMesh::SetSampledShards(TConstArrayView<FVoxelTerrainBuildShard> InSampledShards)
+{
+	if (bSampledShardsSet) return;
+	bSampledShardsSet = true;
+	if (InSampledShards.IsEmpty()) return;
+	Shards.Reset();
+	Shards.Append(InSampledShards.GetData(), InSampledShards.Num());
+}
+
 bool FVoxelHeightfieldPageMesh::PreparePlan(FVoxelSectionMeshResult& InPlan,
 	const uint64 InScratchBytes, bool& bOutSplit, FString& OutError)
 {
@@ -108,6 +117,7 @@ bool FVoxelHeightfieldPageMesh::Advance(const FVoxelSurfaceTileData& InData,
 		OutError = TEXT("Surface mesh input does not match its actual geometry");
 		return false;
 	}
+	SetSampledShards(InData.SampledShards);
 	if (!Shards.IsValidIndex(NextShard))
 	{
 		if (!Mesh.ValidateAndCache()) { OutError = TEXT("Invalid completed page mesh"); return false; }
@@ -170,6 +180,7 @@ bool FVoxelHeightfieldPageMesh::Advance(const FVoxelMacroTileData& InData,
 		OutError = TEXT("Macro mesh input does not match its actual geometry");
 		return false;
 	}
+	SetSampledShards(InData.SampledShards);
 	if (!Shards.IsValidIndex(NextShard))
 	{
 		if (!Mesh.ValidateAndCache()) { OutError = TEXT("Invalid completed page mesh"); return false; }

@@ -42,6 +42,7 @@ namespace
 
 		void DoWork()
 		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_TerrainRangeHelper);
 			RunBatches();
 			TerrainOccupiedLanes.fetch_sub(1, std::memory_order_relaxed);
 		}
@@ -563,7 +564,8 @@ uint64 FVoxelTaskResult::ResultBytes() const
 	{
 		Bytes += sizeof(FVoxelSurfaceTileData) + Surface->GroundZ.GetAllocatedSize() +
 			Surface->WaterZ.GetAllocatedSize() + Surface->SurfaceStates.GetAllocatedSize() +
-			Surface->Biome.GetAllocatedSize() + Surface->Flags.GetAllocatedSize() + Surface->DistantCells.GetAllocatedSize() + Surface->RiverWetMask.GetAllocatedSize();
+			Surface->Biome.GetAllocatedSize() + Surface->Flags.GetAllocatedSize() + Surface->DistantCells.GetAllocatedSize() +
+			Surface->RiverWetMask.GetAllocatedSize() + Surface->SampledShards.GetAllocatedSize() + Surface->UnsampledColumns.GetAllocatedSize();
 	}
 	if (Water)
 	{
@@ -576,7 +578,8 @@ uint64 FVoxelTaskResult::ResultBytes() const
 			Macro->WaterKind.GetAllocatedSize() +
 			Macro->RiverWetMask.GetAllocatedSize() +
 			Macro->SurfaceStates.GetAllocatedSize() + Macro->ForestCoverage.GetAllocatedSize() +
-			Macro->LargeStructures.GetAllocatedSize() + Macro->DistantCells.GetAllocatedSize();
+			Macro->LargeStructures.GetAllocatedSize() + Macro->DistantCells.GetAllocatedSize() +
+			Macro->SampledShards.GetAllocatedSize() + Macro->UnsampledColumns.GetAllocatedSize();
 	}
 
 	Bytes += OverlayReadResult ? OverlayReadResult->AllocatedBytes() : 0;
@@ -1717,7 +1720,10 @@ void FVoxelTaskScheduler::Tick(
 			for (int32 CandidateIndex = 0; CandidateIndex < AwaitingApply.Num(); ++CandidateIndex)
 			{
 				const FRunning& Task = AwaitingApply[CandidateIndex];
-				if (bProducerOnly && Task.Kind != EVoxelTaskKind::GenerateExactBase &&
+				// 环境输入捕获和原生规划结果都能唤醒下一批地形计算。保留已有的额外提交限额。
+				const bool bEnvironmentCapture = Task.Kind == EVoxelTaskKind::ProjectBackground &&
+					Task.bTerrainDataOnly && Task.Stamp.bHasGeometryIdentity;
+				if (bProducerOnly && !bEnvironmentCapture && Task.Kind != EVoxelTaskKind::GenerateExactBase &&
 					Task.Kind != EVoxelTaskKind::BuildGenerationPlan && !IsRepresentationDataKind(Task.Kind))
 				{
 					continue;
@@ -2960,6 +2966,38 @@ int32 FVoxelTaskScheduler::Pump(const double InDispatchDeadline)
 	bInitialPlanSpareCapacity.Store(bInitialGeneration && FrameContext && !bStopped &&
 		Pending.IsEmpty() && Running.Num() < MaximumWorkers);
 	return Dispatched;
+}
+
+void FVoxelTaskScheduler::FEnqueueBatch::DispatchInitialWave(const double InAdmissionDeadline)
+{
+	if (!bActive || bInitialWaveAttempted || !Scheduler.bInitialGeneration || !Scheduler.FrameContext ||
+		Scheduler.EnqueueBatchDepth != 1 || !Scheduler.bBatchPumpRequested || Scheduler.bStopped)
+	{
+		return;
+	}
+	const int32 MaximumWorkers = FMath::Min(Scheduler.Budget.MaxConcurrentTasks,
+		Scheduler.FrameContext->GetAllocation().MaximumWorkers);
+	const int32 WaveSize = FMath::Max(1, MaximumWorkers / 2);
+	if (Scheduler.Pending.Num() < WaveSize)
+	{
+		return;
+	}
+	int32 RunningWorkers = 0;
+	for (const FRunning& Task : Scheduler.Running)
+	{
+		RunningWorkers += int32(!Task.Task.CanRetire());
+	}
+	const double Started = FPlatformTime::Seconds();
+	if (RunningWorkers >= MaximumWorkers || Started >= InAdmissionDeadline)
+	{
+		return;
+	}
+	bInitialWaveAttempted = true;
+	// 先派发已接纳的一批，让线程池执行与剩余事实注册重叠。批次结束后再派发余下请求。
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_InitialPlanAdmissionWave);
+	TGuardValue<int32> DispatchOutsideBatch(Scheduler.EnqueueBatchDepth, 0);
+	Scheduler.Diagnostics.InitialAdmissionWaveDispatches +=
+		Scheduler.Pump(FMath::Lerp(Started, InAdmissionDeadline, 0.25));
 }
 
 void FVoxelTaskScheduler::BeginEnqueueBatch()

@@ -3177,9 +3177,17 @@ void FVoxelViewPublisher::Tick(FVoxelPublishBudget& InBudget, bool bInAllowCommi
 	bool bCommitSelectionExhausted = false;
 	uint64 ObservedPrepareReadiness = PrepareReadinessRevision;
 	uint64 ObservedCommitReadiness = CommitReadinessRevision;
-	const auto Run = [this, &InBudget, ServiceDeadline](EVoxelPublishPhase Phase, auto&& Operation)
+	uint32 DeferredPhases = 0;
+	const auto Run = [this, &InBudget, ServiceDeadline, &DeferredPhases](EVoxelPublishPhase Phase, auto&& Operation)
 	{
-		return RunBudgetedPhase(InBudget, Phase, Operation, ServiceDeadline);
+		const uint8 PhaseIndex = static_cast<uint8>(Phase);
+		const uint32 PhaseBit = uint32(1) << PhaseIndex;
+		if ((DeferredPhases & PhaseBit) != 0) return false;
+
+		const bool bAdvanced = RunBudgetedPhase(InBudget, Phase, Operation, ServiceDeadline);
+		// The slice deadline and remaining operation count cannot improve during this tick.
+		if (PhaseConsecutiveDeferrals[PhaseIndex] != 0) DeferredPhases |= PhaseBit;
+		return bAdvanced;
 	};
 	// 一次推进一个可恢复操作，轮换起点防止昂贵 Plan 持续饿死 Prepare/Commit。
 	while (FPlatformTime::Seconds() < ServiceDeadline &&

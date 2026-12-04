@@ -1893,9 +1893,12 @@ bool FVoxelGenerationQuery::SamplePublishedGroundColumns(TConstArrayView<FIntPoi
 	if (!bCaptured) return true;
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PublishedGroundBatch);
 	const auto* Cancel = FVoxelGenerationPlanningReadScope::GetCancellation();
-	VoxelTerrainParallel::ForRanges(Cells.Num(), 8, [&](int32 Begin, int32 End)
+	// 相邻道路采样共享坡度邻点。每个分片保留连续采样，避免短批占用其他规划任务的工作线程。
+	constexpr int32 MinimumGroundSamplesPerRange = 32;
+	VoxelTerrainParallel::ForRanges(Cells.Num(), MinimumGroundSamplesPerRange, [&](int32 Begin, int32 End)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_PublishedGroundBatchLane);
+		FVoxelTerrainHeightBatch Heights = MakeTerrainHeightBatch();
 		for (int32 Index = Begin; Index < End; ++Index)
 		{
 			if (Cancel && Cancel->Load()) return;
@@ -1905,7 +1908,7 @@ bool FVoxelGenerationQuery::SamplePublishedGroundColumns(TConstArrayView<FIntPoi
 				continue;
 			}
 			const auto& XY = Cells[Index];
-			const auto Terrain = Samplers.Terrain->SampleMacro(XY.X, XY.Y);
+			const auto Terrain = Samplers.Terrain->SampleMacro(XY.X, XY.Y, Heights);
 			FVoxelColumnSample Ground;
 			Ground.SurfaceZ = Terrain.SurfaceZ;
 			Ground.SlopePermille = Terrain.SlopePermille;

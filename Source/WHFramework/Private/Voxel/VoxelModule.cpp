@@ -701,7 +701,7 @@ void UVoxelModule::OnRefresh(
 
 	EmergeManager->Tick(*CurrentInterest, CurrentInterest->DemandRevision, Now,
 		ViewSettings.Budget.DataAdmissionPerFrame, ViewSettings.Budget.AdmissionMilliseconds, &TerrainFrameContext,
-		Observation.bInitialSpawn);
+		Observation.bInitialSpawn, Observation.bInitialSpawn);
 	const auto EmergeAdmission = EmergeManager->GetLastResourceAdmission();
 	if (EmergeAdmission == EVoxelTerrainResourceAdmission::CapacityUnachievable ||
 		EmergeAdmission == EVoxelTerrainResourceAdmission::InvalidRequest)

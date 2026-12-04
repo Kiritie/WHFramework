@@ -3,7 +3,9 @@
 #include "Asset/AssetManagerBase.h"
 
 #include "Debug/DebugModuleTypes.h"
+#include "Engine/StreamableManager.h"
 #include "Interfaces/IPluginManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Scene/Object/SceneObjectData.h"
 
 UAssetManagerBase::UAssetManagerBase()
@@ -97,14 +99,32 @@ TSharedPtr<FStreamableHandle> UAssetManagerBase::LoadPrimaryAssets(const TArray<
 
 TArray<UPrimaryAssetBase*> UAssetManagerBase::LoadPrimaryAssets(FPrimaryAssetType InPrimaryAssetType, bool bEnsured)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(WH_LoadPrimaryAssets);
 	TArray<UPrimaryAssetBase*> LoadedAssets;
 
 	TArray<FPrimaryAssetId> AssetIds;
 	GetPrimaryAssetIdList(InPrimaryAssetType, AssetIds);
 
-	for(auto& Iter : AssetIds)
+	TArray<FSoftObjectPath> UnloadedPaths;
+	if (IsInGameThread())
 	{
-		if(UPrimaryAssetBase* Asset = LoadPrimaryAsset(Iter, bEnsured))
+		UnloadedPaths.Reserve(AssetIds.Num());
+		const FPrimaryAssets* RuntimeAssets = PrimaryAssetMap.Find(InPrimaryAssetType);
+		for (const FPrimaryAssetId& AssetId : AssetIds)
+		{
+			if (RuntimeAssets && RuntimeAssets->Assets.Contains(AssetId)) continue;
+			const FSoftObjectPath Path = GetPrimaryAssetPath(AssetId);
+			if (Path.IsValid() && !Path.ResolveObject()) UnloadedPaths.AddUnique(Path);
+		}
+	}
+	// Keep the batch resident while each asset takes the existing initialization path in ID order.
+	const TSharedPtr<FStreamableHandle> BatchHandle = UnloadedPaths.Num() > 1
+		? GetStreamableManager().RequestSyncLoad(MoveTemp(UnloadedPaths), false, TEXT("WHFramework.PrimaryAssets"))
+		: nullptr;
+	LoadedAssets.Reserve(AssetIds.Num());
+	for (const FPrimaryAssetId& AssetId : AssetIds)
+	{
+		if (UPrimaryAssetBase* Asset = LoadPrimaryAsset(AssetId, bEnsured))
 		{
 			LoadedAssets.Add(Asset);
 		}

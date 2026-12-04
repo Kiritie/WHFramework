@@ -38,6 +38,15 @@ FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 In
     return SampleMacroFromTerrainClimate(InX, InY, Climate->SampleTerrainClimate(InX, InY));
 }
 
+FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 InY, FVoxelTerrainHeightBatch& InHeights) const
+{
+    if (&InHeights.Terrain != this) return SampleMacro(InX, InY);
+    const FVoxelMacroTerrainSample Result = SampleMacroFromTerrainClimate(
+        InX, InY, Climate->SampleTerrainClimate(InX, InY), &InHeights);
+    InHeights.Remember(InX, InY, Result.SurfaceZ);
+    return Result;
+}
+
 FVoxelMacroTerrainSample FVoxelTerrainGenerator::SampleMacro(int32 InX, int32 InY, const FVoxelClimateSample& InClimate,
     FVoxelTerrainHeightBatch* InHeights) const
 {

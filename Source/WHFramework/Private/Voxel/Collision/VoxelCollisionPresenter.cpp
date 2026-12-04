@@ -27,6 +27,8 @@ struct FVoxelCollisionEvidenceNode
 	TSharedPtr<const FVoxelCollisionEvidenceNode, ESPMode::ThreadSafe> Children[8];
 	TOptional<FVoxelPhysicsReceipt> Receipt;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
+	FIntVector Prefix = FIntVector::ZeroValue;
+	int32 BranchBit = INDEX_NONE;
 };
 
 struct FVoxelCollisionPresenter::FPhysicsSyncCommand
@@ -173,29 +175,73 @@ namespace
 	{
 		return VoxelBoundedAllocation::WorkerSharedBytes<FVoxelCollisionEvidenceNode>();
 	}
-	FNodePtr ChangeEvidence(const FNodePtr& InBase, const FIntVector& InKey, const int32 InBit,
-		const TOptional<FVoxelPhysicsReceipt>& InReceipt,
+	TSharedPtr<FVoxelCollisionEvidenceNode, ESPMode::ThreadSafe> AllocateEvidenceNode(
 		const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& InLease)
 	{
-		if (InBit < 0 && !InReceipt.IsSet()) return nullptr;
 		auto Lease = InLease->Split(EvidenceNodeBytes());
 		check(Lease);
 		auto Node = VoxelBoundedAllocation::MakeWorkerShared<FVoxelCollisionEvidenceNode>(Lease);
 		Node->Lease = MoveTemp(Lease);
-		if (InBase)
+		return Node;
+	}
+
+	FNodePtr MakeEvidenceLeaf(const FIntVector& InKey, const FVoxelPhysicsReceipt& InReceipt,
+		const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& InLease)
+	{
+		auto Node = AllocateEvidenceNode(InLease);
+		Node->Prefix = InKey;
+		Node->Receipt = InReceipt;
+		return Node;
+	}
+
+	FNodePtr ChangeEvidence(const FNodePtr& InBase, const FIntVector& InKey,
+		const TOptional<FVoxelPhysicsReceipt>& InReceipt,
+		const TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe>& InLease)
+	{
+		if (!InBase) return InReceipt.IsSet() ? MakeEvidenceLeaf(InKey, InReceipt.GetValue(), InLease) : nullptr;
+
+		const FIntVector& Prefix = InBase->Prefix;
+		const uint32 Difference = (uint32(Prefix.X) ^ uint32(InKey.X)) |
+			(uint32(Prefix.Y) ^ uint32(InKey.Y)) | (uint32(Prefix.Z) ^ uint32(InKey.Z));
+		const int32 SplitBit = Difference == 0 ? INDEX_NONE : int32(FMath::FloorLog2(Difference));
+		if (SplitBit > InBase->BranchBit)
 		{
-			for (int32 Index = 0; Index < 8; ++Index) Node->Children[Index] = InBase->Children[Index];
-			Node->Receipt = InBase->Receipt;
+			// A different prefix starts a branch directly at the first differing bit.
+			if (!InReceipt.IsSet()) return InBase;
+			auto Parent = AllocateEvidenceNode(InLease);
+			Parent->Prefix = Prefix;
+			Parent->BranchBit = SplitBit;
+			Parent->Children[CollisionBranch(Prefix, SplitBit)] = InBase;
+			Parent->Children[CollisionBranch(InKey, SplitBit)] = MakeEvidenceLeaf(InKey, InReceipt.GetValue(), InLease);
+			return Parent;
 		}
-		if (InBit < 0) Node->Receipt = InReceipt;
-		else
+		if (InBase->BranchBit == INDEX_NONE)
+			return InReceipt.IsSet() ? MakeEvidenceLeaf(InKey, InReceipt.GetValue(), InLease) : nullptr;
+
+		const uint8 Index = CollisionBranch(InKey, InBase->BranchBit);
+		const auto& Previous = InBase->Children[Index];
+		auto Replacement = ChangeEvidence(Previous, InKey, InReceipt, InLease);
+		if (Replacement == Previous) return InBase;
+		if (!Replacement)
 		{
-			const uint8 Index = CollisionBranch(InKey, InBit);
-			Node->Children[Index] = ChangeEvidence(Node->Children[Index], InKey, InBit - 1, InReceipt, InLease);
-			bool bHasChild = false;
-			for (const auto& Child : Node->Children) bHasChild |= Child.IsValid();
-			if (!bHasChild) return nullptr;
+			const FNodePtr* SoleChild = nullptr;
+			for (uint8 Sibling = 0; Sibling < UE_ARRAY_COUNT(InBase->Children); ++Sibling)
+			{
+				if (Sibling == Index || !InBase->Children[Sibling]) continue;
+				if (SoleChild)
+				{
+					SoleChild = nullptr;
+					break;
+				}
+				SoleChild = &InBase->Children[Sibling];
+			}
+			if (SoleChild) return *SoleChild;
 		}
+		auto Node = AllocateEvidenceNode(InLease);
+		Node->Prefix = Prefix;
+		Node->BranchBit = InBase->BranchBit;
+		for (uint8 Child = 0; Child < UE_ARRAY_COUNT(Node->Children); ++Child)
+			Node->Children[Child] = Child == Index ? Replacement : InBase->Children[Child];
 		return Node;
 	}
 }
@@ -203,8 +249,9 @@ namespace
 const FVoxelPhysicsReceipt* FVoxelCollisionCoverageSnapshot::Find(const FIntVector& InSection) const
 {
 	const FVoxelCollisionEvidenceNode* Node = Root.Get();
-	for (int32 Bit = 31; Bit >= 0 && Node; --Bit) Node = Node->Children[CollisionBranch(InSection, Bit)].Get();
-	return Node && Node->Receipt.IsSet() ? &Node->Receipt.GetValue() : nullptr;
+	while (Node && Node->BranchBit != INDEX_NONE)
+		Node = Node->Children[CollisionBranch(InSection, Node->BranchBit)].Get();
+	return Node && Node->Prefix == InSection && Node->Receipt.IsSet() ? &Node->Receipt.GetValue() : nullptr;
 }
 
 FVoxelCollisionPresenter::FVoxelCollisionPresenter(UVoxelModule& InModule,
@@ -1044,7 +1091,7 @@ void FVoxelCollisionPresenter::InstallEvidence(const FIntVector& InSection, FBod
 	Snapshot->WorldEpoch = WorldEpoch;
 	Snapshot->Serial = ++CoverageSerial;
 	Snapshot->ResourceLease = MoveTemp(Lease);
-	Snapshot->Root = ChangeEvidence(Coverage ? Coverage->Root : nullptr, InSection, 31,
+	Snapshot->Root = ChangeEvidence(Coverage ? Coverage->Root : nullptr, InSection,
 		bInRetired ? TOptional<FVoxelPhysicsReceipt>() : TOptional<FVoxelPhysicsReceipt>(InBody.Receipt), InBody.EvidenceLease);
 	Coverage = MoveTemp(Snapshot);
 	InBody.EvidenceLease.Reset();

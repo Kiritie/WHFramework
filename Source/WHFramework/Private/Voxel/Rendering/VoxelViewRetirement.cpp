@@ -1,4 +1,4 @@
-﻿#include "Voxel/Rendering/VoxelViewManager.h"
+#include "Voxel/Rendering/VoxelViewManager.h"
 
 #include "Misc/ScopeExit.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -9,7 +9,7 @@
 #include "Voxel/Task/VoxelTerrainResources.h"
 #include "Voxel/VoxelModule.h"
 
-bool FVoxelViewManager::IsRetirementWanted(const FVoxelPublishGroupKey& InCandidate) const
+bool FVoxelViewManager::IsRetirementWanted(const FVoxelPublishGroupKey& InCandidate, const bool bInAppliedOnly) const
 {
 	const auto WantedByRoot = [&InCandidate](const FInterestInputRoot* Root)
 	{
@@ -36,7 +36,7 @@ bool FVoxelViewManager::IsRetirementWanted(const FVoxelPublishGroupKey& InCandid
 		default: return false;
 		}
 	};
-	return WantedBySnapshot(PendingInterestSnapshot.Get()) || WantedBySnapshot(Module.GetDesiredInterestSnapshot().Get());
+	return !bInAppliedOnly && (WantedBySnapshot(PendingInterestSnapshot.Get()) || WantedBySnapshot(Module.GetDesiredInterestSnapshot().Get()));
 }
 
 void FVoxelViewManager::ResetRetirementContinuation()
@@ -62,96 +62,102 @@ void FVoxelViewManager::CleanupRetiredRepresentations(const double InNow)
 	const double Start = FPlatformTime::Seconds();
 	const double Deadline = TerrainDeadline(0.25);
 	ON_SCOPE_EXIT { LastRetireMilliseconds = (FPlatformTime::Seconds() - Start) * 1000.0; };
-	if (Start >= Deadline) return;
-	if (!RetirementContinuation.IsValid())
+	// 已失效及局部门禁阻塞的登记不占用整帧。只在同一退休时间片内检查有限批次。
+	const int32 MaximumCandidates = FMath::Clamp(RetirementQueue.Num(), int32(RetirementContinuation.IsValid()), 16);
+	for (int32 CandidateIndex = 0; CandidateIndex < MaximumCandidates && FPlatformTime::Seconds() < Deadline; ++CandidateIndex)
 	{
-		if (RetirementQueue.IsEmpty()) return;
-		RetirementCursor %= RetirementQueue.Num();
-		RetirementCandidate = RetirementQueue[RetirementCursor];
-		RetirementCursor = (RetirementCursor + 1) % RetirementQueue.Num();
-		if (IsRetirementWanted(RetirementCandidate))
+		if (!RetirementContinuation.IsValid())
 		{
-			RemoveRetirement(RetirementCandidate);
-			return;
-		}
-		switch (RetirementCandidate.Representation)
-		{
-		case 0:
-		{
-			const auto Bounds = FVoxelFinePageKey{RetirementCandidate.Coordinate, RetirementCandidate.Level}.GetBounds();
-			RetirementBounds = {FIntPoint(Bounds.Min.X, Bounds.Min.Y), FIntPoint(Bounds.Max.X, Bounds.Max.Y)};
-			break;
-		}
-		case 4: RetirementBounds = FineCoverageRect(RetirementCandidate.Coordinate); break;
-		case 2: RetirementBounds = SurfaceCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
-		case 3: RetirementBounds = MacroCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
-		default: RemoveRetirement(RetirementCandidate); return;
-		}
-		if (ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
-			FPlatformTime::Seconds() >= Deadline) return;
-		const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation,
-			RetirementCandidate.Coordinate, FMath::Max<uint64>(1, AppliedInterestRevision));
-		if (!Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Input,
-			VoxelBoundedAllocation::ArrayBytes<FVoxelCoverageRect>(1), RetirementScopeLease)) return;
-		RetirementScopeRects.Reserve(1);
-		RetirementScopeRects.Add(RetirementBounds);
-		RetirementInterestSnapshot = AppliedInterestSnapshot ? AppliedInterestSnapshot : Module.GetCurrentInterestSnapshot();
-		RetirementInputRoot = AppliedInputRoot;
-		RetirementCoverageRoot = CoverageIndex;
-		RetirementHeightfieldRoot = HeightfieldCoverageIndex;
-		RetirementContentSnapshot = Module.GetRuntime()->GetChangeHierarchy().CaptureVersionSnapshot();
-		RetirementHierarchyResources = Module.GetRuntime()->GetTerrainResources();
-		RetirementHierarchyConsumer = Module.GetRuntime()->GetChangeHierarchy().GetControlConsumer();
-		const bool bVolume = RetirementCandidate.Representation <= 1 || RetirementCandidate.Representation == 4;
-		const int32 Side = 16 << RetirementCandidate.Level;
-		RetirementContentMin = FIntVector(RetirementBounds.Min.X, RetirementBounds.Min.Y,
-			bVolume ? RetirementCandidate.Coordinate.Z * Side : Module.GetManifest().Settings.MinZ);
-		RetirementContentMax = FIntVector(RetirementBounds.Max.X, RetirementBounds.Max.Y,
-			bVolume ? RetirementContentMin.Z + Side : Module.GetManifest().Settings.MaxZ);
-		RetirementContinuation = CleanupRetiredRepresentationSteps(InNow, RetirementCandidate);
-	}
-	const FIntVector Min(RetirementBounds.Min.X - 1, RetirementBounds.Min.Y - 1, MIN_int32 + 1);
-	const FIntVector Max(RetirementBounds.Max.X + 1, RetirementBounds.Max.Y + 1, MAX_int32);
-	for (int32 Step = 0; Step < 4096 && !RetirementContinuation.IsComplete() && FPlatformTime::Seconds() < Deadline; ++Step)
-	{
-		if (IsRetirementWanted(RetirementCandidate))
-		{
-			RemoveRetirement(RetirementCandidate);
-			ResetRetirementContinuation();
-			break;
-		}
-		if (RetirementInterestSnapshot != (AppliedInterestSnapshot ? AppliedInterestSnapshot : Module.GetCurrentInterestSnapshot()) ||
-			ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
-			!CoverageIndex.IsRangeCurrent(RetirementCoverageRoot, Min, Max, true) ||
-			!HeightfieldCoverageIndex.IsRangeCurrent(RetirementHeightfieldRoot, Min, Max, true) ||
-			!Module.GetRuntime()->GetChangeHierarchy().IsVersionSnapshotCurrent(RetirementContentSnapshot,
-				{RetirementContentMin, RetirementContentMax}))
-		{
-			ResetRetirementContinuation();
-			break;
-		}
-		if (RetirementHierarchyAdmission == EVoxelTerrainResourceAdmission::CapacityBlocked)
-		{
-			uint64 Version = 0;
-			if (!RetirementHierarchyResources ||
-				!RetirementHierarchyResources->TryGetReleaseVersionExcludingOwner(RetirementHierarchyConsumer, Version) ||
-				Version <= RetirementHierarchyCapacityVersion)
+			if (RetirementQueue.IsEmpty()) break;
+			RetirementCursor %= RetirementQueue.Num();
+			RetirementCandidate = RetirementQueue[RetirementCursor];
+			RetirementCursor = (RetirementCursor + 1) % RetirementQueue.Num();
+			if (IsRetirementWanted(RetirementCandidate))
 			{
-				const EVoxelTerrainRepresentation Representation = RetirementCandidate.Representation == 2 ? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
-				const FVoxelTerrainSpatialKey Spatial{Representation, RetirementCandidate.Coordinate, RetirementCandidate.Level};
-				if (!Module.GetRuntime()->GetChangeHierarchy().CanReleaseGeometryWithoutAllocation(Spatial)) break;
+				// 未应用的计划只能暂停回收。计划被替换时，原有候选仍需继续回收。
+				if (IsRetirementWanted(RetirementCandidate, true)) RemoveRetirement(RetirementCandidate);
+				continue;
 			}
-			RetirementHierarchyAdmission = EVoxelTerrainResourceAdmission::Granted;
+			switch (RetirementCandidate.Representation)
+			{
+			case 0:
+			{
+				const auto Bounds = FVoxelFinePageKey{RetirementCandidate.Coordinate, RetirementCandidate.Level}.GetBounds();
+				RetirementBounds = {FIntPoint(Bounds.Min.X, Bounds.Min.Y), FIntPoint(Bounds.Max.X, Bounds.Max.Y)};
+				break;
+			}
+			case 4: RetirementBounds = FineCoverageRect(RetirementCandidate.Coordinate); break;
+			case 2: RetirementBounds = SurfaceCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
+			case 3: RetirementBounds = MacroCoverageRect({FIntPoint(RetirementCandidate.Coordinate.X, RetirementCandidate.Coordinate.Y), RetirementCandidate.Level}); break;
+			default: RemoveRetirement(RetirementCandidate); continue;
+			}
+			if (ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
+				FPlatformTime::Seconds() >= Deadline) continue;
+			const auto Consumer = FVoxelGenerationConsumerKey::Section(WorldEpoch, TaskOwnerId, TaskOwnerIncarnation,
+				RetirementCandidate.Coordinate, FMath::Max<uint64>(1, AppliedInterestRevision));
+			if (!Scheduler.GetTerrainResources()->Acquire(Consumer, EVoxelTerrainResourcePool::Input,
+				VoxelBoundedAllocation::ArrayBytes<FVoxelCoverageRect>(1), RetirementScopeLease)) return;
+			RetirementScopeRects.Reserve(1);
+			RetirementScopeRects.Add(RetirementBounds);
+			RetirementInterestSnapshot = AppliedInterestSnapshot ? AppliedInterestSnapshot : Module.GetCurrentInterestSnapshot();
+			RetirementInputRoot = AppliedInputRoot;
+			RetirementCoverageRoot = CoverageIndex;
+			RetirementHeightfieldRoot = HeightfieldCoverageIndex;
+			RetirementContentSnapshot = Module.GetRuntime()->GetChangeHierarchy().CaptureVersionSnapshot();
+			RetirementHierarchyResources = Module.GetRuntime()->GetTerrainResources();
+			RetirementHierarchyConsumer = Module.GetRuntime()->GetChangeHierarchy().GetControlConsumer();
+			const bool bVolume = RetirementCandidate.Representation <= 1 || RetirementCandidate.Representation == 4;
+			const int32 Side = 16 << RetirementCandidate.Level;
+			RetirementContentMin = FIntVector(RetirementBounds.Min.X, RetirementBounds.Min.Y,
+				bVolume ? RetirementCandidate.Coordinate.Z * Side : Module.GetManifest().Settings.MinZ);
+			RetirementContentMax = FIntVector(RetirementBounds.Max.X, RetirementBounds.Max.Y,
+				bVolume ? RetirementContentMin.Z + Side : Module.GetManifest().Settings.MaxZ);
+			RetirementContinuation = CleanupRetiredRepresentationSteps(InNow, RetirementCandidate);
 		}
-		if (FPlatformTime::Seconds() >= Deadline) break;
-		// 只在当前微步借用局部读取范围，Yield 后立即恢复 coverage pass 的原范围。
-		TGuardValue<bool> ReadScope(bRetirementReadScope, true);
-		TGuardValue<bool> FullScope(bActiveCoverageFull, false);
-		Swap(ActiveDirtyCoverageRects, RetirementScopeRects);
-		ON_SCOPE_EXIT { Swap(ActiveDirtyCoverageRects, RetirementScopeRects); };
-		RetirementContinuation.Resume();
+		const FIntVector Min(RetirementBounds.Min.X - 1, RetirementBounds.Min.Y - 1, MIN_int32 + 1);
+		const FIntVector Max(RetirementBounds.Max.X + 1, RetirementBounds.Max.Y + 1, MAX_int32);
+		for (int32 Step = 0; Step < 4096 && !RetirementContinuation.IsComplete() && FPlatformTime::Seconds() < Deadline; ++Step)
+		{
+			if (IsRetirementWanted(RetirementCandidate))
+			{
+				if (IsRetirementWanted(RetirementCandidate, true)) RemoveRetirement(RetirementCandidate);
+				ResetRetirementContinuation();
+				break;
+			}
+			if (RetirementInterestSnapshot != (AppliedInterestSnapshot ? AppliedInterestSnapshot : Module.GetCurrentInterestSnapshot()) ||
+				ShouldDeferCoverage(RetirementBounds) || Publisher->IsGroupBusy(RetirementCandidate) ||
+				!CoverageIndex.IsRangeCurrent(RetirementCoverageRoot, Min, Max, true) ||
+				!HeightfieldCoverageIndex.IsRangeCurrent(RetirementHeightfieldRoot, Min, Max, true) ||
+				!Module.GetRuntime()->GetChangeHierarchy().IsVersionSnapshotCurrent(RetirementContentSnapshot,
+					{RetirementContentMin, RetirementContentMax}))
+			{
+				ResetRetirementContinuation();
+				break;
+			}
+			if (RetirementHierarchyAdmission == EVoxelTerrainResourceAdmission::CapacityBlocked)
+			{
+				uint64 Version = 0;
+				if (!RetirementHierarchyResources ||
+					!RetirementHierarchyResources->TryGetReleaseVersionExcludingOwner(RetirementHierarchyConsumer, Version) ||
+					Version <= RetirementHierarchyCapacityVersion)
+				{
+					const EVoxelTerrainRepresentation Representation = RetirementCandidate.Representation == 2 ? EVoxelTerrainRepresentation::Surface : EVoxelTerrainRepresentation::Macro;
+					const FVoxelTerrainSpatialKey Spatial{Representation, RetirementCandidate.Coordinate, RetirementCandidate.Level};
+					if (!Module.GetRuntime()->GetChangeHierarchy().CanReleaseGeometryWithoutAllocation(Spatial)) break;
+				}
+				RetirementHierarchyAdmission = EVoxelTerrainResourceAdmission::Granted;
+			}
+			if (FPlatformTime::Seconds() >= Deadline) break;
+			// 只在当前微步借用局部读取范围，Yield 后立即恢复 coverage pass 的原范围。
+			TGuardValue<bool> ReadScope(bRetirementReadScope, true);
+			TGuardValue<bool> FullScope(bActiveCoverageFull, false);
+			Swap(ActiveDirtyCoverageRects, RetirementScopeRects);
+			ON_SCOPE_EXIT { Swap(ActiveDirtyCoverageRects, RetirementScopeRects); };
+			RetirementContinuation.Resume();
+		}
+		if (!RetirementContinuation.IsComplete()) break;
+		ResetRetirementContinuation();
 	}
-	if (RetirementContinuation.IsComplete()) ResetRetirementContinuation();
 }
 
 bool FVoxelViewManager::ReleaseRetirementGeometry(const FVoxelTerrainSpatialKey& InKey)
@@ -204,26 +210,22 @@ FVoxelGameThreadContinuation FVoxelViewManager::CleanupRetiredRepresentationStep
 			VoxelCoarseFootprint::Gather(GetViewInterest(), Disks);
 			Disks[0].Append(Disks[1]);
 			VoxelCoarseFootprint::Append(Spatial, Disks[0], true, Needed);
-			TSet<FIntVector> Fine;
-			TSet<FVoxelSurfaceTileKey> Surface;
-			TSet<FVoxelMacroTileKey> Macro;
-			TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> CandidateLease;
-			bool bCaptured = false;
-			co_await CaptureCoverageCandidateSteps(Fine, Surface, Macro, CandidateLease, bCaptured);
-			if (!bCaptured) co_return;
-			TArray<FBox> Replacements;
-			co_await GatherPresentedCoarseSpansSteps(*Snapshot, RetirementBounds, Surface, Macro, Replacements);
 			TArray<FVoxelCoverageRect> Confirmed;
-			Confirmed.Reserve(Replacements.Num());
-			for (const auto& Span : Replacements)
-				Confirmed.Add({{int32(Span.Min.X), int32(Span.Min.Y)}, {int32(Span.Max.X), int32(Span.Max.Y)}});
 			for (const auto& Existing : OldSpans)
 				for (const auto& Requested : Needed)
 				{
 					co_await FVoxelGameThreadContinuation::Yield();
 					const FBox Overlap = Existing.Overlap(Requested);
 					if (!Overlap.IsValid || Overlap.GetVolume() <= 0.0) continue;
-					bInsideDomain = true;
+					if (!bInsideDomain)
+					{
+						bInsideDomain = true;
+						TArray<FBox> Replacements;
+						co_await GatherPresentedCoarseSpansSteps(*Snapshot, RetirementBounds, Replacements);
+						Confirmed.Reserve(Replacements.Num());
+						for (const auto& Span : Replacements)
+							Confirmed.Add({{int32(Span.Min.X), int32(Span.Min.Y)}, {int32(Span.Max.X), int32(Span.Max.Y)}});
+					}
 					const FVoxelCoverageRect Required{{int32(Overlap.Min.X), int32(Overlap.Min.Y)}, {int32(Overlap.Max.X), int32(Overlap.Max.Y)}};
 					co_await VoxelCoverage::IsFullyCovered2DSteps(Required, Confirmed, bReplacement);
 					if (!bReplacement) co_return;

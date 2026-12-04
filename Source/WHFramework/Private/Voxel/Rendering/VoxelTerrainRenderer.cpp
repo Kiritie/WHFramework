@@ -44,9 +44,11 @@
 
 namespace
 {
-	constexpr int32 VoxelNativeRootPreparationConcurrency = 8;
+	constexpr int32 VoxelNativeRootPreparationConcurrency = 12;
 	constexpr int32 VoxelNativePublicationCapacity = 512;
 	constexpr int32 VoxelNativeNearPublicationReserve = 64;
+	// A retirement batch may cover all eight section leaves of one octree parent.
+	constexpr int32 VoxelNativeFineRetirementBatchSize = 8;
 
 	template<typename ObjectType>
 	struct TVoxelRenderRootDeleteTask
@@ -643,30 +645,21 @@ namespace
 			? EColumnOwnership::Full : EColumnOwnership::Partial;
 	}
 
-	bool IsCoarseColumnRequested(const FVoxelInterestSet& Interest, const FVoxelTerrainSpatialKey& Column, const FBox& Bounds)
+	bool IsCoarseColumnRequested(const FVoxelInterestSet& Interest, const VoxelCoarseFootprint::FDisks (&Disks)[2],
+		const FVoxelTerrainSpatialKey& Column)
 	{
-		const auto Needs = [&](const auto& Keys, const EVoxelTerrainRepresentation Kind)
-		{
-			const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(Kind);
-			for (const auto& Key : Keys)
-			{
-				const FVoxelTerrainSpatialKey Requested{Kind, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level};
-				const FBox Area = CoarseColumnBounds(Requested);
-				if (Area.Min.X >= Bounds.Max.X || Area.Max.X <= Bounds.Min.X || Area.Min.Y >= Bounds.Max.Y || Area.Max.Y <= Bounds.Min.Y) continue;
-				// 同一网格的四叉树区间相交，交集即其中较小者。
-				const auto& Overlap = Column.Level < Requested.Level ? Column : Requested;
-				if (VoxelCoarseFootprint::Classify(Overlap, Interest.Sources, [Stage](const auto& Pair)
-					{ return VoxelCoarseFootprint::GetDisk(Pair.Value, Stage); }) != EColumnOwnership::Outside) return true;
-			}
-			return false;
-		};
-		return Needs(Interest.Surface, EVoxelTerrainRepresentation::Surface) || Needs(Interest.Macro, EVoxelTerrainRepresentation::Macro);
+		return VoxelCoarseFootprint::IsRequested(Column, Disks[0], Interest.Surface) ||
+			VoxelCoarseFootprint::IsRequested(Column, Disks[1], Interest.Macro);
 	}
 
 	bool CanReleaseCoarseColumns(const FCoarseNodePtr& Presented, const FCoarseNodePtr& Before, const FCoarseNodePtr& After,
 		const TConstArrayView<FVoxelTerrainCoarseMutation> Changes, const FVoxelInterestSet& Current, const FVoxelInterestSet* Desired,
 		const bool bProjectChanges)
 	{
+		VoxelCoarseFootprint::FDisks CurrentDisks[2], DesiredDisks[2];
+		VoxelCoarseFootprint::Gather(Current, CurrentDisks);
+		const bool bHasDistinctDesired = Desired && &Current != Desired;
+		if (bHasDistinctDesired) VoxelCoarseFootprint::Gather(*Desired, DesiredDisks);
 		for (const auto& Change : Changes)
 		{
 			const auto& Proposed = *Change.Item;
@@ -713,8 +706,8 @@ namespace
 						Coverage = Was == EColumnOwnership::Full && Now == EColumnOwnership::Full ? EColumnOwnership::Full : EColumnOwnership::Partial;
 				};
 				Visit(Visit, Presented);
-				if (Coverage == EColumnOwnership::Full || (!IsCoarseColumnRequested(Current, Column, Bounds) &&
-					(!Desired || &Current == Desired || !IsCoarseColumnRequested(*Desired, Column, Bounds)))) return true;
+				if (Coverage == EColumnOwnership::Full || (!IsCoarseColumnRequested(Current, CurrentDisks, Column) &&
+					(!bHasDistinctDesired || !IsCoarseColumnRequested(*Desired, DesiredDisks, Column)))) return true;
 				if (!Column.Level || (Coverage == EColumnOwnership::Outside && Remaining == EColumnOwnership::Outside &&
 					Previous == EColumnOwnership::Full)) return false;
 				for (int32 Child = 0; Child < 4; ++Child)
@@ -754,6 +747,52 @@ namespace
 			Cursor.Begin(*Item, InArea);
 			FBox Span;
 			while (Cursor.Next(*Item, Span)) OutSpans.Add(Span);
+		}
+		virtual FVoxelGameThreadContinuation AppendCoarseColumnFootprintsSteps(const FBox& InArea,
+			TFunctionRef<void(const FVoxelTerrainSpatialKey&, const FGuid&, TArray<FBox>&)> InGatherRequestedSpans,
+			TArray<FBox>& OutSpans) const override
+		{
+			if (!CoarseRoot || !CoarseRoot->CellBounds.Intersect(InArea)) co_return;
+			struct FVisit
+			{
+				const FCoarseTreeNode* Node = nullptr;
+				int32 NextChild = 0;
+			};
+			TArray<FVisit, TInlineAllocator<FCoarseTreeAddress::LastBranch + 2>> Visits;
+			Visits.Add({CoarseRoot.Get(), 0});
+			TArray<FBox> Requested;
+			while (!Visits.IsEmpty())
+			{
+				co_await FVoxelGameThreadContinuation::Yield();
+				auto& Visit = Visits.Last();
+				if (const auto* Item = Visit.Node->Item.Get())
+				{
+					Visits.Pop(EAllowShrinking::No);
+					if (!Item->bProvidesTerrainCoverage) continue;
+					const FBox Area = Item->OwnershipBounds.Overlap(InArea);
+					if (!Area.IsValid || Area.GetVolume() <= 0.0) continue;
+					Requested.Reset();
+					InGatherRequestedSpans(Item->Geometry->Stamp.GeometryIdentity.Key, Item->SourceId, Requested);
+					for (const FBox& RequestedSpan : Requested)
+					{
+						co_await FVoxelGameThreadContinuation::Yield();
+						const FBox Overlap = Area.Overlap(RequestedSpan);
+						if (!Overlap.IsValid || Overlap.GetVolume() <= 0.0) continue;
+						FPresentedColumnCursor Cursor;
+						Cursor.Begin(*Item, Overlap);
+						FBox Span;
+						while (Cursor.Next(*Item, Span)) OutSpans.Add(Span);
+					}
+					continue;
+				}
+				if (Visit.NextChild == UE_ARRAY_COUNT(Visit.Node->Children))
+				{
+					Visits.Pop(EAllowShrinking::No);
+					continue;
+				}
+				const auto& Child = Visit.Node->Children[Visit.NextChild++];
+				if (Child && Child->CellBounds.Intersect(InArea)) Visits.Add({Child.Get(), 0});
+			}
 		}
 		virtual const FVoxelFineOwnerEvidence* Find(const FIntVector& InSection) const override
 		{
@@ -1930,6 +1969,8 @@ struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, 
 	void AdvanceRootUpload(FVoxelTerrainRenderer& InRenderer, double InDeadline);
 	bool AdvanceRootUpload(FVoxelTerrainRenderer& InRenderer, FRootPreparation& InWork, int32 InMaximumSteps, double InDeadline);
 	bool BeginRootMerge(FReadyTransaction& InTransaction, double InDeadline);
+	FVoxelTaskStamp MakeRootMergeStamp(uint64 InToken) const;
+	void CancelUnsubmittedRootMerge(FReadyTransaction& InTransaction);
 	void ReleasePreparation(FReadyTransaction& InTransaction);
 	void TerminateTransaction(FReadyTransaction& InTransaction);
 	void ReleaseRootMerge(TSharedPtr<FRootMerge, ESPMode::ThreadSafe> InMerge = nullptr);
@@ -2016,6 +2057,10 @@ struct FVoxelTerrainRendererState : TSharedFromThis<FVoxelTerrainRendererState, 
 	double PromotionEstimateMilliseconds = 0.02;
 	TSharedPtr<const FPresentedSnapshot, ESPMode::ThreadSafe> RetirementSnapshot;
 	TArray<FRetirementWalkFrame, TInlineAllocator<33>> RetirementWalk;
+#if !UE_BUILD_SHIPPING
+	uint64 FineRetirementAtoms = 0;
+	uint64 FineRetirementTransactions = 0;
+#endif
 	TAtomic<bool> bActive{true};
 };
 
@@ -3331,11 +3376,33 @@ bool FVoxelTerrainRendererState::AdvanceRootUpload(FVoxelTerrainRenderer& Render
 	return Step > 0 && !Work.bUploadComplete;
 }
 
+FVoxelTaskStamp FVoxelTerrainRendererState::MakeRootMergeStamp(const uint64 InToken) const
+{
+	FVoxelTaskStamp Stamp;
+	Stamp.OwnerId = OwnerId;
+	Stamp.OwnerIncarnation = 1;
+	Stamp.WorldEpoch = Epoch;
+	Stamp.Token = InToken;
+	Stamp.Section = FIntVector(MIN_int32, 9, 0);
+	return Stamp;
+}
+
+void FVoxelTerrainRendererState::CancelUnsubmittedRootMerge(FReadyTransaction& InTransaction)
+{
+	if (!InTransaction.MergeConsumer.IsValid()) return;
+	const auto Stamp = MakeRootMergeStamp(InTransaction.MergeConsumer.RequestSerial);
+	InTransaction.MergeConsumer = {};
+	InTransaction.bMergeCapacityBlocked = false;
+	Scheduler.CancelTask(EVoxelTaskKind::BuildViewCoverage, Stamp);
+}
+
 void FVoxelTerrainRendererState::ReleasePreparation(FReadyTransaction& InTransaction)
 {
 	if (!InTransaction.Preparation) return;
 	if (RootMerge && RootMerge->Contains(InTransaction.Preparation)) ReleaseRootMerge();
 	if (InTransaction.SuspendedMerge) ReleaseRootMerge(InTransaction.SuspendedMerge);
+	// 合并在批次建立前被拒绝时，准入记录仍随当前准备事务释放。
+	CancelUnsubmittedRootMerge(InTransaction);
 	const uint64 Token = InTransaction.Preparation->Consumer.RequestSerial;
 	Scheduler.CancelMatching([this, Token](EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
 	{
@@ -3368,12 +3435,7 @@ void FVoxelTerrainRendererState::ReleaseRootMerge(TSharedPtr<FRootMerge, ESPMode
 		Pending.MergeConsumer = {};
 		Pending.bMergeCapacityBlocked = false;
 	}
-	const uint64 Token = InMerge->Consumer.RequestSerial;
-	Scheduler.CancelMatching([this, Token](EVoxelTaskKind Kind, const FVoxelTaskStamp& Stamp)
-	{
-		return Kind == EVoxelTaskKind::BuildViewCoverage && Stamp.OwnerId == OwnerId &&
-			Stamp.OwnerIncarnation == 1 && Stamp.WorldEpoch == Epoch && Stamp.Token == Token;
-	});
+	Scheduler.CancelTask(EVoxelTaskKind::BuildViewCoverage, MakeRootMergeStamp(InMerge->Consumer.RequestSerial));
 	if (RootMerge == InMerge) RootMerge.Reset();
 }
 
@@ -3456,11 +3518,11 @@ void FVoxelTerrainRendererState::AdvanceRootPreparations(const double InDeadline
 	{
 		NextPreparationDiagnostic = FPlatformTime::Seconds() + 5.0;
 		UE_LOG(LogTemp, Display,
-			TEXT("Native seal state: ready=%d issued=%d merge=%d mergeSerial=%llu mergeComplete=%d mergeWaiting=%d mergeSuspended=%d sealFault=%d preparationFault=%d uploadFault=%d estimateUs=%.3f collisionRejected=%llu otherRejected=%llu"),
+			TEXT("Native seal state: ready=%d issued=%d merge=%d mergeSerial=%llu mergeComplete=%d mergeWaiting=%d mergeSuspended=%d sealFault=%d preparationFault=%d uploadFault=%d estimateUs=%.3f collisionRejected=%llu otherRejected=%llu fineRetirementAtoms=%llu fineRetirementTransactions=%llu"),
 			Ready.Num(), PendingIssued.Num(), RootMerge.IsValid(), RootMerge ? RootMerge->Consumer.RequestSerial : 0,
 			RootMerge && RootMerge->bComplete, RootMerge && RootMerge->bWaitingCapacity.Load(), RootMerge && RootMerge->bSuspended.Load(),
 			SealSelection.HasAccountingFault(), PreparationSelection.HasAccountingFault(), UploadSelection.HasAccountingFault(), SealCostMicroseconds,
-			CollisionSealRejections, OtherSealRejections);
+			CollisionSealRejections, OtherSealRejections, FineRetirementAtoms, FineRetirementTransactions);
 		for (const FRootPreparation* Work : ActivePreparations)
 		{
 			const FIntVector Section = Work->Publication->Atoms.IsEmpty() ? FIntVector::ZeroValue : Work->Publication->Atoms[0]->Section;
@@ -3679,7 +3741,11 @@ bool FVoxelTerrainRendererState::BeginRootMerge(FReadyTransaction& InTransaction
 		}
 		if (!bConflict) Preparations.Add(Pending.Preparation);
 	}
-	if (Preparations.Num() == 1 && InTransaction.Preparation->BaseSnapshot == LastSealedSnapshot) return true;
+	if (Preparations.Num() == 1 && InTransaction.Preparation->BaseSnapshot == LastSealedSnapshot)
+	{
+		CancelUnsubmittedRootMerge(InTransaction);
+		return true;
+	}
 
 	if (!InTransaction.MergeConsumer.IsValid())
 	{
@@ -3727,11 +3793,7 @@ bool FVoxelTerrainRendererState::BeginRootMerge(FReadyTransaction& InTransaction
 	}
 	FVoxelTaskRequest Request;
 	Request.Kind = EVoxelTaskKind::BuildViewCoverage;
-	Request.Stamp.OwnerId = OwnerId;
-	Request.Stamp.OwnerIncarnation = 1;
-	Request.Stamp.WorldEpoch = Epoch;
-	Request.Stamp.Token = Consumer.RequestSerial;
-	Request.Stamp.Section = FIntVector(MIN_int32, 9, 0);
+	Request.Stamp = MakeRootMergeStamp(Consumer.RequestSerial);
 	Request.WorkClass = MergeBand == EVoxelTerrainServiceBand::P0 ? EVoxelWorkClass::Critical : EVoxelWorkClass::Visible;
 	Request.ServiceBand = MergeBand;
 	Request.SourceStableKey = InTransaction.Priority.SourceStableKey;
@@ -3824,7 +3886,10 @@ bool FVoxelTerrainRendererState::BeginRootMerge(FReadyTransaction& InTransaction
 	for (const auto& Entry : Work->Entries)
 	{
 		const int32 Index = FindPreparedTransaction(Entry.Preparation.Get());
-		if (Index != INDEX_NONE) Ready[Index].MergeConsumer = Consumer;
+		if (Index == INDEX_NONE) continue;
+		auto& Pending = Ready[Index];
+		if (Pending.MergeConsumer != Consumer) CancelUnsubmittedRootMerge(Pending);
+		Pending.MergeConsumer = Consumer;
 	}
 	RootMerge = Work;
 	return false;
@@ -4226,6 +4291,7 @@ void FVoxelTerrainRenderer::AdvanceFramePublication()
 
 void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)> InOnRetired, const double InDeadline)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_RenderAdvanceFineRetirement);
 	if (!State || !State->bActive.Load() || !State->PresentedSnapshot) return;
 	const double Deadline = FMath::Min(InDeadline, State->Module.GetTerrainFrameContext().Deadline(0.05));
 	if (FPlatformTime::Seconds() >= Deadline) return;
@@ -4292,11 +4358,17 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 		State->RetirementSnapshot = State->PresentedSnapshot;
 		if (State->RetirementSnapshot->Root) State->RetirementWalk.Add({State->RetirementSnapshot->Root, 0});
 	}
-	for (int32 Step = 0; Step < 64 && !State->RetirementWalk.IsEmpty() && FPlatformTime::Seconds() < Deadline; ++Step)
+	TArray<FAtomPtr, TInlineAllocator<VoxelNativeFineRetirementBatchSize>> Atoms;
+	decltype(State->RetirementWalk) BeforeBatch;
+	constexpr int32 RetirementBatchAncestorSteps = 2;
+	const FAtomTreeNode* BatchRoot = nullptr;
+	for (int32 Step = 0; Step < 64 && !State->RetirementWalk.IsEmpty() &&
+		Atoms.Num() < VoxelNativeFineRetirementBatchSize && FPlatformTime::Seconds() < Deadline; ++Step)
 	{
 		auto& Walk = State->RetirementWalk.Last();
 		if (!Walk.Node->Atom)
 		{
+			if (Walk.Node.Get() == BatchRoot && Walk.Child == 8) break;
 			if (Walk.Child == 8) State->RetirementWalk.Pop(EAllowShrinking::No);
 			else if (const auto Child = Walk.Node->Children[Walk.Child++]) State->RetirementWalk.Add({Child, 0});
 			continue;
@@ -4307,6 +4379,11 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 			State->RetirementWalk.Pop(EAllowShrinking::No);
 			continue;
 		}
+		const int32 BatchRootIndex = State->RetirementWalk.Num() - 1 - RetirementBatchAncestorSteps;
+		check(BatchRootIndex >= 0);
+		const FAtomTreeNode* LocalRoot = State->RetirementWalk[BatchRootIndex].Node.Get();
+		// 在包含 4×4×4 个区段的同一子树内填充批次，避免每个稀疏父节点都提交单独的事务。
+		check(!BatchRoot || LocalRoot == BatchRoot);
 		if (FPlatformTime::Seconds() >= Deadline) break;
 		check(State->NextMetadataSerial < MAX_uint64);
 		const uint64 Serial = ++State->NextMetadataSerial;
@@ -4316,7 +4393,7 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 		if (TryAcquirePublicationResident(State->Resources, Consumer,
 			VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderAtom>(), AtomLease, 0, true) != EVoxelTerrainResourceAdmission::Granted ||
 			TryAcquirePublicationResident(State->Resources, Consumer,
-				VoxelBoundedAllocation::WorkerSharedBytes<FRetirementProof>(), ProofLease, 0, true) != EVoxelTerrainResourceAdmission::Granted) return;
+			VoxelBoundedAllocation::WorkerSharedBytes<FRetirementProof>(), ProofLease, 0, true) != EVoxelTerrainResourceAdmission::Granted) break;
 		auto Atom = VoxelBoundedAllocation::MakeWorkerShared<FVoxelTerrainRenderAtom>(AtomLease);
 		auto Proof = VoxelBoundedAllocation::MakeWorkerShared<FRetirementProof>(ProofLease);
 		Proof->Lease = MoveTemp(ProofLease);
@@ -4328,13 +4405,30 @@ void FVoxelTerrainRenderer::AdvanceRetirement(TFunction<void(const FIntVector&)>
 		Atom->Evidence.Content.GeometryIdentity = FGuid::NewGuid();
 		Atom->Evidence.bGeometryReady = Atom->Evidence.bCanStage = Atom->Evidence.bKnownEmpty = true;
 		Atom->Evidence.GeometryLease = Proof;
-		const TSharedPtr<const FVoxelTerrainRenderAtom, ESPMode::ThreadSafe> Immutable = Atom;
-		FGuid Transaction;
-		if (!PrepareAtomTransaction(MakeArrayView(&Immutable, 1), State->Module.GetInterestRevision(), false,
-			[CanRetireFine](const FIntVector& Key, const FVoxelFineOwnerEvidence&) { return CanRetireFine(Key); },
-			[](const FIntVector&, const FVoxelFineOwnerEvidence&) { return true; },
-			[Section, InOnRetired] { if (InOnRetired) InOnRetired(Section); }, Transaction)) return;
+		if (Atoms.IsEmpty())
+		{
+			BatchRoot = LocalRoot;
+			BeforeBatch = State->RetirementWalk;
+		}
+		Atoms.Add(MoveTemp(Atom));
 		State->RetirementWalk.Pop(EAllowShrinking::No);
+	}
+	if (!Atoms.IsEmpty())
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(Voxel_RenderFineRetirementBatch, Atoms.Num() > 1);
+		FGuid Transaction;
+		if (!PrepareAtomTransaction(Atoms, State->Module.GetInterestRevision(), false,
+			[CanRetireFine](const FIntVector& Key, const FVoxelFineOwnerEvidence&) { return CanRetireFine(Key); },
+			[](const FIntVector&, const FVoxelFineOwnerEvidence&) { return true; }, {}, Transaction,
+			FVoxelTerrainServicePriority(), -1.0, nullptr, {}, MoveTemp(InOnRetired)))
+		{
+			State->RetirementWalk = MoveTemp(BeforeBatch);
+			return;
+		}
+#if !UE_BUILD_SHIPPING
+		State->FineRetirementAtoms += Atoms.Num();
+		++State->FineRetirementTransactions;
+#endif
 	}
 	if (State->RetirementWalk.IsEmpty()) State->RetirementSnapshot.Reset();
 }

@@ -152,6 +152,9 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 		for (const auto& Pair : ActiveCoveragePublishGroups) Handles.Add(Pair.Value);
 		Publisher->SetCommitCallbacks(MoveTemp(OnPublishCommitted), MoveTemp(OnGroupCommitted), Handles);
 		const FVoxelCoverageIndex FrozenCoverage = bInitialLayout ? FVoxelCoverageIndex{} : CoverageIndex;
+		const FVoxelCoverageIndex FrozenHeightfield = bInitialLayout ? FVoxelCoverageIndex{} : HeightfieldCoverageIndex;
+		VoxelCoarseFootprint::FDisks FrozenDisks[2];
+		if (!bInitialLayout) VoxelCoarseFootprint::Gather(GetViewInterest(), FrozenDisks);
 		const TWeakPtr<FInterestInputRoot, ESPMode::ThreadSafe> InitialPartition = bInitialLayout ?
 			(bCoverageReadScope && CoverageInputRoot ? CoverageInputRoot : AppliedInputRoot) : nullptr;
 		for (const auto& Pair : ActiveCoveragePublishGroups)
@@ -174,13 +177,33 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 					Pair.Key.Representation <= 1 ? FMath::FloorToInt(Bounds.Min.Z / Module.BlockSize()) : Module.GetManifest().Settings.MinZ),
 				FIntVector(FMath::CeilToInt(Bounds.Max.X / Module.BlockSize()), FMath::CeilToInt(Bounds.Max.Y / Module.BlockSize()),
 					Pair.Key.Representation <= 1 ? FMath::CeilToInt(Bounds.Max.Z / Module.BlockSize()) : Module.GetManifest().Settings.MaxZ)} : FVoxelGenerationBounds{};
+			const auto& Key = Pair.Key;
+			const bool bDynamicCoarse = !bInitialLayout && Key.Representation >= 2 && Key.Representation <= 3;
+			const FVoxelTerrainSpatialKey CoarseKey = bDynamicCoarse ?
+				FVoxelTerrainSpatialKey{static_cast<EVoxelTerrainRepresentation>(Key.Representation + 1), Key.Coordinate, Key.Level} :
+				FVoxelTerrainSpatialKey{};
 			Publisher->SetValidation(Pair.Value,
-				[this, Epoch, ContentSnapshot, DependencyBounds, GuardBounds, FrozenCoverage, bInitialLayout, InitialPartition]
+				[this, Epoch, ContentSnapshot, DependencyBounds, GuardBounds, Frozen = bDynamicCoarse ? FrozenHeightfield : FrozenCoverage,
+					bInitialLayout, InitialPartition, bDynamicCoarse, CoarseKey, FrozenDisks]
 				{
+					if (Epoch != WorldEpoch) return false;
+					const FVoxelCoverageIndex& CurrentCoverage = bDynamicCoarse ? HeightfieldCoverageIndex : CoverageIndex;
 					const bool bPartitionCurrent = bInitialLayout ? InitialPartition.IsValid() && AppliedInputRoot == InitialPartition.Pin() :
-						!GuardBounds.IsValid() || CoverageIndex.IsRangeCurrent(FrozenCoverage, GuardBounds.Min, GuardBounds.Max);
-					return Epoch == WorldEpoch && bPartitionCurrent && (!DependencyBounds.IsValid() ||
-						Module.GetRuntime()->GetChangeHierarchy().IsVersionSnapshotCurrent(ContentSnapshot, DependencyBounds));
+						!GuardBounds.IsValid() || CurrentCoverage.IsRangeCurrent(Frozen, GuardBounds.Min, GuardBounds.Max);
+					if (!bPartitionCurrent) return false;
+					if (bDynamicCoarse)
+					{
+						// 精细 Atom 由原生呈现树实时裁切。粗层只验证本列的地形输入和两层圆形遮罩。
+						VoxelCoarseFootprint::FDisks CurrentDisks[2];
+						VoxelCoarseFootprint::Gather(GetViewInterest(), CurrentDisks);
+						for (int32 Stage = 0; Stage < 2; ++Stage)
+						{
+							if (FrozenDisks[Stage] != CurrentDisks[Stage] &&
+								!VoxelCoarseFootprint::SameMask(CoarseKey, FrozenDisks[Stage], CurrentDisks[Stage])) return false;
+						}
+					}
+					return !DependencyBounds.IsValid() ||
+						Module.GetRuntime()->GetChangeHierarchy().IsVersionSnapshotCurrent(ContentSnapshot, DependencyBounds);
 				});
 			if (!Publisher->CommitGroup(Pair.Value))
 				MarkPublishGroupCoverageDirty(Pair.Key);
@@ -197,36 +220,28 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishTerrainLayoutSteps(FPubli
 }
 
 FVoxelGameThreadContinuation FVoxelViewManager::GatherPresentedCoarseSpansSteps(const IVoxelTerrainPresentedSnapshot& Snapshot, const FVoxelCoverageRect& Rect,
-	const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys, const TSet<FVoxelMacroTileKey>& LocalMacroKeys, TArray<FBox>& Spans) const
+	TArray<FBox>& Spans) const
 {
 	const FBox Area(FVector(Rect.Min.X, Rect.Min.Y, -1.e12), FVector(Rect.Max.X, Rect.Max.Y, 1.e12));
 	VoxelCoarseFootprint::FDisks Disks[2];
 	VoxelCoarseFootprint::Gather(GetViewInterest(), Disks);
-	const auto AppendRequestedSpans = [&](const FVoxelTerrainSpatialKey& Spatial, const FVoxelViewSourceId Source)
+	const auto GatherRequestedSpans = [&](const FVoxelTerrainSpatialKey& Spatial, const FGuid& Source, TArray<FBox>& Requested)
 	{
-		TArray<FBox> Requested;
-		VoxelCoarseFootprint::Append(Spatial, Disks[VoxelStreamingGeometry::CoarseStageIndex(Spatial.Representation)], true, Requested);
-		for (const auto& Box : Requested)
+		const FIntPoint Coordinate(Spatial.Coordinate.X, Spatial.Coordinate.Y);
+		if (Spatial.Representation == EVoxelTerrainRepresentation::Surface)
 		{
-			const FBox Overlap = Box.Overlap(Area);
-			if (Overlap.IsValid && Overlap.GetVolume() > 0.0)
-				Snapshot.AppendCoarseColumnFootprint(Spatial, Source.Value, Overlap, Spans);
+			const FVoxelSurfaceTileKey Key{Coordinate, Spatial.Level};
+			if (!GetInputRoot().SurfaceWanted.Contains(Key) || SurfaceSources.FindRef(Key).Value != Source) return;
 		}
+		else if (Spatial.Representation == EVoxelTerrainRepresentation::Macro)
+		{
+			const FVoxelMacroTileKey Key{Coordinate, Spatial.Level};
+			if (!GetInputRoot().MacroWanted.Contains(Key) || MacroSources.FindRef(Key).Value != Source) return;
+		}
+		else return;
+		VoxelCoarseFootprint::Append(Spatial, Disks[VoxelStreamingGeometry::CoarseStageIndex(Spatial.Representation)], true, Requested);
 	};
-	for (const auto& Key : LocalSurfaceKeys)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const auto Source = SurfaceSources.FindRef(Key);
-		if (!Source || !GetInputRoot().SurfaceWanted.Contains(Key) || !Rect.Intersects(SurfaceCoverageRect(Key))) continue;
-		AppendRequestedSpans({EVoxelTerrainRepresentation::Surface, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, Source);
-	}
-	for (const auto& Key : LocalMacroKeys)
-	{
-		co_await FVoxelGameThreadContinuation::Yield();
-		const auto Source = MacroSources.FindRef(Key);
-		if (!Source || !GetInputRoot().MacroWanted.Contains(Key) || !Rect.Intersects(MacroCoverageRect(Key))) continue;
-		AppendRequestedSpans({EVoxelTerrainRepresentation::Macro, {Key.Coordinate.X, Key.Coordinate.Y, 0}, Key.Level}, Source);
-	}
+	co_await Snapshot.AppendCoarseColumnFootprintsSteps(Area, GatherRequestedSpans, Spans);
 }
 
 FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources)
@@ -243,11 +258,15 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 	const auto WantedExclusions = [&](const FVoxelTerrainSpatialKey Spatial, const FVoxelViewSourceId Source,
 		const FVoxelCoverageRect& Rect, TArray<FBox>& Exclusions) -> FVoxelGameThreadContinuation
 	{
-		VoxelCoarseFootprint::Append(Spatial, Disks[VoxelStreamingGeometry::CoarseStageIndex(Spatial.Representation)], false, Exclusions);
+		const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(Spatial.Representation);
+		VoxelCoarseFootprint::Append(Spatial, Disks[Stage], false, Exclusions);
 		if (Exclusions.IsEmpty()) co_return;
-		// 页仍被请求时，其向内收缩的边缘也需要交接。只保护此前呈现且仍在世界视域内的列。
+		// 裁切区域已经位于本层全部视域之外。只有另一粗层仍请求的列需要等待交接，
+		// 因此远景外缘可以跳过对本层每个裁切盒和保留盒的逐对比较。
+		static_assert(VoxelStreamingGeometry::CoarseStageCount == 2);
 		TArray<FBox> WorldDomain;
-		VoxelCoarseFootprint::Append(Spatial, AllDisks, true, WorldDomain);
+		VoxelCoarseFootprint::Append(Spatial, Disks[1 - Stage], true, WorldDomain);
+		if (WorldDomain.IsEmpty()) co_return;
 		const auto Snapshot = Publisher->GetTerrainRenderer().CapturePresentedSnapshot();
 		if (!Snapshot || Snapshot->GetWorldEpoch() != WorldEpoch) co_return;
 		const auto Project = [](const FBox& Box) -> FVoxelCoverageRegion
@@ -270,7 +289,7 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 		if (Previous.IsEmpty()) co_return;
 
 		TArray<FBox> Presented;
-		co_await GatherPresentedCoarseSpansSteps(*Snapshot, Rect, LocalSurfaceKeys, LocalMacroKeys, Presented);
+		co_await GatherPresentedCoarseSpansSteps(*Snapshot, Rect, Presented);
 		TArray<FVoxelCoverageRegion> Replacements;
 		for (const FBox& Span : Presented) Replacements.Add(Project(Span));
 		FVoxelCoverageEvaluationTask Missing;
@@ -287,11 +306,39 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 		for (const FVoxelCoverageRegion& Cut : Allowed.GetUncovered())
 			Exclusions.Emplace(FVector(Cut.Min.X, Cut.Min.Y, -1.e12), FVector(Cut.Max.X, Cut.Max.Y, 1.e12));
 	};
-	const auto RetiringCoverage = [&](const FVoxelCoverageRect& Rect, TArray<FBox>& Spans, bool& bHidden) -> FVoxelGameThreadContinuation
+	const auto RetiringCoverage = [&](const FVoxelTerrainSpatialKey Spatial, const FVoxelCoverageRect& Rect,
+		TArray<FBox>& Spans, bool& bHidden) -> FVoxelGameThreadContinuation
 	{
 		const auto Snapshot = Publisher->GetTerrainRenderer().CapturePresentedSnapshot();
 		if (!Snapshot || Snapshot->GetWorldEpoch() != WorldEpoch) co_return;
-		co_await GatherPresentedCoarseSpansSteps(*Snapshot, Rect, LocalSurfaceKeys, LocalMacroKeys, Spans);
+		bool bIntersectsFineWindow = false;
+		for (const auto& Pair : GetViewInterest().Sources)
+		{
+			const auto& View = Pair.Value;
+			if (!View.Source.Has(EVoxelStreamingCapability::FineVisual)) continue;
+			const auto Intersects = [&Rect](const auto& Bounds)
+			{
+				return Bounds.Min.X < Rect.Max.X && Bounds.Max.X > Rect.Min.X &&
+					Bounds.Min.Y < Rect.Max.Y && Bounds.Max.Y > Rect.Min.Y;
+			};
+			if ((View.GetCurrentWindow().Serial && Intersects(View.GetCurrentWindow().Bounds)) ||
+				(View.GetPendingWindow().IsSet() && Intersects(View.GetPendingWindow()->Bounds)))
+			{
+				bIntersectsFineWindow = true;
+				break;
+			}
+		}
+		// 圆外的列无需等待替代页；圈内仍由已呈现的覆盖接手。
+		if (!bIntersectsFineWindow)
+		{
+			if (VoxelCoarseFootprint::Classify(Spatial, AllDisks) == VoxelCoarseFootprint::EOwnership::Outside)
+			{
+				bHidden = true;
+				co_return;
+			}
+			VoxelCoarseFootprint::Append(Spatial, AllDisks, false, Spans);
+		}
+		co_await GatherPresentedCoarseSpansSteps(*Snapshot, Rect, Spans);
 		TArray<FVoxelCoverageRect> Projected;
 		Projected.Reserve(Spans.Num());
 		for (const FBox& Span : Spans)
@@ -328,12 +375,13 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 		}
 		const bool bWanted = GetInputRoot().SurfaceWanted.Contains(Pair.Key);
 		const FVoxelCoverageRect SourceRect = SurfaceCoverageRect(Pair.Key);
+		const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::Surface, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level};
 		bool bHidden = false;
 		TArray<FBox> Exclusions;
 		if (bWanted)
-			co_await WantedExclusions({EVoxelTerrainRepresentation::Surface, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level}, Pair.Value, SourceRect, Exclusions);
+			co_await WantedExclusions(Spatial, Pair.Value, SourceRect, Exclusions);
 		else
-			co_await RetiringCoverage(SourceRect, Exclusions, bHidden);
+			co_await RetiringCoverage(Spatial, SourceRect, Exclusions, bHidden);
 		if (!bHidden)
 		{
 			if (SourceDisposition == EVoxelCoverageSourceDisposition::Include && !Publisher->IsCommitted(Pair.Value))
@@ -372,12 +420,13 @@ FVoxelGameThreadContinuation FVoxelViewManager::PublishDynamicSourcesSteps(FPubl
 		}
 		const bool bWanted = GetInputRoot().MacroWanted.Contains(Pair.Key);
 		const FVoxelCoverageRect SourceRect = MacroCoverageRect(Pair.Key);
+		const FVoxelTerrainSpatialKey Spatial{EVoxelTerrainRepresentation::Macro, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level};
 		bool bHidden = false;
 		TArray<FBox> Exclusions;
 		if (bWanted)
-			co_await WantedExclusions({EVoxelTerrainRepresentation::Macro, {Pair.Key.Coordinate.X, Pair.Key.Coordinate.Y, 0}, Pair.Key.Level}, Pair.Value, SourceRect, Exclusions);
+			co_await WantedExclusions(Spatial, Pair.Value, SourceRect, Exclusions);
 		else
-			co_await RetiringCoverage(SourceRect, Exclusions, bHidden);
+			co_await RetiringCoverage(Spatial, SourceRect, Exclusions, bHidden);
 		if (!bHidden && Disposition == EVoxelCoverageSourceDisposition::Include)
 		{
 			if (!Publisher->IsCommitted(Pair.Value))

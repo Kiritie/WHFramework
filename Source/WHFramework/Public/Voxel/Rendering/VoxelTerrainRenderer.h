@@ -12,6 +12,7 @@ class UWorld;
 class UVoxelModule;
 class FVoxelTaskScheduler;
 class FVoxelTerrainRenderChunk;
+class FVoxelGameThreadContinuation;
 struct FVoxelTerrainRendererState;
 struct FVoxelFineShardGeometry;
 
@@ -75,6 +76,9 @@ public:
 	virtual int32 GetCoarseOwnerCount(EVoxelFineOwnerKind InKind) const = 0;
 	virtual void AppendCoarseColumnFootprint(const FVoxelTerrainSpatialKey& InKey, const FGuid& InSource,
 		const FBox& InArea, TArray<FBox>& OutSpans) const = 0;
+	virtual FVoxelGameThreadContinuation AppendCoarseColumnFootprintsSteps(const FBox& InArea,
+		TFunctionRef<void(const FVoxelTerrainSpatialKey&, const FGuid&, TArray<FBox>&)> InGatherRequestedSpans,
+		TArray<FBox>& OutSpans) const = 0;
 	virtual const FVoxelFineOwnerEvidence* Find(const FIntVector& InSection) const = 0;
 };
 

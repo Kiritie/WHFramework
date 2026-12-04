@@ -960,9 +960,12 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		const TArray<FBox>& CoverageExclusions = Update.Exclusions;
 		const bool bFinalPartition = Update.bFinalPartition;
 		const TArray<FBox>& StageExclusions = Update.LocalWorldBoxes;
+		TConstArrayView<FIntRect> UnsampledColumns;
+		if (RenderSource->FrozenSurface) UnsampledColumns = RenderSource->FrozenSurface->UnsampledColumns;
+		else if (RenderSource->FrozenMacro) UnsampledColumns = RenderSource->FrozenMacro->UnsampledColumns;
 		const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelTerrainRenderCoarse>() +
-			VoxelBoundedAllocation::ArrayBytes<FBox>(CoverageExclusions.Num()) +
-			(bFinalPartition ? VoxelBoundedAllocation::ArrayBytes<FBox>(StageExclusions.Num()) : 0) +
+			VoxelBoundedAllocation::ArrayBytes<FBox>(CoverageExclusions.Num() + UnsampledColumns.Num()) +
+			(bFinalPartition ? VoxelBoundedAllocation::ArrayBytes<FBox>(StageExclusions.Num() + UnsampledColumns.Num()) : 0) +
 			VoxelBoundedAllocation::ArrayBytes<TSharedPtr<const FVoxelTerrainRenderChunk, ESPMode::ThreadSafe>>(RenderSource->Batches.Num());
 		TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 		const uint64 BeforeAdmission = Resources->ReleaseVersionExcludingOwner(Consumer);
@@ -997,13 +1000,20 @@ bool FVoxelViewPublisher::AdvanceNativeGroup(const FPublicationRef& InPublicatio
 		});
 		if (bFinalPartition)
 		{
-			Item->InitialStageExclusions.Reserve(StageExclusions.Num());
+			Item->InitialStageExclusions.Reserve(StageExclusions.Num() + UnsampledColumns.Num());
 			Item->InitialStageExclusions.Append(StageExclusions);
 		}
-		Item->CoverageExclusions.Reserve(CoverageExclusions.Num());
+		Item->CoverageExclusions.Reserve(CoverageExclusions.Num() + UnsampledColumns.Num());
 		for (const FBox& Box : CoverageExclusions)
 			Item->CoverageExclusions.Add(FBox(RenderGeometry->WorldCellOrigin + Box.Min * RenderGeometry->CellScale,
 				RenderGeometry->WorldCellOrigin + Box.Max * RenderGeometry->CellScale));
+		// 数据缺席从源版本随附，任何视图遮罩更新都不能把它变成已呈现的覆盖。
+		for (const FIntRect& Rect : UnsampledColumns)
+		{
+			const FBox Missing(FVector(Rect.Min.X, Rect.Min.Y, OwnershipMin.Z), FVector(Rect.Max.X, Rect.Max.Y, OwnershipMax.Z));
+			Item->CoverageExclusions.Add(Missing);
+			if (bFinalPartition) Item->InitialStageExclusions.Add(Missing);
+		}
 		Item->Geometry = RenderGeometry;
 		Item->SourceChunks.Reserve(RenderSource->Batches.Num());
 		Item->SourceChunks.SetNum(RenderSource->Batches.Num());

@@ -6,6 +6,8 @@
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Generation/Ecology/VoxelEcology.h"
 #include "Voxel/Rendering/VoxelHeightfieldMesher.h"
+#include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
+#include "Voxel/Rendering/VoxelHeightfieldPageMesh.h"
 #include "Voxel/Rendering/VoxelMeshClipper.h"
 #include "Voxel/Rendering/VoxelMacroTerrain.h"
 #include "Voxel/Rendering/VoxelSurfaceProxy.h"
@@ -1237,6 +1239,96 @@ bool FVoxelRepresentationWindowInputTest::RunTest(const FString& InParameters)
 		TestEqual(TEXT("Rejected Macro input retains the original height"), Macro.Height[0], 13);
 	}
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelClippedHeightfieldPageTest,
+	"WHFramework.Voxel.Rendering.ClippedHeightfieldPage",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelClippedHeightfieldPageTest::RunTest(const FString& InParameters)
+{
+	FVoxelGenerationRuntimeConfig FlatConfig = *VoxelTest::MakeGenerationConfig();
+	FlatConfig.TerrainType = EVoxelTerrainType::Superflat;
+	const auto Config = MakeShared<const FVoxelGenerationRuntimeConfig, ESPMode::ThreadSafe>(MoveTemp(FlatConfig));
+	const auto Cache = MakeShared<FVoxelGenerationPlanCache, ESPMode::ThreadSafe>();
+	const auto Generator = MakeShared<FVoxelGenerationPipeline, ESPMode::ThreadSafe>(Config, Cache);
+	FVoxelRegistrySnapshot RegistryValue = *MakeSurfaceRegistry();
+	RegistryValue.Definitions[Config->Water.TypeId].RenderGroup = EVoxelRenderGroup::Water;
+	const auto Registry = MakeShared<const FVoxelRegistrySnapshot, ESPMode::ThreadSafe>(MoveTemp(RegistryValue));
+	const FVoxelTestOverlaySource Overlays;
+	const FVoxelSurfaceProxyBuilder SurfaceBuilder(Generator, Config, Config->Recipe->Settings, Overlays, Registry);
+	const FVoxelMacroTerrainBuilder MacroBuilder(Generator, Config, Config->Recipe->Settings, Overlays, Registry);
+	const TArray<FIntRect> Requested{{-63, 1, -50, 14}, {-47, 1, -40, 8}};
+	const FVoxelTerrainGeometry SurfaceGeometry{{EVoxelTerrainRepresentation::Surface, FIntVector(-1, 0, 0), 2},
+		4, -64, 128, 17, 23};
+	FVoxelTerrainGeometry MacroGeometry = SurfaceGeometry;
+	MacroGeometry.Key.Representation = EVoxelTerrainRepresentation::Macro;
+	FString Error;
+	const auto BuildPage = [&](const FVoxelTerrainGeometry& Geometry, const auto& Builder, auto& Data)
+	{
+		FVoxelHeightfieldPageBuild Page;
+		if (!Page.Initialize(Geometry, Error, Requested)) return false;
+		const uint64 Capacity = Page.MaximumRetainedBytes();
+		bool bComplete = false;
+		for (int32 Step = 0; Step < 32 && !bComplete; ++Step)
+			if (!Page.Advance(Builder, Data, bComplete, Error, nullptr)) return false;
+		TestEqual(TEXT("Clipped page retains its capacity after transfer"), Page.MaximumRetainedBytes(), Capacity);
+		TestTrue(TEXT("Completed page keeps its parent geometry"), Data.Geometry == Geometry);
+		return bComplete;
+	};
+	FVoxelSurfaceTileData Surface;
+	FVoxelMacroTileData Macro;
+	if (!BuildPage(SurfaceGeometry, SurfaceBuilder, Surface) || !BuildPage(MacroGeometry, MacroBuilder, Macro))
+	{
+		AddError(Error.IsEmpty() ? TEXT("Clipped page never completed") : Error);
+		return false;
+	}
+	int32 SampledQuads = 0;
+	for (const auto& Shard : Surface.SampledShards) SampledQuads += Shard.CellCounts.X * Shard.CellCounts.Y;
+	TestEqual(TEXT("Only requested sample quads are built"), SampledQuads, 20);
+	TestEqual(TEXT("Far data skips the same windows as mid terrain"), Macro.SampledShards.Num(), Surface.SampledShards.Num());
+	TestEqual(TEXT("Boundary vertices are sampled for intersecting quads"), Surface.GroundZ[0], VoxelGeneration::SuperflatSurfaceZ);
+	TestEqual(TEXT("Surface outside every requested quad is unsampled"), Surface.GroundZ.Last(), MIN_int32);
+	TestEqual(TEXT("Macro outside every requested quad is unsampled"), Macro.Height.Last(), MIN_int32);
+	int32 MissingArea = 0;
+	for (const FIntRect& Rect : Surface.UnsampledColumns) MissingArea += Rect.Width() * Rect.Height();
+	TestEqual(TEXT("The native page can exclude all unsampled columns"), MissingArea, 64 * 64 - 320);
+	TestTrue(TEXT("Middle and far pages expose the same unavailable footprint"), Surface.UnsampledColumns == Macro.UnsampledColumns);
+	FVoxelWaterSurfaceTileData Water;
+	if (!FVoxelWaterViewBuilder().Build(Surface, Water, Error)) { AddError(Error); return false; }
+
+	const auto MeshPage = [&](const FVoxelTerrainGeometry& Geometry, auto InAdvance)
+	{
+		FVoxelHeightfieldPageMesh Page;
+		FVoxelSectionMeshResult Mesh;
+		if (!Page.Initialize(Geometry, Error)) return false;
+		bool bComplete = false;
+		for (int32 Step = 0; Step < 32 && !bComplete; ++Step)
+			if (!InAdvance(Page, Mesh, bComplete)) return false;
+		if (!bComplete) return false;
+		double Area = 0.0;
+		for (const auto& Batch : Mesh.Batches)
+		{
+			for (int32 Index = 0; Index < Batch.Mesh.Triangles.Num(); Index += 3)
+			{
+				const FVector A = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index]];
+				const FVector B = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 1]];
+				const FVector C = Batch.Mesh.Vertices[Batch.Mesh.Triangles[Index + 2]];
+				Area += 0.5 * FMath::Abs(FVector::CrossProduct(B - A, C - A).Z);
+			}
+		}
+		return TestEqual(TEXT("Merged page emits exactly the selected sample quads"), Area, 320.0);
+	};
+	const bool bSurfaceMeshed = MeshPage(SurfaceGeometry, [&](auto& Page, auto& Mesh, bool& bComplete)
+	{
+		return Page.Advance(Surface, Water, *Config, *Registry, 32.0, Mesh, bComplete, Error, nullptr);
+	});
+	const bool bMacroMeshed = MeshPage(MacroGeometry, [&](auto& Page, auto& Mesh, bool& bComplete)
+	{
+		return Page.Advance(Macro, *Config, *Registry, 32.0, Mesh, bComplete, Error, nullptr);
+	});
+	if ((!bSurfaceMeshed || !bMacroMeshed) && !Error.IsEmpty()) AddError(Error);
+	return bSurfaceMeshed && bMacroMeshed;
 }
 
 #endif

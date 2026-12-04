@@ -42,6 +42,8 @@ struct WHFRAMEWORK_API FVoxelMacroTileData
 	TArray<uint8> ForestCoverage;
 	TArray<FVoxelMacroStructureProxy> LargeStructures;
 	TArray<FVoxelDistantCell> DistantCells;
+	TArray<FVoxelTerrainBuildShard> SampledShards;
+	TArray<FIntRect> UnsampledColumns;
 
 	int32 GetTileSide() const
 	{

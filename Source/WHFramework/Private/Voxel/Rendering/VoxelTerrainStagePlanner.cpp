@@ -4,6 +4,7 @@
 #include "Voxel/Task/VoxelBoundedAllocation.h"
 #include "Voxel/Task/VoxelTerrainResources.h"
 #include "Voxel/Generation/VoxelGenerationAllocation.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Misc/ScopeExit.h"
 
 #include "VoxelTerrainStageCache.inl"
@@ -677,6 +678,8 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 			FStageNativeCapacityScope RetainedRoot(&Cache, Updated.Get(), Request.Key);
 			if (!CommitStageSpatialRoot(Cache, Work, Request.Key, Updated && Updated->PageCount ? Updated : nullptr, RootPlan, Error)) return false;
 			Work.bOutputChanged = true;
+			const bool bBalanceColumnSampling = Cache.SourceInputs->Values.ContainsByPredicate([](const FVoxelTerrainStageSource& Source)
+				{ return Source.bClipColumnPagesToOuterDisk; });
 			// 只检查本根变化页接触的邻接根；更细请求单调降低，后续推进沿原队列恢复。
 			for (const auto& Pair : RootPlan.Pages)
 			{
@@ -701,6 +704,17 @@ bool FVoxelTerrainStagePlanner::AdvanceDirtyRoots(const EVoxelTerrainRepresentat
 						for (int32 A = 0; A < 2; ++A) if (A != Axis && (OtherMin[A] >= PageMax[A] || OtherMax[A] <= PageMin[A])) return;
 						if (!Node->bPage) { for (const auto& Child : Node->Children) Self(Self, Child.Get()); return; }
 						if ((Sign < 0 ? OtherMax[Axis] : OtherMin[Axis]) != Face) return;
+						if (bBalanceColumnSampling)
+						{
+							// 圆边页变小只改变范围。只有采样步长失衡时才细分相邻根。
+							const int32 Step = Pair.Value.SampleStepCells;
+							const int32 OtherStep = Node->Geometry.SampleStepCells;
+							if (OtherStep > Step * 2)
+								BalanceReady = EnqueueStageRoot(Work, NeighborRoot, uint8(FMath::FloorLog2(uint32(FMath::Max(1, Step * 2 / VoxelStreamingGeometry::SpatialBaseSideCells)))), RootPlan, Error);
+							else if (Step > OtherStep * 2)
+								BalanceReady = EnqueueStageRoot(Work, Request.Key, uint8(FMath::FloorLog2(uint32(FMath::Max(1, OtherStep * 2 / VoxelStreamingGeometry::SpatialBaseSideCells)))), RootPlan, Error);
+							return;
+						}
 						if (Node->Geometry.Key.Level > Pair.Key.Level + 1)
 							BalanceReady = EnqueueStageRoot(Work, NeighborRoot, uint8(Pair.Key.Level + 1), RootPlan, Error);
 						else if (Pair.Key.Level > Node->Geometry.Key.Level + 1)
@@ -819,6 +833,21 @@ bool FVoxelTerrainStagePlanner::Visit(const FVoxelTerrainSpatialKey& InKey, TCon
 		return true;
 	}
 
+	if (InKey.IsColumn() && !InSources.ContainsByPredicate([&](const FVoxelTerrainStageSource& Source)
+		{ return !Source.bClipColumnPagesToOuterDisk && StageInfluences(InKey, Min, Max, Source); }))
+	{
+		const auto Ownership = VoxelCoarseFootprint::Classify(InKey, InSources, [](const FVoxelTerrainStageSource& Source)
+		{
+			return VoxelCoarseFootprint::FDisk{{Source.Source.Center.X, Source.Source.Center.Y},
+				Source.bClipColumnPagesToOuterDisk ? Source.OuterRadiusCells : 0};
+		});
+		if (Ownership == VoxelCoarseFootprint::EOwnership::Outside)
+		{
+			if (OutCacheNode) OutCacheNode->Reset();
+			return true;
+		}
+		// 圆边在页内裁切，空间页的层级只由 LOD 和工作量决定。
+	}
 	if (!InSources.ContainsByPredicate([&](const FVoxelTerrainStageSource& Source) { return StageInfluences(InKey, Min, Max, Source); }))
 	{
 		if (OutCacheNode) OutCacheNode->Reset();

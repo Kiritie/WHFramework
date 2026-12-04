@@ -608,8 +608,20 @@ void FVoxelViewManager::AdvanceCommittedInterestEvents(const double InDeadline)
 			Visit(Events.ChangedCoverage, [this](const FVoxelPublishGroupKey& Key)
 			{
 				if (Key.Representation == 4) { OnFineOwnershipChanged(Key.Coordinate); IndexCoverage(FVoxelViewKey{Key.Coordinate, 0}); MarkCoverageDirty(FineCoverageRect(Key.Coordinate)); }
-				else if (Key.Representation == 2) { const FVoxelSurfaceTileKey Spatial{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}; IndexCoverage(Spatial); MarkCoverageDirty(SurfaceCoverageRect(Spatial)); }
-				else if (Key.Representation == 3) { const FVoxelMacroTileKey Spatial{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level}; IndexCoverage(Spatial); MarkCoverageDirty(MacroCoverageRect(Spatial)); }
+				else if (Key.Representation == 2)
+				{
+					RefreshCoarseFootprint({EVoxelTerrainRepresentation::Surface, Key.Coordinate, Key.Level});
+					const FVoxelSurfaceTileKey Spatial{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level};
+					IndexCoverage(Spatial);
+					MarkCoverageDirty(SurfaceCoverageRect(Spatial));
+				}
+				else if (Key.Representation == 3)
+				{
+					RefreshCoarseFootprint({EVoxelTerrainRepresentation::Macro, Key.Coordinate, Key.Level});
+					const FVoxelMacroTileKey Spatial{FIntPoint(Key.Coordinate.X, Key.Coordinate.Y), Key.Level};
+					IndexCoverage(Spatial);
+					MarkCoverageDirty(MacroCoverageRect(Spatial));
+				}
 			});
 			break;
 		case 1:

@@ -3098,6 +3098,15 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyRunoff(const FVoxelHydrologyRegi
             const auto& Settings = InConfig->Recipe->Settings;
             static const FIntPoint Faces[] = {FIntPoint(-1, 0), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(0, 1)};
             constexpr int32 MaximumInputs = FVoxelHydrologyMacroInput::MaximumRegionInputTiles;
+            if (!InOwner.FindPinnedGraph(InKey.Coordinate, Settings.HydrologyRegionSide))
+            {
+                FVoxelHydrologyRegionGraphPtr RootGraph;
+                if (FindHydrologyGraph(InKey, RootGraph))
+                {
+                    // 等待边界拓扑期间也要保留首个径流节点已经可用的图。
+                    if (!InOwner.Pin(RootGraph, InError, true)) return EVoxelHydrologyRegionStep::Failed;
+                }
+            }
             TArray<FVoxelHydrologyRegionKey, TFixedAllocator<MaximumInputs>> Missing;
             for (const FIntPoint& Face : Faces)
             {
@@ -4050,8 +4059,12 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 		}
 		if (Owner->RegionIndex < Owner->RegionCount)
 		{
-			const FVoxelHydrologyRegionKey ComponentKey{Owner->FirstRegion +
-				FIntPoint(Owner->RegionIndex / Owner->RegionRows, Owner->RegionIndex % Owner->RegionRows)};
+			const auto ComponentKeyAt = [&Owner](const int32 InIndex)
+			{
+				return FVoxelHydrologyRegionKey{Owner->FirstRegion +
+					FIntPoint(InIndex / Owner->RegionRows, InIndex % Owner->RegionRows)};
+			};
+			const FVoxelHydrologyRegionKey ComponentKey = ComponentKeyAt(Owner->RegionIndex);
 			TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> SharedComponent;
 			if (bInScheduleHydrologyDependencies)
 			{
@@ -4059,6 +4072,18 @@ bool FVoxelGenerationPlanCache::AdvanceHydrologyPlan(const FVoxelHydrologyRegion
 				{
 					FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyWaterProfile,
 						FIntVector(ComponentKey.Coordinate.X, ComponentKey.Coordinate.Y, 0));
+					// Report independent producers together. The cursor still assembles published profiles in order.
+					const int32 BatchCount = FMath::Min(MaximumCoverageProfileBatch, Owner->RegionCount - Owner->RegionIndex);
+					for (int32 Offset = 1; Offset < BatchCount; ++Offset)
+					{
+						const FVoxelHydrologyRegionKey NextKey = ComponentKeyAt(Owner->RegionIndex + Offset);
+						TSharedPtr<const FVoxelHydrologyRiverComponent, ESPMode::ThreadSafe> NextComponent;
+						if (!FindHydrologyComponent(NextKey, EVoxelHydrologyChannelDetail::WaterProfile, NextComponent))
+						{
+							FVoxelGenerationPlanningReadScope::Missing(EVoxelGenerationPlanKind::HydrologyWaterProfile,
+								FIntVector(NextKey.Coordinate.X, NextKey.Coordinate.Y, 0));
+						}
+					}
 					return Stop(TEXT("DependencyNotReady: hydrology water profile"));
 				}
 			}

@@ -15,6 +15,7 @@
 #include "Voxel/Save/VoxelRegionStore.h"
 #include "Voxel/Rendering/VoxelViewManager.h"
 #include "Voxel/Rendering/VoxelCoveragePartition.h"
+#include "Voxel/Rendering/VoxelViewLod.h"
 #include "Voxel/Task/VoxelTaskScheduler.h"
 #include "Voxel/Tests/VoxelTestUtilities.h"
 
@@ -214,8 +215,9 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 		EVoxelStreamingCapability::WorldVisual;
 	Source.ExactRadius = 16;
 	Source.CollisionRadius = 8;
-	Source.View.FineRadiusCells = 64;
+	Source.View.FineRadiusCells = Settings.Fine.MinimumRadiusCells(Source.View);
 	Source.View.SurfaceRadiusCells = 1024;
+	Source.View.MacroRadiusCells = Settings.DefaultSourceView.MacroRadiusCells;
 	FVoxelInterestRuntime Runtime;
 	FVoxelInterestSet Interest;
 	FVoxelInterestDelta Delta;
@@ -267,6 +269,23 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	NegativeSource.Center.X = -1;
 	TestTrue(TEXT("Negative coordinate crossing invalidates exact anchor"),
 		FVoxelInterestRuntime::NeedsUpdate(Source, NegativeSource));
+	const auto& BeforeCrossing = Interest.Sources.FindChecked(Source.Id);
+	const FIntVector SurfaceCenterBeforeCrossing = BeforeCrossing.StageCenters[0];
+	const FIntVector MacroCenterBeforeCrossing = BeforeCrossing.StageCenters[1];
+	TestFalse(TEXT("Crossing a grid line inside the same coarse radii does not require a new coarse plan"),
+		EnumHasAnyFlags(FVoxelInterestRuntime::ClassifySourceChange(SubcellSource, NegativeSource, Settings, &BeforeCrossing),
+			EVoxelSourceChange::CoarseTopology));
+	Update(NegativeSource);
+	if (!bHasSnapshot) return false;
+	const auto& AfterCrossing = Interest.Sources.FindChecked(Source.Id);
+	TestEqual(TEXT("One-cell crossing preserves the Surface center"), AfterCrossing.StageCenters[0], SurfaceCenterBeforeCrossing);
+	TestEqual(TEXT("One-cell crossing preserves the Macro center"), AfterCrossing.StageCenters[1], MacroCenterBeforeCrossing);
+	const auto Steps = VoxelViewLod::ResolveReplanSteps(NegativeSource, Settings, &AfterCrossing);
+	FVoxelStreamingSource AtMacroThreshold = NegativeSource;
+	AtMacroThreshold.Center = AfterCrossing.StageCenters[1] + FIntVector(Steps.Macro, 0, 0);
+	TestTrue(TEXT("Movement to the Macro radius threshold requests a new coarse plan"),
+		EnumHasAnyFlags(FVoxelInterestRuntime::ClassifySourceChange(NegativeSource, AtMacroThreshold, Settings, &AfterCrossing),
+			EVoxelSourceChange::CoarseTopology));
 	FVoxelStreamingSource RotatedSource = Source;
 	RotatedSource.Direction = FVector::BackwardVector;
 	TestTrue(TEXT("Large direction change refreshes scores"),
@@ -293,6 +312,30 @@ bool FVoxelInterestLayerAnchorTest::RunTest(const FString& InParameters)
 	if (!bHasSnapshot) return false;
 	TestEqual(TEXT("Surface anchor movement does not move the Macro planning anchor"), Interest.Sources.FindChecked(Source.Id).StageCenters[1],
 		InitialMacroPlanCenter);
+	Source.bLocalView = true;
+	Source.VelocityCellsPerSecond = FVector(16, 0, 0);
+	Update(Source);
+	if (!bHasSnapshot) return false;
+	TestEqual(TEXT("Moving local observer preserves the Macro replan threshold"),
+		Interest.Sources.FindChecked(Source.Id).StageCenters[1], InitialMacroPlanCenter);
+	Source.VelocityCellsPerSecond = FVector(0, 0, -16);
+	TestTrue(TEXT("Stopping horizontal motion updates the source snapshot"), Update(Source));
+	if (!bHasSnapshot) return false;
+	// The Fine handoff may publish before the deferred coarse plan. Check both final disk centers.
+	for (int32 Slice = 0; Slice < 512; ++Slice)
+	{
+		const auto& Accepted = Interest.Sources.FindChecked(Source.Id);
+		if (Accepted.StageCenters[0] == Source.Center && Accepted.StageCenters[1] == Source.Center) break;
+		Runtime.Update(MakeArrayView(&Source, 1), Manifest, Settings, Interest, Delta, bHasSnapshot);
+	}
+	TestEqual(TEXT("Stopped observer settles the Surface disk at the source"),
+		Interest.Sources.FindChecked(Source.Id).StageCenters[0], Source.Center);
+	TestEqual(TEXT("Stopped observer settles the Macro disk at the source"),
+		Interest.Sources.FindChecked(Source.Id).StageCenters[1], Source.Center);
+	const uint64 SettledPublication = Interest.PublicationRevision;
+	Runtime.Update(MakeArrayView(&Source, 1), Manifest, Settings, Interest, Delta, bHasSnapshot);
+	TestEqual(TEXT("Unchanged stopped observer preserves the publication"), Interest.PublicationRevision, SettledPublication);
+
 	FVoxelStreamingSource DataSource = SubcellSource;
 	DataSource.Id = FGuid::NewGuid();
 	DataSource.Capabilities = EVoxelStreamingCapability::Data;

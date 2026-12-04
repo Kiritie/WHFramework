@@ -471,8 +471,8 @@ private:
 	mutable TOptional<FVoxelTerrainRenderer> TerrainRenderer;
 	uint64 BatchSerial = 0;
 	FGuid NativeOwnerId = FGuid::NewGuid();
-	static constexpr int32 MaximumNativeGroups = 8;
-	static constexpr int32 MaximumHeldNativeGroups = MaximumNativeGroups * 2;
+	static constexpr int32 MaximumNativeGroups = 12;
+	static constexpr int32 MaximumHeldNativeGroups = 16;
 	int32 ActiveNativeGroups = 0;
 	int32 WaitingNativeGroups = 0;
 	uint64 NativePreparationYields = 0;

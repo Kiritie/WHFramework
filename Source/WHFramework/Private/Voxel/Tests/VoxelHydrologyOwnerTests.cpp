@@ -319,6 +319,45 @@ bool FVoxelHydrologyMacroRuntimeTest::RunTest(const FString& InParameters)
 	FVoxelGenerationCacheRetention Retention;
 	Retention.Revision = 1;
 	Cache->UpdateRetention(Retention);
+	FIntPoint FirstTopology, LastTopology;
+	int32 TopologyCount = 0;
+	if (!TestTrue(TEXT("取得覆盖所需的拓扑范围"), FVoxelGenerationPlanCache::GetCoverageTopologyRange(
+		Region, Config->Recipe->Settings, FirstTopology, LastTopology, TopologyCount))) return false;
+	for (int32 Y = FirstTopology.Y; Y <= LastTopology.Y; ++Y)
+	{
+		for (int32 X = FirstTopology.X; X <= LastTopology.X; ++X)
+		{
+			FVoxelHydrologyPlanPtr Topology;
+			if (!TestTrue(TEXT("预先发布真实拓扑"), Query.EnsureHydrologyTopology({FIntPoint(X, Y)}, Topology, Error, nullptr))) return false;
+		}
+	}
+	TSet<FIntPoint> MissingProfiles;
+	const auto ObserveMissing = [&MissingProfiles](const EVoxelGenerationPlanKind Kind, const FIntVector& Coordinate)
+	{
+		if (Kind == EVoxelGenerationPlanKind::HydrologyWaterProfile) MissingProfiles.Add(FIntPoint(Coordinate.X, Coordinate.Y));
+	};
+	{
+		const FVoxelGenerationPlanningReadScope::FObserver Observer(ObserveMissing);
+		FVoxelGenerationPlanningReadScope ReadScope(&Observer);
+		// 已发布拓扑仍需逐项取得持有权。先推进这些可续跑片，再检查依赖回执。
+		for (int32 Slice = 0; Slice < TopologyCount + 2; ++Slice)
+		{
+			if (!TestFalse(TEXT("覆盖等待冷水文分区"), Query.EnsureHydrologyPlan(Region, Coverage, Error, nullptr, true))) return false;
+			if (!Error.StartsWith(TEXT("YieldedImmediate:"))) break;
+		}
+		if (!TestEqual(TEXT("拓扑续跑结束后等待水文分区"), Error, FString(TEXT("DependencyNotReady: hydrology water profile")))) return false;
+	}
+	FIntPoint FirstProfile, LastProfile;
+	if (!TestTrue(TEXT("取得覆盖所需的水文分区范围"), FVoxelHydrologyComponentBuild::GetCoverageRegionRange(
+		Region, Config->Recipe->Settings, FirstProfile, LastProfile, Error))) return false;
+	TestTrue(TEXT("验收范围横跨多个水文分区"), FirstProfile != LastProfile);
+	for (int32 Y = FirstProfile.Y; Y <= LastProfile.Y; ++Y)
+	{
+		for (int32 X = FirstProfile.X; X <= LastProfile.X; ++X)
+		{
+			TestTrue(TEXT("同一调度片报告范围内的冷水文分区"), MissingProfiles.Contains(FIntPoint(X, Y)));
+		}
+	}
 	if (!TestTrue(TEXT("真实求解先进入可续跑状态"),
 		!Query.EnsureHydrologyPlan(Region, Coverage, Error) && Error.StartsWith(TEXT("Yielded")))) return false;
 	const FVoxelHydrologyRegionKey Remote{FIntPoint(4096, 4096)};

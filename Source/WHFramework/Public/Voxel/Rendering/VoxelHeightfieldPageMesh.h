@@ -25,6 +25,7 @@ public:
 		FVoxelSectionMeshResult& OutMesh, bool& bOutComplete, FString& OutError, const TAtomic<bool>* InCancel);
 
 private:
+	void SetSampledShards(TConstArrayView<FVoxelTerrainBuildShard> InSampledShards);
 	bool PreparePlan(FVoxelSectionMeshResult& InPlan, uint64 InScratchBytes, bool& bOutSplit, FString& OutError);
 	bool SplitWindow(FString& OutError);
 	bool Retain(FVoxelSectionMeshResult&& InPart, FString& OutError);
@@ -39,4 +40,5 @@ private:
 	uint64 EstimatedPayloadBytes = 0;
 	int32 EstimatedBatchCount = 0;
 	bool bCountOnly = false;
+	bool bSampledShardsSet = false;
 };

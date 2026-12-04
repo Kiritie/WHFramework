@@ -7,6 +7,7 @@
 #include "Voxel/Generation/Hydrology/VoxelHydrology.h"
 #include "Voxel/Generation/Surface/VoxelSurfaceGenerator.h"
 #include "Voxel/Generation/Terrain/VoxelTerrainGenerator.h"
+#include "Voxel/Generation/Terrain/VoxelTerrainNoiseBatch.h"
 #include "Voxel/Generation/VoxelGenerationMath.h"
 #include "Voxel/Generation/VoxelGenerationQuery.h"
 #include "Voxel/Tests/VoxelTestUtilities.h"
@@ -28,6 +29,7 @@ bool FVoxelHydrologyWorldBoundsTest::RunTest(const FString& InParameters)
 	const auto Climate = MakeShared<const FVoxelClimateGenerator, ESPMode::ThreadSafe>(Recipe);
 	const auto Terrain = MakeShared<const FVoxelTerrainGenerator, ESPMode::ThreadSafe>(Recipe, Climate);
 	const FVoxelHydrologyGenerator Generator(Recipe, Terrain);
+	FVoxelTerrainHeightBatch Heights(*Terrain);
 	FString Error;
 	for (const int32 Coordinate : {MIN_int32, MAX_int32 - 1})
 	{
@@ -48,7 +50,11 @@ bool FVoxelHydrologyWorldBoundsTest::RunTest(const FString& InParameters)
 			TestTrue(TEXT("Grid sampling never wraps outside the domain"), VoxelGeneration::IsWorldCell(Sample.X) && VoxelGeneration::IsWorldCell(Sample.Y));
 			TestFalse(TEXT("Clipped halo never duplicates a physical cell"), Samples.Contains(Sample));
 			Samples.Add(Sample);
-			TestEqual(TEXT("Grid contains the terrain value at its physical sample"), Plan.Grid.GroundPlane[Index], Terrain->SampleMacro(Sample.X, Sample.Y).SurfaceZ);
+			const auto TerrainSample = Terrain->SampleMacro(Sample.X, Sample.Y);
+			const auto BatchedSample = Terrain->SampleMacro(Sample.X, Sample.Y, Heights);
+			TestEqual(TEXT("Grid contains the terrain value at its physical sample"), Plan.Grid.GroundPlane[Index], TerrainSample.SurfaceZ);
+			TestEqual(TEXT("Batched ground sampling preserves the scalar height"), BatchedSample.SurfaceZ, TerrainSample.SurfaceZ);
+			TestEqual(TEXT("Batched ground sampling preserves the scalar slope"), BatchedSample.SlopePermille, TerrainSample.SlopePermille);
 			TestTrue(TEXT("Wet world-edge fixture has positive macro water depth"), Plan.Grid.GroundPlane[Index] < Recipe->Settings.SeaLevel);
 		}
 		FVoxelHydrologyInfluence Influence;

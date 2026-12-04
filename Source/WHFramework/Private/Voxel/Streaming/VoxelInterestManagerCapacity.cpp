@@ -264,6 +264,8 @@ bool FVoxelInterestManager::BuildPublicationInputs(FVoxelInterestSet& Interest, 
 	{
 		if (Pair.Value.ServicePriority.Band > EVoxelTerrainServiceBand::P1) Inputs->FineShards.Add(Pair.Key);
 	}
+	MakeArrayView(Inputs->FineShards).Left(Inputs->CriticalFineShardCount).Sort();
+	MakeArrayView(Inputs->FineShards).RightChop(Inputs->CriticalFineShardCount).Sort();
 	Inputs->FineOwners.Reserve(Interest.FinePagePlan->SectionOwners.Num());
 	for (const auto& Pair : Interest.FinePagePlan->SectionOwners) Inputs->FineOwners.Add(Pair);
 	Inputs->Admissions.Reserve(Interest.Admissions.Num()); Inputs->Admissions.Append(Interest.Admissions);

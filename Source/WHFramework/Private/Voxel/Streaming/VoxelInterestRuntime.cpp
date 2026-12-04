@@ -25,6 +25,13 @@ namespace
 {
 	constexpr int32 RuntimeInterestSectionSide = VoxelBlock::Size;
 
+	bool ReachedCoarseReplanDistance(const FIntVector& InCenter, const FIntVector& InStageCenter, const int32 InStep)
+	{
+		const double DX = double(InCenter.X) - InStageCenter.X;
+		const double DY = double(InCenter.Y) - InStageCenter.Y;
+		return FMath::Square(DX) + FMath::Square(DY) >= FMath::Square(double(InStep));
+	}
+
 	struct FSectionChangeCounts
 	{
 		int32 Exact = 0;
@@ -164,13 +171,6 @@ FIntVector FVoxelInterestRuntime::Snap3D(const FIntVector& InCell, const int32 I
 		VoxelGeneration::FloorDivide(InCell.Z, InStep) * InStep);
 }
 
-FIntPoint FVoxelInterestRuntime::Snap2D(const FIntVector& InCell, const int32 InStep)
-{
-	return FIntPoint(
-		VoxelGeneration::FloorDivide(InCell.X, InStep) * InStep,
-		VoxelGeneration::FloorDivide(InCell.Y, InStep) * InStep);
-}
-
 EVoxelSourceChange FVoxelInterestRuntime::ClassifySourceChange(const FVoxelStreamingSource& InA,
 	const FVoxelStreamingSource& InB, const FVoxelViewSettings& InSettings, const FVoxelSourceInterest* InAccepted)
 {
@@ -220,10 +220,17 @@ EVoxelSourceChange FVoxelInterestRuntime::ClassifySourceChange(const FVoxelStrea
 	{
 		Changed |= EVoxelSourceChange::PageLayout | EVoxelSourceChange::CoarseTopology;
 	}
+	const FIntVector PreviousCenter = InA.GetLayoutCenter();
+	const FIntVector NextCenter = InB.GetLayoutCenter();
+	const auto CrossedReplanDistance = [&](const int32 Stage, const int32 Step)
+	{
+		const FIntVector StageCenter = InAccepted && InAccepted->bHasStageCenters ? InAccepted->StageCenters[Stage] : PreviousCenter;
+		return ReachedCoarseReplanDistance(PreviousCenter, StageCenter, Step) !=
+			ReachedCoarseReplanDistance(NextCenter, StageCenter, Step);
+	};
 	if (InA.VerticalFovDegrees != InB.VerticalFovDegrees || InA.ViewportHeightPixels != InB.ViewportHeightPixels ||
 		A.SurfaceRadiusCells != B.SurfaceRadiusCells || A.MacroRadiusCells != B.MacroRadiusCells ||
-		Snap2D(InA.GetLayoutCenter(), Steps.Surface) != Snap2D(InB.GetLayoutCenter(), Steps.Surface) ||
-		Snap2D(InA.GetLayoutCenter(), Steps.Macro) != Snap2D(InB.GetLayoutCenter(), Steps.Macro))
+		CrossedReplanDistance(0, Steps.Surface) || CrossedReplanDistance(1, Steps.Macro))
 	{
 		Changed |= EVoxelSourceChange::CoarseTopology;
 	}
@@ -408,12 +415,10 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		PreviousAtCurrentCenter.Center = Source.Center;
 		PreviousAtCurrentCenter.InitialLayoutCenter = Source.InitialLayoutCenter;
 		const bool bCoarseSettingsChanged = bPolicyChanged || EnumHasAnyFlags(
-			ClassifySourceChange(PreviousAtCurrentCenter, Source, InSettings, PreviousInterest.Sources.Find(Source.Id)),
+			ClassifySourceChange(PreviousAtCurrentCenter, Source, InSettings),
 			EVoxelSourceChange::CoarseTopology);
 		bool bRuntimeChanged = bPolicyChanged || EnumHasAnyFlags(Change, EVoxelSourceChange::RuntimeDemand);
-		const bool bCoarseChanged = bPolicyChanged || EnumHasAnyFlags(Change, EVoxelSourceChange::CoarseTopology);
 		bSourceChanged |= Change != EVoxelSourceChange::None;
-		bCoarsePlanChanged |= bCoarseChanged;
 		const bool bFine = Source.Has(EVoxelStreamingCapability::FineVisual);
 		if (bFine)
 		{
@@ -574,19 +579,25 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			bAnyChanged = true;
 		}
 		const FVoxelResolvedViewRanges Steps = VoxelViewLod::ResolveReplanSteps(Source, InSettings, PreviousInterest.Sources.Find(Source.Id));
-		// 地表和宏观窗口分别按各自的步长移动。
-		const FIntPoint SurfaceAnchor = Snap2D(Source.GetLayoutCenter(), Steps.Surface);
-		const FIntPoint MacroAnchor = Snap2D(Source.GetLayoutCenter(), Steps.Macro);
-		if (bCoarseSettingsChanged || State.SurfaceAnchor != SurfaceAnchor)
+		const FIntVector LayoutCenter = Source.GetLayoutCenter();
+		const bool bStoppedLocalObserver = Source.bLocalView && !Source.InitialLayoutCenter &&
+			Source.Purpose == EVoxelStreamingSourcePurpose::Observer && Source.Has(EVoxelStreamingCapability::WorldVisual) &&
+			!FMath::IsNearlyZero(State.Source.VelocityCellsPerSecond.SizeSquared2D()) &&
+			FMath::IsNearlyZero(Source.VelocityCellsPerSecond.SizeSquared2D());
+		const auto CenterNeedsUpdate = [&](const FIntVector& Center, const int32 Step)
 		{
-			State.SurfaceAnchor = SurfaceAnchor;
-			State.SurfacePlanCenter = Source.GetLayoutCenter();
+			if (bCoarseSettingsChanged || ReachedCoarseReplanDistance(LayoutCenter, Center, Step)) return true;
+			// 移动时逐层跨过距离门槛才重排，停下后收敛到玩家实际所处的水平位置。
+			return bStoppedLocalObserver && (LayoutCenter.X != Center.X || LayoutCenter.Y != Center.Y);
+		};
+		if (CenterNeedsUpdate(State.SurfacePlanCenter, Steps.Surface))
+		{
+			State.SurfacePlanCenter = LayoutCenter;
 			bCoarsePlanChanged = true;
 		}
-		if (bCoarseSettingsChanged || State.MacroAnchor != MacroAnchor)
+		if (CenterNeedsUpdate(State.MacroPlanCenter, Steps.Macro))
 		{
-			State.MacroAnchor = MacroAnchor;
-			State.MacroPlanCenter = Source.GetLayoutCenter();
+			State.MacroPlanCenter = LayoutCenter;
 			bCoarsePlanChanged = true;
 		}
 		bPlanChanged |= bRuntimeChanged || bCoarsePlanChanged || bResidencyChanged;

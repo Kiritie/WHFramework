@@ -54,6 +54,9 @@ struct WHFRAMEWORK_API FVoxelSurfaceTileData
 	TArray<uint16> Biome;
 	TArray<uint8> Flags;
 	TArray<FVoxelDistantCell> DistantCells;
+	// 稀疏页的本地构建范围，不参与网络内容版本。
+	TArray<FVoxelTerrainBuildShard> SampledShards;
+	TArray<FIntRect> UnsampledColumns;
 
 	int32 GetTileSide() const
 	{

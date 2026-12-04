@@ -45,7 +45,8 @@ public:
 		int32 InMaxBuildsPerFrame,
 		double InAdmissionMilliseconds,
 		const FVoxelTerrainFrameContext* InFrameContext = nullptr,
-		bool bInNaturalWakesAdvanced = false);
+		bool bInNaturalWakesAdvanced = false,
+		bool bInInitialGeneration = false);
 
 	void AdvanceNaturalConsumerWakes(double InDeadline);
 

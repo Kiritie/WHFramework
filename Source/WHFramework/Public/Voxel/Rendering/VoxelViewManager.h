@@ -349,9 +349,10 @@ private:
 	struct FFineShardAdmissionLane
 	{
 		static constexpr int32 MaximumPending = 32;
-		int32 DiscoveryCursor = 0;
+		TOptional<FVoxelFineShardKey> LastScanned;
+		int32 ScanCursor = 0;
+		int32 Remaining = 0;
 		int32 PendingCursor = 0;
-		int32 RefreshCursor = 0;
 		TArray<FVoxelFineShardKey, TFixedAllocator<MaximumPending>> Pending;
 	};
 	TWeakPtr<const FVoxelTerrainPublicationInputs, ESPMode::ThreadSafe> FineShardAdmissionInputs;
@@ -374,6 +375,7 @@ private:
 	uint64 FineEnclosedProofAccepted = 0;
 	uint64 FineShardReadyAttempts = 0;
 	int32 FineShardPresentationCursor = 0;
+	int32 ConsecutiveFineMovementPreparations = 0;
 	FVoxelTerrainWorkSelection FineShardAdmissionSelection;
 	FVoxelTerrainWorkSelection FineShardPresentationSelection;
 	double FineShardAdmissionCostMicroseconds = 50.0;
@@ -393,7 +395,6 @@ private:
 	struct FFinePresentationBatches
 	{
 		FFinePresentationBatch Lanes[int32(EVoxelTerrainServiceBand::Count)][2];
-		int32 ConsecutiveMovementPreparations = 0;
 	};
 	bool PrepareFineShardPresentations(double InDeadline = MAX_dbl, FFinePresentationBatches* InBatches = nullptr);
 	void FlushFinePresentations(FFinePresentationBatch& InBatch);
@@ -531,6 +532,9 @@ private:
 	bool IsAdmissionTerminalFailure(const FVoxelViewAdmission& InAdmission) const;
 	bool TrySubmitAdmission(const FVoxelViewAdmission& InAdmission);
 	void CancelStaleViewTasks();
+	bool UsesClippedCoarsePages() const;
+	TArray<FIntRect> GetRequestedCoarseColumns(const FVoxelTerrainSpatialKey& InKey) const;
+	void RefreshCoarseFootprint(const FVoxelTerrainSpatialKey& InKey);
 	FVector SurfaceWorldCenter(const FVoxelSurfaceTileKey& InKey) const;
 	FVector MacroWorldCenter(const FVoxelMacroTileKey& InKey) const;
 
@@ -575,8 +579,7 @@ private:
 	FVoxelGameThreadContinuation PublishInitialSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
 	FVoxelGameThreadContinuation PublishDynamicSourcesSteps(FPublicationLayout& InLayout, FPublicationSources& InSources);
 	FVoxelGameThreadContinuation GatherPresentedCoarseSpansSteps(const IVoxelTerrainPresentedSnapshot& Snapshot,
-		const FVoxelCoverageRect& Rect, const TSet<FVoxelSurfaceTileKey>& LocalSurfaceKeys,
-		const TSet<FVoxelMacroTileKey>& LocalMacroKeys, TArray<FBox>& Spans) const;
+		const FVoxelCoverageRect& Rect, TArray<FBox>& Spans) const;
 	FVoxelGameThreadContinuation UpdatePublicationCoverageSteps(const FGuid& InGroup, FVoxelViewSourceId InSource,
 		TArray<FBox> InBoxes, TSharedPtr<const TArray<FBox>, ESPMode::ThreadSafe> InCommon = nullptr, bool bInRetainPresented = false);
 	void ResolveCoverageVisibility();
@@ -594,7 +597,7 @@ private:
 	void CleanupRetiredRepresentations(double InNow);
 	FVoxelGameThreadContinuation CleanupRetiredRepresentationSteps(double InNow, FVoxelPublishGroupKey InCandidate);
 	bool ReleaseRetirementGeometry(const FVoxelTerrainSpatialKey& InKey);
-	bool IsRetirementWanted(const FVoxelPublishGroupKey& InCandidate) const;
+	bool IsRetirementWanted(const FVoxelPublishGroupKey& InCandidate, bool bInAppliedOnly = false) const;
 	void ResetRetirementContinuation();
 	void QueueRetirement(const FVoxelPublishGroupKey& InKey);
 	void RemoveRetirement(const FVoxelPublishGroupKey& InKey);

@@ -85,6 +85,33 @@ namespace VoxelCoarseFootprint
 		return true;
 	}
 
+	template<typename TileKeyType>
+	bool IsRequested(const FVoxelTerrainSpatialKey& InColumn, const FDisks& InDisks, const TSet<TileKeyType>& InKeys)
+	{
+		if (InKeys.IsEmpty() || Classify(InColumn, InDisks) == EOwnership::Outside) return false;
+		const FIntPoint Coordinate(InColumn.Coordinate.X, InColumn.Coordinate.Y);
+		for (uint8 Level = InColumn.Level; Level <= VoxelStreamingGeometry::MaximumSpatialLevel; ++Level)
+		{
+			const int64 Scale = int64(1) << (Level - InColumn.Level);
+			const FIntPoint Parent(int32(VoxelStreamingGeometry::FloorDivide(Coordinate.X, Scale)),
+				int32(VoxelStreamingGeometry::FloorDivide(Coordinate.Y, Scale)));
+			if (InKeys.Contains(TileKeyType{Parent, Level})) return true;
+		}
+		if (InColumn.Level == 0) return false;
+
+		// 无祖先时只检查范围内的后代页。负坐标沿与规划器相同的向下取整规则比较。
+		for (const TileKeyType& Tile : InKeys)
+		{
+			if (Tile.Level >= InColumn.Level) continue;
+			const int64 Scale = int64(1) << (InColumn.Level - Tile.Level);
+			if (VoxelStreamingGeometry::FloorDivide(Tile.Coordinate.X, Scale) != Coordinate.X ||
+				VoxelStreamingGeometry::FloorDivide(Tile.Coordinate.Y, Scale) != Coordinate.Y) continue;
+			const FVoxelTerrainSpatialKey Child{InColumn.Representation, {Tile.Coordinate.X, Tile.Coordinate.Y, 0}, Tile.Level};
+			if (Classify(Child, InDisks) != EOwnership::Outside) return true;
+		}
+		return false;
+	}
+
 	inline void Append(const FVoxelTerrainSpatialKey& Key, const FDisks& Disks, const bool bWantOwned, TArray<FBox>& Out)
 	{
 		const auto Ownership = Classify(Key, Disks);

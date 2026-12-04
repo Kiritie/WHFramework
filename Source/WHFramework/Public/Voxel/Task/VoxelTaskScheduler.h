@@ -558,6 +558,7 @@ struct WHFRAMEWORK_API FVoxelTaskDiagnostics
 	double LastResultApplyMilliseconds = 0.0;
 	uint64 InitialProducerResultsAppliedAboveLimit = 0;
 	uint64 InitialMidApplyDispatches = 0;
+	uint64 InitialAdmissionWaveDispatches = 0;
 	int32 RunnablePendingAtCompletionCapacity = 0;
 	int32 CompletedAwaitingRetirement = 0;
 	double MaximumResultApplyWaitMilliseconds = 0.0;
@@ -609,6 +610,8 @@ public:
 		FEnqueueBatch(const FEnqueueBatch&) = delete;
 		FEnqueueBatch& operator=(const FEnqueueBatch&) = delete;
 
+		void DispatchInitialWave(double InAdmissionDeadline);
+
 		void Finish()
 		{
 			if (bActive)
@@ -621,6 +624,7 @@ public:
 	private:
 		FVoxelTaskScheduler& Scheduler;
 		bool bActive = true;
+		bool bInitialWaveAttempted = false;
 	};
 
 #if WITH_DEV_AUTOMATION_TESTS

@@ -230,21 +230,21 @@ bool FVoxelHydrologyGraphCacheNetworkTest::RunTest(const FString& Parameters)
 			return EVoxelHydrologyClosureRead::Ready;
 		};
 		EVoxelHydrologyNetworkStep Step = EVoxelHydrologyNetworkStep::None;
-		int32 Waits = 0;
+		int32 Continuations = 0;
 		for (int32 Attempt = 0; Attempt < 20000; ++Attempt)
 		{
 			Step = Search->Advance(Cache->GetHydrologyGeneration(), ReadGraph, 51, Error);
 			if (!TestTrue(TEXT("嵌套缓存构建后网络仍只计自己的真实正文"), Allocation.ValidateRetainedBytes(Search->GetAllocatedBytes(), Error))) return false;
 			if (Step == EVoxelHydrologyNetworkStep::Ready) break;
-			if (Step == EVoxelHydrologyNetworkStep::NeedInput) ++Waits;
-			else if (Step != EVoxelHydrologyNetworkStep::Yielded)
+			if (Step == EVoxelHydrologyNetworkStep::NeedInput || Step == EVoxelHydrologyNetworkStep::Yielded) ++Continuations;
+			else
 			{
 				AddError(Error);
 				return false;
 			}
 		}
 		if (!TestTrue(TEXT("网络实际消费原缓存发布的四区摘要"), Step == EVoxelHydrologyNetworkStep::Ready && Held.Num() == 4)) return false;
-		TestTrue(TEXT("冷缓存实际经历分片构建等待"), Waits > 0);
+		TestTrue(TEXT("冷缓存网络按工作量限制跨片续跑"), Continuations > 0);
 		TestEqual(TEXT("每个冻结输入格只生成一次"), Reads, Side * Side * 4);
 		TestEqual(TEXT("四个摘要唯一发布到原缓存"), Cache->GetStats().HydrologyGraphs, 4);
 		TestTrue(TEXT("网络控制包含跨区实际结果"), Search->GetResult().Cells.Num() > Side * Side);

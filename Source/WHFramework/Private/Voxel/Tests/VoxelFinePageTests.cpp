@@ -154,7 +154,14 @@ bool FVoxelLodPolicyTest::RunTest(const FString& InParameters)
 	Accepted.FirstSideCells[0] = 256;
 	Accepted.FirstSideCells[1] = 2048;
 
-	const auto Steps = VoxelViewLod::ResolveReplanSteps(Source, Settings, &Accepted);
+	FVoxelStreamingSource PlanningSource = Source;
+	PlanningSource.View.InitialChunkSideCells = 16;
+	PlanningSource.View.FineRadiusCells = 128;
+	PlanningSource.View.SurfaceRadiusCells = 4096;
+	PlanningSource.View.MacroRadiusCells = 16384;
+	FVoxelViewSettings PlanningSettings = Settings;
+	PlanningSettings.Planning.ReplanDistanceFraction = 0.0625f;
+	const auto Steps = VoxelViewLod::ResolveReplanSteps(PlanningSource, PlanningSettings, &Accepted);
 
 	TestEqual(TEXT("Fine replan is one Section"), Steps.Fine, 16);
 	TestEqual(TEXT("Surface replan uses nearest power of two"), Steps.Surface, 256);

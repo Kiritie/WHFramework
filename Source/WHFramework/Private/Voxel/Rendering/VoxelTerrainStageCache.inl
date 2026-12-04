@@ -328,7 +328,8 @@ namespace
 			A.Source.VerticalFovDegrees == B.Source.VerticalFovDegrees && A.Source.ViewportHeightPixels == B.Source.ViewportHeightPixels &&
 			A.Source.GetSchedulingPriority() == B.Source.GetSchedulingPriority() &&
 			A.OuterRadiusCells == B.OuterRadiusCells && A.InnerRadiusCells == B.InnerRadiusCells &&
-			A.VerticalHalfExtentCells == B.VerticalHalfExtentCells && A.MinimumSamplingDistanceCells == B.MinimumSamplingDistanceCells;
+			A.VerticalHalfExtentCells == B.VerticalHalfExtentCells && A.MinimumSamplingDistanceCells == B.MinimumSamplingDistanceCells &&
+			A.bClipColumnPagesToOuterDisk == B.bClipColumnPagesToOuterDisk;
 	}
 
 	bool StageInfluences(const FVoxelTerrainSpatialKey& Key, const FIntVector& Min, const FIntVector& Max,

@@ -31,6 +31,7 @@
 #include "Voxel/Rendering/VoxelHeightfieldPageBuild.h"
 #include "Voxel/Rendering/VoxelHeightfieldPageMesh.h"
 #include "Voxel/Rendering/VoxelCoarseBuildStorage.h"
+#include "Voxel/Rendering/VoxelCoarseFootprint.h"
 #include "Voxel/Rendering/VoxelWaterView.h"
 #include "Voxel/Runtime/VoxelWorldRuntime.h"
 #include "Voxel/Runtime/VoxelFineOverlayRead.h"
@@ -39,6 +40,63 @@
 
 namespace
 {
+	TArray<FIntRect> CollectPartialCoarseColumns(const FVoxelTerrainSpatialKey& InKey, const VoxelCoarseFootprint::FDisks& InDisks)
+	{
+		TArray<FIntRect> Columns;
+		if (VoxelCoarseFootprint::Classify(InKey, InDisks) != VoxelCoarseFootprint::EOwnership::Partial) return Columns;
+		TArray<FBox> Spans;
+		VoxelCoarseFootprint::Append(InKey, InDisks, true, Spans);
+		Columns.Reserve(Spans.Num());
+		for (const FBox& Span : Spans)
+			Columns.Emplace(int32(Span.Min.X), int32(Span.Min.Y), int32(Span.Max.X), int32(Span.Max.Y));
+		return Columns;
+	}
+
+	TArray<FIntRect> GetMacroSamplingColumns(const FVoxelTerrainSpatialKey& InKey, const FVoxelInterestSet& InInterest,
+		const FVoxelViewSettings& InSettings)
+	{
+		VoxelCoarseFootprint::FDisks Disks[2];
+		VoxelCoarseFootprint::Gather(InInterest, Disks);
+		auto& MacroDisks = Disks[VoxelStreamingGeometry::CoarseStageIndex(EVoxelTerrainRepresentation::Macro)];
+		if (VoxelCoarseFootprint::Classify(InKey, MacroDisks) != VoxelCoarseFootprint::EOwnership::Partial) return {};
+
+		// 已接纳的远景边界页额外采样移动方向上的一个重排步长，供下一次接棒使用。
+		// 页面选择和最终可见范围仍由已经提交的圆形视域决定。
+		for (const auto& Pair : InInterest.Sources)
+		{
+			const auto& View = Pair.Value;
+			const auto& Source = View.Source;
+			if (!Source.bLocalView || Source.InitialLayoutCenter || Source.Purpose != EVoxelStreamingSourcePurpose::Observer) continue;
+			const FVector Direction = Source.VelocityCellsPerSecond.GetSafeNormal2D();
+			if (Direction.IsNearlyZero()) continue;
+			const int32 Stage = VoxelStreamingGeometry::CoarseStageIndex(EVoxelTerrainRepresentation::Macro);
+			auto Preview = VoxelCoarseFootprint::GetDisk(View, Stage);
+			if (Preview.Radius <= 0) continue;
+			const int32 Step = VoxelViewLod::ResolveReplanSteps(Source, InSettings, &View).Macro;
+			Preview.Center.X = int32(FMath::Clamp<int64>(int64(Preview.Center.X) + FMath::RoundToInt64(Direction.X * Step), MIN_int32, MAX_int32));
+			Preview.Center.Y = int32(FMath::Clamp<int64>(int64(Preview.Center.Y) + FMath::RoundToInt64(Direction.Y * Step), MIN_int32, MAX_int32));
+			MacroDisks.AddUnique(Preview);
+		}
+		return CollectPartialCoarseColumns(InKey, MacroDisks);
+	}
+
+	template<typename TileDataType>
+	void PreserveSampledCoarseColumns(const TileDataType* InPrevious, TArray<FIntRect>& InOutRequested)
+	{
+		if (!InPrevious || InOutRequested.IsEmpty()) return;
+		if (InPrevious->UnsampledColumns.IsEmpty())
+		{
+			InOutRequested.Reset();
+			return;
+		}
+		const FIntPoint Origin = InPrevious->GetBuildOrigin();
+		for (const auto& Shard : InPrevious->SampledShards)
+		{
+			const FIntPoint Min = Origin + FIntPoint(Shard.LocalMinCells.X, Shard.LocalMinCells.Y);
+			InOutRequested.Emplace(Min, Min + FIntPoint(Shard.CellCounts.X, Shard.CellCounts.Y) * InPrevious->Step);
+		}
+	}
+
 	struct FScopedCoverageGateRead
 	{
 		bool& ReadScope;
@@ -682,6 +740,7 @@ void FVoxelViewManager::Tick(
 			CoveragePassFrameBuckets[0], CoveragePassFrameBuckets[1], CoveragePassFrameBuckets[2], CoveragePassFrameBuckets[3]);
 		const auto DesiredInterest = Module.GetDesiredInterestSnapshot();
 		const auto CurrentInterest = Module.GetCurrentInterestSnapshot();
+		const auto& RenderInterest = GetViewInterest();
 		UE_LOG(LogTemp, Display,
 			TEXT("Voxel publication input progress: interestRevision=%llu desiredPublication=%llu currentPublication=%llu appliedPublication=%llu pendingPublication=%llu workspaceActive=%d workspacePhase=%d workspaceCursor=%d hierarchyWaiting=%d eventsActive=%d eventsPhase=%d eventsCursor=%d fine=%d admissions=%d geometry=%d"),
 			InInterestRevision, DesiredInterest ? DesiredInterest->PublicationRevision : 0,
@@ -690,7 +749,22 @@ void FVoxelViewManager::Tick(
 			InterestWorkspace ? InterestWorkspace->Cursor : -1, InterestWorkspace && InterestWorkspace->bWaitingHierarchyCapacity,
 			CommittedWorkspaceEvents.IsValid(), CommittedWorkspaceEvents ? CommittedWorkspaceEvents->Phase : -1,
 			CommittedWorkspaceEvents ? CommittedWorkspaceEvents->Cursor : -1, GetInputRoot().FineWanted.Num(), Admissions.Num(),
-			GetViewInterest().Geometry.Num());
+			RenderInterest.Geometry.Num());
+		for (const auto& Pair : RenderInterest.Sources)
+		{
+			const auto& Render = Pair.Value;
+			if (!Render.Source.bLocalView || !Render.bHasStageCenters ||
+				Render.Source.Purpose != EVoxelStreamingSourcePurpose::Observer ||
+				!Render.Source.Has(EVoxelStreamingCapability::WorldVisual)) continue;
+			const auto* Desired = DesiredInterest ? DesiredInterest->Sources.Find(Pair.Key) : nullptr;
+			if (!Desired || !Desired->bHasStageCenters) continue;
+			const FIntVector Center = Desired->Source.GetLayoutCenter();
+			UE_LOG(LogTemp, Display,
+				TEXT("Voxel coarse view centers: desiredPublication=%llu appliedPublication=%llu source=(%d,%d) desiredMiddle=(%d,%d) desiredMacro=(%d,%d) renderMiddle=(%d,%d) renderMacro=(%d,%d)"),
+				DesiredInterest->PublicationRevision, AppliedInterestRevision, Center.X, Center.Y,
+				Desired->StageCenters[0].X, Desired->StageCenters[0].Y, Desired->StageCenters[1].X, Desired->StageCenters[1].Y,
+				Render.StageCenters[0].X, Render.StageCenters[0].Y, Render.StageCenters[1].X, Render.StageCenters[1].Y);
+		}
 		NextInterestProgressLog = TickStart + 5.0;
 		LogRepresentationState(InObservers);
 		const auto& Accepted = GetViewInterest();
@@ -698,10 +772,11 @@ void FVoxelViewManager::Tick(
 			AdmissionPriorities.Num(), AdmissionPriorities.IsEmpty() ? -1 : AdmissionPriorities[0],
 			Accepted.AdmissionLanes[0].Num(), Accepted.AdmissionLanes[1].Num(), Accepted.AdmissionLanes[2].Num(), Accepted.AdmissionLanes[3].Num(),
 			Module.GetViewSettings().Budget.AdmissionMilliseconds);
-		UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission scan: cursor=%d total=%d scanned=%llu attempts=%llu eventAttempts=%llu readyQueue=%d capacityQueue=%d discovered=%d/%d pendingNew=%d/%d"),
-			BackgroundFineShardAdmissions.RefreshCursor, Accepted.PublicationInputs ? Accepted.PublicationInputs->FineShards.Num() : 0,
+		UE_LOG(LogTemp, Display, TEXT("Voxel Fine admission scan: total=%d scanned=%llu attempts=%llu eventAttempts=%llu readyQueue=%d capacityQueue=%d cursor=%d/%d remaining=%d/%d pendingNew=%d/%d"),
+			Accepted.PublicationInputs ? Accepted.PublicationInputs->FineShards.Num() : 0,
 			FineShardAdmissionScans, FineShardAdmissionAttempts, FineShardReadyAttempts, FineShardReadyCount, FineShardWorkQueues[0].Slots.Num(),
-			CriticalFineShardAdmissions.DiscoveryCursor, BackgroundFineShardAdmissions.DiscoveryCursor,
+			CriticalFineShardAdmissions.ScanCursor, BackgroundFineShardAdmissions.ScanCursor,
+			CriticalFineShardAdmissions.Remaining, BackgroundFineShardAdmissions.Remaining,
 			CriticalFineShardAdmissions.Pending.Num(), BackgroundFineShardAdmissions.Pending.Num());
 	}
 #endif
@@ -1933,15 +2008,64 @@ void FVoxelViewManager::CancelStaleViewTasks()
 			if (Stamp.Section.X == MIN_int32 && Stamp.Section.Y == 1) return !GetInputRoot().FinePagePlan.Pages.Contains({Stamp.ViewKey.Coordinate, Stamp.ViewKey.Level});
 			return !GetInputRoot().FineWanted.Contains(Stamp.Section);
 		case EVoxelTaskKind::BuildSurface:
+			if (!IsRepresentationStampCurrent(Stamp)) return true;
+			[[fallthrough]];
 		case EVoxelTaskKind::BuildWater:
 			return !GetInputRoot().SurfaceWanted.Contains(Stamp.SurfaceKey) || !GetViewInterest().FindGeometry(Stamp.SurfaceKey) ||
 				   (!Stamp.bHasGeometryIdentity || *GetViewInterest().FindGeometry(Stamp.SurfaceKey) != Stamp.GeometryIdentity);
 		case EVoxelTaskKind::BuildMacro:
-			return !GetInputRoot().MacroWanted.Contains(Stamp.MacroKey) || !GetViewInterest().FindGeometry(Stamp.MacroKey) ||
+			return !IsRepresentationStampCurrent(Stamp) || !GetInputRoot().MacroWanted.Contains(Stamp.MacroKey) || !GetViewInterest().FindGeometry(Stamp.MacroKey) ||
 				   (!Stamp.bHasGeometryIdentity || *GetViewInterest().FindGeometry(Stamp.MacroKey) != Stamp.GeometryIdentity);
 		default: return false;
 		}
 	});
+}
+
+bool FVoxelViewManager::UsesClippedCoarsePages() const
+{
+	const UWorld* World = OriginalWorld.Get();
+	return World && World->GetNetMode() == NM_Standalone;
+}
+
+TArray<FIntRect> FVoxelViewManager::GetRequestedCoarseColumns(const FVoxelTerrainSpatialKey& InKey) const
+{
+	VoxelCoarseFootprint::FDisks Disks[2];
+	VoxelCoarseFootprint::Gather(GetViewInterest(), Disks);
+	return CollectPartialCoarseColumns(InKey, Disks[VoxelStreamingGeometry::CoarseStageIndex(InKey.Representation)]);
+}
+
+void FVoxelViewManager::RefreshCoarseFootprint(const FVoxelTerrainSpatialKey& InKey)
+{
+	if (!UsesClippedCoarsePages()) return;
+	const FIntPoint Coordinate(InKey.Coordinate.X, InKey.Coordinate.Y);
+	const FVoxelSurfaceTileKey SurfaceKey{Coordinate, InKey.Level};
+	const FVoxelMacroTileKey MacroKey{Coordinate, InKey.Level};
+	const bool bSurface = InKey.Representation == EVoxelTerrainRepresentation::Surface;
+	const auto Surface = bSurface ? SurfaceData.FindRef(SurfaceKey) : nullptr;
+	const auto Macro = bSurface ? nullptr : MacroData.FindRef(MacroKey);
+	if (Surface || Macro)
+	{
+		const auto& Unsampled = Surface ? Surface->UnsampledColumns : Macro->UnsampledColumns;
+		if (Unsampled.IsEmpty()) return;
+		const auto Requested = GetRequestedCoarseColumns(InKey);
+		if (!Requested.IsEmpty() && !Unsampled.ContainsByPredicate([&](const FIntRect& Missing)
+		{
+			return Requested.ContainsByPredicate([&](const FIntRect& Required) { return Required.Intersect(Missing); });
+		})) return;
+	}
+	// 内容版本与网络空间键不动。新的采样需求使用新任务令牌，已呈现的网格继续参与交接。
+	RepresentationAttempts.Remove(InKey);
+	if (bSurface)
+	{
+		SurfaceRevisions.Remove(SurfaceKey);
+		SurfaceReady.Remove(SurfaceKey);
+	}
+	else
+	{
+		MacroRevisions.Remove(MacroKey);
+		MacroReady.Remove(MacroKey);
+	}
+	bTerrainBuildStageDirty = true;
 }
 
 void FVoxelViewManager::LogRepresentationState(const TConstArrayView<FVector> InObservers)
@@ -1963,6 +2087,13 @@ void FVoxelViewManager::LogRepresentationState(const TConstArrayView<FVector> In
 		Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Surface) : 0,
 		Presented ? Presented->GetCoarseOwnerCount(EVoxelFineOwnerKind::Macro) : 0,
 		StatisticsInputRevision, StatisticsInputPhase, StatisticsInputCursor);
+	int32 RetiringPages[5] = {};
+	for (const FVoxelPublishGroupKey& Key : RetirementQueue)
+	{
+		if (Key.Representation < UE_ARRAY_COUNT(RetiringPages)) ++RetiringPages[Key.Representation];
+	}
+	UE_LOG(LogTemp, Display, TEXT("Voxel retirement queue: finePages=%d fineSections=%d middle=%d macro=%d active=%d"),
+		RetiringPages[0], RetiringPages[4], RetiringPages[2], RetiringPages[3], RetirementContinuation.IsValid());
 	UE_LOG(LogTemp, Display, TEXT("Voxel prepared data: readyBytes=%llu pendingBytes=%llu initialQueueLimit=%llu"),
 		PreparedDataBytes, PendingDataBytes, GetInputRoot().bInitialLayout ? GeometryResources.Limits.ResidentBytes : 0);
 	UE_LOG(LogTemp, Display, TEXT("Voxel resource grants: Geometry Input=%llu Working=%llu Staged=%llu Resident=%llu Overlap=%llu Facts Input=%llu Working=%llu Staged=%llu Resident=%llu Overlap=%llu"),
@@ -2165,6 +2296,11 @@ void FVoxelViewManager::MergeCoverageRect(TArray<FVoxelCoverageRect>& InOutRects
 	{
 		check(Existing.IsValid());
 	}
+	const auto Contains = [](const FVoxelCoverageRect& Outer, const FVoxelCoverageRect& Inner)
+	{
+		return Outer.Min.X <= Inner.Min.X && Outer.Min.Y <= Inner.Min.Y &&
+			Outer.Max.X >= Inner.Max.X && Outer.Max.Y >= Inner.Max.Y;
+	};
 	int32 FirstMerged = INDEX_NONE;
 	bool bMergedAny;
 	do
@@ -2177,6 +2313,10 @@ void FVoxelViewManager::MergeCoverageRect(TArray<FVoxelCoverageRect>& InOutRects
 			{
 				continue;
 			}
+			// 弯曲的交接带不能合成包围矩形，否则会冻结两段之间无变化的地形。
+			const bool bSharedXSpan = Merged.Min.X == Existing.Min.X && Merged.Max.X == Existing.Max.X;
+			const bool bSharedYSpan = Merged.Min.Y == Existing.Min.Y && Merged.Max.Y == Existing.Max.Y;
+			if (!bSharedXSpan && !bSharedYSpan && !Contains(Merged, Existing) && !Contains(Existing, Merged)) continue;
 			Merged.Min.X = FMath::Min(Merged.Min.X, Existing.Min.X);
 			Merged.Min.Y = FMath::Min(Merged.Min.Y, Existing.Min.Y);
 			Merged.Max.X = FMath::Max(Merged.Max.X, Existing.Max.X);
@@ -2823,6 +2963,7 @@ bool FVoxelViewManager::TryResetForWorldStop(FString& OutError)
 		FineEnclosedProofAccepted = 0;
 		FineShardReadyAttempts = 0;
 		FineShardPresentationCursor = 0;
+		ConsecutiveFineMovementPreparations = 0;
 		check(TaskOwnerIncarnation != MAX_uint64);
 		++TaskOwnerIncarnation;
 		CoverageIndexRetries.Empty();
@@ -3463,11 +3604,18 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 
 	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("BuildStorage"));
 	MeshAdmissionStage = TEXT("BuildStorage");
+	TArray<FIntRect> RequestedColumns;
+	if (bDataOnly && UsesClippedCoarsePages())
+	{
+		RequestedColumns = GetRequestedCoarseColumns(Geometry.Key);
+		PreserveSampledCoarseColumns(SurfaceData.FindRef(InKey).Get(), RequestedColumns);
+	}
 	const auto BuildStorage = CreateCoarseBuildStorage(Scheduler, Request, Geometry,
         VoxelBoundedAllocation::WorkerSharedBytes<FVoxelHeightfieldPageBuild>() +
         VoxelBoundedAllocation::WorkerSharedBytes<FVoxelHeightfieldPageMesh>() +
         VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldMeshEstimate>() +
-        VoxelBoundedAllocation::WorkerSharedBytes<FRepresentationOverlayRead>(), 1, bDataOnly ? 2 : 1);
+        VoxelBoundedAllocation::WorkerSharedBytes<FRepresentationOverlayRead>() +
+		(RequestedColumns.IsEmpty() ? 0 : VoxelBoundedAllocation::ArrayBytes<FIntRect>(4096)), 1, bDataOnly ? 2 : 1);
     if (!BuildStorage) return false;
 	BuildStorage->WorkingCapacityBytes = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
 	const uint64 GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
@@ -3479,7 +3627,7 @@ bool FVoxelViewManager::RequestSurface(const FVoxelSurfaceTileKey& InKey, const 
 		PageBuild = VoxelBoundedAllocation::MakeWorkerShared<FVoxelHeightfieldPageBuild>(BuildStorage->MetadataLease);
 		FString Error;
 		MeshEstimate = VoxelBoundedAllocation::MakeWorkerShared<FHeightfieldMeshEstimate>(BuildStorage->MetadataLease);
-		if (!PageBuild->Initialize(Geometry, Error) || (!bInitialData && !MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)))
+		if (!PageBuild->Initialize(Geometry, Error, RequestedColumns) || (!bInitialData && !MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)))
 		{
 			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
 			return false;
@@ -3853,11 +4001,18 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 	}
 	Request.InputBytes = Prepared ? Prepared->ResultBytes() : OverlayCapture.AllocatedBytes();
 	if (bDataOnly) RecordDataAdmissionGate(Request.Stamp, TEXT("BuildStorage"));
+	TArray<FIntRect> RequestedColumns;
+	if (bDataOnly && UsesClippedCoarsePages())
+	{
+		RequestedColumns = GetMacroSamplingColumns(Geometry.Key, GetViewInterest(), Module.GetViewSettings());
+		PreserveSampledCoarseColumns(MacroData.FindRef(InKey).Get(), RequestedColumns);
+	}
 	const auto BuildStorage = CreateCoarseBuildStorage(Scheduler, Request, Geometry,
         VoxelBoundedAllocation::WorkerSharedBytes<FVoxelHeightfieldPageBuild>() +
         VoxelBoundedAllocation::WorkerSharedBytes<FVoxelHeightfieldPageMesh>() +
         VoxelBoundedAllocation::WorkerSharedBytes<FHeightfieldMeshEstimate>() +
-        VoxelBoundedAllocation::WorkerSharedBytes<FRepresentationOverlayRead>(), 1, bDataOnly ? 2 : 1);
+        VoxelBoundedAllocation::WorkerSharedBytes<FRepresentationOverlayRead>() +
+		(RequestedColumns.IsEmpty() ? 0 : VoxelBoundedAllocation::ArrayBytes<FIntRect>(4096)), 1, bDataOnly ? 2 : 1);
     if (!BuildStorage) return false;
 	BuildStorage->WorkingCapacityBytes = uint64(Module.GetViewSettings().Fine.MaximumMeshPieceMegabytes) * 1024 * 1024;
 	const uint64 GeometryLimit = uint64(Module.GetViewSettings().Fine.MaximumShardGeometryMegabytes) * 1024 * 1024;
@@ -3869,7 +4024,7 @@ bool FVoxelViewManager::RequestMacro(const FVoxelMacroTileKey& InKey, const int3
 		PageBuild = VoxelBoundedAllocation::MakeWorkerShared<FVoxelHeightfieldPageBuild>(BuildStorage->MetadataLease);
 		FString Error;
 		MeshEstimate = VoxelBoundedAllocation::MakeWorkerShared<FHeightfieldMeshEstimate>(BuildStorage->MetadataLease);
-		if (!PageBuild->Initialize(Geometry, Error) || (!bInitialData && !MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)))
+		if (!PageBuild->Initialize(Geometry, Error, RequestedColumns) || (!bInitialData && !MeshEstimate->Counter.Initialize(Geometry, Error, 0, true, BuildStorage->WorkingCapacityBytes, GeometryLimit)))
 		{
 			Scheduler.ObserveDemand(Request.Kind, Request.Stamp, EVoxelTaskBlockReason::Oversized);
 			return false;

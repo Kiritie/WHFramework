@@ -42,11 +42,11 @@ namespace
 		if (Kind == EVoxelGenerationPlanKind::HydrologyTopology) return 0;
 		if (Kind == EVoxelGenerationPlanKind::Hydrology)
 		{
-			// A coverage step reports its core topology tiles together, or a single water profile.
+			// Topology and water profiles are requested in separate steps.
 			FIntPoint First, Last;
 			int32 Count = 0;
-			return FVoxelGenerationPlanCache::GetCoverageTopologyRange(Dependency.HydrologyKey, Settings, First, Last, Count)
-				? FMath::Max(1, Count) : 1;
+			FVoxelGenerationPlanCache::GetCoverageTopologyRange(Dependency.HydrologyKey, Settings, First, Last, Count);
+			return FMath::Max(FVoxelGenerationPlanCache::MaximumCoverageProfileBatch, Count);
 		}
 		return IsHydrologyRegionFact(Kind) ? FVoxelHydrologyMacroInput::MaximumRegionInputTiles : MaximumHydrologyDependencies;
 	}
@@ -1051,10 +1051,12 @@ int32 FVoxelGenerationPlanCoordinator::AdvancePendingAdmissions(const double InD
 				{
 					Visited += Batched - 1;
 					if (Storage != CapturedStorage) break;
+					EnqueueBatch.DispatchInitialWave(InDeadline);
+					if (Storage != CapturedStorage) break;
 					continue;
 				}
 			}
-			Queue(Dependency, State);
+			const bool bQueued = Queue(Dependency, State);
 			// Enqueue 可以触发外部回调，旧槽引用不能跨越它继续使用。
 			if (Storage != CapturedStorage || !Storage || Storage->Owner != this)
 			{
@@ -1065,6 +1067,11 @@ int32 FVoxelGenerationPlanCoordinator::AdvancePendingAdmissions(const double InD
 				(Current->PendingRequest.IsSet() || (Current->State == EVoxelPlanDependencyState::Missing && Current->bAttemptPendingAdmission)))
 			{
 				LinkPendingAdmission(Storage->States.FindChecked(Dependency));
+			}
+			if (bQueued)
+			{
+				EnqueueBatch.DispatchInitialWave(InDeadline);
+				if (Storage != CapturedStorage) break;
 			}
 		}
 	}

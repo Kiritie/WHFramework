@@ -60,6 +60,23 @@ bool FVoxelCoverageDrainProgressTest::RunTest(const FString& InParameters)
 	TestTrue(TEXT("排空等待不丢弃后续覆盖需求"), Manager.bCoverageDirty);
 	Manager.Reset();
 	TestFalse(TEXT("重置撤销旧世界的排空等待"), Manager.bCoverageDrainPending);
+
+	TArray<FVoxelCoverageRect> Coverage;
+	Manager.MergeCoverageRect(Coverage, {FIntPoint(0, 0), FIntPoint(256, 128)});
+	Manager.MergeCoverageRect(Coverage, {FIntPoint(128, 64), FIntPoint(256, 256)});
+	TestEqual(TEXT("相交的两段边缘保留精确的矩形并集"), Coverage.Num(), 2);
+	Manager.bActiveCoverageFull = false;
+	Manager.ActiveDirtyCoverageRects = MoveTemp(Coverage);
+	Manager.CoverageContinuation = BuildCoverage();
+	TestFalse(TEXT("拐角外的无变化区域可以继续提交"),
+		Manager.ShouldDeferCoverage({FIntPoint(16, 208), FIntPoint(32, 224)}));
+	TestTrue(TEXT("相交边缘继续等待当前覆盖事务"),
+		Manager.ShouldDeferCoverage({FIntPoint(144, 208), FIntPoint(160, 224)}));
+	Manager.Reset();
+
+	Manager.MergeCoverageRect(Coverage, {FIntPoint(0, 0), FIntPoint(128, 128)});
+	Manager.MergeCoverageRect(Coverage, {FIntPoint(128, 0), FIntPoint(256, 128)});
+	TestEqual(TEXT("对齐的边缘仍合并为一个连续区域"), Coverage.Num(), 1);
 	return true;
 }
 

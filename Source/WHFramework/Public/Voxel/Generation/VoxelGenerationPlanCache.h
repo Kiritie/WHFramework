@@ -238,6 +238,7 @@ public:
 		const FVoxelGenerationRuntimeConfig& InConfig, uint64 InGeneration,
 		const TAtomic<bool>& InCancel, const TAtomic<bool>& InBatchCancel);
 
+	static constexpr int32 MaximumCoverageProfileBatch = 16;
 	static bool GetCoverageTopologyRange(const FVoxelHydrologyRegionKey& InKey, const FVoxelGenerationSettings& InSettings,
 		FIntPoint& OutFirst, FIntPoint& OutLast, int32& OutCount);
 

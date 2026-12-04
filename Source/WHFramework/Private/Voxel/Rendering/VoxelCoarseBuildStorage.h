@@ -329,6 +329,8 @@ private:
 			AddArray(InData.Biome);
 			AddArray(InData.Flags);
 			AddArray(InData.DistantCells);
+			AddArray(InData.SampledShards);
+			AddArray(InData.UnsampledColumns);
 		}
 
 		void AddAllocations(const FVoxelWaterSurfaceTileData& InData)
@@ -349,6 +351,8 @@ private:
 			AddArray(InData.ForestCoverage);
 			AddArray(InData.LargeStructures);
 			AddArray(InData.DistantCells);
+			AddArray(InData.SampledShards);
+			AddArray(InData.UnsampledColumns);
 		}
 
 		template<typename ElementType>

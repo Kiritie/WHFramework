@@ -27,6 +27,7 @@ public:
     int32 SampleSurfaceHeight(int32 InX, int32 InY, FVoxelTerrainNoiseBatch& InNoise) const;
     FVoxelTerrainHeightLandformSample SampleHeightAndLandform(int32 InX, int32 InY) const;
     FVoxelMacroTerrainSample SampleMacro(int32 InX, int32 InY) const;
+    FVoxelMacroTerrainSample SampleMacro(int32 InX, int32 InY, FVoxelTerrainHeightBatch& InHeights) const;
     FVoxelMacroTerrainSample SampleMacro(int32 InX, int32 InY, const FVoxelClimateSample& InClimate,
         FVoxelTerrainHeightBatch* InHeights = nullptr) const;
     FVoxelLandformSample SampleLandform(int32 InX, int32 InY) const;

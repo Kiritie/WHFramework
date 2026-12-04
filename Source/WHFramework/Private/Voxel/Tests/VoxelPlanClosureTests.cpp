@@ -720,7 +720,7 @@ bool FVoxelPlanCaptureCapacityTest::RunTest(const FString& InParameters)
 	const FVoxelGenerationBounds Bounds{FIntVector(-16, 0, 0), FIntVector(0, 16, 16)};
 	FVoxelGenerationPlanDependencyCapture Capture;
 	FString Error;
-	if (!TestTrue(TEXT("原采集入口接受带租约的完整闭包"), Coordinator.GatherForBounds(Bounds, Consumer, Capture, Error))) return false;
+	if (!TestTrue(TEXT("原采集入口接受带租约的范围依赖"), Coordinator.GatherForBounds(Bounds, Consumer, Capture, Error))) return false;
 	TestTrue(TEXT("输出 backing 由原 Input 账本租约持有"), Capture.Lease && Capture.Values.GetAllocatedSize() <= Capture.Lease->Bytes());
 	const auto* AcceptedData = Capture.Values.GetData();
 	const int32 AcceptedCount = Capture.Values.Num();
@@ -729,13 +729,25 @@ bool FVoxelPlanCaptureCapacityTest::RunTest(const FString& InParameters)
 	if (!FVoxelGenerationQuery::GetPlanKeyRanges(Bounds, Config->Recipe->Settings, Ranges, Error)) return false;
 	TestEqual(TEXT("负坐标规划起点向负无穷取整"), Ranges.TileMin.X, -2);
 	TestEqual(TEXT("半开上界在零处不加入原边界外瓦片"), Ranges.TileMax.X, 0);
+	bool bHasHydrologyCoverage = false;
 	for (const auto& Fact : Capture.Values)
 	{
+		bHasHydrologyCoverage |= Fact.Kind == EVoxelGenerationPlanKind::Hydrology;
 		FVoxelGenerationPlanDependencyCapture Reads;
 		if (!Coordinator.GatherPrerequisites(Fact, Reads, Error)) return false;
 		for (const auto& Read : Reads.Values)
-			TestTrue(TEXT("每个真实事实的全部读取位于公开捕获内"), Capture.Values.Contains(Read));
+		{
+			if (Fact.Kind == EVoxelGenerationPlanKind::Hydrology)
+			{
+				TestFalse(TEXT("范围捕获由覆盖键引用水文分区，避免展开每个覆盖键的底层依赖"), Capture.Values.Contains(Read));
+			}
+			else
+			{
+				TestTrue(TEXT("非水文覆盖事实的直接读取位于范围捕获内"), Capture.Values.Contains(Read));
+			}
+		}
 	}
+	TestTrue(TEXT("范围捕获包含水文覆盖键"), bHasHydrologyCoverage);
 	const auto CheckPreserved = [&]
 	{
 		TestTrue(TEXT("拒收保留同一已接受正文地址"), Capture.Values.GetData() == AcceptedData);
