@@ -35,7 +35,7 @@ struct WHFRAMEWORK_API FVoxelFineOverlayVersionProof
 {
 	uint64 WorldEpoch = 0;
 	FGuid DirectoryEpoch;
-	TMap<FIntVector, uint64> RegionSequences;
+	TMap<FIntVector, TOptional<uint64>> RegionSequences;
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> ResourceLease;
 };
 
@@ -65,7 +65,7 @@ struct WHFRAMEWORK_API FVoxelFineOverlayCapture
 	FVoxelOverlaySnapshotSet Resident;
 	TMap<FIntVector, uint64> ContentRevisions;
 	FGuid ReplicaDirectoryEpoch;
-	TMap<FIntVector, uint64> ReplicaRegionSequences;
+	TMap<FIntVector, TOptional<uint64>> ReplicaRegionSequences;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> VersionProof;
 	TArray<FVoxelRegionReadView> Reads;
 	TSharedPtr<const IVoxelFineOverlayReadLeaseSet, ESPMode::ThreadSafe> ReadLeaseSet;
@@ -82,7 +82,7 @@ struct WHFRAMEWORK_API FVoxelFineOverlayReadResult
 	FVoxelGenerationBounds Bounds;
 	TMap<FIntVector, uint64> ContentRevisions;
 	FGuid ReplicaDirectoryEpoch;
-	TMap<FIntVector, uint64> ReplicaRegionSequences;
+	TMap<FIntVector, TOptional<uint64>> ReplicaRegionSequences;
 	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> VersionProof;
 	TSharedPtr<const FVoxelOverlaySnapshotSet, ESPMode::ThreadSafe> Snapshot;
 	TSharedPtr<const IVoxelFineOverlayReadLeaseSet, ESPMode::ThreadSafe> ReadLeaseSet;

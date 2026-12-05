@@ -1243,7 +1243,8 @@ bool UVoxelModule::CaptureCollisionReceipt(const FIntVector& InSection, FVoxelPh
 void UVoxelModule::NotifyCollisionChanged(const FIntVector& InSection)
 {
 	check(IsInGameThread());
-	if (GetWorld() && GetWorld()->GetNetMode() != NM_Standalone && IsCollisionReady(InSection))
+	// 联机权威端的已驻留区段会被稍后加入的玩家复用，后续仍可能需要原始方块构建碰撞和边界。
+	if (GetWorld() && GetWorld()->GetNetMode() == NM_Client && IsCollisionReady(InSection))
 		Runtime->ReleaseMaterializedBase(InSection);
 	if (ViewManager) ViewManager->OnCollisionChanged(InSection);
 	if (NavigationPresenter) NavigationPresenter->InvalidateSection(InSection);
@@ -1253,6 +1254,8 @@ void UVoxelModule::NotifyCollisionChanged(const FIntVector& InSection)
 void UVoxelModule::ReleaseFineVoxelBase(const FIntVector& InSection)
 {
 	if (!Runtime || !ViewManager || !GetWorld()) return;
+	const ENetMode NetMode = GetWorld()->GetNetMode();
+	if (NetMode == NM_DedicatedServer || NetMode == NM_ListenServer) return;
 	bool bExpected = false;
 	if (IsCollisionReady(InSection) || ViewManager->IsFineGeometryPrepared(InSection) ||
 		ViewManager->FindFineCollisionGeometry(InSection, bExpected))
@@ -2539,9 +2542,20 @@ bool UVoxelModule::RequestRemoteRepresentation(
 		if (!Controller && Pawn) Controller = Cast<APlayerController>(Pawn->GetController());
 		if (!Controller || !Controller->IsLocalController() || Controller->GetWorld() != World) continue;
 		UVoxelModuleNetworkComponent* Network = Controller->FindComponentByClass<UVoxelModuleNetworkComponent>();
-		AActor* Observer = Network ? Network->GetAuthorizedObserver() : nullptr;
-		if (!Network || !Network->IsSessionReady() || !Observer || Observer->GetWorld() != World || Observer->GetActorLocation().ContainsNaN() ||
-			!UVoxelModuleNetworkComponent::IsRepresentationInRangeForView(Observer->GetActorLocation() / BlockSize(), InType, Bounds, GetViewSettings().DefaultSourceView)) continue;
+		if (!Network || !Network->IsSessionReady()) continue;
+		const AActor* Observer = Network->GetAuthorizedObserver();
+		// 建角前 Pawn 尚未生成。客户端用本地控制器已接纳的出生源选路，服务端仍按自己的观察者校验范围。
+		const bool bInitialSpawnSource = SourceOwner == Controller && Source.Purpose == EVoxelStreamingSourcePurpose::InitialSpawn;
+		if (Observer)
+		{
+			if (Observer->GetWorld() != World || Observer->GetActorLocation().ContainsNaN() ||
+				!UVoxelModuleNetworkComponent::IsRepresentationInRangeForView(Observer->GetActorLocation() / BlockSize(),
+					InType, Bounds, GetViewSettings().DefaultSourceView)) continue;
+		}
+		else if (!bInitialSpawnSource)
+		{
+			continue;
+		}
 		Candidates.Add({TWeakObjectPtr<UVoxelModuleNetworkComponent>(Network), Source.GetSchedulingPriority(), Source.RegistrationOrder, Pair.Key});
 	}
 	Candidates.Sort([](const FCandidate& A, const FCandidate& B)

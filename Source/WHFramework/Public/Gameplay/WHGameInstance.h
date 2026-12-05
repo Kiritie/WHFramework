@@ -8,11 +8,14 @@
 #include "SaveGame/SaveGameLoadSnapshot.h"
 #include "SaveGame/SaveGameLocalContext.h"
 #include "SaveGame/SaveOperationTypes.h"
+#include "Widget/WidgetMountTypes.h"
 #include "WHGameInstance.generated.h"
 
 class USaveGameModule;
 class UModuleBase;
 class ULocalPlayer;
+class UUserWidgetBase;
+class UWidgetModule;
 class FInventoryClientReceiptLedger;
 
 /**
@@ -34,6 +37,8 @@ public:
 	virtual void Init() override;
 
 	virtual void Shutdown() override;
+
+	virtual bool RemoveLocalPlayer(ULocalPlayer* ExistingPlayer) override;
 
 	UModuleBase* FindModuleByClass(TSubclassOf<UModuleBase> InClass) const;
 
@@ -85,6 +90,12 @@ protected:
 	TArray<TObjectPtr<UModuleBase>> ModuleTemplates;
 
 private:
+	friend class UWidgetModule;
+	void ReleaseGameScreenWidgets(ULocalPlayer* InPlayer = nullptr);
+
+	UPROPERTY(Transient)
+	TMap<FScreenWidgetKey, TObjectPtr<UUserWidgetBase>> GameScreenWidgets;
+
 	bool bPrimaryInputProfileClaimed = false;
 	TMap<TWeakObjectPtr<ULocalPlayer>, TSharedPtr<FInventoryClientReceiptLedger, ESPMode::ThreadSafe>> InventoryReceiptLedgers;
 	UPROPERTY(Transient)

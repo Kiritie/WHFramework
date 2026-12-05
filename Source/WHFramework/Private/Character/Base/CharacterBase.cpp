@@ -366,6 +366,7 @@ FCameraTargetParams ACharacterBase::GetCameraTargetParams_Implementation() const
 
 void ACharacterBase::SetActorVisible_Implementation(bool bInVisible)
 {
+	const bool bVisibilityChanged = bVisible != bInVisible;
 	bVisible = bInVisible;
 	GetRootComponent()->SetVisibility(bInVisible, true);
 	TArray<AActor*> AttachedActors;
@@ -377,6 +378,15 @@ void ACharacterBase::SetActorVisible_Implementation(bool bInVisible)
 			ISceneActorInterface::Execute_SetActorVisible(Iter, bInVisible);
 		}
 	}
+	if (bVisibilityChanged && HasAuthority())
+	{
+		ForceNetUpdate();
+	}
+}
+
+void ACharacterBase::OnRep_SceneVisibility()
+{
+	Execute_SetActorVisible(this, bVisible);
 }
 
 bool ACharacterBase::IsUseControllerRotation() const
@@ -596,4 +606,5 @@ void ACharacterBase::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLi
 	DOREPLIFETIME(ACharacterBase, ActorID);
 	DOREPLIFETIME(ACharacterBase, Name);
 	DOREPLIFETIME(ACharacterBase, AssetID);
+	DOREPLIFETIME(ACharacterBase, bVisible);
 }

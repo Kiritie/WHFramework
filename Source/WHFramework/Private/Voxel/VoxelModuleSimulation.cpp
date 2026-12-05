@@ -185,10 +185,10 @@ bool UVoxelModule::ReviveSimulationSection(FVoxelSection& InSection, UVoxelScene
 	if (bSceneTransitionActive || !Runtime || Runtime->FindSection(Key) != &InSection ||
 		InSection.GetResourceIdentity() != InSection.SimulationIdentity || InSection.SimulationSaveRegion != &InRegion ||
 		InSection.SimulationSaveRegionId != InRegion.SceneInstanceId || !IsCollisionReady(Key) ||
-		(InRegion.bSceneFailed && !InRegion.bSceneSaveFailed)) return false;
+		InRegion.bSceneFailed) return false;
 	TGuardValue<bool> Transition(bSceneTransitionActive, true);
 	ReleaseSimulationSectionFromSave(InSection);
-	InRegion.bSceneFailed = InRegion.bSceneSaveFailed = false;
+	InRegion.bSceneSaveFailed = false;
 	InRegion.OnSectionActivated(Key);
 	if (NavigationPresenter && !NavigationPresenter->ActivateSection(Key))
 		RecordSimulationAdmissionFailure(InSection, NavigationPresenter->GetActivationAdmission());
@@ -229,7 +229,9 @@ void UVoxelModule::ApplySceneSaveReceipt(UVoxelSceneRegion& InRegion, const doub
 		if (Cut && Cut->RegionInstanceId == InRegion.SceneInstanceId && Required > InRegion.DurableSceneRevision &&
 			Cut->Revision >= Required)
 		{
-			InRegion.bSceneFailed = InRegion.bSceneSaveFailed = true;
+			// The restored region can still supply a new save cut. Keep the old pin
+			// until a matching durable receipt arrives or simulation needs it again.
+			InRegion.bSceneSaveFailed = true;
 		}
 	}
 	for (int32 Step = 0; Step < 16 && InRegion.SimulationSaveHead && FPlatformTime::Seconds() < InDeadline; ++Step)
@@ -255,7 +257,7 @@ void UVoxelModule::ApplySceneSaveReceipt(UVoxelSceneRegion& InRegion, const doub
 	}
 	if (InRegion.bSceneSaveFailed && !InRegion.SimulationSaveHead &&
 		(!InRegion.bIdleSaveWaiting || InRegion.DurableSceneRevision >= InRegion.SceneRevision))
-		InRegion.bSceneFailed = InRegion.bSceneSaveFailed = false;
+		InRegion.bSceneSaveFailed = false;
 }
 
 void UVoxelModule::RequestSceneDurableSave()

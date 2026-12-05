@@ -149,6 +149,7 @@ public:
 	void ReleaseMaterializedBase(const FIntVector& InSection);
 	const TSharedRef<const FVoxelShapeRegistry, ESPMode::ThreadSafe>& GetShapeRegistry() const { return Shapes; }
 	bool TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const;
+	bool TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState, FString& OutError) const;
 	bool TryIsFluid(const FIntVector& InPosition, bool& bOutFluid) const;
 	// 仅枚举可能与世界空间包围盒相交的 Custom 来源格；输出为调用方持有的临时内存。
 	EVoxelCustomSourceQuery GatherCustomSources(const FBox& InBounds, double InBlockSize,

@@ -5,9 +5,10 @@
 
 struct WHFRAMEWORK_API FVoxelWorldManifest
 {
-	static constexpr uint32 ProtocolVersion = 8;
+	static constexpr uint32 ProtocolVersion = 9;
 
 	FGuid WorldId;
+	uint32 ProjectGenerationVersion = 0;
 	uint32 GeneratorVersion =
 		FVoxelGenerationRecipe::
 			CurrentAlgorithmVersion;

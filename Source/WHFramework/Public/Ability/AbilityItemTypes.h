@@ -1,4 +1,5 @@
 #pragma once
+#include "GameFramework/Actor.h"
 
 #include "CoreMinimal.h"
 #include "ObjectPool/ObjectPoolModuleTypes.h"

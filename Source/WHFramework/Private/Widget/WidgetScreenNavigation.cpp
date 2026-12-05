@@ -6,6 +6,7 @@
 #include "WHFrameworkCoreStatics.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
+#include "Blueprint/GameViewportSubsystem.h"
 #include "Common/CommonModuleStatics.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
@@ -15,7 +16,9 @@
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
+#include "Gameplay/WHGameInstance.h"
 #include "Engine/World.h"
+#include "UObject/ObjectKey.h"
 #include "Widget/Screen/WidgetMountSlot.h"
 #include "Widget/WidgetParameterHelpers.h"
 
@@ -32,6 +35,20 @@ bool UWidgetModule::MountUserWidget(APlayerController* InPlayer, UUserWidgetBase
 	const FGameplayTag ParentWidgetTag = InConfig.ResolveParentWidgetTag();
 	if(!ParentWidgetTag.IsValid())
 	{
+		if (InConfig.CreationScope == EScreenWidgetCreationScope::Game)
+		{
+			UGameViewportSubsystem* Viewport = UGameViewportSubsystem::Get();
+			if (!Viewport) return false;
+			FGameViewportWidgetSlot Slot = Viewport->GetWidgetSlot(InWidget);
+			Slot.ZOrder = InConfig.ZOrder;
+			Slot.bAutoRemoveOnWorldRemoved = false;
+			if (Viewport->IsWidgetAdded(InWidget))
+			{
+				Viewport->SetWidgetSlot(InWidget, Slot);
+				return true;
+			}
+			return Viewport->AddWidgetForPlayer(InWidget, ResolveLocalPlayer(InPlayer), Slot);
+		}
 		return InWidget->AddToPlayerScreen(InConfig.ZOrder);
 	}
 
@@ -69,11 +86,20 @@ bool UWidgetModule::MountUserWidget(APlayerController* InPlayer, UUserWidgetBase
 			ensureEditorMsgf(false, FString::Printf(TEXT("Failed to mount widget %s: mount target in parent %s already contains %s."), *WidgetTag.ToString(), *ParentWidgetTag.ToString(), *GetNameSafe(ContentWidget->GetContent())), EDC_Widget, EDV_Error);
 			return false;
 		}
-		ContentWidget->SetContent(InWidget);
+		if (InWidget->GetParent() != MountPanel)
+		{
+			UnMountUserWidget(InWidget);
+			ContentWidget->SetContent(InWidget);
+		}
 	}
 	else if(UCanvasPanel* CanvasPanel = Cast<UCanvasPanel>(MountPanel))
 	{
-		UCanvasPanelSlot* CanvasSlot = CanvasPanel->AddChildToCanvas(InWidget);
+		UCanvasPanelSlot* CanvasSlot = Cast<UCanvasPanelSlot>(InWidget->Slot);
+		if (InWidget->GetParent() != CanvasPanel)
+		{
+			UnMountUserWidget(InWidget);
+			CanvasSlot = CanvasPanel->AddChildToCanvas(InWidget);
+		}
 		if(!CanvasSlot)
 		{
 			return false;
@@ -83,10 +109,14 @@ bool UWidgetModule::MountUserWidget(APlayerController* InPlayer, UUserWidgetBase
 		CanvasSlot->SetOffsets(InConfig.Offsets);
 		CanvasSlot->SetAlignment(InConfig.Alignment);
 	}
-	else if(!MountPanel->AddChild(InWidget))
+	else if(InWidget->GetParent() != MountPanel)
 	{
-		ensureEditorMsgf(false, FString::Printf(TEXT("Failed to add widget %s to parent %s panel %s."), *WidgetTag.ToString(), *ParentWidgetTag.ToString(), *GetNameSafe(MountPanel)), EDC_Widget, EDV_Error);
-		return false;
+		UnMountUserWidget(InWidget);
+		if (!MountPanel->AddChild(InWidget))
+		{
+			ensureEditorMsgf(false, FString::Printf(TEXT("Failed to add widget %s to parent %s panel %s."), *WidgetTag.ToString(), *ParentWidgetTag.ToString(), *GetNameSafe(MountPanel)), EDC_Widget, EDV_Error);
+			return false;
+		}
 	}
 
 	InWidget->ParentWidget = ParentWidget;
@@ -107,10 +137,113 @@ void UWidgetModule::UnMountUserWidget(UUserWidgetBase* InWidget)
 	}
 }
 
+void UWidgetModule::DetachGameScreenWidgets(ULocalPlayer* InLocalPlayer)
+{
+	UWHGameInstance* GameInstance = GetWorld()->GetGameInstance<UWHGameInstance>();
+	if (!GameInstance) return;
+	TArray<FScreenWidgetKey> Keys;
+	for (const auto& Entry : UserWidgetByTag)
+	{
+		if (Entry.Value->bGameScreenWidget && (!InLocalPlayer || Entry.Key.LocalPlayer == InLocalPlayer))
+		{
+			Keys.Add(Entry.Key);
+		}
+	}
+	for (const FScreenWidgetKey& Key : Keys)
+	{
+		TObjectPtr<UUserWidgetBase> Widget;
+		if (!UserWidgetByTag.RemoveAndCopyValue(Key, Widget)) continue;
+		UnregisterTickableWidget(Widget);
+		Widget->OnClosed.RemoveAll(this);
+		FScreenWidgetKey ParentKey = Key;
+		ParentKey.WidgetTag = Key.WidgetTag.RequestDirectParent();
+		if (Widget->ParentWidget && Widget->ParentWidget != GameInstance->GameScreenWidgets.FindRef(ParentKey).Get())
+		{
+			UnMountUserWidget(Widget);
+		}
+		Widget->DetachScreenWorld();
+		UE_LOG(LogTemp, Display, TEXT("Game screen widget detached: tag=%s object=%u identity=%u viewport=%d visibility=%d world=%u"),
+			*Key.WidgetTag.ToString(), Widget->GetUniqueID(), GetTypeHash(FObjectKey(Widget.Get())),
+			Widget->IsInViewport(), static_cast<int32>(Widget->GetVisibility()), GetWorld()->GetUniqueID());
+	}
+}
+
+void UWidgetModule::ReleaseGameScreenWidget(const FScreenWidgetKey& InKey)
+{
+	UWHGameInstance* GameInstance = GetWorld()->GetGameInstance<UWHGameInstance>();
+	TObjectPtr<UUserWidgetBase> Widget;
+	if (GameInstance && GameInstance->GameScreenWidgets.RemoveAndCopyValue(InKey, Widget))
+	{
+		UnMountUserWidget(Widget);
+		Widget->OnDestroy(EObjectDespawnMode::Destroy);
+	}
+}
+
+void UWidgetModule::AdoptGameScreenWidgets(APlayerController* InPlayer, ULocalPlayer* InLocalPlayer)
+{
+	UWHGameInstance* GameInstance = GetWorld()->GetGameInstance<UWHGameInstance>();
+	if (!GameInstance) return;
+
+	TArray<FScreenWidgetKey> Keys;
+	for (const auto& Entry : GameInstance->GameScreenWidgets)
+	{
+		if (Entry.Key.LocalPlayer == InLocalPlayer) Keys.Add(Entry.Key);
+	}
+	// 标签层级决定挂载关系，先接收父级。
+	Keys.Sort([](const FScreenWidgetKey& Left, const FScreenWidgetKey& Right)
+	{
+		return Left.WidgetTag.GetTagName().LexicalLess(Right.WidgetTag.GetTagName());
+	});
+	for (const FScreenWidgetKey& Key : Keys)
+	{
+		UUserWidgetBase* Widget = GameInstance->GameScreenWidgets.FindRef(Key);
+		if (!Widget) continue;
+		const FScreenWidgetConfig* Config = GetUserWidgetConfig(Key.WidgetTag);
+		if (!Config || Config->CreationScope != EScreenWidgetCreationScope::Game ||
+			!Config->WidgetClass || !Widget->IsA(Config->WidgetClass))
+		{
+			ReleaseGameScreenWidget(Key);
+			continue;
+		}
+
+		if (InPlayer) UserWidgetByTag.Add(Key, Widget);
+	}
+	if (!InPlayer) return;
+	for (const FScreenWidgetKey& Key : Keys)
+	{
+		UUserWidgetBase* Widget = UserWidgetByTag.FindRef(Key);
+		if (!Widget) continue;
+		const FScreenWidgetConfig* Config = GetUserWidgetConfig(Key.WidgetTag);
+		const FGameplayTag ParentTag = Config->ResolveParentWidgetTag();
+		if (ParentTag.IsValid()) CreateUserWidgetByTag(InPlayer, ParentTag);
+		Widget->SetPlayerContext(FLocalPlayerContext(InPlayer));
+		if (!MountUserWidget(InPlayer, Widget, *Config))
+		{
+			UserWidgetByTag.Remove(Key);
+			ReleaseGameScreenWidget(Key);
+			continue;
+		}
+		RegisterTickableWidget(Widget);
+		Widget->AttachScreenWorld(InPlayer);
+		if (Config->WidgetType == EWidgetType::Temporary && Widget->IsWidgetOpened())
+		{
+			FWidgetMountContext Context;
+			Context.LocalPlayer = InLocalPlayer;
+			Context.ParentWidgetTag = ParentTag;
+			Context.SlotTag = Config->SlotTag;
+			ActiveTemporaryWidgets.Add(Context, Widget);
+		}
+		UE_LOG(LogTemp, Display, TEXT("Game screen widget adopted: tag=%s object=%u identity=%u viewport=%d visibility=%d world=%u"),
+			*Key.WidgetTag.ToString(), Widget->GetUniqueID(), GetTypeHash(FObjectKey(Widget)),
+			Widget->IsInViewport(), static_cast<int32>(Widget->GetVisibility()), GetWorld()->GetUniqueID());
+	}
+}
+
 UUserWidgetBase* UWidgetModule::CreateUserWidgetByTag(APlayerController* InPlayer, FGameplayTag InWidgetTag, const FParameter& InParam, TSubclassOf<UUserWidgetBase> InClass)
 {
 	if (!IsBusinessAdmissionOpen()) return nullptr;
-	if (!bPlayerWidgetsReady || !ResolveLocalPlayer(InPlayer)) return nullptr;
+	ULocalPlayer* LocalPlayer = ResolveLocalPlayer(InPlayer);
+	if (!bPlayerWidgetsReady || !LocalPlayer) return nullptr;
 	if(UUserWidgetBase* Existing = GetUserWidgetByTag(InPlayer, InWidgetTag))
 	{
 		return Existing;
@@ -134,19 +267,33 @@ UUserWidgetBase* UWidgetModule::CreateUserWidgetByTag(APlayerController* InPlaye
 	}
 
 	const TSubclassOf<UUserWidgetBase> SpawnClass = InClass ? InClass : Config->WidgetClass;
+	const bool bGameScoped = ConfigSnapshot.CreationScope == EScreenWidgetCreationScope::Game;
+	UWHGameInstance* GameInstance = bGameScoped ? GetWorld()->GetGameInstance<UWHGameInstance>() : nullptr;
+	if (bGameScoped && !ensureMsgf(GameInstance, TEXT("Game screen widgets require a WHGameInstance.")))
+	{
+		return nullptr;
+	}
+	if (!SpawnClass) return nullptr;
 	UObjectPoolModule* Pool = UObjectPoolModule::GetPtr(GetWorld());
-	UUserWidgetBase* Widget = SpawnClass && Pool
-		? Cast<UUserWidgetBase>(Pool->SpawnObject(SpawnClass.Get(), SpawnParam))
-		: nullptr;
+	UUserWidgetBase* Widget = bGameScoped
+		? CreateWidget<UUserWidgetBase>(InPlayer, SpawnClass)
+		: (Pool ? Cast<UUserWidgetBase>(Pool->SpawnObject(SpawnClass.Get(), SpawnParam)) : nullptr);
 	if(!Widget)
 	{
 		return nullptr;
 	}
 
 	Widget->WidgetTag = ConfigSnapshot.ResolveWidgetTag();
-	FScreenWidgetKey Key; Key.LocalPlayer = ResolveLocalPlayer(InPlayer); Key.WidgetTag = InWidgetTag;
-	if (!Key.LocalPlayer) return nullptr;
+	FScreenWidgetKey Key;
+	Key.LocalPlayer = LocalPlayer;
+	Key.WidgetTag = InWidgetTag;
 	UserWidgetByTag.Add(Key, Widget);
+	if (GameInstance)
+	{
+		Widget->bGameScreenWidget = true;
+		GameInstance->GameScreenWidgets.Add(Key, Widget);
+		IObjectPoolInterface::Execute_OnSpawn(Widget, SpawnParam);
+	}
 
 	Widget->OnCreate(SpawnParam);
 	Widget->Init(SpawnParam, false);
@@ -155,6 +302,7 @@ UUserWidgetBase* UWidgetModule::CreateUserWidgetByTag(APlayerController* InPlaye
 	if(!bMounted)
 	{
 		UserWidgetByTag.Remove(Key);
+		if (GameInstance) GameInstance->GameScreenWidgets.Remove(Key);
 		Widget->OnDestroy(EObjectDespawnMode::Destroy);
 		return nullptr;
 	}
@@ -410,8 +558,15 @@ bool UWidgetModule::DestroyUserWidgetByTag(APlayerController* InPlayer, FGamepla
 			}
 		}
 
-		UnMountUserWidget(Widget);
-		Widget->OnDestroy(InMode);
+		if (Widget->bGameScreenWidget)
+		{
+			ReleaseGameScreenWidget(Key);
+		}
+		else
+		{
+			UnMountUserWidget(Widget);
+			Widget->OnDestroy(InMode);
+		}
 
 		return true;
 	}

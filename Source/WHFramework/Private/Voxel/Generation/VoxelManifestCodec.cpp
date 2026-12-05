@@ -239,6 +239,8 @@ uint64 FVoxelManifestCodec::RecipeFingerprint(const FVoxelWorldManifest& InManif
 {
 	FVoxelByteWriter Writer(MaxBytes);
 	WriteGenerationIdentity(Writer, InManifest);
+	// 旧世界保留原始指纹，已存储的区段修改仍引用同一份基础地形。
+	if (InManifest.ProjectGenerationVersion != 0) Writer.U32(InManifest.ProjectGenerationVersion);
 	TArray<uint8> Bytes;
 	return Writer.Finish(Bytes) ? VoxelBinary::Hash(Bytes) : 0;
 }
@@ -269,6 +271,7 @@ bool FVoxelManifestCodec::Encode(
 	Writer.U64(InManifest.RegistryHash);
 	Writer.U64(InManifest.RecipeHash);
 	Writer.U64(InManifest.BaseSampleHash);
+	Writer.U32(InManifest.ProjectGenerationVersion);
 	return Writer.Finish(OutBytes);
 }
 
@@ -281,7 +284,9 @@ bool FVoxelManifestCodec::Decode(
 		return false;
 	}
 	FVoxelByteReader Reader(InBytes);
-	if (Reader.U32() != ManifestMagic || Reader.U32() != FVoxelWorldManifest::ProtocolVersion)
+	if (Reader.U32() != ManifestMagic) return false;
+	const uint32 Protocol = Reader.U32();
+	if (Protocol != 8 && Protocol != FVoxelWorldManifest::ProtocolVersion)
 	{
 		return false;
 	}
@@ -295,6 +300,7 @@ bool FVoxelManifestCodec::Decode(
 	Manifest.RegistryHash = Reader.U64();
 	Manifest.RecipeHash = Reader.U64();
 	Manifest.BaseSampleHash = Reader.U64();
+	if (Protocol >= 9) Manifest.ProjectGenerationVersion = Reader.U32();
 	FString Error;
 	if (!Reader.End() ||
 		!Manifest.WorldId.IsValid() ||

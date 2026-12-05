@@ -460,6 +460,7 @@ bool UVoxelModuleNetworkComponent::EnsureNetworkState(FString& OutError)
 FVoxelTerrainNetworkStatus UVoxelModuleNetworkComponent::GetTerrainNetworkStatus() const
 {
 	FVoxelTerrainNetworkStatus Status;
+	Status.ProtocolFailure = ProtocolFailure;
 	if (!OverlayNetwork) return Status;
 	const auto& State = *OverlayNetwork;
 	Status.bActive = true;
@@ -473,6 +474,10 @@ FVoxelTerrainNetworkStatus UVoxelModuleNetworkComponent::GetTerrainNetworkStatus
 	Status.bBuilding = State.bBuild || State.SnapshotBuildHead.IsValid();
 	Status.bEncoding = State.bEncode || State.SnapshotEncoder.IsValid() || State.DeltaEncoder.IsValid();
 	Status.bDecoding = State.bDecode || State.bEnvelopeDecode;
+	Status.bEnvelopeDecode = State.bEnvelopeDecode;
+	Status.bOverlayDecode = State.bDecode;
+	Status.bEnvelopeAwaitingApply = State.DecodedEnvelopeResult.IsSet();
+	Status.EnvelopeToken = State.EnvelopeHeadStamp.Token;
 	Status.bNeedsSnapshot = State.bNeedsSnapshot;
 	Status.bSnapshotTerminalFailure = State.bSnapshotTerminalFailure;
 	Status.SubscriptionAdmission = int32(State.SubscriptionAdmission.Admission);

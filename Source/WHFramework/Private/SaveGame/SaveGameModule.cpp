@@ -140,13 +140,7 @@ void USaveGameModule::OnInitialize()
 			return;
 		}
 	}
-	Storage = MakeUnique<FSaveGameStorage>(UserIndex, LocalSaveContext ? LocalSaveContext->GetStorageRoot() : FString());
-    Storage->EnsureRoot();
-    TArray<FString> RecoveryErrors;
-    Storage->RecoverPendingWorlds(RecoveryErrors);
-    for (const FString& Error : RecoveryErrors) UE_LOG(LogTemp, Warning, TEXT("世界分支恢复：%s"), *Error);
-	Storage->CleanupAllTempGenerations();
-	RestoreLastActiveSave();
+	InitializeStorage();
 	if (GameInstance) AdoptPendingSaveLoad(GameInstance->ConsumePendingSaveLoad());
 	UEventModuleStatics::SubscribeEvent<FEventGameExited>(this, &ThisClass::OnGameExited);
 }
@@ -275,7 +269,23 @@ void USaveGameModule::SetUserIndex(int32 InUserIndex)
 	if (!LocalSaveContext && GetWorld() && Cast<UWHGameInstance>(GetWorld()->GetGameInstance())) return;
 	DetachActiveSave();
 	UserIndex = InUserIndex;
-	Storage = MakeUnique<FSaveGameStorage>(UserIndex, LocalSaveContext ? LocalSaveContext->GetStorageRoot() : FString());
+	InitializeStorage();
+}
+
+bool USaveGameModule::ResolveWorldStorageRoot(FString& InOutRoot) const
+{
+	return true;
+}
+
+void USaveGameModule::InitializeStorage()
+{
+	FString Root = LocalSaveContext ? LocalSaveContext->GetStorageRoot() : FString();
+	if (!ResolveWorldStorageRoot(Root))
+	{
+		Storage.Reset();
+		return;
+	}
+	Storage = MakeUnique<FSaveGameStorage>(UserIndex, Root);
     Storage->EnsureRoot();
     TArray<FString> RecoveryErrors;
     Storage->RecoverPendingWorlds(RecoveryErrors);
@@ -1314,12 +1324,13 @@ FSaveOperationResult USaveGameModule::SaveProfile(FName ProfileName)
 	}
 	FSaveOperationResult Result;
 	{
+		const FSaveGameStorage Profiles(UserIndex, LocalSaveContext ? LocalSaveContext->GetStorageRoot() : Storage->GetRootDir());
 		TGuardValue<bool> Applying(bApplyingSaveCallbacks, true);
 		Setting->OnBeforeSaveData();
 		TArray<uint8> Bytes;
 		const bool bBuilt = Setting->BuildSaveFile(Bytes);
 		const bool bSaved = bBuilt &&
-			Storage->WriteBinaryAtomic(Storage->GetProfileModuleFilePath(ProfileName, Setting->GetModuleName()), Bytes);
+			Storage->WriteBinaryAtomic(Profiles.GetProfileModuleFilePath(ProfileName, Setting->GetModuleName()), Bytes);
 		Setting->OnAfterSaveData(bSaved);
 		Result = bSaved ? FSaveOperationResult::Success() :
 			FSaveOperationResult::Failed(bBuilt ? ESaveResultCode::WriteFailed : ESaveResultCode::CaptureFailed,
@@ -1345,7 +1356,8 @@ FSaveOperationResult USaveGameModule::LoadProfile(FName ProfileName)
 	{
 		return FSaveOperationResult::Failed(ESaveResultCode::ModuleMissing, FText::FromString(TEXT("Profile storage or SettingModule is unavailable.")));
 	}
-	const FString ProfilePath = Storage->GetProfileModuleFilePath(ProfileName, Setting->GetModuleName());
+	const FSaveGameStorage Profiles(UserIndex, LocalSaveContext ? LocalSaveContext->GetStorageRoot() : Storage->GetRootDir());
+	const FString ProfilePath = Profiles.GetProfileModuleFilePath(ProfileName, Setting->GetModuleName());
 	if (!Storage->ReadBinary(ProfilePath, Bytes))
 	{
 		const bool bExists = IFileManager::Get().FileExists(*ProfilePath);

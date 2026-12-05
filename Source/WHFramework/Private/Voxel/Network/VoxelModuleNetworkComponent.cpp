@@ -444,6 +444,7 @@ void UVoxelModuleNetworkComponent::ResetProtocol()
 	bReady = false;
 	bWelcomed = false;
 	bRejected = false;
+	ProtocolFailure.Reset();
 }
 
 void UVoxelModuleNetworkComponent::OnTerrainWorldStopping()
@@ -533,6 +534,8 @@ void UVoxelModuleNetworkComponent::Fail(const FString& InReason)
 	}
 	bRejected = true;
 	bReady = false;
+	ProtocolFailure = InReason;
+	UE_LOG(LogTemp, Warning, TEXT("Terrain protocol rejected: component=%s reason=%s"), *GetPathName(), *InReason);
 	OnProtocolFailure.Broadcast(InReason);
 }
 

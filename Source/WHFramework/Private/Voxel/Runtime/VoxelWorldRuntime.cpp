@@ -358,9 +358,17 @@ const FVoxelSection* FVoxelWorldRuntime::FindReadableSection(const FIntVector& I
 
 bool FVoxelWorldRuntime::TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState) const
 {
+	FString Error;
+	return TryGetBlock(InPosition, OutState, Error);
+}
+
+bool FVoxelWorldRuntime::TryGetBlock(const FIntVector& InPosition, FVoxelBlockState& OutState, FString& OutError) const
+{
+	OutError.Reset();
 	const FVoxelSection* Section = FindReadableSection(ToSection(InPosition));
 	if (!Section)
 	{
+		OutError = TEXT("DependencyNotReady: voxel section is not readable");
 		return false;
 	}
 
@@ -369,8 +377,7 @@ bool FVoxelWorldRuntime::TryGetBlock(const FIntVector& InPosition, FVoxelBlockSt
 		OutState = *Override;
 		return true;
 	}
-	FString Error;
-	return ReadNaturalBlock(*Section, InPosition, OutState, Error);
+	return ReadNaturalBlock(*Section, InPosition, OutState, OutError);
 }
 
 bool FVoxelWorldRuntime::TryIsFluid(const FIntVector& InPosition, bool& bOutFluid) const

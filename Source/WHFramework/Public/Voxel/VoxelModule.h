@@ -416,6 +416,7 @@ protected:
 
 	/** Project-specific authored content that changes the generated base world. */
 	virtual uint64 GetGenerationIdentitySalt(EVoxelTerrainType InTerrainType) const;
+	virtual uint32 GetProjectGenerationVersion(EVoxelTerrainType InTerrainType) const { return 0; }
 
 	virtual bool CreateGenerationOverlay(
 		TSharedRef<const FVoxelGenerationPipeline, ESPMode::ThreadSafe> InNaturalGenerator,

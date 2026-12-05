@@ -126,7 +126,7 @@ bool FVoxelSaveStorageAtomicCommitTest::RunTest(const FString& InParameters)
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FVoxelManifestCodecTest,
-	"WHFramework.Voxel.Save.ManifestV6",
+	"WHFramework.Voxel.Save.ManifestCodec",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FVoxelManifestCodecTest::RunTest(const FString& InParameters)
@@ -139,13 +139,28 @@ bool FVoxelManifestCodecTest::RunTest(const FString& InParameters)
 	Source.RegistryHash = 0x12345678ull;
 	Source.Settings.Seed = 42;
 	TArray<uint8> Bytes;
-	TestTrue(TEXT("Manifest encodes"), FVoxelManifestCodec::Encode(Source, Bytes));
+	if (!TestTrue(TEXT("Manifest encodes"), FVoxelManifestCodec::Encode(Source, Bytes))) return false;
 	FVoxelWorldManifest Decoded;
 	TestTrue(TEXT("Manifest decodes"), FVoxelManifestCodec::Decode(Bytes, Decoded));
-	TestEqual(TEXT("Current manifest protocol is V6"), FVoxelWorldManifest::ProtocolVersion, uint32(6));
 	TestEqual(TEXT("Recipe hash preserved"), Decoded.RecipeHash, Source.RecipeHash);
 	TestEqual(TEXT("Base sample hash preserved"), Decoded.BaseSampleHash, Source.BaseSampleHash);
-	TestEqual(TEXT("Manifest fingerprint stable"), FVoxelManifestCodec::RecipeFingerprint(Decoded), FVoxelManifestCodec::RecipeFingerprint(Source));
+	const uint64 LegacyFingerprint = FVoxelManifestCodec::RecipeFingerprint(Source);
+	TestEqual(TEXT("Manifest fingerprint stable"), FVoxelManifestCodec::RecipeFingerprint(Decoded), LegacyFingerprint);
+
+	// V8 在协议标头后的布局与 V9 相同，末尾没有项目生成版本。
+	Bytes[4] = 8;
+	Bytes.SetNum(Bytes.Num() - sizeof(uint32), EAllowShrinking::No);
+	Decoded.ProjectGenerationVersion = 99;
+	TestTrue(TEXT("V8 archive manifest decodes"), FVoxelManifestCodec::Decode(Bytes, Decoded));
+	TestEqual(TEXT("V8 uses the original project generation"), Decoded.ProjectGenerationVersion, uint32(0));
+	TestEqual(TEXT("V8 base identity remains stable"), FVoxelManifestCodec::RecipeFingerprint(Decoded), LegacyFingerprint);
+
+	Source.ProjectGenerationVersion = 1;
+	TestNotEqual(TEXT("Project generation changes base identity"), FVoxelManifestCodec::RecipeFingerprint(Source), LegacyFingerprint);
+	if (!TestTrue(TEXT("Versioned manifest encodes"), FVoxelManifestCodec::Encode(Source, Bytes)) ||
+		!TestTrue(TEXT("Versioned manifest decodes"), FVoxelManifestCodec::Decode(Bytes, Decoded))) return false;
+	TestEqual(TEXT("Project generation version round-trips"), Decoded.ProjectGenerationVersion, Source.ProjectGenerationVersion);
+	TestEqual(TEXT("Versioned fingerprint stable"), FVoxelManifestCodec::RecipeFingerprint(Decoded), FVoxelManifestCodec::RecipeFingerprint(Source));
 	return true;
 }
 

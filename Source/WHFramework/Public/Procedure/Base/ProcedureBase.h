@@ -40,6 +40,8 @@ public:
     void K2_OnInitialize();
     UFUNCTION()
     virtual void OnInitialize();
+    virtual bool IsDedicatedServerEntry() const { return false; }
+    virtual TSubclassOf<UProcedureBase> GetDedicatedServerPreparationClass() const { return nullptr; }
     UFUNCTION(BlueprintImplementableEvent, DisplayName = "OnEnter")
     void K2_OnEnter(UProcedureBase* InLastProcedure);
     UFUNCTION()

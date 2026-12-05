@@ -123,8 +123,9 @@ private:
 
 	TWeakObjectPtr<UObject> EnvironmentProvider;
 	TMap<FGuid, FMovementSource> Sources;
-	UPROPERTY(Replicated)
 	FCharacterMovementConstraint AggregatedConstraint;
+	UPROPERTY(Replicated)
+	FCharacterMovementConstraint SimulatedConstraint;
 	FCharacterMovementConstraint ReplayConstraint;
 	FCharacterMovementEnvironment Environment;
 	bool bUsingReplayConstraint = false;

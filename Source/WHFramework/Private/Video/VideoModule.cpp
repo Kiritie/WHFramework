@@ -16,6 +16,8 @@
 #include "GameFramework/GameUserSettings.h"
 #include "HAL/IConsoleManager.h"
 #include "Engine/World.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Net/UnrealNetwork.h"
 #include "SaveGame/SaveGameModuleStatics.h"
 #include "Video/VideoModuleNetworkComponent.h"
@@ -290,7 +292,8 @@ void UVideoModule::StopMovieForMediaPlayer(const FName InName, bool bSkip, bool 
 
 void UVideoModule::ApplyVideoSettings()
 {
-	if(GetWorld() && GetWorld()->IsPlayInEditor())
+	if ((GetWorld() && GetWorld()->IsPlayInEditor()) ||
+		FParse::Param(FCommandLine::Get(), TEXT("PreserveGameWindowLayout")))
 	{
 		GetGameUserSettings()->ApplyNonResolutionSettings();
 		ApplyAmbientOcclusionSettings();

@@ -130,6 +130,7 @@ bool UVoxelModule::CreateWorld(
 	if (!ValidateSuperflatGround(InTerrainType, Registry.GetSnapshot().Get(), Shapes.Get(), Config, OutError)) return false;
 
 	FVoxelWorldManifest NewManifest;
+	NewManifest.ProjectGenerationVersion = GetProjectGenerationVersion(InTerrainType);
 	NewManifest.GeneratorVersion = Config.Recipe->AlgorithmVersion;
 	NewManifest.WorldId =
 		FGuid::NewGuid();
@@ -234,6 +235,12 @@ bool UVoxelModule::StartWorld(
 		bPartialWorldStartNeedsRetirement = true;
 		WorldState = EVoxelWorldState::Failed;
 	};
+	if (Manifest.ProjectGenerationVersion > GetProjectGenerationVersion(Manifest.TerrainType))
+	{
+		FailInitialization();
+		OutError = TEXT("Unsupported project terrain generation version");
+		return false;
+	}
 	if (Manifest.RegistryHash != Registry.GetSnapshot()->Hash)
 	{
 		OutError = TEXT("Voxel registry hash mismatch");
@@ -464,7 +471,7 @@ bool UVoxelModule::StartWorld(
 		IsAuthority(),
 		Registry.GetSnapshot().ToSharedRef(),
 		Generator.ToSharedRef(), Scheduler->GetRuntimeResources(), Shapes.ToSharedRef());
-	if (GetWorld()->GetNetMode() != NM_Standalone)
+	if (GetWorld()->GetNetMode() == NM_Client)
 	{
 		Runtime->SetNetworkBaseRetention([this](const FIntVector& Key)
 		{

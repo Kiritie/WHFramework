@@ -40,6 +40,11 @@ struct WHFRAMEWORK_API FVoxelTerrainNetworkStatus
 	bool bBuilding = false;
 	bool bEncoding = false;
 	bool bDecoding = false;
+	bool bEnvelopeDecode = false;
+	bool bOverlayDecode = false;
+	bool bEnvelopeAwaitingApply = false;
+	uint64 EnvelopeToken = 0;
+	FString ProtocolFailure;
 	bool bNeedsSnapshot = false;
 	bool bSnapshotTerminalFailure = false;
 	int32 SubscriptionAdmission = 0;
@@ -224,5 +229,6 @@ private:
 	bool bReady = false;
 	bool bWelcomed = false;
 	bool bRejected = false;
+	FString ProtocolFailure;
 };
 

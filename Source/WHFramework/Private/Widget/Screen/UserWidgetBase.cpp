@@ -495,8 +495,65 @@ void UUserWidgetBase::OnDestroy(EObjectDespawnMode InMode)
 	WidgetMountSlotMap.Reset();
 	InitializeParameter.Reset();
 	CurrentOpenParameter.Reset();
-	if (Pool)
+	if (bGameScreenWidget)
+	{
+		IObjectPoolInterface::Execute_OnDespawn(this, EObjectDespawnMode::Destroy);
+	}
+	else if (Pool)
 		Pool->DespawnObjectForCleanup(this, InMode);
+}
+
+void UUserWidgetBase::DetachScreenWorld()
+{
+	AbortOpenTransition();
+	AbortCloseTransition();
+	UWorld* World = GetWorld();
+	if (World)
+	{
+		World->GetTimerManager().ClearTimer(WidgetRefreshTimerHandle);
+	}
+	DeactivateWidget();
+	auto IsWorldOwned = [World](const UObject* InObject)
+	{
+		return World && InObject && (InObject == World || InObject->GetTypedOuter<UWorld>() == World);
+	};
+	if (FWidgetSpawnParameter* Param = InitializeParameter.GetMutablePtr<FWidgetSpawnParameter>())
+	{
+		Param->OwningPlayer = nullptr;
+		if (IsWorldOwned(Param->OwnerObject)) Param->OwnerObject = nullptr;
+	}
+	if (FWidgetOpenParameter* Param = CurrentOpenParameter.GetMutablePtr<FWidgetOpenParameter>())
+	{
+		if (IsWorldOwned(Param->OwnerObject)) Param->OwnerObject = nullptr;
+	}
+	if (IsWorldOwned(OwnerObject)) OwnerObject = nullptr;
+	SetPlayerContext(FLocalPlayerContext());
+}
+
+void UUserWidgetBase::AttachScreenWorld(APlayerController* InPlayer)
+{
+	if (GetOwningPlayer() != InPlayer)
+	{
+		SetPlayerContext(FLocalPlayerContext(InPlayer));
+	}
+	if (FWidgetSpawnParameter* Param = InitializeParameter.GetMutablePtr<FWidgetSpawnParameter>())
+	{
+		Param->OwningPlayer = InPlayer;
+	}
+	if (WidgetState == EScreenWidgetState::Closing)
+	{
+		FinishClose(true);
+	}
+	if (IsWidgetOpened())
+	{
+		ActivateWidget();
+		FinishOpen(true);
+		if (WidgetRefreshType == EWidgetRefreshType::Timer)
+		{
+			InPlayer->GetWorld()->GetTimerManager().SetTimer(
+				WidgetRefreshTimerHandle, this, &UUserWidgetBase::Refresh, WidgetRefreshTime, true);
+		}
+	}
 }
 
 void UUserWidgetBase::OnStateChanged(EScreenWidgetState InWidgetState)

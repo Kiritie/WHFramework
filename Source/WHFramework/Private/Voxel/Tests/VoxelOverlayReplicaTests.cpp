@@ -206,7 +206,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelOverlayCatchupAtomicDeltaTest,
 bool FVoxelOverlayCatchupAtomicDeltaTest::RunTest(const FString& Parameters)
 {
 	VoxelOverlayReplicaTest::FFixture F;
+	const FVoxelGenerationBounds Bounds{FIntVector::ZeroValue, FIntVector(32)};
+	TSharedPtr<const FVoxelFineOverlayVersionProof, ESPMode::ThreadSafe> Natural;
+	if (!TestTrue(TEXT("无修改记录的区域可立即取得自然地形版本"), F.Replica.CaptureVersion(Bounds, Natural, F.Error))) return false;
+	TestTrue(TEXT("自然地形版本属于当前副本"), F.Replica.IsCurrent(*Natural));
+	uint64 InitialRevision = 1;
+	TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe> InitialOverlay;
+	TestTrue(TEXT("未收到修改的区块可直接生成碰撞"), F.Replica.LookupSection(FIntVector::ZeroValue, InitialRevision, InitialOverlay));
+	TestTrue(TEXT("初始自然区块为空修改、版本零"), InitialRevision == 0 && !InitialOverlay);
 	if (!F.Declare() || !F.NaturalRegion(1, 1) || !F.NaturalRegion(0, 1) || !F.Pump()) { AddError(F.Error); return false; }
+	TestFalse(TEXT("收到待追赶的修改版本后，不再接受旧的自然地形"), F.Replica.IsCurrent(*Natural));
 	for (const auto& Key : F.Regions)
 	{
 		TestTrue(TEXT("基准目录未追上声明水位时保持私有"), F.Replica.FindRegion(Key) == nullptr);

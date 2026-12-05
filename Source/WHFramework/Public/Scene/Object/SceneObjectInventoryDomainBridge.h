@@ -9,6 +9,7 @@ class USceneModule;
 class USceneObjectData;
 class FVoxelInventoryDomainBridge;
 struct FVoxelPreparedInventoryCommit;
+enum class EInventoryResultCode : uint8;
 
 /** Transaction adapter for runtime-created scene objects. */
 class WHFRAMEWORK_API FSceneObjectInventoryDomainBridge final : public IInventoryDomainAdapter,
@@ -48,7 +49,7 @@ public:
 	virtual void Cancel(const FGuid& InTransactionId) override;
 
 private:
-	bool ProjectSupports(TArray<FInventoryDomainRedo>& InOutChanges, FString& OutError) const;
+	EInventoryResultCode ProjectSupports(TArray<FInventoryDomainRedo>& InOutChanges, FString& OutError) const;
 	bool FlushMotionState(FString& OutError);
 	void IndexSupport(const FSceneObjectRecord& InRecord);
 	void RemoveSupportIndex(const FGuid& InId);

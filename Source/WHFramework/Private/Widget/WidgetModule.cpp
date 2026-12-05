@@ -471,6 +471,13 @@ void UWidgetModule::OnPreparatory(EPhase InPhase)
         SetLanguageType(LanguageType);
         SetGlobalScale(GlobalScale);
         bPlayerWidgetsReady = true;
+        if (UGameInstance* GameInstance = GetWorld()->GetGameInstance())
+        {
+            for (ULocalPlayer* LocalPlayer : GameInstance->GetLocalPlayers())
+            {
+                AdoptGameScreenWidgets(nullptr, LocalPlayer);
+            }
+        }
         RefreshPlayerWidgets();
     }
     Super::OnPreparatory(InPhase);
@@ -526,7 +533,11 @@ void UWidgetModule::RefreshPlayerWidgets()
         if (!LocalPlayer || !LocalPlayers.Contains(LocalPlayer) || !Current || Current != PreparedPlayers.FindRef(Key).Get())
         {
 			PreparedPlayers.Remove(Key);
-            if (LocalPlayer) ClearLocalPlayerWidgets(LocalPlayer, EObjectDespawnMode::Destroy);
+            if (LocalPlayer)
+            {
+                if (LocalPlayers.Contains(LocalPlayer)) DetachGameScreenWidgets(LocalPlayer);
+                ClearLocalPlayerWidgets(LocalPlayer, EObjectDespawnMode::Destroy);
+            }
 			if (UWorldWidgetContainer* Container = WorldWidgetContainers.FindRef(LocalPlayer)) Container->RemoveFromParent();
 			WorldWidgetContainers.Remove(LocalPlayer);
 			if (!bPlayerWidgetsReady) return;
@@ -546,12 +557,17 @@ void UWidgetModule::RefreshPlayerWidgets()
 		}
 		if (PreparedPlayers.Contains(LocalPlayer)) continue;
         PreparedPlayers.Add(LocalPlayer, Player);
+        AdoptGameScreenWidgets(Player, LocalPlayer);
         for (const FScreenWidgetConfig& Config : UserWidgetConfigs)
         {
             const FGameplayTag Tag = Config.ResolveWidgetTag();
             if (!Tag.IsValid() || Config.ResolveParentWidgetTag().IsValid()) continue;
             if (Config.CreateType == EWidgetCreateType::AutoCreate) CreateUserWidgetByTag(Player, Tag);
-            else if (Config.CreateType == EWidgetCreateType::AutoCreateAndOpen) OpenUserWidgetByTag(Player, Tag, FParameter());
+            else if (Config.CreateType == EWidgetCreateType::AutoCreateAndOpen)
+            {
+                const UUserWidgetBase* Widget = GetUserWidgetByTag(Player, Tag);
+                if (!Widget || !Widget->IsWidgetOpened()) OpenUserWidgetByTag(Player, Tag, FParameter());
+            }
 			if (!bPlayerWidgetsReady) return;
         }
     }
@@ -660,6 +676,7 @@ void UWidgetModule::OnTermination(EPhase InPhase)
 			Events->UnsubscribeEvent<FEventCloseUserWidget>(this);
 			Events->UnsubscribeEvent<FEventSetWorldWidgetVisible>(this);
 		}
+		DetachGameScreenWidgets();
 		ClearAllUserWidget();
 		ClearAllWorldWidgetForCleanup(EObjectDespawnMode::Destroy);
 		for (const auto& Pair : WorldWidgetContainers) if (Pair.Value) Pair.Value->RemoveFromParent();
@@ -854,14 +871,22 @@ void UWidgetModule::ClearLocalPlayerWidgets(ULocalPlayer* InLocalPlayer, EObject
     {
         if (Entry.Key.LocalPlayer == InLocalPlayer) Keys.Add(Entry.Key);
     }
+    Keys.Sort([](const FScreenWidgetKey& Left, const FScreenWidgetKey& Right)
+    {
+        return Right.WidgetTag.GetTagName().LexicalLess(Left.WidgetTag.GetTagName());
+    });
     for (const FScreenWidgetKey& Key : Keys)
     {
         UUserWidgetBase* Widget = UserWidgetByTag.FindRef(Key);
         if (!Widget) { UserWidgetByTag.Remove(Key); continue; }
         UserWidgetByTag.Remove(Key);
         Widget->OnClosed.RemoveAll(this);
-        UnMountUserWidget(Widget);
-        Widget->OnDestroy(InMode);
+        if (Widget->bGameScreenWidget) ReleaseGameScreenWidget(Key);
+        else
+        {
+            UnMountUserWidget(Widget);
+            Widget->OnDestroy(InMode);
+        }
     }
 }
 

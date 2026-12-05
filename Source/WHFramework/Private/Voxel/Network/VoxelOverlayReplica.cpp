@@ -630,7 +630,7 @@ namespace
 		virtual bool ValidateCapture(const FVoxelFineOverlayCapture& Capture, FString& OutError) const override
 		{
 			if (Capture.WorldEpoch != Epoch || Capture.ReplicaDirectoryEpoch != DirectoryEpoch || !Capture.Reads.IsEmpty() ||
-				Capture.ReplicaRegionSequences.Num() != Regions.Num() || Capture.Bounds.Min != Bounds.Min || Capture.Bounds.Max != Bounds.Max)
+				!Capture.VersionProof || Capture.Bounds.Min != Bounds.Min || Capture.Bounds.Max != Bounds.Max)
 			{
 				OutError = TEXT("Replica 捕获不属于同一个已验证目录根");
 				return false;
@@ -638,8 +638,8 @@ namespace
 			int32 ModifiedCount = 0;
 			for (const auto& Region : Regions)
 			{
-				const uint64* Sequence = Capture.ReplicaRegionSequences.Find(Region->Region);
-				if (!Sequence || *Sequence != Region->Sequence) return false;
+				const auto* Sequence = Capture.ReplicaRegionSequences.Find(Region->Region);
+				if (!Sequence || !Sequence->IsSet() || Sequence->GetValue() != Region->Sequence) return false;
 				for (const auto& Pair : Region->Overlays)
 				{
 					if (!Bounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size})) continue;
@@ -650,7 +650,8 @@ namespace
 					++ModifiedCount;
 				}
 			}
-			return ModifiedCount == Capture.Resident.Num() && ModifiedCount == Capture.ContentRevisions.Num();
+			return Capture.ReplicaRegionSequences.OrderIndependentCompareEqual(Capture.VersionProof->RegionSequences) &&
+				ModifiedCount == Capture.Resident.Num() && ModifiedCount == Capture.ContentRevisions.Num();
 		}
 		virtual bool ValidateRead(const FVoxelRegionReadView&, TConstArrayView<uint8>, uint64, FString& OutError) const override
 		{
@@ -2503,6 +2504,20 @@ bool FVoxelOverlayReplica::CanReadRegion(const FVoxelOverlayRegionSnapshot* Regi
 	return Index != INDEX_NONE && (Ticket->ReadableRegions[Index / 64] & (uint64(1) << (Index % 64))) != 0;
 }
 
+bool FVoxelOverlayReplica::CanGenerateNaturalRegion(const FIntVector& InKey) const
+{
+	// 尚未收到修改时可以生成自然地形。收到目录、缺口或重同步通知后须使用对应版本。
+	return AuthorityEpoch != 0 && DirectoryEpoch.IsValid() && !FindRegion(InKey) &&
+		GetState(InKey) == EVoxelOverlayReplicaState::Unknown && !Receiving->RequiredSequences.FindRef(InKey);
+}
+
+bool FVoxelOverlayReplica::MatchesRegionSequence(const FIntVector& InKey, const TOptional<uint64>& InSequence) const
+{
+	if (!InSequence.IsSet()) return CanGenerateNaturalRegion(InKey);
+	const auto* Region = FindRegion(InKey);
+	return CanReadRegion(Region) && Region->Sequence == InSequence.GetValue();
+}
+
 void FVoxelOverlayReplica::CancelTicket(const FGuid& InTicket)
 {
 	check(IsInGameThread());
@@ -2606,6 +2621,7 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 	for (const auto& Key : RegionKeys)
 	{
 		const auto* Region = FindRegion(Key);
+		if (!Region && CanGenerateNaturalRegion(Key)) continue;
 		if (!CanReadRegion(Region))
 		{
 			OutError = TEXT("WaitingOverlay: 请求范围存在未知、缺口或未完成目录");
@@ -2622,7 +2638,7 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 	}
 	const uint64 Peak = VoxelBoundedAllocation::SharedBytes<FRemoteReadLease>() +
 		VoxelBoundedAllocation::SharedBytes<FVoxelOverlaySnapshotSet>() + VoxelBoundedAllocation::ArrayBytes<FRegionPtr>(RegionKeys.Num()) +
-		VoxelBoundedAllocation::MapBytes<FIntVector, uint64>(RegionKeys.Num()) +
+		VoxelBoundedAllocation::MapBytes<FIntVector, TOptional<uint64>>(RegionKeys.Num()) +
 		VoxelBoundedAllocation::MapBytes<FIntVector, uint64>(ModifiedCount) +
 		VoxelBoundedAllocation::MapBytes<FIntVector, TSharedPtr<const FVoxelOverlaySnapshot, ESPMode::ThreadSafe>>(ModifiedCount);
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
@@ -2652,11 +2668,15 @@ bool FVoxelOverlayReplica::Capture(const FVoxelGenerationBounds& InBounds, const
 	if (!CaptureVersion(InBounds, Capture.VersionProof, OutError, Consumer)) return false;
 	for (const auto& Key : RegionKeys)
 	{
-		const auto* Node = Root.Get();
-		for (int32 Bit = 31; Bit >= 0; --Bit) Node = Node->Children[Branch(Key, Bit)].Get();
-		ReadLease->Regions.Add(Node->Region);
-		Capture.ReplicaRegionSequences.Add(Key, Node->Region->Sequence);
-		for (const auto& Pair : Node->Region->Overlays)
+		const auto Region = RegionAt(Root, Key);
+		if (!Region)
+		{
+			Capture.ReplicaRegionSequences.Add(Key, TOptional<uint64>());
+			continue;
+		}
+		ReadLease->Regions.Add(Region);
+		Capture.ReplicaRegionSequences.Add(Key, TOptional<uint64>(Region->Sequence));
+		for (const auto& Pair : Region->Overlays)
 			if (InBounds.Intersects({Pair.Key * VoxelBlock::Size, (Pair.Key + FIntVector(1)) * VoxelBlock::Size}))
 			{
 				Capture.Resident.PinnedSections.Add(Pair.Key, Pair.Value);
@@ -2674,8 +2694,7 @@ bool FVoxelOverlayReplica::IsCurrent(const FVoxelFineOverlayReadResult& InRead) 
 		InRead.ReplicaDirectoryEpoch != DirectoryEpoch || InRead.ReplicaRegionSequences.IsEmpty()) return false;
 	for (const auto& Pair : InRead.ReplicaRegionSequences)
 	{
-		const auto* Region = FindRegion(Pair.Key);
-		if (!CanReadRegion(Region) || Region->Sequence != Pair.Value) return false;
+		if (!MatchesRegionSequence(Pair.Key, Pair.Value)) return false;
 	}
 	return true;
 }
@@ -2699,6 +2718,7 @@ bool FVoxelOverlayReplica::CaptureVersion(const FVoxelGenerationBounds& InBounds
 	{
 		const FIntVector Key(X, Y, Z);
 		const auto* Region = FindRegion(Key);
+		if (!Region && CanGenerateNaturalRegion(Key)) continue;
 		if (!CanReadRegion(Region) ||
 			(Ticket.IsValid() && Ticket != Region->InitialCoverageTicket))
 		{ OutError = TEXT("WaitingOverlay: 正文与 Halo 未形成完整连续的同一切点"); return false; }
@@ -2707,7 +2727,7 @@ bool FVoxelOverlayReplica::CaptureVersion(const FVoxelGenerationBounds& InBounds
 	const auto Consumer = InConsumer.IsValid() ? InConsumer :
 		FVoxelGenerationConsumerKey::Section(LocalEpoch, OwnerId, 1, InBounds.Min, FPlatformTime::Cycles64() | 1);
 	const uint64 Bytes = VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineOverlayVersionProof>() +
-		VoxelBoundedAllocation::MapBytes<FIntVector, uint64>(int32(RegionCount));
+		VoxelBoundedAllocation::MapBytes<FIntVector, TOptional<uint64>>(int32(RegionCount));
 	TSharedPtr<FVoxelTerrainResourceLease, ESPMode::ThreadSafe> Lease;
 	const auto Admission = Resources->TryAcquire(Consumer, EVoxelTerrainResourcePool::Input, Bytes, Lease);
 	if (Admission != EVoxelTerrainResourceAdmission::Granted)
@@ -2725,7 +2745,8 @@ bool FVoxelOverlayReplica::CaptureVersion(const FVoxelGenerationBounds& InBounds
 	for (int32 X = Min.X; X <= Max.X; ++X) for (int32 Y = Min.Y; Y <= Max.Y; ++Y) for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
 	{
 		const FIntVector Key(X, Y, Z);
-		Proof->RegionSequences.Add(Key, FindRegion(Key)->Sequence);
+		const auto* Region = FindRegion(Key);
+		Proof->RegionSequences.Add(Key, Region ? TOptional<uint64>(Region->Sequence) : TOptional<uint64>());
 	}
 	check(VoxelBoundedAllocation::WorkerSharedBytes<FVoxelFineOverlayVersionProof>() + Proof->RegionSequences.GetAllocatedSize() <= Bytes);
 	OutProof = MoveTemp(Proof);
@@ -2738,8 +2759,7 @@ bool FVoxelOverlayReplica::IsCurrent(const FVoxelFineOverlayVersionProof& InProo
 	if (InProof.WorldEpoch != LocalEpoch || InProof.DirectoryEpoch != DirectoryEpoch || InProof.RegionSequences.IsEmpty()) return false;
 	for (const auto& Pair : InProof.RegionSequences)
 	{
-		const auto* Region = FindRegion(Pair.Key);
-		if (!CanReadRegion(Region) || Region->Sequence != Pair.Value) return false;
+		if (!MatchesRegionSequence(Pair.Key, Pair.Value)) return false;
 	}
 	return true;
 }
@@ -2749,6 +2769,12 @@ bool FVoxelOverlayReplica::LookupSection(const FIntVector& InSection, uint64& Ou
 {
 	const FIntVector Key = FVoxelOverlayRegionCodec::RegionOf(InSection);
 	const auto* Region = FindRegion(Key);
+	if (!Region && CanGenerateNaturalRegion(Key))
+	{
+		OutRevision = 0;
+		OutOverlay.Reset();
+		return true;
+	}
 	if (!CanReadRegion(Region)) return false;
 	const auto* Entry = Region->Directory.Find(InSection);
 	OutRevision = Entry ? Entry->Revision : 0;

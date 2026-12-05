@@ -57,6 +57,9 @@ public:
 		const FIntVector& InSection);
 	bool IsReady(const FIntVector& InSection) const;
 	bool HasCurrentCollisionFailure(const FIntVector& InSection) const;
+#if !UE_BUILD_SHIPPING
+	FString DescribePendingCollision(const FIntVector& InSection) const;
+#endif
 	bool IsReadyEmpty(const FIntVector& InSection) const;
 	bool CaptureCurrentReceipt(const FIntVector& InSection, FVoxelPhysicsReceipt& OutReceipt) const;
 	TSharedPtr<const FVoxelCollisionCoverageSnapshot, ESPMode::ThreadSafe> CaptureSnapshot() const;

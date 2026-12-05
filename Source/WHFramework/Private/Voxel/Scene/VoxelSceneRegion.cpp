@@ -158,6 +158,7 @@ void UVoxelSceneRegion::TickSceneActors(float InDeltaSeconds)
 			MarkSceneChanged();
 			--Remaining;
 		}
+		if (bSceneFailed) return;
 	}
 }
 
@@ -316,6 +317,13 @@ bool UVoxelSceneRegion::CaptureInactiveActors(FString& OutError, const FIntVecto
 
 bool UVoxelSceneRegion::RestorePendingActor(const FGuid& InId, const FParameter& InData)
 {
+	const auto Fail = [this, &InId](const TCHAR* Reason)
+	{
+		bSceneFailed = true;
+		UE_LOG(LogTemp, Error, TEXT("Scene region %s could not restore actor %s: %s"),
+			*RegionKey.ToString(), *InId.ToString(), Reason);
+		return false;
+	};
 	FVector Location;
 	const FSceneActorSaveData* SceneActor = InData.GetPtr<FSceneActorSaveData>();
 	if (SceneActor && SceneActor->ActorID == InId && InId.IsValid())
@@ -324,8 +332,7 @@ bool UVoxelSceneRegion::RestorePendingActor(const FGuid& InId, const FParameter&
 	}
 	else
 	{
-		bSceneFailed = true;
-		return false;
+		return Fail(TEXT("saved actor identity does not match the pending record"));
 	}
 	const FVector Cell = Location / Module->BlockSize();
 	const FVoxelSectionKey Key = VoxelCoord::Section(FIntVector(FMath::FloorToInt(Cell.X), FMath::FloorToInt(Cell.Y), FMath::FloorToInt(Cell.Z)));
@@ -337,8 +344,7 @@ bool UVoxelSceneRegion::RestorePendingActor(const FGuid& InId, const FParameter&
 	}
 	if (Module->FindSceneActor(InId))
 	{
-		bSceneFailed = true;
-		return false;
+		return Fail(TEXT("the actor ID is already active"));
 	}
 	TGuardValue<FGuid> RestoreIdentity(RestoringActorId, InId);
 	AActor* Actor = UAbilityModuleStatics::SpawnAbilityActor(GetWorld(), InData, this);
@@ -348,15 +354,13 @@ bool UVoxelSceneRegion::RestorePendingActor(const FGuid& InId, const FParameter&
 		{
 			Actor->Destroy();
 		}
-		bSceneFailed = true;
-		return false;
+		return Fail(TEXT("the saved actor could not be spawned, loaded or registered"));
 	}
 	Actor->SetReplicates(true);
 	if (ISceneActorInterface::Execute_GetActorID(Actor) != InId || SceneActorMap.FindRef(InId) != Actor)
 	{
-		bSceneFailed = true;
 		Actor->Destroy();
-		return false;
+		return Fail(TEXT("the restored actor has an unexpected identity or region owner"));
 	}
 	return true;
 }
@@ -471,7 +475,8 @@ EVoxelSceneCaptureStep UVoxelSceneRegion::AdvanceSavePayloads(
 	if (bSceneLoading) return EVoxelSceneCaptureStep::Pending;
 	if (bSceneFailed || !bSceneReady)
 	{
-		OutError = TEXT("Scene save cannot capture an unrestored or failed region");
+		OutError = FString::Printf(TEXT("Scene save cannot capture region %s (ready=%d, failed=%d)"),
+			*RegionKey.ToString(), bSceneReady, bSceneFailed);
 		return EVoxelSceneCaptureStep::Failed;
 	}
 	const auto Resources = Module ? Module->GetTerrainFactResources() : nullptr;

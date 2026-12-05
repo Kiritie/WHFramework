@@ -396,6 +396,8 @@ void ACameraManagerBase::ApplyRig(float DeltaTime)
 	}
 
 	FCameraRigState State = DesiredState;
+	const bool bSnapRig = ActiveTransition.bInstant;
+	ActiveTransition.bInstant = false;
 	if(bTransitionActive)
 	{
 		TransitionElapsed = FMath::Min(TransitionElapsed + DeltaTime, ActiveTransition.Duration);
@@ -410,7 +412,7 @@ void ACameraManagerBase::ApplyRig(float DeltaTime)
 	RuntimeRig->SetActorLocationAndRotation(State.PivotLocation, State.PivotRotation);
 	UCameraSpringArmComponent* Boom = RuntimeRig->GetCameraBoom();
 	const FCameraConfig& Config = UCameraModule::Get(GetWorld()).GetCameraConfig();
-	const bool bUseZoomSmoothing = Config.Zoom.bSmoothZoom && UserSettings.bSmoothZoom && !bTransitionActive;
+	const bool bUseZoomSmoothing = Config.Zoom.bSmoothZoom && UserSettings.bSmoothZoom && !bTransitionActive && !bSnapRig;
 	if(!bUseZoomSmoothing)
 	{
 		CurrentArmLength = State.ArmLength;
@@ -428,8 +430,8 @@ void ACameraManagerBase::ApplyRig(float DeltaTime)
 	Boom->CameraRotationLagSpeed = ResolveSmoothSpeed(UserSettings.RotationSmoothing, Config.Rotation.MinSmoothSpeed, Config.Rotation.MaxSmoothSpeed);
 	Boom->RefreshArm(
 		DeltaTime,
-		!bTransitionActive && bUseMovementSmoothing,
-		!bTransitionActive && bUseRotationSmoothing);
+		!bTransitionActive && !bSnapRig && bUseMovementSmoothing,
+		!bTransitionActive && !bSnapRig && bUseRotationSmoothing);
 	RuntimeRig->GetCameraComponent()->SetFieldOfView(State.FOV);
 }
 

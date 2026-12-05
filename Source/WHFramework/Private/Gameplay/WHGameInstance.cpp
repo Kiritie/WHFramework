@@ -5,10 +5,13 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "Main/Base/ModuleBase.h"
+#include "Main/MainModuleStatics.h"
 #include "Ability/Inventory/InventoryClientReceiptLedger.h"
 #include "Engine/LocalPlayer.h"
 #include "Network/NetworkModule.h"
 #include "SaveGame/SaveGameModule.h"
+#include "Widget/Screen/UserWidgetBase.h"
+#include "Widget/WidgetModule.h"
 #include "Widget/Theme/WidgetThemeModule.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -245,6 +248,7 @@ bool UWHGameInstance::EnsureLocalSaveContext()
 
 void UWHGameInstance::Shutdown()
 {
+	ReleaseGameScreenWidgets();
 	TerminateModules();
 	if (GEngine)
 	{
@@ -254,6 +258,42 @@ void UWHGameInstance::Shutdown()
 	PendingLoadSource.Reset();
 	Super::Shutdown();
 	LocalSaveContext.Reset();
+}
+
+bool UWHGameInstance::RemoveLocalPlayer(ULocalPlayer* ExistingPlayer)
+{
+	if (!Super::RemoveLocalPlayer(ExistingPlayer))
+	{
+		return false;
+	}
+	ReleaseGameScreenWidgets(ExistingPlayer);
+	return true;
+}
+
+void UWHGameInstance::ReleaseGameScreenWidgets(ULocalPlayer* InPlayer)
+{
+	if (UWidgetModule* Widgets = UMainModuleStatics::GetModuleForCleanup<UWidgetModule>(GetWorld()))
+	{
+		Widgets->DetachGameScreenWidgets(InPlayer);
+	}
+	TArray<FScreenWidgetKey> Keys;
+	GameScreenWidgets.GetKeys(Keys);
+	Keys.Sort([](const FScreenWidgetKey& Left, const FScreenWidgetKey& Right)
+	{
+		return Right.WidgetTag.GetTagName().LexicalLess(Left.WidgetTag.GetTagName());
+	});
+	for (const FScreenWidgetKey& Key : Keys)
+	{
+		if (!InPlayer || Key.LocalPlayer == InPlayer)
+		{
+			TObjectPtr<UUserWidgetBase> Widget;
+			if (GameScreenWidgets.RemoveAndCopyValue(Key, Widget))
+			{
+				UWidgetModule::UnMountUserWidget(Widget);
+				Widget->OnDestroy(EObjectDespawnMode::Destroy);
+			}
+		}
+	}
 }
 
 bool UWHGameInstance::SetPendingSaveLoad(FSaveGameLoadSnapshot InSnapshot, USaveGameModule* InSource)

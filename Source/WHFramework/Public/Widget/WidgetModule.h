@@ -181,8 +181,12 @@ private:
 	TMap<FWidgetMountContext, FTemporaryWidgetHistory> TemporaryWidgetHistories;
 
 private:
+	friend class UWHGameInstance;
 	void BuildRuntimeCaches();
 	void RefreshPlayerWidgets();
+	void AdoptGameScreenWidgets(APlayerController* InPlayer, ULocalPlayer* InLocalPlayer);
+	void DetachGameScreenWidgets(ULocalPlayer* InLocalPlayer = nullptr);
+	void ReleaseGameScreenWidget(const FScreenWidgetKey& InKey);
 	void ClearLocalPlayerWidgets(ULocalPlayer* InLocalPlayer, EObjectDespawnMode InMode);
 	void ClearAllUserWidget(EObjectDespawnMode InMode = EObjectDespawnMode::Destroy);
 	bool DestroyWorldWidgetByTagForCleanup(FGameplayTag InWidgetTag, UWorldWidgetBase* InWidget, EObjectDespawnMode InMode);
@@ -209,7 +213,7 @@ private:
 		UUserWidgetBase* InWidget,
 		const FScreenWidgetConfig& InConfig);
 
-	void UnMountUserWidget(
+	static void UnMountUserWidget(
 		UUserWidgetBase* InWidget);
 
 	void HandleTemporaryWidgetClosed(

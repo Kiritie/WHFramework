@@ -3178,14 +3178,31 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 			Target.bMeshReady = !Sections.IsEmpty();
 			Target.bKnownEmpty = !Sections.IsEmpty();
 			Target.bNativeGeometryReady = !Sections.IsEmpty();
+			const auto& Renderer = Publisher->GetTerrainRenderer();
 			for (const FIntVector& Section : Sections)
 			{
 				const FVoxelSection* Data = Module.GetRuntime()->FindSection(Section);
 				Target.bFailed |= Data && Data->Status == EVoxelSectionStatus::Failed;
-				const auto* Actual = Publisher->GetTerrainRenderer().FindPresentedNativeAtom(Section);
+				const auto* Actual = Renderer.FindPresentedNativeAtom(Section);
 				const bool bPresented = Actual && IsFinePresentationCurrent(Actual->Evidence);
 				const bool bPrepared = IsFineGeometryPrepared(Section);
 				Target.bFailed |= IsFineReadinessTerminalFailure(Section, bPrepared, bPresented);
+				if (!bPresented && Target.PresentationGate.IsNone())
+				{
+					const auto* Logical = Renderer.FindPresentedAtom(Section);
+					const auto* Evidence = Actual ? &Actual->Evidence : Logical ? &Logical->Evidence : nullptr;
+					if (Evidence && !IsFinePresentationCurrent(*Evidence))
+					{
+						const auto Geometry = StaticCastSharedPtr<const FVoxelFineShardEvidence>(Evidence->GeometryLease);
+						if (!Geometry) Target.PresentationGate = TEXT("FineEvidenceMissing");
+						else if (!Module.IsOverlayVersionCurrent(Geometry->OverlayVersion)) Target.PresentationGate = TEXT("FineOverlayProofStale");
+						else if (Geometry->Attempt.Input.DataRevision != Module.GetRuntime()->GetChangeHierarchy().GetFineShardRevision(Geometry->Attempt.Input.Shard))
+							Target.PresentationGate = TEXT("FineShardRevisionStale");
+						else Target.PresentationGate = TEXT("FineContentIdentityStale");
+					}
+					else if (Logical) Target.PresentationGate = TEXT("FineNativeAtomMissing");
+					else if (bPrepared) Target.PresentationGate = TEXT("FineCommitPending");
+				}
 				// 当前版本的精细网格证明采样已完成，体素基座此时可能已经释放。
 				const bool bShardDataReady = bPrepared || bPresented;
 				Target.ReadySections += (Data && Data->Status == EVoxelSectionStatus::DataReady) || bShardDataReady ? 1 : 0;
@@ -3237,6 +3254,16 @@ FVoxelTerrainReadinessSnapshot FVoxelViewManager::CaptureTerrainReadiness() cons
 			Target.bDataReady = IsAdmissionDataReady(Admission);
 			if (const auto* Attempt = RepresentationAttempts.Find(Key)) Target.DataAdmissionGate = Attempt->DataAdmissionGate;
 			if (Target.bDataReady) Target.DataAdmissionGate = TEXT("DataReady");
+			else if (!Module.IsAuthority())
+			{
+				const auto Remote = RemoteCoarseInputs.FindRef(Key);
+				const auto& Hierarchy = Module.GetRuntime()->GetChangeHierarchy();
+				const uint64 Revision = Key.Representation == EVoxelTerrainRepresentation::Surface ?
+					Hierarchy.GetSurfaceRevision(Admission.SurfaceKey) : Hierarchy.GetMacroRevision(Admission.MacroKey);
+				if (!Remote) Target.DataAdmissionGate = TEXT("RemoteInputMissing");
+				else if (Remote->Geometry != Target.Geometry || Remote->Revision < Revision) Target.DataAdmissionGate = TEXT("RemoteInputStale");
+				else if (!Remote->bComplete) Target.DataAdmissionGate = TEXT("RemoteInputIncomplete");
+			}
 			Target.bMeshReady = IsAdmissionMeshReady(Admission);
 			Target.bPresented = IsAdmissionPresented(Admission);
 			Target.bFailed = IsAdmissionTerminalFailure(Admission);

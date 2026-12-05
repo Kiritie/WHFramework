@@ -6,6 +6,7 @@
 #include "Widgets/SCompoundWidget.h"
 
 class UGameViewportClient;
+class SPanel;
 
 /**
  * 

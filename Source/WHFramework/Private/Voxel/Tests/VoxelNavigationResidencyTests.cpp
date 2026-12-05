@@ -529,10 +529,9 @@ bool FVoxelNavigationResidencyTest::RunTest(const FString& InParameters)
 		Module->OnAfterSaveData(true);
 		TestFalse(TEXT("单独Success布尔值不能伪造磁盘提交回执"), Module->bLatestSceneSaveSucceeded);
 		TestTrue(TEXT("未写入的伪完成不能将原Voxel Journal标记落盘"), Module->Runtime->HasUnpersistedChanges());
-		if (!TestTrue(TEXT("无真实Worker回执的等待者保留失败状态与pin"), Pump([&]()
-		{
-			return Module->GetSceneRegion(Distant, false)->bSceneFailed;
-		}))) return false;
+		auto* RetainedRegion = Module->GetSceneRegion(Distant, false);
+		Module->ApplySceneSaveReceipt(*RetainedRegion, FPlatformTime::Seconds() + 1.0);
+		if (!TestTrue(TEXT("写入失败不使已恢复的场景失效"), RetainedRegion->bSceneReady && !RetainedRegion->bSceneFailed)) return false;
 		TestEqual(TEXT("伪完成没有归还稳定输入pin"), Module->Runtime->FindSection(Distant)->GetPinCount(), ScenePins);
 		if (!TestTrue(TEXT("显式恢复启动新的实际保存尝试"), Module->RetrySimulationSection(Distant))) return false;
 
@@ -613,13 +612,12 @@ bool FVoxelNavigationResidencyTest::RunTest(const FString& InParameters)
 		if (!Pump([&]() { return bFailedPolled || (bFailedPolled = FailedWorker.Poll(FailedResult, &Module->TerrainFrameContext)); }, true)) return false;
 		TestFalse(TEXT("实际存档代冲突返回失败"), bool(FailedResult));
 		Module->OnAfterSaveData(bool(FailedResult));
-		if (!Pump([&]() { return Module->GetSceneRegion(Distant, false)->bSceneFailed; })) return false;
+		Module->ApplySceneSaveReceipt(*Module->GetSceneRegion(Distant, false), FPlatformTime::Seconds() + 1.0);
 		TestTrue(TEXT("实际保存失败继续保留同一Runtime实例和pin"),
 			Module->Runtime->FindSection(Distant)->GetResourceIdentity() == SceneIdentity &&
 			Module->Runtime->FindSection(Distant)->bSimulationPinned);
-		if (!Module->RetrySimulationSection(Distant)) return false;
 		FSaveGenerationPlan Final;
-		if (!CaptureScenePlan(Final)) return false;
+		if (!TestTrue(TEXT("退出保存可从仍驻留的区域重新取切点"), CaptureScenePlan(Final))) return false;
 		FSaveGameAsyncExecutor FinalWorker;
 		if (!FinalWorker.Start(MoveTemp(Final))) return false;
 		FSaveOperationResult FinalResult;

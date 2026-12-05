@@ -45,6 +45,7 @@ public:
 protected:
 	void RequireWorldStoreParticipant(FName InName);
 	void RequireWorldLoadGuard(FName InName);
+	virtual bool ResolveWorldStorageRoot(FString& InOutRoot) const;
 
 public:
 
@@ -199,6 +200,7 @@ private:
 	void FinalizeAsyncSave();
 	void CompleteUserQuit(const FSaveOperationResult& InResult);
 	void RestoreLastActiveSave();
+	void InitializeStorage();
 	void LockSessionPolicy();
 	void AdoptPendingSaveLoad(FSaveGameLoadSnapshot InSnapshot);
 	FSaveOperationResult LoadModulesFromGeneration(const FGuid& SaveId, int32 Generation, EPhase InPhase);

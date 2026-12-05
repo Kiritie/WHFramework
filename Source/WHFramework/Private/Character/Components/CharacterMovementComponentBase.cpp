@@ -102,7 +102,7 @@ void UCharacterMovementComponentBase::EndPlay(const EEndPlayReason::Type InReaso
 void UCharacterMovementComponentBase::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME_CONDITION(UCharacterMovementComponentBase, AggregatedConstraint, COND_SimulatedOnly);
+	DOREPLIFETIME_CONDITION(UCharacterMovementComponentBase, SimulatedConstraint, COND_SimulatedOnly);
 }
 
 FNetworkPredictionData_Client* UCharacterMovementComponentBase::GetPredictionData_Client() const
@@ -208,6 +208,10 @@ void UCharacterMovementComponentBase::ResetMovementSources()
 	}
 	Sources.Reset();
 	AggregatedConstraint = FCharacterMovementConstraint();
+	if (CharacterOwner && CharacterOwner->HasAuthority())
+	{
+		SimulatedConstraint = AggregatedConstraint;
+	}
 	ReplayConstraint = FCharacterMovementConstraint();
 	bUsingReplayConstraint = false;
 	bNetworkSprintIntent = false;
@@ -267,6 +271,10 @@ void UCharacterMovementComponentBase::RebuildConstraint()
 	}
 	AggregatedConstraint.SpeedMultiplier = FMath::Clamp(AggregatedConstraint.SpeedMultiplier, 0.f, 3.f);
 	AggregatedConstraint.RotationMultiplier = FMath::Clamp(AggregatedConstraint.RotationMultiplier, 0.f, 3.f);
+	if (CharacterOwner && CharacterOwner->HasAuthority())
+	{
+		SimulatedConstraint = AggregatedConstraint;
+	}
 }
 
 FCharacterMovementConstraint UCharacterMovementComponentBase::CaptureMovementConstraint() const
@@ -280,7 +288,7 @@ FCharacterMovementConstraint UCharacterMovementComponentBase::GetSimulationConst
 	{
 		return ReplayConstraint;
 	}
-	FCharacterMovementConstraint Result = AggregatedConstraint;
+	FCharacterMovementConstraint Result = GetMovementConstraint();
 	if (CharacterOwner && CharacterOwner->HasAuthority() && CharacterOwner->IsPlayerControlled() && !CharacterOwner->IsLocallyControlled())
 	{
 		Result.bSprint &= bNetworkSprintIntent;
@@ -296,7 +304,8 @@ FCharacterMovementConstraint UCharacterMovementComponentBase::GetSimulationConst
 
 const FCharacterMovementConstraint& UCharacterMovementComponentBase::GetMovementConstraint() const
 {
-	return AggregatedConstraint;
+	// 模拟代理的旧约束可能保留到接管之后，本地预测只使用当前约束源。
+	return CharacterOwner && CharacterOwner->GetLocalRole() == ROLE_SimulatedProxy ? SimulatedConstraint : AggregatedConstraint;
 }
 
 float UCharacterMovementComponentBase::GetMaxSpeed() const

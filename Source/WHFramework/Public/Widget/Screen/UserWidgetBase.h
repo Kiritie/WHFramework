@@ -27,6 +27,7 @@ UCLASS(BlueprintType, meta = (DisableNativeTick))
 class WHFRAMEWORK_API UUserWidgetBase : public UCommonActivatableWidget, public IScreenWidgetInterface, public IObjectPoolInterface
 {
 	friend class UWidgetModule;
+	friend class UWHGameInstance;
 	
 	GENERATED_BODY()
 
@@ -256,6 +257,10 @@ public:
 	FOnWidgetDestroyed OnDestroyed;
 
 private:
+	void DetachScreenWorld();
+	void AttachScreenWorld(APlayerController* InPlayer);
+	bool bGameScreenWidget = false;
+
 	void AbortOpenTransition();
 
 	void AbortCloseTransition();

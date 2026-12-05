@@ -6,6 +6,7 @@
 #include "AbilityHitQuery.generated.h"
 
 class UWorld;
+struct FHitResult;
 
 UENUM(BlueprintType)
 enum class EAbilityHitQueryMode : uint8

@@ -217,6 +217,7 @@ void UVoxelModule::AdvancePlayerClaims()
 		if (bLogClaim && !Source.PlayerClaim.bPlayerOwned)
 		{
 			int32 MissingData = 0, MissingCollision = 0, MissingSimulation = 0;
+			FString MissingCollisionKeys;
 			if (const auto* Interest = CurrentInterest->Sources.Find(Pair.Key))
 			{
 				for (const auto& Key : Interest->DataSections)
@@ -224,18 +225,26 @@ void UVoxelModule::AdvancePlayerClaims()
 					const auto* Section = Runtime->FindSection(Key);
 					MissingData += !Section || Section->Status != EVoxelSectionStatus::DataReady;
 				}
-				for (const auto& Key : Interest->CollisionSections) MissingCollision += !IsCollisionReady(Key);
+				for (const auto& Key : Interest->CollisionSections)
+				{
+					if (IsCollisionReady(Key)) continue;
+					if (++MissingCollision <= 3)
+					{
+						const FString Details = CollisionPresenter ? CollisionPresenter->DescribePendingCollision(Key) : TEXT("presenter=0");
+						MissingCollisionKeys += FString::Printf(TEXT(" [%s %s]"), *Key.ToString(), *Details);
+					}
+				}
 				for (const auto& Key : Interest->SimulationSections) MissingSimulation += !SimulationSections.Contains(Key);
 			}
 			const FVoxelSourceInterest* Accepted = CurrentInterest->Sources.Find(Pair.Key);
 			const FString AcceptedCenter = Accepted ? Accepted->Source.Center.ToString() : TEXT("<none>");
-			UE_LOG(LogTemp, Display, TEXT("Birth claim: token=%d pawn=%d admitted=%d core=%d residency=%d complete=%d contract=%llu/%llu content=%llu/%llu missingData=%d missingCollision=%d missingSimulation=%d source=%s candidate=%s accepted=%s exactAdmitted=%d verificationPending=%d dataRevision=%llu/%llu"),
+			UE_LOG(LogTemp, Display, TEXT("Birth claim: token=%d pawn=%d admitted=%d core=%d residency=%d complete=%d contract=%llu/%llu content=%llu/%llu missingData=%d missingCollision=%d missingSimulation=%d source=%s candidate=%s accepted=%s exactAdmitted=%d verificationPending=%d dataRevision=%llu/%llu collisionKeys=%s"),
 				Source.PlayerClaim.Token.IsValid(), Source.PlayerClaim.Pawn.IsValid(), IsSourceAdmitted(Pair.Key),
 				Source.PlayerClaim.bSpawnCoreReady, Source.PlayerClaim.bResidencyReady, Source.ClaimVerification.IsComplete(),
 				Source.ClaimContractRevision, Source.ContractRevision, Source.ClaimContentRevision, Runtime->GetContentRevision(),
 				MissingData, MissingCollision, MissingSimulation, *Pair.Key.ToString(),
 				*Source.PlayerClaim.Token.CandidateCell.ToString(), *AcceptedCenter, bExactAdmitted,
-				Source.PlayerClaim.bVerificationPending, Source.PlayerClaim.VerificationDataReadyRevision, DataReadyRevision);
+				Source.PlayerClaim.bVerificationPending, Source.PlayerClaim.VerificationDataReadyRevision, DataReadyRevision, *MissingCollisionKeys);
 		}
 #endif
 		if (!Source.PlayerClaim.Token.IsValid() || Source.PlayerClaim.bPlayerOwned) continue;

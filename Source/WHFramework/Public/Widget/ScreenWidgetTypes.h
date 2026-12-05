@@ -52,6 +52,14 @@ enum class EWidgetInputMode : uint8
 	GameAndUI
 };
 
+UENUM(BlueprintType)
+enum class EScreenWidgetCreationScope : uint8
+{
+	None UMETA(Hidden),
+	World,
+	Game
+};
+
 USTRUCT(BlueprintType)
 struct WHFRAMEWORK_API FScreenWidgetConfig
 {
@@ -66,6 +74,9 @@ public:
 
 	UPROPERTY(EditAnywhere, Category = "Widget")
 	EWidgetCreateType CreateType = EWidgetCreateType::None;
+
+	UPROPERTY(EditAnywhere, Category = "Widget")
+	EScreenWidgetCreationScope CreationScope = EScreenWidgetCreationScope::World;
 
 	UPROPERTY(EditAnywhere, Category = "Widget")
 	EWidgetType WidgetType = EWidgetType::Permanent;

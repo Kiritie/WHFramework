@@ -1,4 +1,5 @@
 #include "Procedure/ProcedureModule.h"
+#include "Engine/World.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Common/LifecycleTypes.h"
 
@@ -133,9 +134,24 @@ bool UProcedureModule::StartMain()
     {
         return false;
     }
+    UProcedureBase* DedicatedEntry = nullptr;
+    if (GetWorld()->GetNetMode() == NM_DedicatedServer)
+    {
+        for (UProcedureBase* Definition : DefaultAsset->CompiledNodes)
+        {
+            if (!Definition->IsDedicatedServerEntry()) continue;
+            if (DedicatedEntry)
+            {
+                UE_LOG(LogTemp, Error, TEXT("Procedure asset contains multiple dedicated server entries"));
+                return false;
+            }
+            DedicatedEntry = Definition;
+        }
+    }
     CurrentAsset = DefaultAsset;
     for (UProcedureBase* Definition : CurrentAsset->CompiledNodes)
     {
+        if (DedicatedEntry && Definition != DedicatedEntry) continue;
         UProcedureBase* RuntimeProcedure = DuplicateObject<UProcedureBase>(Definition, this);
         RuntimeProcedure->ClearFlags(RF_Public | RF_Standalone | RF_Transactional);
         RuntimeProcedure->SetFlags(RF_Transient);
@@ -145,8 +161,24 @@ bool UProcedureModule::StartMain()
         Instances.Add(RuntimeProcedure);
         InstanceMap.Add(RuntimeProcedure->NodeId, RuntimeProcedure);
     }
+    FGuid EntryId = DedicatedEntry ? DedicatedEntry->NodeId : CurrentAsset->EntryNodeId;
+    if (DedicatedEntry)
+    {
+        if (const TSubclassOf<UProcedureBase> PreparationClass = DedicatedEntry->GetDedicatedServerPreparationClass())
+        {
+            UProcedureBase* Preparation = NewObject<UProcedureBase>(this, PreparationClass, NAME_None, RF_Transient);
+            Preparation->NodeId = FGuid::NewGuid();
+            Preparation->RuntimeOwner = this;
+            Instances.Insert(Preparation, 0);
+            InstanceMap.Add(Preparation->NodeId, Preparation);
+            NextIds.Add(Preparation->NodeId, EntryId);
+            PreviousIds.Add(EntryId, Preparation->NodeId);
+            EntryId = Preparation->NodeId;
+        }
+    }
     for (const FProcedureLink& Link : CurrentAsset->CompiledLinks)
     {
+        if (DedicatedEntry) break;
         NextIds.Add(Link.From, Link.To);
         PreviousIds.Add(Link.To, Link.From);
     }
@@ -164,7 +196,7 @@ bool UProcedureModule::StartMain()
         bMainStarted = true;
         if (!bStopRequested)
         {
-            Enter(GetProcedureById(CurrentAsset->EntryNodeId));
+            Enter(GetProcedureById(EntryId));
         }
     }
     if (bStopRequested)

@@ -193,8 +193,11 @@ protected:
 	UFUNCTION()
 	virtual void OnRep_ActorID();
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "SceneActor")
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, ReplicatedUsing = OnRep_SceneVisibility, Category = "SceneActor")
 	bool bVisible;
+
+	UFUNCTION()
+	void OnRep_SceneVisibility();
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "SceneActor")
 	TScriptInterface<ISceneContainerInterface> Container;

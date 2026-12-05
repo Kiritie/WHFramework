@@ -440,6 +440,15 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		if (Control)
 		{
 			const auto& Window = Control->ServiceWindow;
+			if (const FBodyRecord* Body = Control->ActiveHead; Body && Window.AdvanceCalls && !Window.WaitingCook && !Window.WaitingPhysics)
+			{
+				UE_LOG(LogTemp, Display, TEXT("Voxel active collision sample: section=%s grouped=%d invalidated=%d installed=%d prepared=%d preparingComponent=%d installedComponent=%d retiring=%d sync=%d currentStamp=%d task=%d failed=%d capacityBlocked=%d nativeCapacityBlocked=%d"),
+					*Body->Section.ToString(), Body->GroupAnchor.IsSet(), Body->bGroupInvalidated, Body->bInstalled,
+					Body->Prepared.IsValid(), Body->PreparingComponent.IsValid(), Body->Component.IsValid(), Body->bRetiring,
+					Body->Sync.IsValid(), Module.GetRuntime()->FindSection(Body->Section) && Body->PreparedStamp == CaptureInputStamp(Body->Section),
+					Scheduler.Has(Body->PreparedStamp, EVoxelTaskKind::BuildCollision), Body->bHasFailure, Body->bCapacityBlocked,
+					Body->PreparingComponent.IsValid() && Body->PreparingComponent->IsNativeRetirementCapacityBlocked());
+			}
 			UE_LOG(LogTemp, Display, TEXT("Voxel collision service window: preControlTicksExcluded=1 ticks=%llu criticalScans=%llu criticalCandidates=%llu demandScans=%llu demandCandidates=%llu activeScans=%llu activeCandidates=%llu indexScans=%llu indexCandidates=%llu waitingCook=%llu waitingPhysics=%llu waitingFineGeometry=%llu advanceCalls=%llu emptySyncBatchedOnRequest=%llu ticksPast16=%llu extraAdvanceCalls=%llu exitBeforeCollection=%llu exitAfterCollection=%llu exitSelectNoRunnable=%llu exitStepLimit=%llu exitOther=%llu"),
 				Window.Ticks, Window.Scans[0], Window.Candidates[0], Window.Scans[1], Window.Candidates[1],
 				Window.Scans[2], Window.Candidates[2], Window.Scans[3], Window.Candidates[3], Window.WaitingCook,
@@ -1169,11 +1178,11 @@ bool FVoxelCollisionPresenter::TryPrepareGroup(const FIntVector& InSection,
 			for (int32 Cell = 0; Cell < VoxelBlock::Volume; ++Cell)
 				if (!Data->GetMaterializedBlock(Cell).IsAir()) return false;
 		}
-		if (const auto* Existing = FindBody(Section); Existing &&
-			(Existing->GroupAnchor || Existing->Component || Existing->PreparingComponent || Existing->Sync ||
-				Existing->Prepared ||
-				(InGeometry && Existing->RejectedGroupGeometry == InGeometry->GeometryIdentity)))
-			return bFixedGroup;
+		if (const auto* Existing = FindBody(Section))
+		{
+			if (Existing->GroupAnchor || Existing->Component || Existing->PreparingComponent || Existing->Sync ||
+				Existing->Prepared || (InGeometry && Existing->RejectedGroupGeometry == InGeometry->GeometryIdentity)) return bFixedGroup;
+		}
 		bool bExpected = false;
 		if (bSharedMesh && View->FindFineCollisionGeometry(Section, bExpected) != InGeometry) return bFixedGroup;
 		Stamps[Index] = CaptureInputStamp(Section);
@@ -1709,6 +1718,26 @@ bool FVoxelCollisionPresenter::IsReady(const FIntVector& InSection) const
 	const auto* Body = FindBody(InSection);
 	return IsReady(InSection, Data, Body);
 }
+
+#if !UE_BUILD_SHIPPING
+FString FVoxelCollisionPresenter::DescribePendingCollision(const FIntVector& InSection) const
+{
+	const auto* Demand = FindCollisionDemand(InSection, Module.GetCurrentInterest().Exact);
+	const auto* Body = FindBody(InSection);
+	const auto* Data = Module.GetRuntime()->FindSection(InSection);
+	FString Result = FString::Printf(TEXT("demand=%d warmup=%d critical=%d simulation=%d band=%d data=%d materialized=%d"),
+		Demand && Demand->bCollision, Demand && Demand->bWarmupCollision, Demand && Demand->bMovementCriticalCollision,
+		Demand && Demand->bSimulation, Demand ? int32(Demand->ServicePriority.Band) : -1,
+		Data ? int32(Data->Status) : -1, Data && Data->HasMaterializedBase());
+	if (!Body || !Data) return Result + TEXT(" body=0");
+	const FVoxelTaskStamp Stamp = CaptureInputStamp(InSection);
+	return Result + FString::Printf(TEXT(" body=1 active=%d group=%d invalidated=%d installed=%d empty=%d native=%d receipt=%d prepared=%d sync=%d retiring=%d task=%d requested=%d capacity=%d failure=%d refresh=%u"),
+		Body->bActive, Body->GroupAnchor.IsSet(), Body->bGroupInvalidated, Body->bInstalled, Body->bInstalledEmpty,
+		Body->Component && Body->Component->HasInstalledPhysics(), Body->Receipt.MatchesInput(Stamp, SceneEpoch),
+		Body->Prepared.IsValid(), Body->Sync.IsValid(), Body->bRetiring, Scheduler.Has(Stamp, EVoxelTaskKind::BuildCollision),
+		Body->RequestedStamp == Stamp, Body->bCapacityBlocked, Body->bHasFailure, uint32(Body->OcclusionRefreshMask));
+}
+#endif
 
 bool FVoxelCollisionPresenter::HasCurrentCollisionFailure(const FIntVector& InSection) const
 {

@@ -380,7 +380,9 @@ UVoxelCollisionComponent::UVoxelCollisionComponent()
 	SetCollisionResponseToAllChannels(ECR_Block);
 	SetGenerateOverlapEvents(false);
 	SetCanEverAffectNavigation(false);
-	SetMobility(EComponentMobility::Movable);
+	// Each section is positioned before registration and replaced when rebuilt.
+	// Character corrections on this local-only floor use world coordinates.
+	SetMobility(EComponentMobility::Static);
 	SetHiddenInGame(true);
 }
 

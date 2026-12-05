@@ -13,6 +13,7 @@
 #include "AudioModule.generated.h"
 
 class UAudioComponent;
+class USoundClass;
 UCLASS()
 class WHFRAMEWORK_API UAudioModule : public UModuleBase
 {

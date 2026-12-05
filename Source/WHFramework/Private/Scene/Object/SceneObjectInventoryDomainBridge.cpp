@@ -57,24 +57,24 @@ bool FSceneObjectInventoryDomainBridge::Register(FString& OutError)
 			TArray<FInventoryDomainRedo>& Changes, FString& Error)
 		{
 			const TSharedPtr<FSceneObjectInventoryDomainBridge> Bridge = Weak.Pin();
-			return Bridge && Bridge->ProjectSupports(Changes, Error) ? EInventoryResultCode::Success : EInventoryResultCode::SourcePreparationFailed;
+			return Bridge ? Bridge->ProjectSupports(Changes, Error) : EInventoryResultCode::SourcePreparationFailed;
 		}, OutError);
 }
 
-bool FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainRedo>& InOutChanges, FString& OutError) const
+EInventoryResultCode FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainRedo>& InOutChanges, FString& OutError) const
 {
 	UInventoryModule* System = Inventory.Get();
 	USceneModule* SceneModule = Scene.Get();
-	if (!System) return false;
+	if (!System) return EInventoryResultCode::SourcePreparationFailed;
 	const bool bHasSceneChanges = InOutChanges.ContainsByPredicate([this](const FInventoryDomainRedo& Redo) { return Redo.Domain == GetDomain(); });
 	const bool bHasVoxelChanges = InOutChanges.ContainsByPredicate([](const FInventoryDomainRedo& Redo) { return Redo.Domain == TEXT("Inventory.VoxelSection"); });
-	if (!bHasSceneChanges && !bHasVoxelChanges) return true;
-	if (!bHasSceneChanges && TerrainSupportChildren.IsEmpty()) return true;
-	if (!SceneModule) { OutError = TEXT("SceneObject.SceneUnavailable"); return false; }
+	if (!bHasSceneChanges && !bHasVoxelChanges) return EInventoryResultCode::Success;
+	if (!bHasSceneChanges && TerrainSupportChildren.IsEmpty()) return EInventoryResultCode::Success;
+	if (!SceneModule) { OutError = TEXT("SceneObject.SceneUnavailable"); return EInventoryResultCode::SourcePreparationFailed; }
 	const UVoxelModule* Voxels = UVoxelModule::GetPtr(SceneModule->GetWorld());
 	const TSharedPtr<FVoxelInventoryDomainBridge> VoxelBridge = Voxels ? Voxels->GetInventoryBridge() : nullptr;
 	FVoxelPreparedInventoryCommit Projection;
-	if (bHasVoxelChanges && (!VoxelBridge || !VoxelBridge->PrepareProjection(InOutChanges, Projection, OutError))) return false;
+	if (bHasVoxelChanges && (!VoxelBridge || !VoxelBridge->PrepareProjection(InOutChanges, Projection, OutError))) return EInventoryResultCode::SourcePreparationFailed;
 	ON_SCOPE_EXIT { if (bHasVoxelChanges && VoxelBridge) VoxelBridge->CancelProjection(Projection); };
 	TSet<FGuid> Affected;
 	TSet<FGuid> Deleted;
@@ -86,14 +86,14 @@ bool FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainR
 		Replaced.Add(Redo.EntityId);
 		if (Redo.bDelete) { Deleted.Add(Redo.EntityId); continue; }
 		FSceneObjectRecord Record;
-		if (!FSceneObjectRecordCodec::Decode(Redo.AfterBytes, Record, OutError) || Record.Id != Redo.EntityId) return false;
+		if (!FSceneObjectRecordCodec::Decode(Redo.AfterBytes, Record, OutError) || Record.Id != Redo.EntityId) return EInventoryResultCode::SourcePreparationFailed;
 		Affected.Add(Record.Id);
 		if (!Record.bCollisionEnabled || (ResidencyFilter && !ResidencyFilter(Record))) continue;
 		const USceneObjectData* Data = USceneObjectData::ResolveAsset(Record.ObjectData);
 		TArray<FSceneObjectCollisionBox> Boxes;
 		if (!Data || !Data->GetPlacementCollisionBoxes(Record.Transform, Record.MotionAlpha, Record.State, Boxes) ||
 			Candidates.Num() + Boxes.Num() > FSceneObjectRecordCodec::MaximumSupportContacts)
-		{ OutError = TEXT("SceneObject.CandidateSupportGeometryUnavailable"); return false; }
+		{ OutError = TEXT("SceneObject.CandidateSupportGeometryUnavailable"); return EInventoryResultCode::SourcePreparationFailed; }
 		for (const FSceneObjectCollisionBox& Box : Boxes) Candidates.Add({Record.Id, Box, Data});
 	}
 	for (const FGuid& Id : Replaced)
@@ -107,7 +107,7 @@ bool FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainR
 		const FVoxelSectionKey Key{Section.Section.X, Section.Section.Y, Section.Section.Z};
 		for (const FVoxelSectionCellEdit& Edit : Section.Data.Patch.Edits)
 		{
-			if (Edit.CellIndex < 0 || Edit.CellIndex >= VoxelBlock::Volume) return false;
+			if (Edit.CellIndex < 0 || Edit.CellIndex >= VoxelBlock::Volume) return EInventoryResultCode::SourcePreparationFailed;
 			const FIntVector Cell = VoxelCoord::Origin(Key) + VoxelCoord::Unlinear(uint16(Edit.CellIndex));
 			TArray<FGuid> Dependents;
 			FindTerrainDependents(Cell, Dependents);
@@ -123,11 +123,11 @@ bool FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainR
 		FSceneObjectRecord Record;
 		if (RedoIndex != INDEX_NONE)
 		{
-			if (!FSceneObjectRecordCodec::Decode(InOutChanges[RedoIndex].AfterBytes, Record, OutError)) return false;
+			if (!FSceneObjectRecordCodec::Decode(InOutChanges[RedoIndex].AfterBytes, Record, OutError)) return EInventoryResultCode::SourcePreparationFailed;
 		}
 		else if (!Stored && TransientRecords.Contains(Id)) continue;
 		else if (!Stored || Stored->bDeleted || !FSceneObjectRecordCodec::Decode(Stored->Bytes, Record, OutError))
-		{ OutError = TEXT("SceneObject.SupportRecordUnavailable"); return false; }
+		{ OutError = TEXT("SceneObject.SupportRecordUnavailable"); return EInventoryResultCode::SourcePreparationFailed; }
 		const UVoxelSceneObjectData* Data = Cast<UVoxelSceneObjectData>(USceneObjectData::ResolveAsset(Record.ObjectData));
 		if (!Data) continue;
 		auto Read = [&](const FIntVector& Cell, FVoxelBlockState& State)
@@ -141,21 +141,23 @@ bool FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<FInventoryDomainR
 		};
 		const FVoxelCustomSourceGather GatherRef(Gather);
 		const AActor* Actor = SceneModule->GetSceneActor(Id.ToString(), nullptr, false);
-		if (FSceneObjectSupportGeometry::CollectPlacement(*SceneModule->GetWorld(), *Data, Record, Actor,
-			Record.bVoxelGrid ? &ReadRef : nullptr, Record.bVoxelGrid ? &GatherRef : nullptr, OutError, Candidates, &Replaced) != ESceneObjectSupportQuery::Ready) return false;
+		const ESceneObjectSupportQuery Support = FSceneObjectSupportGeometry::CollectPlacement(*SceneModule->GetWorld(), *Data, Record, Actor,
+			Record.bVoxelGrid ? &ReadRef : nullptr, Record.bVoxelGrid ? &GatherRef : nullptr, OutError, Candidates, &Replaced);
+		if (Support == ESceneObjectSupportQuery::NeedsData) return EInventoryResultCode::WorldNotReady;
+		if (Support != ESceneObjectSupportQuery::Ready) return EInventoryResultCode::SourcePreparationFailed;
 		TArray<uint8> Bytes;
-		if (!FSceneObjectRecordCodec::Encode(Record, Bytes, OutError)) return false;
+		if (!FSceneObjectRecordCodec::Encode(Record, Bytes, OutError)) return EInventoryResultCode::SourcePreparationFailed;
 		if (RedoIndex == INDEX_NONE && Stored && Bytes == Stored->Bytes && !bHasSceneChanges) continue;
 		if (RedoIndex == INDEX_NONE)
 		{
-			if (!Stored || Stored->Revision == MAX_uint64 || InOutChanges.Num() >= 256) { OutError = TEXT("SceneObject.SupportRedoCapacity"); return false; }
+			if (!Stored || Stored->Revision == MAX_uint64 || InOutChanges.Num() >= 256) { OutError = TEXT("SceneObject.SupportRedoCapacity"); return EInventoryResultCode::SourcePreparationFailed; }
 			FInventoryDomainRedo& Redo = InOutChanges.AddDefaulted_GetRef();
 			Redo.Domain = GetDomain(); Redo.EntityId = Id; Redo.ExpectedRevision = Stored->Revision; Redo.TargetRevision = Stored->Revision + 1;
 			Redo.AfterBytes = MoveTemp(Bytes);
 		}
 		else InOutChanges[RedoIndex].AfterBytes = MoveTemp(Bytes);
 	}
-	return true;
+	return EInventoryResultCode::Success;
 }
 
 ASceneObjectActor* FSceneObjectInventoryDomainBridge::PrepareActor(const FInventoryDomainRecord& InRecord, FString& OutError)

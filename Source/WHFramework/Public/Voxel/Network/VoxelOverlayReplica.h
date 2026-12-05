@@ -226,6 +226,8 @@ private:
 	bool TryApplyDelta(const FGuid& InTransaction, FString& OutError);
 	bool FailRegion(const FIntVector& InRegion, FString InReason, FString& OutError);
 	bool CanReadRegion(const FVoxelOverlayRegionSnapshot* InRegion) const;
+	bool CanGenerateNaturalRegion(const FIntVector& InKey) const;
+	bool MatchesRegionSequence(const FIntVector& InKey, const TOptional<uint64>& InSequence) const;
 	void RetireTicketTransfers(const FGuid& InTicket);
 	TSharedPtr<const FVoxelOverlayCommitNotification, ESPMode::ThreadSafe> PrepareNotification(
 		const FGuid& InTransaction, TArray<FIntVector>&& InSections, TConstArrayView<FVoxelOverlayRegionHead> InHeads, FString& OutError);
