@@ -5,6 +5,7 @@
 #include "Animation/Authoring/AnimationAuthoringImport.h"
 #include "Animation/PoseAsset.h"
 #include "Animation/Skeleton.h"
+#include "Animation/AnimCurveMetadata.h"
 #include "Asset/Authoring/AssetAuthoringMeshLOD.h"
 #include "Asset/Authoring/AssetAuthoringPreviewScene.h"
 #include "Asset/Creator/AssetCreationPlan.h"
@@ -236,12 +237,20 @@ namespace CharacterAssetEditing
 				return false;
 			}
 		}
-		Skeleton->AddCompatibleSkeletonSoft(Previous);
+		const auto PreserveCompatibleSkeleton = [Skeleton](USkeleton* Compatible)
+		{
+			Skeleton->AddCompatibleSkeletonSoft(Compatible);
+			Compatible->ForEachCurveMetaData([Skeleton](FName Name, const FCurveMetaData& Curve)
+			{
+				Skeleton->AccumulateCurveMetaData(Name, Curve.Type.bMaterial, Curve.Type.bMorphtarget);
+			});
+		};
+		PreserveCompatibleSkeleton(Previous);
 		// UE 的骨架兼容不会沿同一动画参考骨架传递到已发布的动画家族。
 		if (USkeleton* Published = Source.GetPublishedAnimationSkeleton(); Published && Published != Skeleton && Published != Previous &&
 			HasMatchingBindPose(Skeleton->GetReferenceSkeleton(), Published->GetReferenceSkeleton()))
 		{
-			Skeleton->AddCompatibleSkeletonSoft(Published);
+			PreserveCompatibleSkeleton(Published);
 		}
 		for (const FAnimSlotGroup& Group : Previous->GetSlotGroups())
 		{
