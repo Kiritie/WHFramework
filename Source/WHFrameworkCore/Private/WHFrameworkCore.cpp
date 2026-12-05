@@ -3,9 +3,6 @@
 
 #include "WHFrameworkCore.h"
 
-#include "GameplayTagsManager.h"
-#include "Interfaces/IPluginManager.h"
-#include "Misc/Paths.h"
 #include "Asset/AssetManager.h"
 #include "AI/AIManager.h"
 #include "Main/MainManager.h"
@@ -26,14 +23,6 @@
 void FWHFrameworkCoreModule::StartupModule()
 {
 	FMainManager::Startup();
-	for (const TSharedRef<IPlugin>& Plugin : IPluginManager::Get().GetEnabledPlugins())
-	{
-		const FString TagDirectory = Plugin->GetBaseDir() / TEXT("Config/Tags");
-		if (Plugin->CanContainContent() && Plugin->GetLoadedFrom() == EPluginLoadedFrom::Project && FPaths::DirectoryExists(TagDirectory))
-		{
-			UGameplayTagsManager::Get().AddTagIniSearchPath(TagDirectory);
-		}
-	}
 	FAssetManager::Register();
 	FDebugManager::Register();
 	FInputManager::Register();

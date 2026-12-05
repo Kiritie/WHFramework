@@ -29,6 +29,11 @@
 			]
 		},
 		{
+			"Name": "WHFrameworkTagConfig",
+			"Type": "Runtime",
+			"LoadingPhase": "PreLoadingScreen"
+		},
+		{
 			"Name": "WHFrameworkCore",
 			"Type": "Runtime",
 			"LoadingPhase": "PreDefault"

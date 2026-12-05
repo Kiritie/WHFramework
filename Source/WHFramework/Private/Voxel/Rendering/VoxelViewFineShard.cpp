@@ -2085,6 +2085,12 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 	const double ScanDeadline = StartedScanning + (Deadline - StartedScanning) * 0.5;
 	FVoxelTerrainRenderer& Renderer = Publisher->GetTerrainRenderer();
 	FVoxelTerrainServiceCandidateSet CandidateSet;
+	const auto RequiresCollision = [&](const FIntVector& Section)
+	{
+		const auto* Demand = GetViewInterest().Exact.Find(Section);
+		return Module.FindMovementCollisionDemand(Section) || (Demand &&
+			(Demand->bMovementCriticalCollision || Demand->bWarmupCollision || Demand->bSimulation));
+	};
 	const auto Offer = [&](const FVoxelFineShardKey& Key, const FVoxelTerrainServicePriority* MovementPriority = nullptr)
 	{
 		FFineShardSlot* Slot = FineShardSlots.Find(Key);
@@ -2104,14 +2110,24 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 			const int32 AtomSide = Key.SideCells / VoxelBlock::Size;
 			for (int32 AtomIndex = 0; AtomIndex < AtomCount && bAllWaitingOrPresented; ++AtomIndex)
 			{
-				if ((Slot->CollisionWaitMask & (1ull << AtomIndex)) != 0 ||
-					(Slot->RenderTransactions[AtomIndex].IsValid() && Renderer.IsTransactionPending(Slot->RenderTransactions[AtomIndex])))
+				const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(AtomIndex % AtomSide,
+					(AtomIndex / AtomSide) % AtomSide, AtomIndex / (AtomSide * AtomSide));
+				const uint64 AtomMask = 1ull << AtomIndex;
+				if ((Slot->CollisionWaitMask & AtomMask) != 0)
+				{
+					// 联机碰撞还取决于区段数据与远端版本，两者就绪时未必会发出物理碰撞通知。
+					if (RequiresCollision(Section) && !Module.IsCollisionReady(Section))
+					{
+						bHasWait = true;
+						continue;
+					}
+					Slot->CollisionWaitMask &= ~AtomMask;
+				}
+				if (Slot->RenderTransactions[AtomIndex].IsValid() && Renderer.IsTransactionPending(Slot->RenderTransactions[AtomIndex]))
 				{
 					bHasWait = true;
 					continue;
 				}
-				const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(AtomIndex % AtomSide,
-					(AtomIndex / AtomSide) % AtomSide, AtomIndex / (AtomSide * AtomSide));
 				if (Key.SideCells > VoxelBlock::Size && GetInputRoot().FineWanted.Contains(Section) && IsFineGeometryPrepared(Section)) continue;
 				const auto& Atom = Slot->RenderAtoms[AtomIndex];
 				const auto* Existing = Renderer.FindPresentedAtom(Section);
@@ -2500,10 +2516,8 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 			if (const auto* Existing = Renderer.FindPresentedAtom(Section); Existing &&
 				Existing->Evidence.Owner == Atom->Evidence.Owner && Existing->Evidence.Content == Atom->Evidence.Content) continue;
 			Slot.bCycleNeedsPresentation = true;
-			const auto* RuntimeDemand = GetViewInterest().Exact.Find(Section);
 			// 全窗口后台碰撞不应延迟已准备好的远处画面；近身、预热和模拟仍要求先有真实物理回执。
-			const bool bAtomRequiresCollision = Module.FindMovementCollisionDemand(Section) || (RuntimeDemand &&
-				(RuntimeDemand->bMovementCriticalCollision || RuntimeDemand->bWarmupCollision || RuntimeDemand->bSimulation));
+			const bool bAtomRequiresCollision = RequiresCollision(Section);
 			if (bAtomRequiresCollision && !Module.IsCollisionReady(Section))
 			{
 				// 碰撞回执到达前不创建 Native 事务，避免封存失败后重复准备和合并。
