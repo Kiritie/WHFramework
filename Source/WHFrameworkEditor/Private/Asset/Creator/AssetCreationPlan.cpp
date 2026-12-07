@@ -1638,7 +1638,7 @@ bool FAssetCreationPlan::SetPublicationOwnership(const FGuid& InPublicationId, c
 	return true;
 }
 
-bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError)
+bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError, bool bRemoveSourceSettings)
 {
 	using namespace AssetCreation;
 	OutPaths.Reset();
@@ -1780,6 +1780,13 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 	if (Catalog)
 	{
 		DetachedDrafts = Catalog->SourceRequests;
+		if (bRemoveSourceSettings && !SourceAssetPath.IsNull())
+		{
+			bDetachDraft = DetachedDrafts.RemoveAll([&](const FAssetCreationRequest& Draft)
+			{
+				return Draft.Source == SourceAssetPath && Draft.Template == FName(*TemplateName);
+			}) > 0;
+		}
 		const FSoftObjectPath TargetPath(Target);
 		TSet<FSoftObjectPath> DeletedOutputs;
 		for (const FString& Path : OutPaths) DeletedOutputs.Add(CanonicalReference(FSoftObjectPath(Path)));
@@ -1827,6 +1834,25 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		const FString Filename = FPackageName::LongPackageNameToFilename(Catalog->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
 		FAssetRegistryModule::GetRegistry().ScanModifiedAssetFiles({Filename});
 	}
+	// 动画控制器由序列持有。引用检查前断开内部回指，预检或删除失败后恢复。
+	for (const TPair<UObject*, TWeakObjectPtr<UAnimSequenceBase>>& Pair : AnimationControllers)
+	{
+		CastChecked<IAnimationDataController>(Pair.Key)->SetModel(nullptr);
+	}
+	bool bDeleted = false;
+	ON_SCOPE_EXIT
+	{
+		if (!bDeleted)
+		{
+			for (const TPair<UObject*, TWeakObjectPtr<UAnimSequenceBase>>& Pair : AnimationControllers)
+			{
+				if (UAnimSequenceBase* Sequence = Pair.Value.Get())
+				{
+					Sequence->GetController().SetModel(Sequence->GetDataModelInterface());
+				}
+			}
+		}
+	};
 	if (!Objects.IsEmpty())
 	{
 		FAssetDeleteModel DeleteModel(Objects);
@@ -1870,25 +1896,6 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 	{
 		return true;
 	}
-	// 动画控制器由其序列持有，却位于瞬态包；删除期间断开内部回指，失败时恢复。
-	for (const TPair<UObject*, TWeakObjectPtr<UAnimSequenceBase>>& Pair : AnimationControllers)
-	{
-		CastChecked<IAnimationDataController>(Pair.Key)->SetModel(nullptr);
-	}
-	bool bDeleted = false;
-	ON_SCOPE_EXIT
-	{
-		if (!bDeleted)
-		{
-			for (const TPair<UObject*, TWeakObjectPtr<UAnimSequenceBase>>& Pair : AnimationControllers)
-			{
-				if (UAnimSequenceBase* Sequence = Pair.Value.Get())
-				{
-					Sequence->GetController().SetModel(Sequence->GetDataModelInterface());
-				}
-			}
-		}
-	};
 	const int32 DeletedCount = Assets.IsEmpty() ? 0 : ObjectTools::DeleteAssets(Assets, false);
 	if (DeletedCount > 0) bKeepDraftChanges = true;
 	if (DeletedCount != Assets.Num())

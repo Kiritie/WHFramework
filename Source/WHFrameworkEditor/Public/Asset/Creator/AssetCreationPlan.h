@@ -184,5 +184,5 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	static bool CanOwnPublicationOutput(const FSoftObjectPath& InPath, const FSoftObjectPath& InSource);
 	static bool SetPublicationOwnership(const FGuid& InPublicationId, const TArray<FString>& InOwnedOutputs, FString& OutError);
 	static bool RemoveReference(const FGuid& InPublicationId, FString& OutError);
-	static bool DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError);
+	static bool DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError, bool bRemoveSourceSettings = false);
 };

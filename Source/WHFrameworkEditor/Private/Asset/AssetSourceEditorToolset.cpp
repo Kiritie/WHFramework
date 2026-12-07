@@ -69,29 +69,42 @@ FString UAssetSourceEditorToolset::RefreshPublicationReferences()
 	return FAssetCreationPlan::SyncReferences(Error) ? TEXT("Publication references refreshed.") : TEXT("Error: ") + Error;
 }
 
+namespace
+{
+	FString DeleteAssetPublication(const FString& PublicationId, bool bApply, bool bRemoveSourceSettings)
+	{
+		FGuid Id;
+		TArray<FString> Paths;
+		FString Error;
+		const bool bSucceeded = FGuid::Parse(PublicationId, Id) && FAssetCreationPlan::DeletePublication(Id, bApply, Paths, Error, bRemoveSourceSettings);
+		if (!Id.IsValid())
+		{
+			Error = TEXT("Invalid publication GUID.");
+		}
+		const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+		Result->SetBoolField(TEXT("success"), bSucceeded);
+		Result->SetBoolField(TEXT("applied"), bSucceeded && bApply);
+		Result->SetStringField(TEXT("error"), Error);
+		TArray<TSharedPtr<FJsonValue>> OutputPaths;
+		for (const FString& Path : Paths)
+		{
+			OutputPaths.Add(MakeShared<FJsonValueString>(Path));
+		}
+		Result->SetArrayField(TEXT("paths"), OutputPaths);
+		FString Json;
+		FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json));
+		return Json;
+	}
+}
+
 FString UAssetSourceEditorToolset::DeletePublication(const FString& PublicationId, bool bApply)
 {
-	FGuid Id;
-	TArray<FString> Paths;
-	FString Error;
-	const bool bSucceeded = FGuid::Parse(PublicationId, Id) && FAssetCreationPlan::DeletePublication(Id, bApply, Paths, Error);
-	if (!Id.IsValid())
-	{
-		Error = TEXT("Invalid publication GUID.");
-	}
-	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
-	Result->SetBoolField(TEXT("success"), bSucceeded);
-	Result->SetBoolField(TEXT("applied"), bSucceeded && bApply);
-	Result->SetStringField(TEXT("error"), Error);
-	TArray<TSharedPtr<FJsonValue>> OutputPaths;
-	for (const FString& Path : Paths)
-	{
-		OutputPaths.Add(MakeShared<FJsonValueString>(Path));
-	}
-	Result->SetArrayField(TEXT("paths"), OutputPaths);
-	FString Json;
-	FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json));
-	return Json;
+	return DeleteAssetPublication(PublicationId, bApply, false);
+}
+
+FString UAssetSourceEditorToolset::DeletePublicationWithSourceSettings(const FString& PublicationId, bool bApply)
+{
+	return DeleteAssetPublication(PublicationId, bApply, true);
 }
 
 namespace

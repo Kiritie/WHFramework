@@ -30,6 +30,10 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString DeletePublication(const FString& PublicationId, bool bApply);
 
+	/** 源资产退役时，预检或删除指定发布及其同模板源配置。 */
+	UFUNCTION(meta = (AICallable))
+	static FString DeletePublicationWithSourceSettings(const FString& PublicationId, bool bApply);
+
 	/** 检查或修复指定重定向器，拒绝白名单以外的引用包。 */
 	UFUNCTION(meta = (AICallable))
 	static FString FixupRedirectorPackages(const TArray<FString>& PackageNames, const TArray<FString>& ExpectedReferencers, bool bApply);
