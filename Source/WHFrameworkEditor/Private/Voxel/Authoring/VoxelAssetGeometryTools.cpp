@@ -1,6 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
 
-#include "Asset/Authoring/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetAuthoringMeshLOD.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 

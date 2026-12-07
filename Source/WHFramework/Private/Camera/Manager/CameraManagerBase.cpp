@@ -11,6 +11,7 @@
 #include "Camera/Feature/CameraFeatureBase.h"
 #include "Camera/Interface/CameraTrackableInterface.h"
 #include "Camera/Mode/CameraModeBase.h"
+#include "Camera/Mode/FreeCameraMode.h"
 #include "Math/MathHelper.h"
 
 ACameraManagerBase::ACameraManagerBase(const FObjectInitializer& ObjectInitializer)
@@ -152,6 +153,17 @@ void ACameraManagerBase::SetDesiredPivot(const FVector& Location, const FRotator
 	DesiredState.PivotLocation = Location;
 	DesiredState.PivotRotation = Rotation;
 	bTransitionActive = false;
+}
+
+void ACameraManagerBase::SetFreeView(const FVector& Location, const FRotator& Rotation, float Distance, bool bEnableCollision)
+{
+	FCameraModeContext Context;
+	Context.Transition = FCameraTransitionParams::Instant();
+	SetMode(UFreeCameraMode::StaticClass(), Context);
+	SetDesiredPivot(Location, Rotation);
+	SetInitialView(Rotation, Distance);
+	DesiredState.SocketOffset = FVector::ZeroVector;
+	DesiredState.bEnableCollision = bEnableCollision;
 }
 
 void ACameraManagerBase::AddInputIntent(const FCameraInputIntent& Input)

@@ -88,6 +88,8 @@ public:
 
 	void SetDesiredPivot(const FVector& Location, const FRotator& Rotation);
 
+	void SetFreeView(const FVector& Location, const FRotator& Rotation, float Distance, bool bEnableCollision);
+
 	UFUNCTION(BlueprintPure, Category = "CameraModule")
 	const FCameraViewSnapshot& GetFinalView() const
 	{

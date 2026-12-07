@@ -1,5 +1,5 @@
 #include "Voxel/VoxelModule.h"
-#include "Voxel/VoxelRuntimeSettings.h"
+#include "Voxel/VoxelSettings.h"
 #include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
 #include "WHFrameworkCoreMacros.h"
 #include "Common/LifecycleTypes.h"
@@ -335,7 +335,7 @@ bool UVoxelModule::CreateGenerationOverlay(
 
 TSoftObjectPtr<UVoxelMaterialSet> UVoxelModule::ResolveMaterialSetAsset() const
 {
-	return MaterialSetAsset.IsNull() ? GetDefault<UVoxelRuntimeSettings>()->DefaultMaterialSet : MaterialSetAsset;
+	return MaterialSetAsset.IsNull() ? GetDefault<UVoxelSettings>()->DefaultMaterialSet : MaterialSetAsset;
 }
 
 uint64 UVoxelModule::GetGenerationIdentitySalt(const EVoxelTerrainType InTerrainType) const
@@ -520,6 +520,10 @@ void UVoxelModule::OnRefresh(
 		TerrainFrameContext.End(FPlatformTime::Seconds());
 		return;
 	}
+	if (!RecentSectionEdits.IsEmpty() && RecentSectionEdits.Last().ExpiresAt <= VoxelTickStart)
+	{
+		RecentSectionEdits.Reset();
+	}
 	RefreshMovementSectionDemands();
 	Scheduler->Tick(
 		[this](
@@ -635,6 +639,10 @@ void UVoxelModule::OnRefresh(
 		auto& Patch = Batch.Sections.AddDefaulted_GetRef();
 		Patch.Section = Key;
 		Patch.ToRevision = Revision;
+		if (ApplyingOverlayChange->AuthorityTransaction.IsValid())
+		{
+			PrioritizeSectionEdit(Key);
+		}
 		PublishProjectEdit(Batch);
 		bInterestDirty = true;
 	}
@@ -1175,6 +1183,7 @@ bool UVoxelModule::StopWorldInternal(const bool bDiscardDirty, FString& OutError
 	TerrainFrameContext.Reset();
 	Sources.Reset();
 	MovementSectionDemands.Reset();
+	RecentSectionEdits.Reset();
 	MovementDemandSequence = 0;
 	ActiveInterestMotion.Reset();
 	CurrentInterest = MakeShared<FVoxelInterestSet, ESPMode::ThreadSafe>();
@@ -2131,6 +2140,56 @@ FVoxelTerrainServicePriority UVoxelModule::GetSectionMovementPriority(const FInt
 	return GetFineMovementPriority(FBox(Min, Min + FVector(VoxelBlock::Size)), InPlanned);
 }
 
+FVoxelTerrainServicePriority UVoxelModule::GetFineUpdatePriority(const FBox& InCellBounds, FVoxelTerrainServicePriority InPlanned) const
+{
+	FVoxelTerrainServicePriority Priority = GetFineMovementPriority(InCellBounds, InPlanned);
+	if (!Priority.SourceStableKey.IsValid() || !InCellBounds.IsValid) return Priority;
+
+	VisitRecentSectionEdits([&](const FIntVector& Section)
+	{
+		const FVector Min = FVector(Section) * VoxelBlock::Size;
+		const FBox ChangedCells(Min + FVector(0.5), Min + FVector(VoxelBlock::Size - 0.5));
+		if (!InCellBounds.Intersect(ChangedCells)) return true;
+		Priority.Band = EVoxelTerrainServiceBand::P0;
+		Priority.DistanceCells = 0.0;
+		Priority.ForwardScore = 1.0;
+		return false;
+	});
+	return Priority;
+}
+
+FVoxelTerrainServicePriority UVoxelModule::GetSectionUpdatePriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const
+{
+	const FVector Min = FVector(InSection) * VoxelBlock::Size;
+	return GetFineUpdatePriority(FBox(Min, Min + FVector(VoxelBlock::Size)), InPlanned);
+}
+
+void UVoxelModule::VisitRecentSectionEdits(TFunctionRef<bool(const FIntVector&)> InVisit) const
+{
+	if (RecentSectionEdits.IsEmpty()) return;
+	const double Now = FPlatformTime::Seconds();
+	for (int32 Index = RecentSectionEdits.Num() - 1; Index >= 0; --Index)
+	{
+		const FRecentSectionEdit& Edit = RecentSectionEdits[Index];
+		if (Edit.ExpiresAt <= Now || !InVisit(Edit.Section)) break;
+	}
+}
+
+void UVoxelModule::PrioritizeSectionEdit(const FIntVector& InSection)
+{
+	constexpr double EditPrioritySeconds = 3.0;
+	const double Now = FPlatformTime::Seconds();
+	RecentSectionEdits.RemoveAll([&](const FRecentSectionEdit& Edit)
+	{
+		return Edit.ExpiresAt <= Now || Edit.Section == InSection;
+	});
+	if (RecentSectionEdits.Num() == MaximumRecentSectionEdits)
+	{
+		RecentSectionEdits.RemoveAt(0, 1, EAllowShrinking::No);
+	}
+	RecentSectionEdits.Add({InSection, Now + EditPrioritySeconds});
+}
+
 void UVoxelModule::VisitMovementSections(TFunctionRef<void(const FIntVector&)> InVisit) const
 {
 	if (GetWorld() && GetWorld()->GetNetMode() == NM_Standalone)
@@ -2662,6 +2721,10 @@ void UVoxelModule::PublishProjectEdit(const FVoxelEditBatch& InBatch)
 {
 	for (const FVoxelSectionPatch& Patch : InBatch.Sections)
 	{
+		if (!Patch.Edits.IsEmpty())
+		{
+			PrioritizeSectionEdit(Patch.Section);
+		}
 		if (ViewManager)
 		{
 			ViewManager->InvalidateSection(Patch.Section);
@@ -3574,7 +3637,7 @@ bool UVoxelModule::ExecuteInventoryWorldEdit(FVoxelInteractionPlan& InOutPlan, A
     {
         return false;
     }
-    if(PlacementOverlapsActors(InOutPlan) ||
+    if(PlacementOverlapsActors(InOutPlan, &InOutRequest) ||
         !InventoryBridge->AppendEdit(InOutPlan.Cells, InOutPlan.Entities, InOutRequest.DomainChanges, OutError))
     {
         if(OutError.IsEmpty()) OutError = TEXT("Inventory.WorldEditOverlapsActor");

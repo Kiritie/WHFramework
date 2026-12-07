@@ -1,9 +1,33 @@
 #pragma once
 
 #include "Asset/Base/AssetBase.h"
-#include "Voxel/Authoring/VoxelAssetPublication.h"
+#include "Engine/EngineTypes.h"
 #include "Voxel/Authoring/VoxelAssetTypes.h"
 #include "VoxelAsset.generated.h"
+
+USTRUCT()
+struct WHFRAMEWORK_API FVoxelAssetAISettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = "Design Images", meta = (FilePathFilter = "PNG and JPEG images|*.png;*.jpg;*.jpeg", RelativeToGameDir))
+	FFilePath Front;
+
+	UPROPERTY(EditAnywhere, Category = "Design Images", meta = (FilePathFilter = "PNG and JPEG images|*.png;*.jpg;*.jpeg", RelativeToGameDir))
+	FFilePath Left;
+
+	UPROPERTY(EditAnywhere, Category = "Design Images", meta = (FilePathFilter = "PNG and JPEG images|*.png;*.jpg;*.jpeg", RelativeToGameDir))
+	FFilePath Right;
+
+	UPROPERTY(EditAnywhere, Category = "Design Images", meta = (FilePathFilter = "PNG and JPEG images|*.png;*.jpg;*.jpeg", RelativeToGameDir))
+	FFilePath Back;
+
+	UPROPERTY()
+	TArray<FFilePath> ReferenceImages_DEPRECATED;
+
+	UPROPERTY()
+	FString Prompt;
+};
 
 UCLASS()
 class WHFRAMEWORK_API UVoxelAsset : public UAssetBase
@@ -46,9 +70,11 @@ public:
 	UPROPERTY(VisibleAnywhere)
 	FVoxelAssetBuild LastBuild;
 
-	UPROPERTY()
-	FVoxelAssetPublicationSettings GenericPublication;
-
 	UPROPERTY(VisibleAnywhere)
 	TArray<FVoxelAssetGenerationRecord> History;
+
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(EditAnywhere, Category = "Design Images", meta = (ShowOnlyInnerProperties))
+	FVoxelAssetAISettings AISettings;
+#endif
 };

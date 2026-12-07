@@ -13,6 +13,7 @@
 #include "Components/ContentWidget.h"
 #include "Components/PanelWidget.h"
 #include "Components/WidgetSwitcher.h"
+#include "CoreGlobals.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
@@ -328,6 +329,10 @@ bool UWidgetModule::OpenUserWidgetByTag(APlayerController* InPlayer, FGameplayTa
 {
 	if (!IsBusinessAdmissionOpen()) return false;
 	if (!bPlayerWidgetsReady || !ResolveLocalPlayer(InPlayer)) return false;
+#if WITH_EDITOR
+	// Mounting a runtime screen can create child widgets after the pool's spawn guard has ended.
+	TGuardValue<ITransaction*> TransactionGuard(GUndo, GetWorld()->IsGameWorld() ? nullptr : GUndo);
+#endif
 	const FParameter OpenParam = MakeWidgetOpenParam(InParam);
 	const FParameter SpawnOwnerParam = MakeWidgetSpawnOwnerParam(OpenParam);
 	const FScreenWidgetConfig* Config = GetUserWidgetConfig(InWidgetTag);

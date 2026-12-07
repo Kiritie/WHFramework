@@ -1,10 +1,18 @@
 #include "Asset/Creator/SAssetCreator.h"
+
+#include "Asset/Creator/AssetCreationField.h"
 #include "Asset/Creator/SAssetReferences.h"
 
 #include "Asset/Creator/AssetCreator.h"
-#include "Asset/Creator/AssetBuild.h"
-#include "Asset/Creator/AssetCreationField.h"
+#include "Common/Asset/AssetBuild.h"
 #include "Engine/DataAsset.h"
+#include "DesktopPlatformModule.h"
+#include "IDesktopPlatform.h"
+#include "Dom/JsonObject.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonSerializer.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
 #include "AssetRegistry/AssetData.h"
@@ -26,6 +34,11 @@
 
 namespace AssetCreatorWindow
 {
+	FString GetPresetDirectory()
+	{
+		return FPaths::ConvertRelativePathToFull(FPaths::ProjectConfigDir() / TEXT("AssetCreator/Presets"));
+	}
+
 	enum class EPage : int32
 	{
 		Creator,
@@ -61,6 +74,10 @@ void FAssetCreator::CloseWindows()
 	if (!FSlateApplication::IsInitialized()) return;
 	if (const TSharedPtr<SWindow> Window = AssetCreatorWindow::Window.Pin())
 	{
+		if (const TSharedPtr<SAssetCreator> Creator = AssetCreatorWindow::Creator.Pin())
+		{
+			Creator->CloseIconGenerator();
+		}
 		Window->RequestDestroyWindow();
 	}
 	AssetCreatorWindow::Window.Reset();
@@ -113,6 +130,7 @@ void SAssetCreator::Construct(const FArguments& InArgs)
 		+ SScrollBox::Slot().Padding(12)
 		[
 			SAssignNew(Form, SVerticalBox)
+			.IsEnabled_Lambda([this] { return !IconGeneratorWindow.IsValid(); })
 		]
 	];
 	const TArray<FName> Names = FAssetCreationPlan::GetTemplates();
@@ -122,6 +140,7 @@ void SAssetCreator::Construct(const FArguments& InArgs)
 
 void SAssetCreator::SetRequest(const FAssetCreationRequest& InRequest, bool bInRepublish)
 {
+	CloseIconGenerator();
 	Request = InRequest;
 	bRepublish = bInRepublish;
 	Request.RequestId.Invalidate();
@@ -146,7 +165,7 @@ void SAssetCreator::Rebuild()
 	Form->ClearChildren();
 	FieldOwners.Reset();
 	FieldDrafts.Reset();
-	SourceSettingsView.Reset();
+	SourceSettingsViews.Reset();
 	Form->AddSlot().AutoHeight().Padding(0, 0, 0, 12)
 	[
 		SNew(SHorizontalBox)
@@ -155,6 +174,10 @@ void SAssetCreator::Rebuild()
 		+ SHorizontalBox::Slot().AutoWidth()
 		[SNew(SButton).Text(LOCTEXT("OpenReferences", "Asset References"))
 			.OnClicked_Lambda([]() { FAssetCreator::ShowReferences(); return FReply::Handled(); })]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0)
+		[SNew(SButton).Text(LOCTEXT("ImportPreset", "Import Preset")).OnClicked(this, &SAssetCreator::ImportPreset)]
+		+ SHorizontalBox::Slot().AutoWidth()
+		[SNew(SButton).Text(LOCTEXT("ExportPreset", "Export Preset")).OnClicked(this, &SAssetCreator::ExportPreset)]
 	];
 	if (bRepublish)
 	{
@@ -202,50 +225,6 @@ void SAssetCreator::Rebuild()
 			return Menu.MakeWidget();
 		}));
 	}
-	if (!bRepublish)
-	{
-		Row(LOCTEXT("NewTemplate", "Save current fields as template"),
-		SNew(SHorizontalBox)
-		+ SHorizontalBox::Slot().FillWidth(1)
-		[
-			SNew(SEditableTextBox)
-			.HintText(LOCTEXT("TemplateNameHint", "New template name"))
-			.Text_Lambda([this]() { return FText::FromString(NewTemplateName); })
-			.OnTextChanged_Lambda([this](const FText& Text) { NewTemplateName = Text.ToString(); })
-		]
-		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
-		[
-			SNew(SButton).Text(LOCTEXT("SaveTemplate", "Save template"))
-			.OnClicked_Lambda([this]()
-			{
-				FString Error;
-				const FString Name = NewTemplateName.TrimStartAndEnd();
-				FAssetCreationRequest TemplateRequest = Request;
-				for (const auto& Entry : FieldDrafts)
-				{
-					UObject* Draft = Entry.Value.Get();
-					AssetCreation::FCreationField Field;
-					if (Draft && Field.Find(*Draft, Entry.Key))
-					{
-						TemplateRequest.Fields.Add(Entry.Key, Field.Read(*Draft));
-					}
-				}
-				if (Name.IsEmpty() || !FAssetCreationPlan::SaveTemplate(FName(*Name), TemplateRequest, Error))
-				{
-					Report = FText::FromString(Error.IsEmpty() ? TEXT("Enter a template name.") : Error);
-					return FReply::Handled();
-				}
-				NewTemplateName.Reset();
-				FAssetCreationRequest NewRequest;
-				NewRequest.Template = FName(*Name);
-				NewRequest.Fields = FAssetCreationPlan::FindTemplate(NewRequest.Template)->Defaults;
-				NewRequest.SourceParameters = FAssetCreationPlan::FindTemplate(NewRequest.Template)->DefaultSourceParameters;
-				SetRequest(NewRequest);
-				Report = LOCTEXT("TemplateSaved", "Template saved in project configuration.");
-				return FReply::Handled();
-			})
-		]);
-	}
 	const FAssetCreationTemplate* Template = FAssetCreationPlan::FindTemplate(Request.Template);
 	if (!Template) return;
 	if (bRepublish)
@@ -292,6 +271,13 @@ void SAssetCreator::Rebuild()
 			Request.Source = Entry.IsValid() ? Entry.GetSoftObjectPath() : FSoftObjectPath();
 			Request.Build.Invalidate();
 			Request.SourceParameters = FAssetCreationPlan::FindTemplate(Request.Template)->DefaultSourceParameters;
+			FAssetCreationRequest Stored;
+			if (FAssetCreationPlan::ReadSourceRequest(Request.Source, Request.Template, Stored))
+			{
+				Request.SourceParameters = Stored.SourceParameters;
+				Request.Name = Stored.Name;
+				Request.RelativePath = Stored.RelativePath;
+			}
 			for (auto It = Request.Slots.CreateIterator(); It; ++It)
 			{
 				if (It.Value().Source.IsNull()) It.RemoveCurrent();
@@ -326,8 +312,11 @@ void SAssetCreator::Rebuild()
 				return FReply::Handled();
 			}));
 	}
-	if (Template->SourceDefaults && !Request.Source.IsNull()) AddSourceSettings(*Template);
-	for (const auto& Slot : Template->ProductSlots) AddSlot(Slot.Key, Slot.Value);
+	if (!Template->SourceSettingsTypes.IsEmpty() && !Request.Source.IsNull()) AddSourceSettings(*Template);
+	for (const auto& Slot : Template->ProductSlots)
+	{
+		if (!IsAssetField(Slot.Key) || !Template->Fields.Contains(Slot.Key)) AddSlot(Slot.Key, Slot.Value);
+	}
 	AddDefinitionFields(*Template);
 	Form->AddSlot().AutoHeight().Padding(0, 8)
 	[
@@ -338,6 +327,71 @@ void SAssetCreator::Rebuild()
 	];
 	Form->AddSlot().AutoHeight()[SAssignNew(Results, SVerticalBox)];
 	Form->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Report; })];
+}
+
+FReply SAssetCreator::ExportPreset()
+{
+	const FAssetCreationTemplate* Template = FAssetCreationPlan::FindTemplate(Request.Template);
+	if (!Template)
+	{
+		Report = LOCTEXT("PresetSelectTemplate", "Select a publication template before exporting a preset.");
+		return FReply::Handled();
+	}
+	IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+	TArray<FString> Files;
+	const FString PresetDirectory = AssetCreatorWindow::GetPresetDirectory();
+	if (!IFileManager::Get().MakeDirectory(*PresetDirectory, true))
+	{
+		Report = FText::Format(LOCTEXT("PresetDirectoryFailed", "Could not create the preset directory: {0}"), FText::FromString(PresetDirectory));
+		return FReply::Handled();
+	}
+	if (!Desktop || !Desktop->SaveFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr),
+		LOCTEXT("ExportPresetTitle", "Export publication preset").ToString(), PresetDirectory,
+		TEXT("PublicationPreset.json"), TEXT("Publication preset (*.json)|*.json"), 0, Files) || Files.IsEmpty()) return FReply::Handled();
+	FAssetCreationRequest PresetRequest = Request;
+	for (const auto& Entry : FieldDrafts)
+	{
+		if (!Request.Fields.Contains(Entry.Key) && (bRepublish || Template->ProductSlots.Contains(Entry.Key)))
+		{
+			continue;
+		}
+		UObject* Draft = Entry.Value.Get();
+		AssetCreation::FCreationField Field;
+		if (Draft && Field.Find(*Draft, Entry.Key))
+		{
+			PresetRequest.Fields.Add(Entry.Key, Field.Read(*Draft));
+		}
+	}
+	FString Error;
+	if (!FAssetCreationPlan::ExportPreset(PresetRequest, Files[0], Error))
+		Report = FText::FromString(Error);
+	else Report = LOCTEXT("PresetSaved", "Publication preset exported.");
+	return FReply::Handled();
+}
+
+FReply SAssetCreator::ImportPreset()
+{
+	IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+	TArray<FString> Files;
+	const FString PresetDirectory = AssetCreatorWindow::GetPresetDirectory();
+	if (!IFileManager::Get().MakeDirectory(*PresetDirectory, true))
+	{
+		Report = FText::Format(LOCTEXT("PresetDirectoryFailed", "Could not create the preset directory: {0}"), FText::FromString(PresetDirectory));
+		return FReply::Handled();
+	}
+	if (!Desktop || !Desktop->OpenFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr),
+		LOCTEXT("ImportPresetTitle", "Import publication preset").ToString(), PresetDirectory, FString(),
+		TEXT("Publication preset (*.json)|*.json"), 0, Files) || Files.IsEmpty()) return FReply::Handled();
+	FString Error;
+	if (!FAssetCreationPlan::ImportPreset(Request, Files[0], Error))
+	{
+		Report = FText::FromString(Error);
+		return FReply::Handled();
+	}
+	InvalidatePlan();
+	Rebuild();
+	Report = LOCTEXT("PresetLoaded", "Preset imported. Preview the publication before applying it.");
+	return FReply::Handled();
 }
 
 FReply SAssetCreator::Preview()

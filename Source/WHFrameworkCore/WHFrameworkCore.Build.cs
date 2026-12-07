@@ -59,6 +59,7 @@ public class WHFrameworkCore : ModuleRules
 		}
 		else if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
+			PublicSystemLibraries.Add("Crypt32.lib");
 			PublicAdditionalLibraries.Add(Path.Combine(externalLib, "Zip", "Win64", "dll", "zip.lib"));
 			
             AddRuntimeDependencies(new string[] {

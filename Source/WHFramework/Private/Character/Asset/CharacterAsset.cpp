@@ -1,7 +1,9 @@
 #include "Character/Asset/CharacterAsset.h"
 
+#include "Animation/Skeleton.h"
 #include "Engine/SkeletalMesh.h"
 #include "Misc/PackageName.h"
+#include "UObject/Package.h"
 
 namespace
 {
@@ -16,20 +18,6 @@ namespace
 			}
 		}
 	}
-}
-
-void FCharacterSourceData::ClearLegacyOutlinerLocks()
-{
-	const auto Clear = [](auto& Entries)
-	{
-		for (auto& Entry : Entries) Entry.bLocked = false;
-	};
-	Clear(Parts);
-	Clear(Bones);
-	Clear(Animations);
-	Clear(Sockets);
-	Clear(RuntimeIKChains);
-	Clear(Collision);
 }
 
 bool UCharacterAsset::IsEditorOnly() const
@@ -62,10 +50,48 @@ void UCharacterAsset::PostDuplicate(EDuplicateMode::Type InMode)
 			}
 		}
 		LastBuild = FVoxelAssetBuild();
+#if WITH_EDITORONLY_DATA
+		for (FVoxelAssetProduct& Product : SharedBuildProducts)
+		{
+			if (Product.Source == PreviousId)
+			{
+				Product.Source = Id;
+			}
+		}
+		SourceProvenance.Reset();
+		PublishedAnimationSkeleton.Reset();
+#endif
 	}
 }
 
 #if WITH_EDITOR
+void UCharacterAsset::ResetPublicationForCreation()
+{
+	SourceProvenance.Reset();
+	SharedBuildProducts.Reset();
+	PublishedAnimationSkeleton.Reset();
+}
+
+void UCharacterAsset::AppendBuildReferences(TArray<FVoxelAssetProduct>& Products) const
+{
+	for (const FVoxelAssetProduct& Shared : SharedBuildProducts)
+	{
+		if (!Products.ContainsByPredicate([&Shared](const FVoxelAssetProduct& Product)
+		{
+			return Product.Source == Shared.Source && Product.Kind == Shared.Kind;
+		}))
+		{
+			Products.Add(Shared);
+		}
+	}
+}
+
+USkeleton* UCharacterAsset::GetPublishedAnimationSkeleton() const
+{
+	USkeleton* Skeleton = PublishedAnimationSkeleton.LoadSynchronous();
+	return Skeleton && !Skeleton->GetOutermost()->IsDirty() ? Skeleton : nullptr;
+}
+
 FString UCharacterAsset::ResolvePublicationRoot(const FString& ConfiguredRoot) const
 {
 	FString Relative = ConfiguredRoot;

@@ -10,6 +10,12 @@ UProcedureAssetFactory::UProcedureAssetFactory(const FObjectInitializer& ObjectI
     PickedClass = UProcedureAsset::StaticClass();
 }
 
+bool UProcedureAssetFactory::ConfigureProperties()
+{
+	PickedClass = SupportedClass;
+	return true;
+}
+
 UObject* UProcedureAssetFactory::FactoryCreateNew(UClass* Class, UObject* InParent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn, FName CallingContext)
 {
     return FactoryCreateNew(Class, InParent, Name, Flags, Context, Warn);

@@ -11,7 +11,7 @@
 
 FFiniteStateBlueprintActions::FFiniteStateBlueprintActions(EAssetTypeCategories::Type InAssetCategory) : FBlueprintActionsBase(InAssetCategory)
 {
-	AssetName = NSLOCTEXT("AssetTypeActions", "FiniteStateBlueprintActions", "FiniteState Blueprint");
+	AssetName = NSLOCTEXT("AssetTypeActions", "FiniteStateBlueprintActions", "Finite State Blueprint");
 	AssetColor = FColor(0, 96, 128);
 	AssetClass = UFiniteStateBlueprint::StaticClass();
 	SubMenus = {FrameworkAssetCategories::Flow()};

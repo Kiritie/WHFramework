@@ -291,6 +291,9 @@ public:
 	const FVoxelStreamingSource& GetSchedulingSource(const FVoxelStreamingSource& InAccepted) const;
 	FVoxelTerrainServicePriority GetFineMovementPriority(const FBox& InCellBounds, FVoxelTerrainServicePriority InPlanned) const;
 	FVoxelTerrainServicePriority GetSectionMovementPriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const;
+	FVoxelTerrainServicePriority GetFineUpdatePriority(const FBox& InCellBounds, FVoxelTerrainServicePriority InPlanned) const;
+	FVoxelTerrainServicePriority GetSectionUpdatePriority(const FIntVector& InSection, FVoxelTerrainServicePriority InPlanned) const;
+	void VisitRecentSectionEdits(TFunctionRef<bool(const FIntVector&)> InVisit) const;
 	void VisitMovementSections(TFunctionRef<void(const FIntVector&)> InVisit) const;
 	bool HasMovementSectionDemands() const { return !MovementSectionDemands.IsEmpty(); }
 	int32 ScanMovementSectionDemands(int32& InOutCursor, int32 InLimit, double InDeadline, TFunctionRef<void(const FIntVector&)> InVisit) const;
@@ -357,6 +360,8 @@ public:
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin, FString& OutError);
 	bool ApplyPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
 		FInventoryCommandResult& OutResult, FString& OutError);
+	bool ReplacePrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+		TConstArrayView<FVoxelCellEdit> InWorkspaceEdits, FString& OutError);
 	virtual bool AppendPrefabObjects(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
 		FInventoryBatchRequest& InOutRequest, FString& OutError);
 	virtual bool GatherPrefabTransientObjects(TArray<FSceneObjectRecord>& OutRecords, FString& OutError) const;
@@ -535,7 +540,9 @@ private:
 		TSharedPtr<const FVoxelInterestSet, ESPMode::ThreadSafe> InInterest);
 	TArray<FVector> CollectLocalViewObservers() const;
 	bool IsActorRayClear(const FVector& InStart, const FVector& InEnd, AActor* InIgnore) const;
-	bool PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan) const;
+	bool CommitPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+		const TConstArrayView<FVoxelCellEdit>* InWorkspaceEdits, FInventoryCommandResult& OutResult, FString& OutError);
+	bool PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan, const FInventoryBatchRequest* InBatch = nullptr) const;
 	bool ApplyGenerationProfileFromSave(
 		const FVoxelWorldSaveData& InData,
 		FString& OutError);
@@ -608,6 +615,14 @@ private:
 	uint64 MovementDemandSequence = 0;
 	void VisitMovementCorridor(TFunctionRef<void(const FIntVector&)> InVisit) const;
 	void RefreshMovementSectionDemands();
+	struct FRecentSectionEdit
+	{
+		FIntVector Section;
+		double ExpiresAt;
+	};
+	static constexpr int32 MaximumRecentSectionEdits = 32;
+	TArray<FRecentSectionEdit, TInlineAllocator<MaximumRecentSectionEdits>> RecentSectionEdits;
+	void PrioritizeSectionEdit(const FIntVector& InSection);
 	TMap<TWeakObjectPtr<AActor>, FBreak> Breaking;
 	TMap<FString, TArray<uint8>> UnloadedSceneFiles;
 	TOptional<FVoxelSceneSaveCaptureBuilder> SceneSaveBuilder;

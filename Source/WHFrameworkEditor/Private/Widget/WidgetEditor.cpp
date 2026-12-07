@@ -26,7 +26,7 @@ void FWidgetEditorModule::StartupModule()
 	{
 		return;
 	}
-	UWidgetThemeEditorSettings::ApplyFolderVisibility();
+	UWidgetThemeEditorPreferences::ApplyFolderVisibility();
 	FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FWidgetEditorModule::InitializeDefaultTheme);
 	RegisterWidgetThemeAssetEditor();
 	RegisterWidgetThemeDesignerIntegration();
@@ -44,7 +44,7 @@ void FWidgetEditorModule::ShutdownModule()
 {
 	FCoreDelegates::OnAllModuleLoadingPhasesComplete.RemoveAll(this);
 	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
-	UWidgetThemeEditorSettings::ClearFolderVisibility();
+	UWidgetThemeEditorPreferences::ClearFolderVisibility();
 	if (IsRunningCommandlet())
 	{
 		return;

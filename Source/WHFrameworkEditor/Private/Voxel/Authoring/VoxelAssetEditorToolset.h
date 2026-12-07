@@ -60,10 +60,6 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString CopySourceData(const FString& SourcePath, const FString& ExpectedSourceRevision, const FString& TargetPath, const FString& ExpectedTargetRevision);
 
-	/** 绑定同一内容挂载点内已保存的发布目标；需单独保存源资产。 */
-	UFUNCTION(meta = (AICallable))
-	static FString BindPublicationTarget(const FString& SourcePath, const FString& ExpectedRevision, const FString& TargetPath);
-
 	/** 读取源数据及版本，用于准备后续编辑。 */
 	UFUNCTION(meta = (AICallable))
 	static FString GetSource(const FString& SourcePath);
@@ -100,14 +96,6 @@ public:
 	/** 使用体素资产编辑器现有的保存、构建、校验和提交流程。 */
 	UFUNCTION(meta = (AICallable))
 	static FString BuildSource(const FString& SourcePath);
-
-	/** 配置普通体素源的发布名称、相对目录和未绑定时创建的目标类；需单独保存。 */
-	UFUNCTION(meta = (AICallable))
-	static FString ConfigurePublication(const FString& SourcePath, const FString& ExpectedRevision, const FString& AssetName, const FString& RelativePath, const FString& AssetClassPath);
-
-	/** 使用体素编辑器相同的发布器发布已保存的构建。 */
-	UFUNCTION(meta = (AICallable))
-	static FString PublishSource(const FString& SourcePath);
 
 	/** Preview or apply a JSON array of Asset Creator requests. */
 	UFUNCTION(BlueprintCallable, Category = "Asset Creator", meta = (AICallable))

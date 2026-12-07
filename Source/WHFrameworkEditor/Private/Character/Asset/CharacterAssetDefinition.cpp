@@ -1,16 +1,16 @@
 #include "Character/Asset/CharacterAssetDefinition.h"
 
 #include "Animation/AnimSequence.h"
-#include "Animation/Authoring/AnimationAuthoringImport.h"
-#include "Asset/Authoring/AssetStartingTemplateDialog.h"
+#include "Common/Animation/AnimationAuthoringImport.h"
+#include "Common/Asset/AssetTemplateDialog.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterRigAttachments.h"
-#include "Character/Asset/CharacterSourceGeometry.h"
-#include "Character/Asset/CharacterSourceMaterials.h"
-#include "Character/Asset/CharacterStartingTemplate.h"
-#include "Character/Asset/CharacterStartingTemplateSettings.h"
+#include "Common/Asset/AssetRigAttachments.h"
+#include "Common/Asset/AssetMeshSourceGeometry.h"
+#include "Common/Asset/AssetMeshSourceMaterials.h"
+#include "Character/Asset/CharacterTemplate.h"
+#include "Character/Asset/CharacterEditorSettings.h"
 #include "Character/CharacterEditor.h"
 #include "ContentBrowserMenuContexts.h"
 #include "Common/Asset/FrameworkAssetCategories.h"
@@ -21,15 +21,15 @@
 #include "ToolMenus.h"
 #include "UObject/StrongObjectPtr.h"
 
-#define LOCTEXT_NAMESPACE "CharacterStartingTemplates"
+#define LOCTEXT_NAMESPACE "CharacterTemplates"
 
 namespace
 {
 	const FName HumanStarter(TEXT("Human"));
 
-	void GetCharacterTemplates(const FAssetStartingTemplateType& Type, TArray<FAssetStartingTemplate>& Templates, FName& DefaultKey)
+	void GetCharacterTemplates(const FAssetTemplateType& Type, TArray<FAssetTemplate>& Templates, FName& DefaultKey)
 	{
-		const UCharacterStartingTemplateSettings& Settings = *GetDefault<UCharacterStartingTemplateSettings>();
+		const UCharacterEditorSettings& Settings = *GetDefault<UCharacterEditorSettings>();
 		if (!Settings.HumanMesh.IsNull())
 		{
 			Templates.Add({HumanStarter, LOCTEXT("Human", "Human"), LOCTEXT("HumanDescription", "Editable mesh and rig from the configured human skeletal mesh."), Settings.HumanMesh.ToSoftObjectPath()});
@@ -37,40 +37,44 @@ namespace
 		}
 
 		TArray<FAssetData> SavedTemplates;
-		FAssetRegistryModule::GetRegistry().GetAssetsByClass(UCharacterStartingTemplate::StaticClass()->GetClassPathName(), SavedTemplates);
+		FAssetRegistryModule::GetRegistry().GetAssetsByClass(UCharacterTemplate::StaticClass()->GetClassPathName(), SavedTemplates);
 		SavedTemplates.Sort([](const FAssetData& A, const FAssetData& B) { return A.AssetName.LexicalLess(B.AssetName); });
 		for (const FAssetData& Template : SavedTemplates)
 		{
 			FString TargetClassPath;
-			Template.GetTagValue(GET_MEMBER_NAME_CHECKED(UCharacterStartingTemplate, TargetType), TargetClassPath);
-			if (!TargetClassPath.IsEmpty() && TargetClassPath != TEXT("None") &&
-				FPackageName::ExportTextPathToObjectPath(TargetClassPath) != Type.AssetClass->GetPathName())
+			Template.GetTagValue(GET_MEMBER_NAME_CHECKED(UCharacterTemplate, TargetType), TargetClassPath);
+			if (!TargetClassPath.IsEmpty() && TargetClassPath != TEXT("None"))
 			{
-				continue;
+				const FSoftClassPath TargetPath(FPackageName::ExportTextPathToObjectPath(TargetClassPath));
+				const UClass* TargetClass = TargetPath.TryLoadClass<UCharacterAsset>();
+				if (!TargetClass || !TargetClass->IsChildOf(Type.AssetClass) || TargetClass->IsChildOf(UCharacterTemplate::StaticClass()))
+				{
+					continue;
+				}
 			}
 			const FSoftObjectPath Path = Template.GetSoftObjectPath();
 			Templates.Add({FName(*Path.ToString()), FText::FromName(Template.AssetName),
-				LOCTEXT("SavedTemplateDescription", "Copy the editable source from this starting template."), Path});
+				LOCTEXT("SavedTemplateDescription", "Copy the editable source from this template."), Path});
 		}
 	}
 
 	bool ReadStarterMesh(USkeletalMesh& Mesh, const FString& EmbeddedMaterialsRoot, UCharacterAsset& Starter, FString& Error)
 	{
-		if (!CharacterGeometry::ReadMesh(Mesh, Starter.Data, Error))
+		if (!AssetMeshSourceGeometry::ReadMesh(Mesh, Starter.Data, Error))
 		{
 			return false;
 		}
 		for (const FSkeletalMaterial& Material : Mesh.GetMaterials())
 		{
-			if (!CharacterMaterials::Read(Material.MaterialSlotName, Material.MaterialInterface, EmbeddedMaterialsRoot, Starter.Data, Error))
+			if (!AssetMeshSourceMaterials::Read(Material.MaterialSlotName, Material.MaterialInterface, EmbeddedMaterialsRoot, Starter.Data, Error))
 			{
 				return false;
 			}
 		}
-		CharacterRigAttachments::ReadMeshSockets(Mesh, Starter.Data);
+		AssetRigAttachments::ReadMeshSockets(Mesh, Starter.Data);
 		if (const UPhysicsAsset* Physics = Mesh.GetPhysicsAsset())
 		{
-			CharacterRigAttachments::ReadCollision(*Physics, Starter.Data);
+			AssetRigAttachments::ReadCollision(*Physics, Starter.Data);
 		}
 		return true;
 	}
@@ -113,7 +117,7 @@ namespace
 			return false;
 		}
 		TArray<FAnimationAuthoringBone> Bones;
-		CharacterGeometry::GetAuthoringBones(Starter.Data, Bones);
+		AssetMeshSourceGeometry::GetAuthoringBones(Starter.Data, Bones);
 		for (const FVoxelAssetProduct& Input : Source.Inputs)
 		{
 			if (Input.Source != Source.Id || Input.Kind != TEXT("Animation"))
@@ -141,16 +145,12 @@ namespace
 		return false;
 	}
 
-	bool SelectCharacterStarter(const FText& Title, FAssetStartingTemplateType& Type, FAssetStartingTemplate& Template, TObjectPtr<UCharacterAsset>& Starter)
+	bool SelectCharacterStarter(const FText& Title, FAssetTemplateType& Type, FAssetTemplate& Template, TObjectPtr<UCharacterAsset>& Starter)
 	{
-		TArray<FAssetStartingTemplateType> Types;
-		FAssetStartingTemplateDialog::GetSourceTypes(UCharacterAsset::StaticClass(), Types);
-		Types.RemoveAll([](const FAssetStartingTemplateType& Item)
-		{
-			return Item.AssetClass->IsChildOf(UCharacterStartingTemplate::StaticClass());
-		});
+		UClass* BaseClass = UCharacterAsset::StaticClass();
+		const TArray<FAssetTemplateType> Types{{BaseClass, NAME_None, BaseClass->GetDisplayNameText()}};
 		Starter = nullptr;
-		if (!FAssetStartingTemplateDialog::Pick(Title, Types, GetCharacterTemplates, Type, Template))
+		if (!FAssetTemplateDialog::Pick(Title, Types, GetCharacterTemplates, Type, Template))
 		{
 			return false;
 		}
@@ -165,21 +165,21 @@ namespace
 			{
 				Starter = NewObject<UCharacterAsset>();
 				FString Error;
-			if (!ReadStarterMesh(*Mesh, TEXT("/Transient/CharacterStarter"), *Starter, Error))
+				if (!ReadStarterMesh(*Mesh, TEXT("/Transient/CharacterStarter"), *Starter, Error))
 				{
 					return ShowStarterError(FString::Printf(TEXT("Could not read starter mesh %s\n%s"), *Template.Source.ToString(), *Error));
 				}
 				Starter->AnimationReferenceMesh = Mesh;
+				AddHumanoidSockets(Starter->Data);
 				return true;
 			}
-			AddHumanoidSockets(Starter->Data);
 		}
-		else if (UCharacterStartingTemplate* Saved = Cast<UCharacterStartingTemplate>(Selected))
+		else if (UCharacterTemplate* Saved = Cast<UCharacterTemplate>(Selected))
 		{
 			Starter = Saved;
 			return true;
 		}
-		return ShowStarterError(FString::Printf(TEXT("Could not load character starting template %s"), *Template.Source.ToString()));
+		return ShowStarterError(FString::Printf(TEXT("Could not load character template %s"), *Template.Source.ToString()));
 	}
 
 	void CopyStarterSource(UCharacterAsset& Asset, const UCharacterAsset& Source)
@@ -193,6 +193,7 @@ namespace
 		}
 		Asset.ThumbnailFraming = Source.ThumbnailFraming;
 		Asset.LOD = Source.LOD;
+		Asset.SourceIKRig = Source.SourceIKRig;
 		if (!Source.AnimationReferenceMesh.ToSoftObjectPath().ToString().Contains(TEXT("/__ExternalAsset__/")))
 		{
 			Asset.AnimationReferenceMesh = Source.AnimationReferenceMesh;
@@ -230,10 +231,10 @@ UCharacterAssetDefinition::UCharacterAssetDefinition()
 	AssetColor = FLinearColor(FColor(115, 155, 202));
 }
 
-UCharacterStartingTemplateDefinition::UCharacterStartingTemplateDefinition()
+UCharacterTemplateDefinition::UCharacterTemplateDefinition()
 {
-	AssetDisplayName = LOCTEXT("TemplateType", "Character Starting Template");
-	AssetClass = UCharacterStartingTemplate::StaticClass();
+	AssetDisplayName = LOCTEXT("TemplateType", "Character Template");
+	AssetClass = UCharacterTemplate::StaticClass();
 }
 
 FText UCharacterAssetDefinition::GetAssetDisplayName(const FAssetData& AssetData) const
@@ -255,10 +256,10 @@ EAssetCommandResult UCharacterAssetDefinition::OpenAssets(const FAssetOpenArgs& 
 	return EAssetCommandResult::Handled;
 }
 
-void UCharacterAssetDefinition::RegisterStartingTemplateMenu()
+void UCharacterAssetDefinition::RegisterTemplateMenu()
 {
 	UToolMenu* Menu = UToolMenus::Get()->ExtendMenu(TEXT("ContentBrowser.AssetContextMenu.CharacterAsset"));
-	Menu->FindOrAddSection(TEXT("GetAssetActions")).AddDynamicEntry(TEXT("CharacterStartingTemplateActions"),
+	Menu->FindOrAddSection(TEXT("GetAssetActions")).AddDynamicEntry(TEXT("CharacterTemplateActions"),
 		FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Section)
 		{
 			const auto* Selection = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Section);
@@ -267,12 +268,12 @@ void UCharacterAssetDefinition::RegisterStartingTemplateMenu()
 				return;
 			}
 			const FAssetData Source = Selection->SelectedAssets[0];
-			if (Source.AssetClassPath == UCharacterStartingTemplate::StaticClass()->GetClassPathName())
+			if (Source.AssetClassPath == UCharacterTemplate::StaticClass()->GetClassPathName())
 			{
 				return;
 			}
-			Section.AddMenuEntry(TEXT("CreateCharacterStartingTemplate"), LOCTEXT("CreateTemplate", "Create Starting Template…"),
-				LOCTEXT("CreateTemplateHelp", "Copy the current character source into an editable starting template."),
+			Section.AddMenuEntry(TEXT("CreateCharacterTemplate"), LOCTEXT("CreateTemplate", "Create Template…"),
+				LOCTEXT("CreateTemplateHelp", "Copy the current character source into an editable template."),
 				FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([Source]
 				{
 					UCharacterAsset* Character = Cast<UCharacterAsset>(Source.GetAsset());
@@ -280,7 +281,7 @@ void UCharacterAssetDefinition::RegisterStartingTemplateMenu()
 					{
 						return;
 					}
-					TStrongObjectPtr<UCharacterStartingTemplateFactory> Factory(NewObject<UCharacterStartingTemplateFactory>());
+					TStrongObjectPtr<UCharacterTemplateFactory> Factory(NewObject<UCharacterTemplateFactory>());
 					if (!Factory->ConfigureFromSource(*Character))
 					{
 						return;
@@ -289,7 +290,7 @@ void UCharacterAssetDefinition::RegisterStartingTemplateMenu()
 					BaseName.RemoveFromStart(TEXT("CA_"));
 					FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().CreateAssetWithDialog(
 						TEXT("CT_") + BaseName, FPackageName::GetLongPackagePath(Source.PackageName.ToString()),
-						UCharacterStartingTemplate::StaticClass(), Factory.Get(), NAME_None, false);
+						UCharacterTemplate::StaticClass(), Factory.Get(), NAME_None, false);
 				})));
 		}));
 }
@@ -304,8 +305,8 @@ UCharacterAssetFactory::UCharacterAssetFactory(const FObjectInitializer& ObjectI
 
 bool UCharacterAssetFactory::ConfigureProperties()
 {
-	FAssetStartingTemplateType Type;
-	FAssetStartingTemplate Template;
+	FAssetTemplateType Type;
+	FAssetTemplate Template;
 	PickedClass = nullptr;
 	if (!SelectCharacterStarter(LOCTEXT("NewCharacter", "Create Character Asset"), Type, Template, Starter))
 	{
@@ -322,23 +323,23 @@ FString UCharacterAssetFactory::GetDefaultNewAssetName() const
 
 UObject* UCharacterAssetFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
-	UCharacterAsset* Asset = CastChecked<UCharacterAsset>(Super::FactoryCreateNew(Class, Parent, Name, Flags, Context, Warn));
+	UCharacterAsset* Asset = CastChecked<UCharacterAsset>(Super::FactoryCreateNew(UCharacterAsset::StaticClass(), Parent, Name, Flags, Context, Warn));
 	InitializeCharacterSource(*Asset, Starter.Get());
 	return Asset;
 }
 
-UCharacterStartingTemplateFactory::UCharacterStartingTemplateFactory()
+UCharacterTemplateFactory::UCharacterTemplateFactory()
 {
-	SupportedClass = UCharacterStartingTemplate::StaticClass();
+	SupportedClass = UCharacterTemplate::StaticClass();
 	bCreateNew = true;
 	bEditAfterNew = true;
 }
 
-bool UCharacterStartingTemplateFactory::ConfigureProperties()
+bool UCharacterTemplateFactory::ConfigureProperties()
 {
-	FAssetStartingTemplateType Type;
-	FAssetStartingTemplate Template;
-	if (!SelectCharacterStarter(LOCTEXT("NewCharacterTemplate", "Create Character Starting Template"), Type, Template, Starter))
+	FAssetTemplateType Type;
+	FAssetTemplate Template;
+	if (!SelectCharacterStarter(LOCTEXT("NewCharacterTemplate", "Create Character Template"), Type, Template, Starter))
 	{
 		return false;
 	}
@@ -347,9 +348,9 @@ bool UCharacterStartingTemplateFactory::ConfigureProperties()
 	return true;
 }
 
-bool UCharacterStartingTemplateFactory::ConfigureFromSource(UCharacterAsset& Source)
+bool UCharacterTemplateFactory::ConfigureFromSource(UCharacterAsset& Source)
 {
-	TargetType = Source.GetClass();
+	TargetType = UCharacterAsset::StaticClass();
 	Origin = FSoftObjectPath(&Source);
 	Starter = &Source;
 	if (Source.Data.Vertices.IsEmpty() && !Source.Inputs.IsEmpty())
@@ -365,14 +366,14 @@ bool UCharacterStartingTemplateFactory::ConfigureFromSource(UCharacterAsset& Sou
 	return true;
 }
 
-FString UCharacterStartingTemplateFactory::GetDefaultNewAssetName() const
+FString UCharacterTemplateFactory::GetDefaultNewAssetName() const
 {
 	return TEXT("CT_NewCharacterTemplate");
 }
 
-UObject* UCharacterStartingTemplateFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
+UObject* UCharacterTemplateFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
-	UCharacterStartingTemplate* Asset = NewObject<UCharacterStartingTemplate>(Parent, Class, Name, Flags | RF_Transactional);
+	UCharacterTemplate* Asset = NewObject<UCharacterTemplate>(Parent, Class, Name, Flags | RF_Transactional);
 	InitializeCharacterSource(*Asset, Starter.Get());
 	Asset->TargetType = TargetType.Get();
 	Asset->Origin = Origin;

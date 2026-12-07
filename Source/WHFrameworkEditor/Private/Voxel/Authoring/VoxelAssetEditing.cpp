@@ -2,7 +2,7 @@
 #include "Voxel/Authoring/VoxelAssetAutoBinding.h"
 #include "Voxel/Authoring/VoxelAssetCuboids.h"
 
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoring.h"
 #include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Containers/StringConv.h"
@@ -31,7 +31,7 @@
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "Serialization/JsonSerializer.h"
 #include "Voxel/Authoring/VoxelAsset.h"
-#include "Voxel/Authoring/VoxelAssetPreset.h"
+#include "Voxel/Authoring/VoxelTemplate.h"
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
 #include "Voxel/VoxelEditorAssetIO.h"
@@ -545,8 +545,8 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 	class FSourceFingerprintArchive final : public FObjectAndNameAsStringProxyArchive
 	{
 	public:
-		FSourceFingerprintArchive(FArchive& InInner, bool bInHasPolygonData, bool bInStaticFoliageWind, bool bInHasEmbeddedImages)
-			: FObjectAndNameAsStringProxyArchive(InInner, false), bHasPolygonData(bInHasPolygonData), bStaticFoliageWind(bInStaticFoliageWind), bHasEmbeddedImages(bInHasEmbeddedImages)
+		FSourceFingerprintArchive(FArchive& InInner, bool bInHasPolygonData, bool bInStaticFoliageWind, bool bInHasEmbeddedImages, bool bInHasRetargetSource)
+			: FObjectAndNameAsStringProxyArchive(InInner, false), bHasPolygonData(bInHasPolygonData), bStaticFoliageWind(bInStaticFoliageWind), bHasEmbeddedImages(bInHasEmbeddedImages), bHasRetargetSource(bInHasRetargetSource)
 		{
 		}
 
@@ -555,6 +555,8 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 			// 空的多边形字段不改变既有像素源及快照的指纹。
 			return (InProperty->GetOwnerStruct() == FVoxelAssetLOD::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetLOD, Levels)) ||
+				(!bHasRetargetSource && InProperty->GetOwnerStruct() == FVoxelAssetData::StaticStruct() &&
+				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetData, SourceIKRig)) ||
 				(!bHasPolygonData && InProperty->GetOwnerStruct() == FVoxelAssetPart::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, PolygonSurface)) ||
 				(!bStaticFoliageWind && InProperty->GetOwnerStruct() == FVoxelAssetData::StaticStruct() &&
@@ -568,6 +570,7 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 		bool bHasPolygonData;
 		bool bStaticFoliageWind;
 		bool bHasEmbeddedImages;
+		bool bHasRetargetSource;
 	};
 	const bool bHasPolygonData = Normalized.Parts.ContainsByPredicate([](const FVoxelAssetPart& Part)
 	{
@@ -577,7 +580,7 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 	{
 		return !Reference.EmbeddedTexture.Pixels.IsEmpty();
 	});
-	FSourceFingerprintArchive Archive(Writer, bHasPolygonData, bIncludeStaticFoliageWind && Normalized.bStaticFoliageWind, bHasEmbeddedImages);
+	FSourceFingerprintArchive Archive(Writer, bHasPolygonData, bIncludeStaticFoliageWind && Normalized.bStaticFoliageWind, bHasEmbeddedImages, !Normalized.SourceIKRig.IsNull());
 	FVoxelAssetData::StaticStruct()->SerializeItem(Archive, &Normalized, nullptr);
 	FMD5 Digest;
 	Digest.Update(Bytes.GetData(), Bytes.Num());
@@ -1266,46 +1269,47 @@ bool FVoxelAssetEditing::Stage(const FVoxelAssetData& InData, const TArray<FVoxe
 	return true;
 }
 
-bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices)
+bool FVoxelAssetEditing::BuildTemplateCandidate(const UVoxelAsset& InAsset, const UVoxelTemplate& InTemplate, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices)
 {
-	const UVoxelAsset* Template = InPreset.TemplateAsset.LoadSynchronous();
+	const UVoxelAsset* Template = InTemplate.TemplateAsset.LoadSynchronous();
 	if (!Template || Template == &InAsset || Template->GetOutermost()->IsDirty())
 	{
 		OutError = TEXT("Choose a saved preset with a different, saved voxel source asset.");
 		return false;
 	}
 	FVoxelAssetData Candidate = Template->Data;
+	Candidate.SourceIKRig = InTemplate.SourceIKRig;
 	Candidate.Id = InAsset.Data.Id;
 	Candidate.Name = InAsset.Data.Name;
 	InAsset.SetManagedPaths(Candidate);
 	TSet<FName> ParameterNames;
 	TSet<FName> PaletteNames;
-	for (const FVoxelPresetColorParameter& Parameter : InPreset.ColorParameters)
+	for (const FVoxelTemplateColorParameter& Parameter : InTemplate.ColorParameters)
 	{
 		FVoxelAssetPalette* Palette = Candidate.Palette.FindByPredicate([&](const FVoxelAssetPalette& Entry) { return Entry.Name == Parameter.PaletteName; });
 		const FLinearColor* Color = InColors.Find(Parameter.Name);
 		const int32 MatchingPalettes = Candidate.Palette.FilterByPredicate([&](const FVoxelAssetPalette& Entry) { return Entry.Name == Parameter.PaletteName; }).Num();
 		if (Parameter.Name.IsNone() || Parameter.PaletteName.IsNone() || MatchingPalettes > 1 || ParameterNames.Contains(Parameter.Name) || PaletteNames.Contains(Parameter.PaletteName))
 		{
-			OutError = TEXT("Preset color parameters must have unique names and refer to distinct palettes in the candidate model.");
+			OutError = TEXT("Template color parameters must have unique names and refer to distinct palettes in the candidate model.");
 			return false;
 		}
 		ParameterNames.Add(Parameter.Name);
 		PaletteNames.Add(Parameter.PaletteName);
 		if (!Palette || !Color)
 		{
-			OutError = TEXT("Preset color parameters must have unique names and refer to distinct palettes in the candidate model.");
+			OutError = TEXT("Template color parameters must have unique names and refer to distinct palettes in the candidate model.");
 			return false;
 		}
 		Palette->Color = *Color;
 	}
 	TSet<FName> PartParameterNames;
 	TSet<FName> ControlledParts;
-	for (const FVoxelPresetPartParameter& Parameter : InPreset.PartParameters)
+	for (const FVoxelTemplatePartParameter& Parameter : InTemplate.PartParameters)
 	{
 		if (Parameter.Name.IsNone() || PartParameterNames.Contains(Parameter.Name) || Parameter.Options.IsEmpty())
 		{
-			OutError = TEXT("Preset part parameters must have unique names and at least one option.");
+			OutError = TEXT("Template part parameters must have unique names and at least one option.");
 			return false;
 		}
 		PartParameterNames.Add(Parameter.Name);
@@ -1315,7 +1319,7 @@ bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const 
 		TSet<FName> GroupParts;
 		TSet<FName> SelectedParts;
 		bool bFoundSelection = false;
-		for (const FVoxelPresetPartOption& Option : Parameter.Options)
+		for (const FVoxelTemplatePartOption& Option : Parameter.Options)
 		{
 			if (Option.Name.IsNone() || OptionNames.Contains(Option.Name))
 			{
@@ -1330,7 +1334,7 @@ bool FVoxelAssetEditing::BuildPresetCandidate(const UVoxelAsset& InAsset, const 
 				const int32 Matches = Candidate.Parts.FilterByPredicate([PartName](const FVoxelAssetPart& Part) { return Part.Name == PartName; }).Num();
 				if (PartName.IsNone() || Matches != 1 || ControlledParts.Contains(PartName))
 				{
-					OutError = TEXT("Preset part options must reference uniquely named candidate parts, without overlap between parameters.");
+					OutError = TEXT("Template part options must reference uniquely named candidate parts, without overlap between parameters.");
 					return false;
 				}
 				GroupParts.Add(PartName);
@@ -2704,8 +2708,10 @@ bool FVoxelAssetEditing::ImportSnapshotObject(UVoxelAsset& InAsset, const TShare
 		{
 			Names.Remove(DisplayName);
 		}
+		// Full snapshots written before Asset Creator took ownership may still contain this extension.
+		const int32 LegacyExtensions = (*Extensions)->HasField(TEXT("GenericPublication")) ? 1 : 0;
 		if (!bInTransfer && (!Root->TryGetStringField(TEXT("class"), SourceClass) ||
-			SourceClass != InAsset.GetClass()->GetPathName() || (*Extensions)->Values.Num() != Names.Num()))
+			SourceClass != InAsset.GetClass()->GetPathName() || (*Extensions)->Values.Num() != Names.Num() + LegacyExtensions))
 		{
 			OutError = TEXT("Recovery class or extension schema mismatch");
 			return false;

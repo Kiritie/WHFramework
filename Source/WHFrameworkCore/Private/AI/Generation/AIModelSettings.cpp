@@ -1,5 +1,11 @@
 #include "AI/Generation/AIModelSettings.h"
 
+#if WITH_EDITOR
+#include "AI/Generation/AIModelCredential.h"
+#include "Misc/MessageDialog.h"
+#include "UObject/UnrealType.h"
+#endif
+
 void UAIModelSettings::PostInitProperties()
 {
 	Super::PostInitProperties();
@@ -12,9 +18,47 @@ void UAIModelSettings::PostReloadConfig(FProperty* PropertyThatWasReloaded)
 	MigrateLegacyProfiles();
 }
 
+#if WITH_EDITOR
+void UAIModelSettings::PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent)
+{
+	bool bSaveFailed = false;
+	if (PropertyChangedEvent.GetPropertyName() == GET_MEMBER_NAME_CHECKED(FAIModelProfile, LocalApiKeyInput))
+	{
+		for (FAIModelProfile& Profile : ModelProfiles)
+		{
+			FString Credential = MoveTemp(Profile.LocalApiKeyInput);
+			Profile.LocalApiKeyInput.Reset();
+			Credential.TrimStartAndEndInline();
+			if (!Credential.IsEmpty() && !UE::WHFramework::AI::SaveLocalModelCredential(Profile.KeyEnvironmentVariable, Credential))
+			{
+				bSaveFailed = true;
+			}
+		}
+	}
+	Super::PostEditChangeChainProperty(PropertyChangedEvent);
+	if (bSaveFailed)
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, NSLOCTEXT("AIModelSettings", "LocalCredentialSaveFailed",
+			"The encrypted API key could not be saved. Set an API key environment variable name and enter the key on a single line. Local credential storage is available on Windows."));
+	}
+}
+#endif
+
 const FAIModelProfile* UAIModelSettings::FindDefaultModel(EAIModelWorkload Workload) const
 {
-	const FName ProfileId = Workload == EAIModelWorkload::Language ? LanguageModelProfile : GeometryModelProfile;
+	FName ProfileId;
+	switch (Workload)
+	{
+	case EAIModelWorkload::Language:
+		ProfileId = LanguageModelProfile;
+		break;
+	case EAIModelWorkload::Geometry:
+		ProfileId = GeometryModelProfile;
+		break;
+	case EAIModelWorkload::Image:
+		ProfileId = ImageModelProfile;
+		break;
+	}
 	if (ProfileId.IsNone())
 	{
 		return nullptr;
@@ -55,6 +99,11 @@ TArray<FString> UAIModelSettings::GetLanguageProfiles() const
 TArray<FString> UAIModelSettings::GetGeometryProfiles() const
 {
 	return GetProfileOptions(EAIModelWorkload::Geometry);
+}
+
+TArray<FString> UAIModelSettings::GetImageProfiles() const
+{
+	return GetProfileOptions(EAIModelWorkload::Image);
 }
 
 void UAIModelSettings::MigrateLegacyProfiles()

@@ -1,37 +1,29 @@
 #include "Voxel/Authoring/SVoxelAssetAI.h"
 
-#include "AI/AIManager.h"
-#include "Asset/Authoring/SAssetAuthoringAIPanel.h"
-
-#include "AssetToolsModule.h"
+#include "Common/Asset/AssetDesignImages.h"
+#include "Common/Asset/SAssetAuthoringAIPanel.h"
+#include "Asset/ImageGenerator/SImageGenerator.h"
 #include "Async/Async.h"
 #include "Editor.h"
-#include "FileHelpers.h"
-#include "IAssetTools.h"
+#include "Framework/Application/SlateApplication.h"
 #include "IDetailsView.h"
-#include "PropertyEditorDelegates.h"
-#include "Misc/PackageName.h"
-#include "PropertyEditorModule.h"
+#include "Misc/Paths.h"
+#include "Misc/TransactionObjectEvent.h"
 #include "Modules/ModuleManager.h"
-#include "Subsystems/AssetEditorSubsystem.h"
-#include "UObject/Package.h"
-#include "UObject/UnrealType.h"
-#include "Voxel/Authoring/VoxelAsset.h"
+#include "PropertyEditorModule.h"
+#include "ScopedTransaction.h"
+#include "Voxel/Authoring/VoxelAssetAIContract.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/SBoxPanel.h"
 #include "Widgets/Input/SButton.h"
-#include "Widgets/Input/SCheckBox.h"
-#include "Widgets/Input/SComboBox.h"
 #include "Widgets/Input/SMultiLineEditableTextBox.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/Layout/SExpandableArea.h"
 #include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/SWindow.h"
 #include "Widgets/Text/STextBlock.h"
-#include "Widgets/Views/SListView.h"
-#include "Widgets/Views/STableRow.h"
 
 #define LOCTEXT_NAMESPACE "VoxelAssetAI"
+
+namespace DesignImages = UE::WHFramework::AssetDesignImages;
 
 TSharedPtr<SWidget> CreateVoxelAssetAIExtension(UVoxelAsset* InAsset, TWeakPtr<FVoxelAssetToolkit> InToolkit)
 {
@@ -39,33 +31,29 @@ TSharedPtr<SWidget> CreateVoxelAssetAIExtension(UVoxelAsset* InAsset, TWeakPtr<F
 		.Asset(InAsset)
 		.OnSourceChanged(FSimpleDelegate::CreateLambda([InToolkit]()
 		{
-			if (const TSharedPtr<FVoxelAssetToolkit> Editor = InToolkit.Pin()) { Editor->SourceChanged(); }
+			if (const TSharedPtr<FVoxelAssetToolkit> Editor = InToolkit.Pin())
+			{
+				Editor->SourceChanged();
+			}
 		}))
-		.OnPreviewCandidate(FOnVoxelCandidatePreview::CreateLambda([InToolkit](const FVoxelAssetData* Candidate)
+		.OnPreviewCandidate(FOnVoxelCandidatePreview::CreateLambda([InToolkit](const FVoxelAssetData* InCandidate)
 		{
 			if (const TSharedPtr<FVoxelAssetToolkit> Editor = InToolkit.Pin())
 			{
-				if (Candidate) { Editor->PreviewCandidate(*Candidate, TEXT("AI")); }
-				else { Editor->ClearCandidateIfOwnedBy(TEXT("AI")); }
+				if (InCandidate)
+				{
+					Editor->PreviewCandidate(*InCandidate, TEXT("AI"));
+				}
+				else
+				{
+					Editor->ClearCandidateIfOwnedBy(TEXT("AI"));
+				}
 			}
 		}))
 		.CanEditAsset(FCanExecuteAction::CreateLambda([InToolkit]()
 		{
 			const TSharedPtr<FVoxelAssetToolkit> Editor = InToolkit.Pin();
 			return Editor.IsValid() && Editor->CanEditSettings();
-		}))
-		.OnGetSelection(FOnVoxelSelectionSnapshot::CreateLambda([InToolkit](FGuid& Part, TArray<FIntVector>& Selection)
-		{
-			if (const TSharedPtr<FVoxelAssetToolkit> Editor = InToolkit.Pin())
-			{
-				if (Editor->GetSelectedPart().IsValid() && !Editor->GetSelection().IsEmpty() && Editor->GetSelection().Num() <= FVoxelAssetAIContract::MaxSelectionCells)
-				{
-					Part = Editor->GetSelectedPart();
-					Selection = Editor->GetSelection();
-					return true;
-				}
-			}
-			return false;
 		}));
 }
 
@@ -74,72 +62,123 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 	Asset = InArgs._Asset;
 	OnSourceChanged = InArgs._OnSourceChanged;
 	OnPreviewCandidate = InArgs._OnPreviewCandidate;
-	OnGetSelection = InArgs._OnGetSelection;
 	CanEditAsset = InArgs._CanEditAsset;
-	Options.Reset(NewObject<UVoxelAssetAIOptions>(GetTransientPackage(), NAME_None, RF_Transient));
-	Request.Reset();
-	Session = MakeShared<FAIRequestSession, ESPMode::ThreadSafe>();
-	FDetailsViewArgs DetailArgs;
-	DetailArgs.bAllowSearch = false;
-	DetailArgs.bHideSelectionTip = true;
-	Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(DetailArgs);
-	Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& Row)
+	if (const UVoxelAsset* Source = Asset.Get())
 	{
-		return Row.Property.GetOwnerStruct() != UAIModelRequestOptions::StaticClass()
-			|| Row.Property.GetFName() == GET_MEMBER_NAME_CHECKED(UAIModelRequestOptions, VariantPrompts);
+		PromptDraft = Source->AISettings.Prompt.TrimStartAndEnd();
+	}
+	Options.Reset(NewObject<UVoxelAssetAIOptions>(GetTransientPackage(), NAME_None, RF_Transient));
+	Session = MakeShared<FAIRequestSession, ESPMode::ThreadSafe>();
+
+	FDetailsViewArgs DetailsArgs;
+	DetailsArgs.bAllowSearch = false;
+	DetailsArgs.bHideSelectionTip = true;
+	DetailsArgs.bShowHeaders = false;
+	DetailsArgs.NameAreaSettings = FDetailsViewArgs::HideNameArea;
+	const TSharedRef<IDetailsView> Details = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreateDetailView(DetailsArgs);
+	Details->SetIsPropertyVisibleDelegate(FIsPropertyVisible::CreateLambda([](const FPropertyAndParent& InRow)
+	{
+		const FProperty& RootProperty = InRow.ParentProperties.IsEmpty() ? InRow.Property : *InRow.ParentProperties.Last();
+		return RootProperty.GetFName() == GET_MEMBER_NAME_CHECKED(UVoxelAsset, AISettings);
 	}));
-	Details->SetObject(Options.Get());
-	Details->OnFinishedChangingProperties().AddSP(this, &SVoxelAssetAI::SettingsChanged);
-	RefreshScopeChoices();
-	Status = LOCTEXT("Initial", "Configure the shared AI service and budgets in project settings, describe a change, then preview the request.");
+	Details->SetObject(Asset.Get());
+	Details->SetRootExpansionStates(true, false);
+	const TSharedRef<SWrapBox> DesignPreviews = SNew(SWrapBox).UseAllottedSize(true);
+	RefreshDesignPreviews(*DesignPreviews);
+	Details->OnFinishedChangingProperties().AddSPLambda(this, [this, WeakPreviews = TWeakPtr<SWrapBox>(DesignPreviews)](const FPropertyChangedEvent&)
+	{
+		if (const TSharedPtr<SWrapBox> Previews = WeakPreviews.Pin()) RefreshDesignPreviews(*Previews);
+	});
+	FCoreUObjectDelegates::OnObjectTransacted.AddSPLambda(this, [this, WeakPreviews = TWeakPtr<SWrapBox>(DesignPreviews)](UObject* InObject, const FTransactionObjectEvent& InEvent)
+	{
+		if (InObject == Asset.Get() && InEvent.GetEventType() == ETransactionObjectEventType::UndoRedo)
+		{
+			PromptDraft = Asset->AISettings.Prompt.TrimStartAndEnd();
+			if (const TSharedPtr<SWrapBox> Previews = WeakPreviews.Pin()) RefreshDesignPreviews(*Previews);
+		}
+	});
+
 	const TSharedRef<SWrapBox> Actions = SAssetAuthoringAIPanel::MakeActions();
-	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("PreviewRequest", "Preview requests")).OnClicked(this, &SVoxelAssetAI::PreviewRequest).IsEnabled_Lambda([this]() { return CanEditSource() && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })];
-	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("Send", "Generate reviewed batch")).OnClicked(this, &SVoxelAssetAI::SendRequest).IsEnabled_Lambda([this]() { return CanEditSource() && bPreviewReady && bReviewed && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })];
-	Actions->AddSlot()[SNew(SButton).Text(LOCTEXT("Cancel", "Cancel remaining requests")).OnClicked(this, &SVoxelAssetAI::CancelRequest).IsEnabled_Lambda([this]() { return bQueueRunning || (Session.IsValid() && Session->IsRunning()); })];
+	Actions->AddSlot()
+	[
+		SNew(SButton)
+		.Text(LOCTEXT("Generate", "Generate"))
+		.ToolTipText(LOCTEXT("GenerateTooltip", "Send this description and the editable source data to the AI model configured in Project Settings."))
+		.OnClicked(this, &SVoxelAssetAI::Generate)
+		.Visibility_Lambda([this]() { return IsBusy() || Candidate.IsSet() ? EVisibility::Collapsed : EVisibility::Visible; })
+		.IsEnabled_Lambda([this]() { return CanEditSource() && !PromptDraft.IsEmpty(); })
+	];
+	Actions->AddSlot()
+	[
+		SNew(SButton)
+		.Text(LOCTEXT("Cancel", "Cancel"))
+		.OnClicked(this, &SVoxelAssetAI::Cancel)
+		.Visibility_Lambda([this]() { return IsBusy() ? EVisibility::Visible : EVisibility::Collapsed; })
+	];
+	Actions->AddSlot()
+	[
+		SNew(SButton)
+		.Text(LOCTEXT("Apply", "Apply Changes"))
+		.OnClicked(this, &SVoxelAssetAI::Apply)
+		.Visibility_Lambda([this]() { return Candidate.IsSet() ? EVisibility::Visible : EVisibility::Collapsed; })
+		.IsEnabled(this, &SVoxelAssetAI::CanEditSource)
+	];
+	Actions->AddSlot()
+	[
+		SNew(SButton)
+		.Text(LOCTEXT("Discard", "Discard"))
+		.OnClicked(this, &SVoxelAssetAI::Discard)
+		.Visibility_Lambda([this]() { return Candidate.IsSet() ? EVisibility::Visible : EVisibility::Collapsed; })
+	];
+
 	ChildSlot
 	[
 		SNew(SAssetAuthoringAIPanel)
 		.Options()
 		[
-			SNew(SBox).IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })[Details.ToSharedRef()]
-		]
-		.BeforePrompt()
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SAssignNew(ScopePicker, SComboBox<TSharedPtr<FVoxelAssetAIScopeChoice>>)
-				.OptionsSource(&ScopeChoices)
-				.OnComboBoxOpening(this, &SVoxelAssetAI::RefreshScopeChoices)
-				.OnSelectionChanged(this, &SVoxelAssetAI::SelectScope)
-				.OnGenerateWidget_Lambda([](TSharedPtr<FVoxelAssetAIScopeChoice> Choice)
-				{
-					return SNew(STextBlock).Text(FText::FromString(Choice->Label));
-				})
-				.IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
-				[SNew(STextBlock).Text(this, &SVoxelAssetAI::GetScopeLabel)]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SButton).Text(LOCTEXT("UseSelection", "Use Voxel Selection"))
-				.OnClicked(this, &SVoxelAssetAI::UseSelectionScope)
-				.IsEnabled_Lambda([this]() { return OnGetSelection.IsBound() && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("ScopeHint", "Choose a scope above. Mesh and Bone include children; palette changes affect all consumers. Variant prompts are appended to the base description, each against the same source snapshot. They do not accumulate edits. Output-token limits exclude input charges and are local to this editor window."))
-			]
+			SAssetAuthoringAIPanel::MakeDesignSection(
+				SNew(SVerticalBox)
+				.IsEnabled_Lambda([this]() { return CanEditSource() && !IsBusy() && !Candidate.IsSet(); })
+				+ SVerticalBox::Slot().AutoHeight()[Details]
+				+ SVerticalBox::Slot().AutoHeight()[DesignPreviews]
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(4)
+				[
+					SNew(SButton)
+					.Text(LOCTEXT("GenerateDesignImages", "Generate Images…"))
+					.ToolTipText(LOCTEXT("GenerateDesignHelp", "Generate design images in front, left, right, back order."))
+					.OnClicked(this, &SVoxelAssetAI::OpenDesignGenerator, TWeakPtr<IDetailsView>(Details), TWeakPtr<SWrapBox>(DesignPreviews))
+				]
+			)
 		]
 		.Prompt()
 		[
 			SNew(SMultiLineEditableTextBox)
-			.HintText(LOCTEXT("PromptHint", "Describe the model or local change…"))
-			.OnTextChanged_Lambda([this](const FText& Text)
+			.HintText(LOCTEXT("PromptHint", "Describe the model or the change you want to make…"))
+			.AutoWrapText(true)
+			.OnTextChanged_Lambda([this](const FText& InText)
 			{
-				Prompt = Text.ToString();
-				InvalidateRequestPreview();
+				PromptDraft = InText.ToString().TrimStartAndEnd();
 			})
-			.IsEnabled_Lambda([this]() { return !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
+			.Text_Lambda([this]()
+			{
+				const UVoxelAsset* Source = Asset.Get();
+				return Source ? FText::FromString(Source->AISettings.Prompt) : FText::GetEmpty();
+			})
+			.OnTextCommitted_Lambda([this](const FText& InText, ETextCommit::Type InCommit)
+			{
+				UVoxelAsset* Source = Asset.Get();
+				if (Source && CanEditSource() && !IsBusy() && !Candidate.IsSet() && InCommit != ETextCommit::OnCleared)
+				{
+					const FString NewPrompt = InText.ToString();
+					if (NewPrompt != Source->AISettings.Prompt)
+					{
+						const FScopedTransaction Transaction(LOCTEXT("EditAIPrompt", "Edit Voxel AI Description"));
+						Source->Modify();
+						Source->AISettings.Prompt = NewPrompt;
+					}
+				}
+			})
+			.IsReadOnly_Lambda([this]() { return !CanEditSource() || IsBusy() || Candidate.IsSet(); })
 		]
 		.Actions()[Actions]
 		.AfterActions()
@@ -147,209 +186,90 @@ void SVoxelAssetAI::Construct(const FArguments& InArgs)
 			SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(4)
 			[
-				SNew(SCheckBox)
-				.IsChecked_Lambda([this]() { return bReviewed ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bReviewed = bPreviewReady && State == ECheckBoxState::Checked; })
-				.IsEnabled_Lambda([this]() { return bPreviewReady && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })
-				[SNew(STextBlock).WrapTextAt(300.0f).Text(LOCTEXT("Reviewed", "I reviewed every batch entry, its endpoint, source data and reference images, and the request and output-token limits. Send these images and data to this endpoint and generate serially."))]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SBox).HeightOverride(150)
-				[
-					SAssignNew(VariantList, SListView<TSharedPtr<FVoxelAssetAIVariant>>)
-					.ListItemsSource(&Variants)
-					.OnGenerateRow(this, &SVoxelAssetAI::GenerateVariantRow)
-					.OnSelectionChanged(this, &SVoxelAssetAI::SelectVariant)
-					.SelectionMode(ESelectionMode::Single)
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SExpandableArea)
-				.InitiallyCollapsed(true)
-				.HeaderContent()[SNew(STextBlock).Text(LOCTEXT("Payload", "Selected request payload (credentials omitted)"))]
-				.BodyContent()[SNew(SBox).HeightOverride(180)[SNew(SMultiLineEditableTextBox).IsReadOnly(true).Text_Lambda([this]() { return FText::FromString(RequestPreview); })]]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(STextBlock).AutoWrapText(true).Text(this, &SVoxelAssetAI::GetStatus)
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SButton).Text(LOCTEXT("Retry", "Retry selected request"))
-				.OnClicked(this, &SVoxelAssetAI::RetrySelected)
-				.IsEnabled_Lambda([this]()
+				SNew(STextBlock)
+				.AutoWrapText(true)
+				.Text_Lambda([this]()
 				{
-					return CanEditSource() && bBatchAuthorized && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()) && SelectedVariant.IsValid()
-						&& (SelectedVariant->State == EVoxelAssetAIVariantState::Failed || SelectedVariant->State == EVoxelAssetAIVariantState::Cancelled);
+					return Status.IsEmpty()
+						? LOCTEXT("Description", "Generate or edit voxels from a description. Review the preview before applying changes.")
+						: Status;
 				})
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return FText::FromString(CandidateSummary); })
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SBox).HeightOverride(160)
-				[
-					SAssignNew(GroupList, SListView<TSharedPtr<FVoxelAssetAIGroup>>)
-					.ListItemsSource(&Groups)
-					.OnGenerateRow(this, &SVoxelAssetAI::GenerateGroupRow)
-					.SelectionMode(ESelectionMode::None)
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(4.0f, 4.0f))
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("PreviewCandidate", "Preview selected groups")).OnClicked(this, &SVoxelAssetAI::PreviewCandidate).IsEnabled_Lambda([this]() { return bCandidateValid && OnPreviewCandidate.IsBound() && CanEditSource(); })]
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("Accept", "Accept selected groups")).OnClicked(this, &SVoxelAssetAI::AcceptCandidate).IsEnabled_Lambda([this]() { return bCandidateValid && CanEditSource() && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })]
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("Copy", "Save as source copy")).OnClicked(this, &SVoxelAssetAI::SaveCandidateCopy).IsEnabled_Lambda([this]() { return bCandidateValid && !bQueueRunning && (!Session.IsValid() || !Session->IsRunning()); })]
-				+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("Discard", "Discard selected proposal")).OnClicked(this, &SVoxelAssetAI::DiscardCandidate).IsEnabled_Lambda([this]() { return SelectedVariant.IsValid() && SelectedVariant != ActiveVariant; })]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(SBox).HeightOverride(180)[SNew(SMultiLineEditableTextBox).IsReadOnly(true).Text_Lambda([this]() { return FText::FromString(Differences); })]
 			]
 		]
 	];
 }
 
-SVoxelAssetAI::~SVoxelAssetAI()
+void SVoxelAssetAI::RefreshDesignPreviews(SWrapBox& InPreviews) const
 {
-	bQueueRunning = false;
-	if (StageCancellation.IsValid())
+	InPreviews.ClearChildren();
+	const UVoxelAsset* Source = Asset.Get();
+	if (!Source) return;
+	for (const auto& Direction : DesignImages::Directions<FVoxelAssetAISettings>)
 	{
-		StageCancellation->Store(true);
+		SAssetAuthoringAIPanel::AddReferencePreview(InPreviews, (Source->AISettings.*Direction.Path).FilePath, Direction.Label);
 	}
-	if (StageTask.IsValid())
-	{
-		StageTask.Wait();
-	}
-	OnPreviewCandidate.Unbind();
-	OnGetSelection.Unbind();
-	OnSourceChanged.Unbind();
-	Session.Reset();
-	Request.Reset();
 }
 
-void SVoxelAssetAI::InvalidateRequestPreview()
+FReply SVoxelAssetAI::OpenDesignGenerator(TWeakPtr<IDetailsView> InDetails, TWeakPtr<SWrapBox> InPreviews)
 {
-	bPreviewReady = false;
-	bReviewed = false;
-	bBatchAuthorized = false;
-}
-
-void SVoxelAssetAI::SettingsChanged(const FPropertyChangedEvent& InEvent)
-{
-	InvalidateRequestPreview();
-}
-
-FReply SVoxelAssetAI::UseSelectionScope()
-{
-	FGuid Part;
-	TArray<FIntVector> Selection;
-	if (!OnGetSelection.IsBound() || !OnGetSelection.Execute(Part, Selection) || !Part.IsValid()
-		|| Selection.IsEmpty() || Selection.Num() > FVoxelAssetAIContract::MaxSelectionCells)
-	{
-		Status = LOCTEXT("InvalidSelection", "Select 1–8,192 cells in one source mesh, then use the current voxel selection.");
-		return FReply::Handled();
-	}
-	TSet<FIntVector> Unique;
-	for (const FIntVector& Coordinate : Selection)
-	{
-		Unique.Add(Coordinate);
-	}
-	Options->Selection = Unique.Array();
-	Options->Selection.Sort([](const FIntVector& Left, const FIntVector& Right)
-	{
-		if (Left.X != Right.X)
+	const UVoxelAsset* Source = Asset.Get();
+	if (!Source || !CanEditSource() || IsBusy() || Candidate.IsSet()) return FReply::Handled();
+	const TArray<FString> OriginalPaths = DesignImages::GetPaths(Source->AISettings);
+	const TWeakPtr<SVoxelAssetAI> WeakPanel = SharedThis(this);
+	FImageGeneratorOptions ImageOptions;
+	ImageOptions.Size = FIntPoint(512, 512);
+	const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Assets/Textures/Reference") / Source->GetName());
+	const TSharedRef<SWindow> Window = SImageGenerator::MakeWindow(SImageGenerator::FArguments()
+		.Prompt(Source->AISettings.Prompt)
+		.Name(Source->GetName() + TEXT("_Design"))
+		.Directory(Directory)
+		.Options(ImageOptions)
+		.Mode(EImageGeneratorMode::Sheet)
+		.OutputCount(UE_ARRAY_COUNT(DesignImages::Directions<FVoxelAssetAISettings>))
+		.MaxOutputs(UE_ARRAY_COUNT(DesignImages::Directions<FVoxelAssetAISettings>))
+		.Descriptions(DesignImages::OutputDescriptions)
+		.FixedOutputs(true)
+		.OnGeneratedImages(FOnGeneratedImages::CreateLambda([WeakPanel, InDetails, InPreviews, OriginalPaths](const TArray<FString>& InFiles)
 		{
-			return Left.X < Right.X;
-		}
-		if (Left.Y != Right.Y)
-		{
-			return Left.Y < Right.Y;
-		}
-		return Left.Z < Right.Z;
-	});
-	Options->Scope = EVoxelAssetAIScope::Selection;
-	Options->ScopeId = Part;
-	Details->ForceRefresh();
-	InvalidateRequestPreview();
-	Status = LOCTEXT("SelectionCaptured", "Captured the exact source cell coordinates. Preview freezes these coordinates for every candidate; later viewport selection changes do not expand the allowed scope.");
+			const TSharedPtr<SVoxelAssetAI> Panel = WeakPanel.Pin();
+			UVoxelAsset* AssetToUpdate = Panel ? Panel->Asset.Get() : nullptr;
+			if (!AssetToUpdate) return;
+			if (!Panel->CanEditSource() || Panel->IsBusy() || Panel->Candidate.IsSet() ||
+				DesignImages::GetPaths(AssetToUpdate->AISettings) != OriginalPaths)
+			{
+				Panel->Status = LOCTEXT("ReferenceSelectionChanged", "The images were saved, but the AI input changed. Choose the saved PNGs to use them.");
+				return;
+			}
+			{
+				const FScopedTransaction Transaction(LOCTEXT("SetDesignImages", "Set Voxel Design Images"));
+				AssetToUpdate->Modify();
+				DesignImages::SetGeneratedPaths(AssetToUpdate->AISettings, InFiles);
+			}
+			if (const TSharedPtr<IDetailsView> Details = InDetails.Pin()) Details->ForceRefresh();
+			if (const TSharedPtr<SWrapBox> Previews = InPreviews.Pin()) Panel->RefreshDesignPreviews(*Previews);
+			Panel->Status = FText::Format(LOCTEXT("DesignImagesReady", "Assigned {0} design images."), InFiles.Num());
+		})));
+
+	FSlateApplication& Slate = FSlateApplication::Get();
+	if (const TSharedPtr<SWindow> Parent = Slate.FindWidgetWindow(SharedThis(this)))
+	{
+		Slate.AddWindowAsNativeChild(Window, Parent.ToSharedRef());
+	}
+	else
+	{
+		Slate.AddWindow(Window);
+	}
 	return FReply::Handled();
 }
 
-void SVoxelAssetAI::RefreshScopeChoices()
+SVoxelAssetAI::~SVoxelAssetAI()
 {
-	ScopeChoices.Reset();
-	auto Add = [this](EVoxelAssetAIScope Scope, const FGuid& Id, const FString& Label)
+	Session.Reset();
+	if (StageTask.IsValid())
 	{
-		const TSharedRef<FVoxelAssetAIScopeChoice> Choice = MakeShared<FVoxelAssetAIScopeChoice>();
-		Choice->Scope = Scope;
-		Choice->Id = Id;
-		Choice->Label = Label;
-		ScopeChoices.Add(Choice);
-	};
-	Add(EVoxelAssetAIScope::Content, FGuid(), LOCTEXT("ContentScope", "All unlocked content").ToString());
-	if (const UVoxelAsset* Content = Asset.Get())
-	{
-		for (const FVoxelAssetPart& Part : Content->Data.Parts)
-		{
-			Add(EVoxelAssetAIScope::Part, Part.Id, TEXT("Mesh / ") + Part.Name.ToString() + TEXT(" / ") + Part.Id.ToString(EGuidFormats::Digits).Left(8));
-		}
-		for (const FAnimationAuthoringClip& Clip : Content->Data.Clips)
-		{
-			Add(EVoxelAssetAIScope::Clip, Clip.Id, TEXT("Clip / ") + Clip.Name.ToString() + TEXT(" / ") + Clip.Id.ToString(EGuidFormats::Digits).Left(8));
-		}
-		for (const FAnimationAuthoringBone& Bone : Content->Data.Bones)
-		{
-			Add(EVoxelAssetAIScope::Bone, Bone.Id, TEXT("Bone / ") + Bone.Name.ToString() + TEXT(" / ") + Bone.Id.ToString(EGuidFormats::Digits).Left(8));
-		}
-		for (const FVoxelAssetPalette& Palette : Content->Data.Palette)
-		{
-			Add(EVoxelAssetAIScope::Palette, Palette.Id, TEXT("Palette / ") + Palette.Name.ToString() + TEXT(" / ") + Palette.Id.ToString(EGuidFormats::Digits).Left(8));
-		}
+		StageCancellation->Store(true);
+		StageTask.Wait();
 	}
-	if (ScopePicker.IsValid())
-	{
-		ScopePicker->RefreshOptions();
-	}
-}
-
-void SVoxelAssetAI::SelectScope(TSharedPtr<FVoxelAssetAIScopeChoice> InChoice, ESelectInfo::Type InSelectInfo)
-{
-	if (InChoice.IsValid())
-	{
-		Options->Scope = InChoice->Scope;
-		Options->ScopeId = InChoice->Id;
-		Details->ForceRefresh();
-		InvalidateRequestPreview();
-	}
-}
-
-FText SVoxelAssetAI::GetScopeLabel() const
-{
-	if (Options->Scope == EVoxelAssetAIScope::Selection)
-	{
-		return FText::Format(LOCTEXT("SelectionScope", "Exact cell selection: {0} cells / mesh {1}"), FText::AsNumber(Options->Selection.Num()), FText::FromString(Options->ScopeId.ToString(EGuidFormats::Digits).Left(8)));
-	}
-	for (const TSharedPtr<FVoxelAssetAIScopeChoice>& Choice : ScopeChoices)
-	{
-		if (Choice->Scope == Options->Scope && Choice->Id == Options->ScopeId)
-		{
-			return FText::FromString(Choice->Label);
-		}
-	}
-	return LOCTEXT("ChooseScope", "Choose the allowed content scope");
-}
-
-bool SVoxelAssetAI::IsSourceCurrent() const
-{
-	const UVoxelAsset* Content = Asset.Get();
-	return Content && Content->Revision == FrozenRevision
-		&& FVoxelAssetEditing::Fingerprint(Content->Data) == FVoxelAssetEditing::Fingerprint(FrozenData);
 }
 
 bool SVoxelAssetAI::CanEditSource() const
@@ -358,676 +278,214 @@ bool SVoxelAssetAI::CanEditSource() const
 		(!CanEditAsset.IsBound() || CanEditAsset.Execute());
 }
 
-bool SVoxelAssetAI::CheckBudget(int32 InRequestCount, FText& OutError) const
+bool SVoxelAssetAI::IsBusy() const
 {
-	if (!Session->CanReserve(InRequestCount, FrozenSettings.MaxOutputTokens, FrozenMaxRequests, FrozenOutputTokenBudget))
-	{
-		OutError = LOCTEXT("BudgetLimit", "This batch exceeds the explicitly configured session request or output-token budget. Unknown usage remains reserved. Reduce the batch or preview new limits.");
-		return false;
-	}
-	return true;
+	return Session->IsRunning() || StageTask.IsValid();
 }
 
-FReply SVoxelAssetAI::PreviewRequest()
+bool SVoxelAssetAI::IsSourceCurrent() const
 {
-	UVoxelAsset* Content = Asset.Get();
-	if (!Content || !CanEditSource() || bQueueRunning || (Session.IsValid() && Session->IsRunning()))
+	const UVoxelAsset* Content = Asset.Get();
+	return Content && Content->Revision == SourceRevision &&
+		FVoxelAssetEditing::Fingerprint(Content->Data) == SourceFingerprint;
+}
+
+FReply SVoxelAssetAI::Generate()
+{
+	const UVoxelAsset* Content = Asset.Get();
+	if (!Content || !CanEditSource() || IsBusy() || Candidate.IsSet())
 	{
-		Status = LOCTEXT("AssetGone", "The source is unavailable or another request is still running.");
 		return FReply::Handled();
 	}
+	const FString Prompt = Content->AISettings.Prompt.TrimStartAndEnd();
+	if (Prompt.IsEmpty())
+	{
+		Status = LOCTEXT("MissingPrompt", "Enter a description before generating.");
+		return FReply::Handled();
+	}
+	if (Prompt.Len() > 16384)
+	{
+		Status = LOCTEXT("PromptLimit", "Use up to 16,384 characters in the description.");
+		return FReply::Handled();
+	}
+
 	Options->LoadModelDefaults();
-	if (Options->MaxRequests < 1 || Options->MaxRequests > 100 || Options->SessionOutputTokenBudget < 1 || Options->SessionOutputTokenBudget > 1000000)
-	{
-		Status = LOCTEXT("SetBudgets", "Set Max Requests and Session Output Token Budget explicitly before generating. These limits are not a monetary estimate.");
-		return FReply::Handled();
-	}
-	if (Options->VariantPrompts.Num() > 16 || Prompt.Len() > 16384)
-	{
-		Status = LOCTEXT("PromptLimit", "Use at most 16 variant prompts and a base description of at most 16,384 characters.");
-		return FReply::Handled();
-	}
-	FAIManager* Manager = FAIManager::GetPtr();
-	TSharedPtr<IAIRequest> PreviewProvider = Manager ? Manager->CreateRequest(Options->Provider) : nullptr;
-	if (!PreviewProvider.IsValid())
-	{
-		Status = LOCTEXT("ProviderUnavailable", "Choose a registered AI provider before generating.");
-		return FReply::Handled();
-	}
+	const FAIRequestSettings Settings = Options->GetRequestSettings();
 	FString Error;
-	FAIRequestInput BaseInput;
-	if (!FVoxelAssetAIContract::BuildInput(*Content, *Options, Prompt, BaseInput, Error))
+	FAIRequestInput Input;
+	if (!FVoxelAssetAIContract::BuildInput(*Content, *Options, Prompt, Input, Error))
 	{
 		Status = FText::FromString(Error);
 		return FReply::Handled();
 	}
-	const FAIRequestSettings Settings = Options->GetRequestSettings();
-	TArray<TSharedPtr<FVoxelAssetAIVariant>> NewVariants;
-	const int32 Count = FMath::Max(1, Options->VariantPrompts.Num());
-	for (int32 Index = 0; Index < Count; ++Index)
-	{
-		const TSharedRef<FVoxelAssetAIVariant> Variant = MakeShared<FVoxelAssetAIVariant>();
-		Variant->Input = BaseInput;
-		Variant->Label = FString::Printf(TEXT("%d / %d"), Index + 1, Count);
-		if (!Options->VariantPrompts.IsEmpty())
-		{
-			const FString Description = Options->VariantPrompts[Index].TrimStartAndEnd();
-			if (Description.IsEmpty() || Description.Len() > 4096)
-			{
-				Status = LOCTEXT("VariantLimit", "Each variant prompt must contain between 1 and 4,096 characters.");
-				return FReply::Handled();
-			}
-			Variant->Label += TEXT(": ") + Description.Left(72);
-			Variant->Input.Prompt += TEXT("\n\nVariant-specific instruction:\n") + Description;
-		}
-		FString Payload;
-		FText PayloadError;
-		if (!PreviewProvider->BuildRequestPayload(Settings, Variant->Input, Payload, PayloadError))
-		{
-			Status = PayloadError;
-			return FReply::Handled();
-		}
-		Variant->Status = LOCTEXT("AwaitingReview", "Request preview only; no service call has been made.");
-		NewVariants.Add(Variant);
-	}
-	Request = MoveTemp(PreviewProvider);
-	ClearCandidateView();
-	SelectedVariant.Reset();
-	Variants = MoveTemp(NewVariants);
-	FrozenRevision = Content->Revision;
-	FrozenData = Content->Data;
-	FrozenHistory = Content->History;
-	FrozenTemplate.Reset(DuplicateObject<UVoxelAsset>(Content, GetTransientPackage()));
-	for (const FName PropertyName : Content->GetRecoveryProperties())
-	{
-		if (FProperty* Property = Content->GetClass()->FindPropertyByName(PropertyName))
-		{
-			Property->CopyCompleteValue_InContainer(FrozenTemplate.Get(), Content);
-		}
-	}
-	FrozenTemplate->Data = FrozenData;
-	FrozenTemplate->Revision = FrozenRevision;
-	FrozenTemplate->History = FrozenHistory;
-	FrozenSettings = Settings;
-	FrozenProvider = Options->Provider;
-	FrozenScope = Options->Scope;
-	FrozenScopeId = Options->ScopeId;
-	FrozenSelection = FrozenScope == EVoxelAssetAIScope::Selection ? Options->Selection : TArray<FIntVector>();
-	FrozenMaxRequests = Options->MaxRequests;
-	FrozenOutputTokenBudget = Options->SessionOutputTokenBudget;
-	bBatchAuthorized = false;
-	bPreviewReady = true;
-	bReviewed = false;
-	VariantList->RequestListRefresh();
-	VariantList->SetSelection(Variants[0]);
-	Status = LOCTEXT("ReviewReady", "Select each batch entry to review its exact request. Generating the batch will request independent candidates serially.");
-	return FReply::Handled();
-}
 
-FReply SVoxelAssetAI::SendRequest()
-{
-	if (!CanEditSource() || !bReviewed || !bPreviewReady || bQueueRunning || !Request.IsValid() || Session->IsRunning())
-	{
-		return FReply::Handled();
-	}
-	if (!IsSourceCurrent())
-	{
-		InvalidateRequestPreview();
-		Status = LOCTEXT("PreviewStale", "The source changed after request preview. Preview the current source again.");
-		return FReply::Handled();
-	}
-	if (!CheckBudget(Variants.Num(), Status))
-	{
-		return FReply::Handled();
-	}
-	for (const TSharedPtr<FVoxelAssetAIVariant>& Variant : Variants)
-	{
-		Variant->State = EVoxelAssetAIVariantState::Pending;
-		Variant->Status = LOCTEXT("Pending", "Queued against the frozen source; no request has started yet.");
-	}
-	bBatchAuthorized = true;
-	bPreviewReady = false;
-	bReviewed = false;
-	bQueueRunning = true;
-	StartNextVariant();
-	return FReply::Handled();
-}
+	SourceRevision = Content->Revision;
+	SourceFingerprint = FVoxelAssetEditing::Fingerprint(Content->Data);
+	GenerationPrompt = Prompt;
+	ServiceEndpoint = Settings.Endpoint;
 
-FReply SVoxelAssetAI::RetrySelected()
-{
-	if (!CanEditSource() || !bBatchAuthorized || bQueueRunning || !Request.IsValid() || Session->IsRunning() || !SelectedVariant.IsValid()
-		|| (SelectedVariant->State != EVoxelAssetAIVariantState::Failed && SelectedVariant->State != EVoxelAssetAIVariantState::Cancelled))
-	{
-		return FReply::Handled();
-	}
-	if (!IsSourceCurrent())
-	{
-		Status = LOCTEXT("RetryStale", "The source or its locks changed. Preview a new batch before retrying.");
-		return FReply::Handled();
-	}
-	if (!CheckBudget(1, Status))
-	{
-		return FReply::Handled();
-	}
-	SelectedVariant->Groups.Reset();
-	SelectedVariant->Summary.Reset();
-	SelectedVariant->Response = FAIRequestResult();
-	SelectedVariant->State = EVoxelAssetAIVariantState::Pending;
-	ClearCandidateView();
-	bQueueRunning = true;
-	StartNextVariant();
-	return FReply::Handled();
-}
-
-void SVoxelAssetAI::StopPending(const FText& InReason)
-{
-	bQueueRunning = false;
-	for (const TSharedPtr<FVoxelAssetAIVariant>& Variant : Variants)
-	{
-		if (Variant->State == EVoxelAssetAIVariantState::Pending)
-		{
-			Variant->State = EVoxelAssetAIVariantState::Cancelled;
-			Variant->Status = InReason;
-		}
-	}
-	VariantList->RequestListRefresh();
-}
-
-void SVoxelAssetAI::StartNextVariant()
-{
-	if (!bQueueRunning || !Request.IsValid() || Session->IsRunning())
-	{
-		return;
-	}
-	TSharedPtr<FVoxelAssetAIVariant> Next;
-	for (const TSharedPtr<FVoxelAssetAIVariant>& Variant : Variants)
-	{
-		if (Variant->State == EVoxelAssetAIVariantState::Pending)
-		{
-			Next = Variant;
-			break;
-		}
-	}
-	if (!Next.IsValid())
-	{
-		bQueueRunning = false;
-		return;
-	}
-	if (!CanEditSource())
-	{
-		Status = LOCTEXT("QueueEditing", "An editor operation is in progress. Unsent variants were cancelled; preview a new batch after it finishes.");
-		StopPending(Status);
-		return;
-	}
-	if (!IsSourceCurrent())
-	{
-		Status = LOCTEXT("QueueStale", "The source changed. Unsent variants were cancelled; existing results remain available for review or saving as separate sources.");
-		StopPending(Status);
-		return;
-	}
-	if (!CheckBudget(1, Status))
-	{
-		StopPending(Status);
-		return;
-	}
-	ActiveVariant = Next;
-	ActiveVariant->State = EVoxelAssetAIVariantState::Generating;
-	ActiveVariant->Status = LOCTEXT("Requesting", "Generating a proposal against the frozen source…");
-	FText Error;
 	const TWeakPtr<SVoxelAssetAI> WeakThis = SharedThis(this);
-	if (!Session->Start(FrozenProvider, FrozenSettings, ActiveVariant->Input, FrozenMaxRequests, FrozenOutputTokenBudget, [WeakThis](const FAIRequestResult& Response)
-	{
-		if (const TSharedPtr<SVoxelAssetAI> Panel = WeakThis.Pin())
+	if (Session->Start(Options->Provider, Settings, Input, Options->MaxRequests, Options->SessionOutputTokenBudget,
+		[WeakThis](const FAIRequestResult& InResponse)
 		{
-			Panel->Complete(Response);
-		}
-	}, Error))
+			if (const TSharedPtr<SVoxelAssetAI> Panel = WeakThis.Pin())
+			{
+				Panel->Complete(InResponse);
+			}
+		}, Status))
 	{
-		ActiveVariant->State = EVoxelAssetAIVariantState::Failed;
-		ActiveVariant->Status = Error;
-		ActiveVariant.Reset();
-		Status = Error;
-		StopPending(LOCTEXT("QueueNotStarted", "The batch stopped after a request could not start. No automatic retry was made."));
-		return;
+		Status = LOCTEXT("Generating", "Generating a preview…");
 	}
-	if (ActiveVariant.IsValid())
-	{
-		Status = ActiveVariant->Status;
-	}
-	VariantList->RequestListRefresh();
+	return FReply::Handled();
 }
 
-FReply SVoxelAssetAI::CancelRequest()
+FReply SVoxelAssetAI::Cancel()
 {
-	StopPending(LOCTEXT("UnsentCancelled", "Cancelled before sending; this variant has not incurred a request."));
-	if (Session.IsValid()) Session->Cancel();
-	if (ActiveVariant.IsValid())
+	Session->Cancel();
+	if (StageCancellation.IsValid())
 	{
-		ActiveVariant->State = EVoxelAssetAIVariantState::Cancelled;
-		ActiveVariant->Status = LOCTEXT("ActiveCancelled", "Cancelled; unknown output usage remains reserved.");
-		Status = ActiveVariant->Status;
-		ActiveVariant.Reset();
-		VariantList->RequestListRefresh();
+		StageCancellation->Store(true);
 	}
+	Status = LOCTEXT("Cancelled", "Cancelled.");
 	return FReply::Handled();
 }
 
 void SVoxelAssetAI::Complete(const FAIRequestResult& InResponse)
 {
-	if (!ActiveVariant.IsValid())
+	if (InResponse.Status != EAIRequestStatus::Ready)
 	{
+		Status = InResponse.RetryAfter.IsEmpty()
+			? InResponse.Message
+			: FText::Format(LOCTEXT("RetryAfter", "{0}\nRetry after: {1}"), InResponse.Message, FText::FromString(InResponse.RetryAfter));
 		return;
 	}
-	const TSharedPtr<FVoxelAssetAIVariant> Completed = ActiveVariant;
-	ActiveVariant.Reset();
-	Completed->Response = InResponse;
-	Completed->Status = InResponse.Message;
-	if (InResponse.Status == EAIRequestStatus::Ready)
+	if (!CanEditSource() || !IsSourceCurrent())
 	{
-		FString Error;
-		if (FVoxelAssetAIContract::Parse(InResponse.ArgumentsJson, Completed->Groups, Completed->Summary, Error))
-		{
-			Completed->State = EVoxelAssetAIVariantState::Ready;
-		}
-		else
-		{
-			Completed->Groups.Reset();
-			Completed->State = EVoxelAssetAIVariantState::Failed;
-			Completed->Status = FText::FromString(Error);
-		}
-	}
-	else
-	{
-		Completed->State = InResponse.Status == EAIRequestStatus::Cancelled ? EVoxelAssetAIVariantState::Cancelled : EVoxelAssetAIVariantState::Failed;
-	}
-	if (Completed->State != EVoxelAssetAIVariantState::Ready)
-	{
-		StopPending(LOCTEXT("QueueFailure", "The batch stopped after a failed or cancelled request. Inspect Retry-After and retry a selected request explicitly if desired."));
-	}
-	if (SelectedVariant == Completed)
-	{
-		ShowSelectedVariant();
-	}
-	VariantList->RequestListRefresh();
-	StartNextVariant();
-}
-
-void SVoxelAssetAI::SelectVariant(TSharedPtr<FVoxelAssetAIVariant> InVariant, ESelectInfo::Type InSelectInfo)
-{
-	SelectedVariant = InVariant;
-	ShowSelectedVariant();
-}
-
-void SVoxelAssetAI::ShowSelectedVariant()
-{
-	ClearCandidateView();
-	if (!SelectedVariant.IsValid())
-	{
-		RequestPreview.Reset();
+		Status = LOCTEXT("SourceChanged", "The source changed or cannot be edited. Generate again when the source is ready.");
 		return;
 	}
-	FString Payload;
-	FText Error;
-	if (Request.IsValid() && Request->BuildRequestPayload(FrozenSettings, SelectedVariant->Input, Payload, Error))
-	{
-		RequestPreview = FString::Printf(TEXT("Endpoint: %s\nBatch size: %d\nMaximum session requests: %d\nSession output-token budget: %d\nRequest max_output_tokens: %d\n\n%s\n\n%s"),
-			*FrozenSettings.Endpoint, Variants.Num(), FrozenMaxRequests, FrozenOutputTokenBudget, FrozenSettings.MaxOutputTokens, *SelectedVariant->Label, *Payload);
-		for (const FAIRequestImage& Image : SelectedVariant->Input.Images)
-		{
-			RequestPreview += FString::Printf(TEXT("\nReference image to transmit: %s (%s, %d bytes)"), *Image.DisplayName, *Image.MimeType, Image.Bytes.Num());
-		}
-	}
-	else
-	{
-		RequestPreview = Error.ToString();
-	}
-	Status = SelectedVariant->Status;
-	LastResponse = SelectedVariant->Response;
-	CandidateSummary = SelectedVariant->Summary;
-	if (SelectedVariant->State == EVoxelAssetAIVariantState::Ready)
-	{
-		Groups = SelectedVariant->Groups;
-		GroupList->RequestListRefresh();
-		RebuildCandidate();
-	}
-}
 
-void SVoxelAssetAI::ClearCandidateView()
-{
-	StageEpoch = FGuid::NewGuid();
-	bRestageRequested = false;
-	if (StageCancellation.IsValid())
+	TArray<TSharedPtr<FVoxelAssetAIGroup>> Groups;
+	FString Summary;
+	FString Error;
+	if (!FVoxelAssetAIContract::Parse(InResponse.ArgumentsJson, Groups, Summary, Error))
 	{
-		StageCancellation->Store(true);
+		Status = FText::FromString(Error);
+		return;
 	}
-	if (bShowingCandidate)
-	{
-		OnPreviewCandidate.ExecuteIfBound(nullptr);
-		bShowingCandidate = false;
-	}
-	Groups.Reset();
-	SelectedEdits.Reset();
-	bCandidateValid = false;
-	CandidateSummary.Reset();
-	Differences.Reset();
-	if (GroupList.IsValid())
-	{
-		GroupList->RequestListRefresh();
-	}
-}
 
-void SVoxelAssetAI::RebuildCandidate()
-{
-	bCandidateValid = false;
-	SelectedEdits.Reset();
+	const UVoxelAsset* Content = Asset.Get();
+	ProposedEdits.Reset();
 	for (const TSharedPtr<FVoxelAssetAIGroup>& Group : Groups)
 	{
-		if (Group->bSelected)
-		{
-			SelectedEdits.Append(Group->Edits);
-		}
+		ProposedEdits.Append(Group->Edits);
 	}
-	StageEpoch = FGuid::NewGuid();
-	if (StageCancellation.IsValid())
-	{
-		StageCancellation->Store(true);
-	}
-	if (bShowingCandidate)
-	{
-		OnPreviewCandidate.ExecuteIfBound(nullptr);
-		bShowingCandidate = false;
-	}
-	if (SelectedEdits.IsEmpty())
-	{
-		bRestageRequested = false;
-		Differences.Reset();
-		Status = LOCTEXT("NoGroups", "Select at least one proposal group.");
-		return;
-	}
-	FVoxelAssetAIContract::PreserveProtectedFields(FrozenData, SelectedEdits);
-	if (bValidating)
-	{
-		bRestageRequested = true;
-		Status = LOCTEXT("Restaging", "Updating the selected candidate groups…");
-		return;
-	}
-	StartValidation();
-}
+	FVoxelAssetAIContract::PreserveProtectedFields(Content->Data, ProposedEdits);
+	ResponseModel = InResponse.Model;
+	ResponseId = InResponse.ResponseId;
 
-void SVoxelAssetAI::StartValidation()
-{
-	bRestageRequested = false;
-	bValidating = true;
 	StageCancellation = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
-	const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe> Cancellation = StageCancellation.ToSharedRef();
-	const FGuid Epoch = StageEpoch;
-	const EVoxelAssetAIScope Scope = FrozenScope;
-	const FGuid ScopeId = FrozenScopeId;
-	// 后台只读取值快照，不访问源 UObject、选区控件或 HttpRequest。
-	StageTask = Async(EAsyncExecution::ThreadPool, [Source = FrozenData, Edits = SelectedEdits, Scope, ScopeId, Selection = FrozenSelection, Epoch, Cancellation]()
+	StageTask = Async(EAsyncExecution::ThreadPool, [Source = Content->Data, Edits = ProposedEdits, Cancellation = StageCancellation.ToSharedRef()]()
 	{
 		FStageResult Result;
-		Result.Epoch = Epoch;
-		Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get());
-		if (Result.bValid && !Cancellation->Load())
-		{
-			Result.bValid = FVoxelAssetAIContract::CheckScope(Source, Result.Data, Scope, ScopeId, Result.Error, Selection);
-		}
-		if (Result.bValid && !Cancellation->Load())
-		{
-			Result.Differences = FVoxelAssetAIContract::DescribeChanges(Source, Result.Data);
-			Result.bValid = !Result.Differences.IsEmpty();
-		}
-		if (Cancellation->Load())
+		Result.bValid = FVoxelAssetEditing::Stage(Source, Edits, Result.Data, Result.Error, false, &Cancellation.Get()) &&
+			!Cancellation->Load() && FVoxelAssetAIContract::CheckScope(Source, Result.Data, EVoxelAssetAIScope::Content, FGuid(), Result.Error);
+		if (Result.bValid && FVoxelAssetAIContract::DescribeChanges(Source, Result.Data).IsEmpty())
 		{
 			Result.bValid = false;
-			Result.Error = TEXT("Candidate validation cancelled");
+			Result.Error = LOCTEXT("NoChanges", "The model proposed no changes.").ToString();
 		}
 		return Result;
 	});
-	Status = LOCTEXT("Validating", "Validating candidate geometry, references, locks, and selected scope…");
+	Status = LOCTEXT("Validating", "Checking the result…");
 	RegisterActiveTimer(0.05f, FWidgetActiveTimerDelegate::CreateSP(this, &SVoxelAssetAI::PollValidation));
 }
 
 EActiveTimerReturnType SVoxelAssetAI::PollValidation(double InTime, float InDelta)
 {
-	if (!StageTask.IsValid() || !StageTask.IsReady())
+	if (!StageTask.IsReady())
 	{
-		return bValidating ? EActiveTimerReturnType::Continue : EActiveTimerReturnType::Stop;
+		return EActiveTimerReturnType::Continue;
 	}
-	FStageResult Result = StageTask.Get();
-	bValidating = false;
+	const bool bCancelled = StageCancellation->Load();
+	FStageResult Result = StageTask.Consume();
 	StageCancellation.Reset();
-	if (Result.Epoch == StageEpoch)
+	if (bCancelled)
 	{
-		bCandidateValid = Result.bValid;
-		Candidate = MoveTemp(Result.Data);
-		Differences = MoveTemp(Result.Differences);
-		Status = bCandidateValid ? LOCTEXT("Validated", "Selected groups passed source validation. Review the candidate appearance before accepting; dependent groups must remain selected together.") : FText::Format(LOCTEXT("ValidationFailed", "Selected groups cannot be accepted: {0}"), FText::FromString(Result.Error));
+		ProposedEdits.Reset();
+		return EActiveTimerReturnType::Stop;
 	}
-	if (bRestageRequested && !SelectedEdits.IsEmpty())
+	if (!Result.bValid)
 	{
-		StartValidation();
+		Status = FText::FromString(Result.Error);
+		ProposedEdits.Reset();
+		return EActiveTimerReturnType::Stop;
 	}
+	if (!CanEditSource() || !IsSourceCurrent())
+	{
+		Status = LOCTEXT("PreviewStale", "The source changed or cannot be edited. Generate again when the source is ready.");
+		ProposedEdits.Reset();
+		return EActiveTimerReturnType::Stop;
+	}
+
+	Candidate.Emplace(MoveTemp(Result.Data));
+	OnPreviewCandidate.ExecuteIfBound(&Candidate.GetValue());
+	Status = FText::GetEmpty();
 	return EActiveTimerReturnType::Stop;
 }
 
-FReply SVoxelAssetAI::PreviewCandidate()
+FReply SVoxelAssetAI::Apply()
 {
-	if (!bCandidateValid || !OnPreviewCandidate.IsBound() || !CanEditSource()) return FReply::Handled();
-	if (!IsSourceCurrent())
+	UVoxelAsset* Content = Asset.Get();
+	if (!Content || !Candidate.IsSet() || !CanEditSource())
 	{
-		Status = LOCTEXT("PreviewConflict", "The source changed. Generate a new proposal or save this candidate as a separate source.");
 		return FReply::Handled();
 	}
-	OnPreviewCandidate.Execute(&Candidate);
-	bShowingCandidate = true;
-	return FReply::Handled();
-}
+	if (!IsSourceCurrent())
+	{
+		ClearCandidate();
+		Status = LOCTEXT("ApplyStale", "The source changed since this preview was made. Generate a new preview.");
+		return FReply::Handled();
+	}
 
-FVoxelAssetGenerationRecord SVoxelAssetAI::MakeRecord(const FVoxelAssetData& InBefore, const FVoxelAssetData& InAfter) const
-{
 	FVoxelAssetGenerationRecord Record;
 	Record.Id = FGuid::NewGuid();
 	Record.ProtocolVersion = 1;
 	Record.ToolVersion = TEXT("VoxelAssetAI/1");
-	Record.ServiceEndpoint = FrozenSettings.Endpoint;
-	Record.Scope = FName(*StaticEnum<EVoxelAssetAIScope>()->GetNameStringByValue(static_cast<int64>(FrozenScope)));
-	Record.ScopeId = FrozenScopeId;
-	Record.Selection = FrozenSelection;
-	Record.Prompt = SelectedVariant->Input.Prompt;
-	Record.Model = SelectedVariant->Response.Model;
-	Record.RequestId = SelectedVariant->Response.ResponseId;
-	Record.InputHash = FVoxelAssetEditing::Fingerprint(InBefore);
-	Record.OutputHash = FVoxelAssetEditing::Fingerprint(InAfter);
-	Record.OperationsJson = FVoxelAssetAIContract::SerializeEdits(SelectedEdits);
+	Record.ServiceEndpoint = ServiceEndpoint;
+	Record.Scope = TEXT("Content");
+	Record.Prompt = GenerationPrompt;
+	Record.Model = ResponseModel;
+	Record.RequestId = ResponseId;
+	Record.InputHash = SourceFingerprint;
+	Record.OutputHash = FVoxelAssetEditing::Fingerprint(Candidate.GetValue());
+	Record.OperationsJson = FVoxelAssetAIContract::SerializeEdits(ProposedEdits);
 	Record.AcceptedAt = FDateTime::UtcNow();
-	return Record;
-}
 
-FReply SVoxelAssetAI::AcceptCandidate()
-{
-	UVoxelAsset* Content = Asset.Get();
-	if (!Content || !CanEditSource() || !bCandidateValid || !SelectedVariant.IsValid() || bQueueRunning || (Session.IsValid() && Session->IsRunning()))
-	{
-		return FReply::Handled();
-	}
-	if (!IsSourceCurrent())
-	{
-		Status = LOCTEXT("Conflict", "The source or its locks changed. This proposal cannot be applied to it. Generate from the current source or save the candidate as a separate source.");
-		return FReply::Handled();
-	}
 	FString Error;
-	if (!FVoxelAssetAIContract::CheckScope(FrozenData, Candidate, FrozenScope, FrozenScopeId, Error, FrozenSelection))
+	if (!FVoxelAssetEditing::Commit(*Content, SourceRevision, Candidate.GetValue(), LOCTEXT("ApplyTransaction", "Apply AI voxel edits"), Error, &Record))
 	{
 		Status = FText::FromString(Error);
 		return FReply::Handled();
 	}
-	const FVoxelAssetGenerationRecord Record = MakeRecord(FrozenData, Candidate);
-	if (!FVoxelAssetEditing::Commit(*Content, FrozenRevision, Candidate, LOCTEXT("AcceptTransaction", "Accept voxel content proposal"), Error, &Record))
-	{
-		Status = FText::FromString(Error);
-		return FReply::Handled();
-	}
-	SelectedVariant->State = EVoxelAssetAIVariantState::Accepted;
-	SelectedVariant->Status = LOCTEXT("AcceptedVariant", "Accepted into the source. Other candidates retain their original revision and can be saved as separate sources.");
-	ClearCandidateView();
-	VariantList->RequestListRefresh();
+	ClearCandidate();
 	OnSourceChanged.ExecuteIfBound();
-	Status = LOCTEXT("Accepted", "The selected groups were accepted as one undoable edit. Save the source, then build and verify its game assets.");
+	Status = LOCTEXT("Applied", "Changes applied. Save the asset to keep them.");
 	return FReply::Handled();
 }
 
-FReply SVoxelAssetAI::SaveCandidateCopy()
+FReply SVoxelAssetAI::Discard()
 {
-	if (!bCandidateValid || !SelectedVariant.IsValid() || bQueueRunning || (Session.IsValid() && Session->IsRunning()))
-	{
-		return FReply::Handled();
-	}
-	FString Error;
-	if (!FVoxelAssetAIContract::CheckScope(FrozenData, Candidate, FrozenScope, FrozenScopeId, Error, FrozenSelection))
-	{
-		Status = FText::FromString(Error);
-		return FReply::Handled();
-	}
-	// 快照保留派生类型的恢复字段；复制时由该类型的 PostDuplicate 处理业务目标。
-	const UVoxelAsset* Source = Asset.Get();
-	if (!FrozenTemplate.IsValid())
-	{
-		Status = LOCTEXT("MissingFrozenTemplate", "The frozen source snapshot is unavailable.");
-		return FReply::Handled();
-	}
-	const FString Directory = Source ? FPackageName::GetLongPackagePath(Source->GetOutermost()->GetName()) : TEXT("/Game");
-	const FString Name = FrozenData.Name.ToString() + TEXT("_Variant");
-	UVoxelAsset* Copy = Cast<UVoxelAsset>(FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().DuplicateAssetWithDialog(Name, Directory, FrozenTemplate.Get()));
-	if (!Copy)
-	{
-		Status = LOCTEXT("CopyCancelled", "No source copy was created.");
-		return FReply::Handled();
-	}
-	Copy->ClearFlags(RF_Transient);
-	Copy->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
-	// PostDuplicate 为独立源重新分配 Id/Revision/Name 并清除 LastBuild；局部 GUID 在源内保持引用一致。
-	FVoxelAssetData CopyCandidate = Candidate;
-	CopyCandidate.Id = Copy->Data.Id;
-	CopyCandidate.Name = Copy->Data.Name;
-	CopyCandidate.Paths = Copy->Data.Paths;
-	const FVoxelAssetGenerationRecord Record = MakeRecord(FrozenData, CopyCandidate);
-	if (!FVoxelAssetEditing::Commit(*Copy, Copy->Revision, CopyCandidate, LOCTEXT("CopyTransaction", "Accept voxel proposal into copied source"), Error, &Record))
-	{
-		Status = FText::Format(LOCTEXT("CopyApplyFailed", "A copy of the frozen source was created at {0}, but the proposal could not be applied: {1}"), FText::FromString(Copy->GetPathName()), FText::FromString(Error));
-		return FReply::Handled();
-	}
-	const TArray<UPackage*> Packages = {Copy->GetOutermost()};
-	const FEditorFileUtils::EPromptReturnCode Saved = FEditorFileUtils::PromptForCheckoutAndSave(Packages, false, false);
-	if (GEditor)
-	{
-		GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Copy);
-	}
-	Status = Saved == FEditorFileUtils::PR_Success
-		? FText::Format(LOCTEXT("CopySaved", "Saved independent source {0}. Build its outputs from this new source; no existing game definition was replaced."), FText::FromString(Copy->GetPathName()))
-		: FText::Format(LOCTEXT("CopyUnsaved", "Created {0}, but saving did not complete. The new source remains open and dirty."), FText::FromString(Copy->GetPathName()));
+	ClearCandidate();
+	Status = FText::GetEmpty();
 	return FReply::Handled();
 }
 
-FReply SVoxelAssetAI::DiscardCandidate()
+void SVoxelAssetAI::ClearCandidate()
 {
-	if (SelectedVariant.IsValid() && SelectedVariant != ActiveVariant)
-	{
-		SelectedVariant->Groups.Reset();
-		SelectedVariant->Summary.Reset();
-		SelectedVariant->Response.ArgumentsJson.Reset();
-		SelectedVariant->State = EVoxelAssetAIVariantState::Discarded;
-		SelectedVariant->Status = LOCTEXT("Discarded", "This proposal was discarded without changing the source.");
-		ClearCandidateView();
-		VariantList->RequestListRefresh();
-		Status = SelectedVariant->Status;
-	}
-	return FReply::Handled();
-}
-
-TSharedRef<ITableRow> SVoxelAssetAI::GenerateVariantRow(TSharedPtr<FVoxelAssetAIVariant> InVariant, const TSharedRef<STableViewBase>& InOwner)
-{
-	return SNew(STableRow<TSharedPtr<FVoxelAssetAIVariant>>, InOwner)
-	[
-		SNew(STextBlock).AutoWrapText(true).Text_Lambda([InVariant]()
-		{
-			FText State;
-			switch (InVariant->State)
-			{
-				case EVoxelAssetAIVariantState::Pending:
-				{
-					State = LOCTEXT("VariantPending", "Queued");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Generating:
-				{
-					State = LOCTEXT("VariantGenerating", "Generating");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Ready:
-				{
-					State = LOCTEXT("VariantReady", "Review");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Failed:
-				{
-					State = LOCTEXT("VariantFailed", "Failed");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Cancelled:
-				{
-					State = LOCTEXT("VariantCancelled", "Cancelled");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Accepted:
-				{
-					State = LOCTEXT("VariantAccepted", "Accepted");
-					break;
-				}
-				case EVoxelAssetAIVariantState::Discarded:
-				{
-					State = LOCTEXT("VariantDiscarded", "Discarded");
-					break;
-				}
-				default:
-				{
-					State = LOCTEXT("VariantPreview", "Preview");
-					break;
-				}
-			}
-			return FText::Format(LOCTEXT("VariantLabel", "{0} — {1}"), FText::FromString(InVariant->Label), State);
-		})
-	];
-}
-
-TSharedRef<ITableRow> SVoxelAssetAI::GenerateGroupRow(TSharedPtr<FVoxelAssetAIGroup> InGroup, const TSharedRef<STableViewBase>& InOwner)
-{
-	return SNew(STableRow<TSharedPtr<FVoxelAssetAIGroup>>, InOwner)
-	[
-		SNew(SCheckBox)
-		.IsChecked_Lambda([InGroup]() { return InGroup->bSelected ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-		.OnCheckStateChanged_Lambda([this, InGroup](ECheckBoxState State)
-		{
-			InGroup->bSelected = State == ECheckBoxState::Checked;
-			RebuildCandidate();
-		})
-		[SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(InGroup->Summary))]
-	];
-}
-
-FText SVoxelAssetAI::GetStatus() const
-{
-	FString Usage = LastResponse.bUsageKnown ? FString::Printf(TEXT("Selected request: input %lld / output %lld / total %lld"), LastResponse.InputTokens, LastResponse.OutputTokens, LastResponse.TotalTokens) : TEXT("Selected request usage unknown");
-	if (!LastResponse.ServerRequestId.IsEmpty())
-	{
-		Usage += TEXT("\nRequest: ") + LastResponse.ServerRequestId;
-	}
-	if (!LastResponse.RetryAfter.IsEmpty())
-	{
-		Usage += TEXT("\nRetry-After: ") + LastResponse.RetryAfter;
-	}
-	return FText::Format(LOCTEXT("Status", "{0}\nSession requests: {1}; output tokens spent or reserved: {2}\n{3}"), Status, FText::AsNumber(Session->GetRequestsSent()), FText::AsNumber(Session->GetReservedOrSpentTokens()), FText::FromString(Usage));
+	OnPreviewCandidate.ExecuteIfBound(nullptr);
+	Candidate.Reset();
+	ProposedEdits.Reset();
 }
 
 #undef LOCTEXT_NAMESPACE

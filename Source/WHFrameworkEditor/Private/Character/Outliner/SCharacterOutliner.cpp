@@ -1,6 +1,6 @@
 #include "Character/Outliner/SCharacterOutliner.h"
 
-#include "Asset/Authoring/SAssetAuthoringOutliner.h"
+#include "Common/Asset/SAssetAuthoringOutliner.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Character/Outliner/CharacterOutlinerReferenceDrag.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -142,13 +142,13 @@ void SCharacterOutliner::Construct(const FArguments& InArgs)
 				if (Search != NextSearch)
 				{
 					Search = NextSearch;
-					if (Source) Refresh(*Source);
+					if (Source) Refresh(*Source, Preview);
 				}
 			})
 			.OnFilterChanged([this](int32 InFilter)
 			{
 				Filter = static_cast<EItem>(InFilter);
-				if (Source) Refresh(*Source);
+				if (Source) Refresh(*Source, Preview);
 			})
 	];
 }
@@ -164,10 +164,13 @@ SCharacterOutliner::FItemPtr SCharacterOutliner::AddItem(TArray<FItemPtr>& OutIt
 	return Item;
 }
 
-void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
+void SCharacterOutliner::Refresh(const UCharacterAsset& InSource, const FCharacterSourceData* InPreview)
 {
 	const bool bSameSource = Source == &InSource;
+	const bool bBeginningPreview = InPreview && !Preview;
 	Source = &InSource;
+	Preview = InPreview;
+	const FCharacterSourceData& Data = Preview ? *Preview : Source->Data;
 	if (!bSameSource)
 	{
 		ExpandedItems.Reset();
@@ -192,6 +195,12 @@ void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
 
 	const FItemPtr Meshes = AddItem(Roots, EItem::MeshGroup, TEXT("Meshes"), LOCTEXT("Meshes", "Meshes"));
 	const FItemPtr Bones = AddItem(Roots, EItem::BoneGroup, TEXT("Bones"), LOCTEXT("Bones", "Bones"));
+	if (Preview)
+	{
+		Meshes->Tooltip = FText::Format(LOCTEXT("PreviewGeometry", "Generated preview · {0} triangles"),
+			FText::AsNumber(Data.Faces.Num()));
+		Bones->Tooltip = LOCTEXT("PreviewBones", "Generated models contain geometry and materials. Add bones after applying the preview.");
+	}
 	const FItemPtr Animations = AddItem(Roots, EItem::AnimationGroup, TEXT("Animations"), LOCTEXT("Animations", "Animations"));
 	const FItemPtr Materials = AddItem(Roots, EItem::MaterialGroup, TEXT("Materials"), LOCTEXT("Materials", "Materials"));
 	const FItemPtr Sockets = AddItem(Roots, EItem::SocketGroup, TEXT("Sockets"), LOCTEXT("Sockets", "Sockets"));
@@ -216,8 +225,8 @@ void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
 	for (const FVoxelAssetIKChain& Chain : Source->Data.RuntimeIKChains) AddRigItem(IKs, EItem::IK, Chain.Id, Chain.Goal, Chain.bLocked);
 	for (const FVoxelAssetCollision& Shape : Source->Data.Collision) AddRigItem(Collision, EItem::Collision, Shape.Id, Shape.Name, Shape.bLocked);
 	for (const FVoxelAssetPose& Pose : Source->Data.Poses) AddRigItem(Poses, EItem::Pose, Pose.Id, Pose.Name);
-	AddMeshes(Meshes);
-	AddBones(Bones);
+	AddMeshes(Meshes, Data);
+	AddBones(Bones, Data);
 	for (const FAnimationAuthoringClip& Clip : Source->Data.Animations)
 	{
 		const FItemPtr Item = AddItem(Animations->Children, EItem::Animation, TEXT("Animation:") + Clip.Id.ToString(), FText::FromName(Clip.Name));
@@ -226,18 +235,18 @@ void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
 		Item->Tooltip = FText::Format(LOCTEXT("AnimationDescription", "{0} frames · {1} FPS"),
 			FText::AsNumber(Clip.NumFrames), FText::AsNumber(Clip.FrameRate));
 	}
-	for (int32 Index = 0; Index < Source->Data.Materials.Num(); ++Index)
+	for (int32 Index = 0; Index < Data.Materials.Num(); ++Index)
 	{
-		const FCharacterSourceMaterial& Material = Source->Data.Materials[Index];
+		const FCharacterSourceMaterial& Material = Data.Materials[Index];
 		const FText Name = Material.Name.IsNone() ? LOCTEXT("UnnamedMaterial", "Unnamed Material") : FText::FromName(Material.Name);
 		const FItemPtr Item = AddItem(Materials->Children, EItem::Material, FString::Printf(TEXT("Material:%d"), Index), Name);
 		Item->MaterialIndex = Index;
 		Item->SearchId = Material.Id;
 		Item->Tooltip = FText::Format(LOCTEXT("MaterialSlot", "Material Slot {0}"), FText::AsNumber(Index));
 	}
-	for (int32 Index = 0; Index < Source->Data.Textures.Num(); ++Index)
+	for (int32 Index = 0; Index < Data.Textures.Num(); ++Index)
 	{
-		AddImage(Source->Data.Textures[Index], Index, EItem::Texture, Images);
+		AddImage(Data.Textures[Index], Index, EItem::Texture, Images);
 	}
 	for (int32 Index = 0; Index < Source->ReferenceImages.Num(); ++Index)
 	{
@@ -259,6 +268,10 @@ void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
 			Tree->SetItemExpansion(Item, true);
 		}
 	});
+	if (bBeginningPreview && VisibleItems.Contains(Meshes->Key))
+	{
+		Tree->SetItemExpansion(Meshes, true);
+	}
 	const FGuid MeshPart = ReadSelectedMeshPart ? ReadSelectedMeshPart() : FGuid();
 	const FItemPtr* Selected = Items.Find(SelectedKey);
 	if (!Selected && !bHadAnimationSelection && MeshPart.IsValid()) Selected = Items.Find(TEXT("Part:") + MeshPart.ToString());
@@ -284,9 +297,8 @@ void SCharacterOutliner::Refresh(const UCharacterAsset& InSource)
 	}
 }
 
-void SCharacterOutliner::AddMeshes(const FItemPtr& Group)
+void SCharacterOutliner::AddMeshes(const FItemPtr& Group, const FCharacterSourceData& Data)
 {
-	const FCharacterSourceData& Data = Source->Data;
 	if (Data.Faces.IsEmpty()) return;
 	if (Data.Parts.IsEmpty())
 	{
@@ -329,11 +341,11 @@ void SCharacterOutliner::AddMeshes(const FItemPtr& Group)
 	}
 }
 
-void SCharacterOutliner::AddBones(const FItemPtr& Group)
+void SCharacterOutliner::AddBones(const FItemPtr& Group, const FCharacterSourceData& Data)
 {
 	TArray<FItemPtr> BoneItems;
-	BoneItems.Reserve(Source->Data.Bones.Num());
-	for (const FCharacterSourceBone& Bone : Source->Data.Bones)
+	BoneItems.Reserve(Data.Bones.Num());
+	for (const FCharacterSourceBone& Bone : Data.Bones)
 	{
 		TArray<FItemPtr>& Siblings = BoneItems.IsValidIndex(Bone.Parent) ? BoneItems[Bone.Parent]->Children : Group->Children;
 		FItemPtr Item = AddItem(Siblings, EItem::Bone, TEXT("Bone:") + (Bone.Id.IsValid() ? Bone.Id.ToString() : Bone.Name.ToString()), FText::FromName(Bone.Name));
@@ -386,7 +398,7 @@ TSharedRef<ITableRow> SCharacterOutliner::MakeRow(FItemPtr Item, const TSharedRe
 		? FWHFrameworkEditorStyle::Get().GetBrush("VoxelAsset.IK") : SAssetAuthoringOutliner::GetIcon(Icon);
 	TSharedRef<SWidget> Actions = SNullWidget::NullWidget;
 	TSharedPtr<SInlineEditableTextBlock> EditableLabel;
-	if (const TOptional<FCharacterOutlinerItemKey> ItemKey = GetItemKey(*Item); ItemKey.IsSet())
+	if (const TOptional<FCharacterOutlinerItemKey> ItemKey = GetItemKey(*Item); !Preview && ItemKey.IsSet())
 	{
 		const FCharacterOutlinerItemKey Key = ItemKey.GetValue();
 		const bool bCanHide = SetItemVisibility &&
@@ -501,7 +513,7 @@ TOptional<FCharacterOutlinerItemKey> SCharacterOutliner::GetItemKey(const FItem&
 
 void SCharacterOutliner::HandleSelection(FItemPtr Item, ESelectInfo::Type Selection)
 {
-	if (Selection == ESelectInfo::Direct || !Source) return;
+	if (Selection == ESelectInfo::Direct || !Source || Preview) return;
 	if (Item && Item->MeshPart.IsValid() && SelectMeshPart)
 	{
 		SelectMeshPart(Item->MeshPart);
@@ -536,7 +548,7 @@ void SCharacterOutliner::HandleSelection(FItemPtr Item, ESelectInfo::Type Select
 
 TSharedPtr<SWidget> SCharacterOutliner::MakeContextMenu(FItemPtr Item)
 {
-	if (!Item || !Source) return nullptr;
+	if (!Item || !Source || Preview) return nullptr;
 	FMenuBuilder Menu(true, nullptr);
 	SAssetAuthoringOutliner::AddRenameAction(Menu, Item->RenameEditor);
 	if ((Item->Type == EItem::BoneGroup || Item->Type == EItem::Bone) && NewBone.ExecuteAction.IsBound())
@@ -631,7 +643,7 @@ TSharedPtr<SWidget> SCharacterOutliner::MakeContextMenu(FItemPtr Item)
 
 FUIAction SCharacterOutliner::MakeDeleteAction(FItemPtr Item)
 {
-	if (!Item || !Source)
+	if (!Item || !Source || Preview)
 	{
 		return {};
 	}

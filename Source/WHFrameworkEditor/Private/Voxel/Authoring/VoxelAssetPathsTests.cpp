@@ -10,19 +10,18 @@
 #include "UObject/Package.h"
 #include "Voxel/Authoring/VoxelAsset.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
-#include "Voxel/Authoring/VoxelAssetPreset.h"
+#include "Voxel/Authoring/VoxelTemplate.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
-#include "Asset/Creator/AssetCreator.h"
+#include "Asset/Creator/AssetCreationPlan.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetManagedPathsTest, "WHFramework.VoxelAsset.ManagedPaths", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryPathGuardTest, "WHFramework.VoxelAsset.Recovery.PathGuard", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryBackgroundTest, "WHFramework.VoxelAsset.Recovery.BackgroundGrid", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRecoveryToolkitQueueTest, "WHFramework.VoxelAsset.Recovery.ToolkitQueue", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPublicationPathTest, "WHFramework.VoxelAsset.Publication.SourceMount", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPublicationAdapterTest, "WHFramework.VoxelAsset.Publication.AdapterDispatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelPublicationPathTest, "WHFramework.VoxelAsset.Publication.SourceMount", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetRelocationPlanGuardTest, "WHFramework.VoxelAsset.Relocation.PlanGuard", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetPresetPartOptionsTest, "WHFramework.VoxelAsset.Preset.PartOptions", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelTemplatePartOptionsTest, "WHFramework.VoxelAsset.Template.PartOptions", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetAutoBindBoneFilterTest, "WHFramework.VoxelAsset.AutoBind.BoneFilter", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetAutoBindBranchTest, "WHFramework.VoxelAsset.AutoBind.BranchSegments", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -281,11 +280,11 @@ bool FVoxelAssetAutoBindBoneFilterTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
+bool FVoxelTemplatePartOptionsTest::RunTest(const FString& Parameters)
 {
 	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	UPackage* TemplatePackage = CreatePackage(*(TEXT("/Game/VoxelPresetTests/Template_") + Suffix));
-	UPackage* TargetPackage = CreatePackage(*(TEXT("/Game/VoxelPresetTests/Target_") + Suffix));
+	UPackage* TemplatePackage = CreatePackage(*(TEXT("/Game/VoxelTemplateTests/Template_") + Suffix));
+	UPackage* TargetPackage = CreatePackage(*(TEXT("/Game/VoxelTemplateTests/Target_") + Suffix));
 	UVoxelAsset* Template = NewObject<UVoxelAsset>(TemplatePackage, TEXT("Template"));
 	UVoxelAsset* Target = NewObject<UVoxelAsset>(TargetPackage, TEXT("Target"));
 	Template->InitializeNewAsset();
@@ -298,15 +297,15 @@ bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
 		FVoxelAssetCell& Cell = Part.Cells.AddDefaulted_GetRef();
 		Cell.Palette = Template->Data.Palette[0].Id;
 	}
-	UVoxelAssetPreset* Preset = NewObject<UVoxelAssetPreset>(GetTransientPackage());
-	Preset->TemplateAsset = Template;
-	FVoxelPresetPartParameter& Parameter = Preset->PartParameters.AddDefaulted_GetRef();
+	UVoxelTemplate* SavedTemplate = NewObject<UVoxelTemplate>(GetTransientPackage());
+	SavedTemplate->TemplateAsset = Template;
+	FVoxelTemplatePartParameter& Parameter = SavedTemplate->PartParameters.AddDefaulted_GetRef();
 	Parameter.Name = TEXT("Hair");
 	Parameter.DefaultOption = TEXT("Short");
-	FVoxelPresetPartOption& Short = Parameter.Options.AddDefaulted_GetRef();
+	FVoxelTemplatePartOption& Short = Parameter.Options.AddDefaulted_GetRef();
 	Short.Name = TEXT("Short");
 	Short.PartNames.Add(TEXT("HairShort"));
-	FVoxelPresetPartOption& Long = Parameter.Options.AddDefaulted_GetRef();
+	FVoxelTemplatePartOption& Long = Parameter.Options.AddDefaulted_GetRef();
 	Long.Name = TEXT("Long");
 	Long.PartNames.Add(TEXT("HairLong"));
 
@@ -314,7 +313,7 @@ bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
 	FString Error;
 	TMap<FName, FName> Choices;
 	Choices.Add(TEXT("Hair"), TEXT("Long"));
-	if (!TestTrue(TEXT("A valid selection generates a candidate"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error, &Choices)))
+	if (!TestTrue(TEXT("A valid selection generates a candidate"), FVoxelAssetEditing::BuildTemplateCandidate(*Target, *SavedTemplate, {}, Candidate, Error, &Choices)))
 	{
 		AddError(Error);
 		return false;
@@ -332,8 +331,8 @@ bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
 	Template->Data.Parts[1].Cells.Reset();
 	TestEqual(TEXT("Editing the template leaves the created source unchanged"), ShortPart->Cells.Num(), 1);
 	Choices[TEXT("Hair")] = TEXT("Missing");
-	TestFalse(TEXT("An unknown option is rejected"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error, &Choices));
-	if (TestTrue(TEXT("The configured default is accepted"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error)))
+	TestFalse(TEXT("An unknown option is rejected"), FVoxelAssetEditing::BuildTemplateCandidate(*Target, *SavedTemplate, {}, Candidate, Error, &Choices));
+	if (TestTrue(TEXT("The configured default is accepted"), FVoxelAssetEditing::BuildTemplateCandidate(*Target, *SavedTemplate, {}, Candidate, Error)))
 	{
 		const FVoxelAssetPart* DefaultShort = Candidate.Parts.FindByPredicate([](const FVoxelAssetPart& Part) { return Part.Name == TEXT("HairShort"); });
 		const FVoxelAssetPart* DefaultLong = Candidate.Parts.FindByPredicate([](const FVoxelAssetPart& Part) { return Part.Name == TEXT("HairLong"); });
@@ -343,13 +342,13 @@ bool FVoxelAssetPresetPartOptionsTest::RunTest(const FString& Parameters)
 			TestFalse(TEXT("Other part is hidden by default"), DefaultLong->bVisible);
 		}
 	}
-	FVoxelPresetPartParameter& Overlap = Preset->PartParameters.AddDefaulted_GetRef();
+	FVoxelTemplatePartParameter& Overlap = SavedTemplate->PartParameters.AddDefaulted_GetRef();
 	Overlap.Name = TEXT("Hat");
 	Overlap.DefaultOption = TEXT("On");
-	FVoxelPresetPartOption& On = Overlap.Options.AddDefaulted_GetRef();
+	FVoxelTemplatePartOption& On = Overlap.Options.AddDefaulted_GetRef();
 	On.Name = TEXT("On");
 	On.PartNames.Add(TEXT("HairLong"));
-	TestFalse(TEXT("Different parameters cannot control the same part"), FVoxelAssetEditing::BuildPresetCandidate(*Target, *Preset, {}, Candidate, Error));
+	TestFalse(TEXT("Different parameters cannot control the same part"), FVoxelAssetEditing::BuildTemplateCandidate(*Target, *SavedTemplate, {}, Candidate, Error));
 	return true;
 }
 
@@ -372,32 +371,7 @@ bool FVoxelAssetRelocationPlanGuardTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-bool FVoxelAssetPublicationAdapterTest::RunTest(const FString& Parameters)
-{
-	UPackage* Package = CreatePackage(*(TEXT("/Game/VoxelPublicationTests/Adapter_") + FGuid::NewGuid().ToString(EGuidFormats::Digits)));
-	UVoxelAsset* Source = NewObject<UVoxelAsset>(Package, TEXT("Source"));
-	Source->InitializeNewAsset();
-	int32 Calls = 0;
-	const bool bRegistered = FAssetCreator::RegisterAdapter(UVoxelAsset::StaticClass(), [&Calls](UVoxelAsset& InSource, FString& OutReport)
-	{
-		++Calls;
-		OutReport = InSource.GenericPublication.TargetAsset ? TEXT("bound") : TEXT("unbound");
-		return true;
-	});
-	if (!TestTrue(TEXT("Register the source adapter"), bRegistered)) return false;
-	ON_SCOPE_EXIT { FAssetCreator::UnregisterAdapter(UVoxelAsset::StaticClass()); };
-	TestFalse(TEXT("A second adapter cannot silently replace the first"), FAssetCreator::RegisterAdapter(UVoxelAsset::StaticClass(), [](UVoxelAsset&, FString&) { return true; }));
-	FString Report;
-	TestTrue(TEXT("An unbound source reaches the adapter"), FAssetCreator::Publish(*Source, Report));
-	TestEqual(TEXT("Unbound state reaches the adapter"), Report, FString(TEXT("unbound")));
-	Source->GenericPublication.TargetAsset = NewObject<UVoxelAssetPublication>(GetTransientPackage());
-	TestTrue(TEXT("A bound source reaches the same adapter"), FAssetCreator::Publish(*Source, Report));
-	TestEqual(TEXT("Bound state reaches the adapter"), Report, FString(TEXT("bound")));
-	TestEqual(TEXT("Both publications were dispatched"), Calls, 2);
-	return true;
-}
-
-bool FVoxelAssetPublicationPathTest::RunTest(const FString& Parameters)
+bool FVoxelPublicationPathTest::RunTest(const FString& Parameters)
 {
 	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	UPackage* ProjectPackage = CreatePackage(*(TEXT("/Game/VoxelPublicationTests/") + Id));
@@ -406,23 +380,26 @@ bool FVoxelAssetPublicationPathTest::RunTest(const FString& Parameters)
 	UVoxelAsset* Plugin = NewObject<UVoxelAsset>(PluginPackage, *Id);
 	Project->InitializeNewAsset();
 	Plugin->InitializeNewAsset();
-	Project->GenericPublication.AssetName = TEXT("VA_Sword");
-	Plugin->GenericPublication.AssetName = TEXT("VA_Sword");
-	Project->GenericPublication.RelativePath = TEXT("Weapon/Sword");
-	Plugin->GenericPublication.RelativePath = TEXT("Weapon/Sword");
-	const FString ProjectPath = FAssetCreator::GetTargetPackage(*Project);
-	const FString PluginPath = FAssetCreator::GetTargetPackage(*Plugin);
+	const FAssetCreationTemplate* Template = FAssetCreationPlan::FindTemplate(TEXT("Generic"));
+	if (!TestNotNull(TEXT("Generic publishes registered voxel sources"), Template)) return false;
+	const FString ProjectPath = FAssetCreationPlan::ResolveTargetRoot(*Template, FSoftObjectPath(Project)) / TEXT("Weapon/Sword/DA_Sword");
+	const FString PluginPath = FAssetCreationPlan::ResolveTargetRoot(*Template, FSoftObjectPath(Plugin)) / TEXT("Weapon/Sword/DA_Sword");
 	TestTrue(TEXT("Project target uses project content"), Project->IsPublicationPath(ProjectPath));
 	TestTrue(TEXT("Plugin target uses plugin content"), Plugin->IsPublicationPath(PluginPath));
-	TestTrue(TEXT("The configured relative directory contains the prefixed asset name"), PluginPath.EndsWith(TEXT("/Weapon/Sword/DA_Sword")));
 	TestFalse(TEXT("Plugin target cannot be written to project content"), Plugin->IsPublicationPath(ProjectPath));
-	Plugin->GenericPublication.RelativePath = TEXT("../Invalid");
-	TestTrue(TEXT("Parent traversal is rejected"), FAssetCreator::GetTargetPackage(*Plugin).IsEmpty());
-	Plugin->GenericPublication.TargetAsset = NewObject<UVoxelAssetPublication>(GetTransientPackage());
+	FAssetCreationRequest Request;
+	Request.Template = Template->Name;
+	Request.Source = FSoftObjectPath(Plugin);
+	Request.Name = TEXT("Sword");
+	Request.RelativePath = TEXT("../Invalid");
+	FAssetCreationPlan Plan;
+	FString Error;
+	TestFalse(TEXT("Parent traversal is rejected"), FAssetCreationPlan::Preview(Request, Plan, Error));
+	TestTrue(TEXT("The invalid path is reported"), Error.Contains(TEXT("Invalid asset name or relative path")));
 	UPackage* CopyPackage = CreatePackage(*(TEXT("/WHFramework/VoxelPublicationTests/Copy_") + Id));
 	UVoxelAsset* Copy = DuplicateObject<UVoxelAsset>(Plugin, CopyPackage, *(TEXT("Copy_") + Id));
-	TestNull(TEXT("Duplicating a source clears the original publication target"), Copy->GenericPublication.TargetAsset.Get());
-	TestEqual(TEXT("Duplicating a source retains its target class"), Copy->GenericPublication.AssetClass.Get(), UVoxelAssetPublication::StaticClass());
+	TestNotEqual(TEXT("Duplicating a source creates a distinct identity"), Copy->Data.Id, Plugin->Data.Id);
+	TestFalse(TEXT("A duplicate has no publication binding"), FAssetCreationPlan::HasSourcePublication(FSoftObjectPath(Copy)));
 	return true;
 }
 

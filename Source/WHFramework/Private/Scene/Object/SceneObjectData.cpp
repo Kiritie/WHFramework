@@ -17,7 +17,11 @@ namespace
 		for (const FSceneObjectCollisionBox& Box : InBoxes)
 		{
 			const ESceneObjectPlacementOverlap Actors = FSceneObjectPlacement::QueryActors(InWorld, Box.Bounds, Box.Transform, InObjects, 0.1, InQuery, bInRequireVoxelTerrain);
-			if (Actors != ESceneObjectPlacementOverlap::Clear) return Actors;
+			if (Actors != ESceneObjectPlacementOverlap::Clear)
+			{
+				if (OutError && Actors == ESceneObjectPlacementOverlap::Overlap) *OutError = TEXT("SceneObject.ExistingActorOverlap");
+				return Actors;
+			}
 			if (bInRequireVoxelTerrain)
 			{
 				const ESceneObjectPlacementOverlap Terrain = InReadBlock ?

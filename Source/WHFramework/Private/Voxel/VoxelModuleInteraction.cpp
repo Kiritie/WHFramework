@@ -188,11 +188,23 @@ bool UVoxelModule::VerifyView(
 	return true;
 }
 
-bool UVoxelModule::PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan) const
+bool UVoxelModule::PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan, const FInventoryBatchRequest* InBatch) const
 {
 	FCollisionObjectQueryParams Objects;
 	Objects.AddObjectTypesToQuery(ECC_Pawn);
 	Objects.AddObjectTypesToQuery(ECC_WorldDynamic);
+	FCollisionQueryParams Query;
+	const USceneModule* Scene = USceneModule::GetPtr(GetWorld());
+	if (InBatch && Scene)
+	{
+		for (const FInventoryDomainRedo& Change : InBatch->DomainChanges)
+		{
+			if (Change.bDelete && Change.Domain == TEXT("Scene.Object"))
+			{
+				Query.AddIgnoredActor(Scene->GetSceneActor(Change.EntityId.ToString(), nullptr, false));
+			}
+		}
+	}
 	for (const FVoxelCellEdit& Edit : InPlan.Cells)
 	{
 		if (Edit.Value.IsAir() || Edit.Value == Edit.Expected)
@@ -208,7 +220,7 @@ bool UVoxelModule::PlacementOverlapsActors(const FVoxelInteractionPlan& InPlan) 
 		for (const FBox& Box : Shape.CollisionBoxes)
 		{
 			const FTransform Placement(FQuat::Identity, FVector(Edit.Position) * BlockSize(), FVector(BlockSize()));
-			if (FSceneObjectPlacement::QueryActors(*GetWorld(), Box, Placement, Objects) != ESceneObjectPlacementOverlap::Clear)
+			if (FSceneObjectPlacement::QueryActors(*GetWorld(), Box, Placement, Objects, 0.1, Query) != ESceneObjectPlacementOverlap::Clear)
 			{
 				return true;
 			}
@@ -644,8 +656,22 @@ bool UVoxelModule::ApplyPrefab(
 	FInventoryCommandResult& OutResult,
 	FString& OutError)
 {
+	return CommitPrefab(InPrefab, InOrigin, nullptr, OutResult, OutError);
+}
+
+bool UVoxelModule::ReplacePrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+	TConstArrayView<FVoxelCellEdit> InWorkspaceEdits, FString& OutError)
+{
+	FInventoryCommandResult Result;
+	return CommitPrefab(InPrefab, InOrigin, &InWorkspaceEdits, Result, OutError) || Result.IsSuccess();
+}
+
+bool UVoxelModule::CommitPrefab(const FVoxelPrefabSaveData& InPrefab, const FIntVector& InOrigin,
+	const TConstArrayView<FVoxelCellEdit>* InWorkspaceEdits, FInventoryCommandResult& OutResult, FString& OutError)
+{
 	OutResult = FInventoryCommandResult();
-	if (!IsAuthority() || !IsReady() || Manifest.TerrainType != EVoxelTerrainType::Superflat || IsWorldSaveSuspended() || bMutating || (InPrefab.Cells.IsEmpty() && InPrefab.Objects.IsEmpty()))
+	if (!IsAuthority() || !IsReady() || Manifest.TerrainType != EVoxelTerrainType::Superflat || IsWorldSaveSuspended() || bMutating ||
+		(!InWorkspaceEdits && InPrefab.Cells.IsEmpty() && InPrefab.Objects.IsEmpty()))
 	{
 		OutError = TEXT("Invalid prefab operation");
 		return false;
@@ -654,7 +680,7 @@ bool UVoxelModule::ApplyPrefab(
 	{
 		return false;
 	}
-	TArray<FVoxelCellEdit> Cells;
+	FVoxelInteractionPlan Plan;
 	TSet<FIntVector> Seen;
 	for (const FVoxelPrefabCell& Cell : InPrefab.Cells)
 	{
@@ -682,22 +708,10 @@ bool UVoxelModule::ApplyPrefab(
 			Edit.Value = {};
 		}
 		Seen.Add(Edit.Position);
-		Cells.Add(Edit);
+		Plan.Cells.Add(Edit);
 	}
-	FVoxelInteractionPlan Plan;
-	Plan.Cells = Cells;
-	if (!ValidateInteractionPlan(Plan, OutError))
-	{
-		return false;
-	}
-	if (PlacementOverlapsActors(Plan))
-	{
-		OutError = TEXT("Prefab overlaps live actors");
-		return false;
-	}
-
     Plan.EventId = FGuid::NewGuid();
-    Plan.ObjectAction = TEXT("World.ApplyPrefab");
+    Plan.ObjectAction = InWorkspaceEdits ? TEXT("World.ReplacePrefab") : TEXT("World.ApplyPrefab");
     UInventoryModule* System = UInventoryModule::GetPtr(GetWorld());
     if(!System)
     {
@@ -705,8 +719,42 @@ bool UVoxelModule::ApplyPrefab(
         return false;
     }
     FInventoryBatchRequest Request;
+	if (InWorkspaceEdits)
+	{
+		for (const FVoxelCellEdit& Current : *InWorkspaceEdits)
+		{
+			if (Current.Position.Z >= 0 && !Current.Value.IsAir() && !Seen.Contains(Current.Position))
+			{
+				FVoxelCellEdit& Clear = Plan.Cells.AddDefaulted_GetRef();
+				Clear.Position = Current.Position;
+				Clear.Expected = Current.Value;
+			}
+		}
+		const FName SceneObjectDomain(TEXT("Scene.Object"));
+		TArray<FInventoryDomainRecord> Records;
+		System->GetRecords().Enumerate(SceneObjectDomain, Records);
+		for (const FInventoryDomainRecord& Record : Records)
+		{
+			if (Record.bDeleted) continue;
+			FSceneObjectRecord Object;
+			if (!FSceneObjectRecordCodec::Decode(Record.Bytes, Object, OutError) || Object.Id != Record.Key.EntityId)
+			{
+				if (OutError.IsEmpty()) OutError = TEXT("Prefab scene object record identity is invalid");
+				return false;
+			}
+			if (!Object.bVoxelGrid || Object.VoxelAnchor.Z < 0) continue;
+
+			FInventoryDomainRedo& Delete = Request.DomainChanges.AddDefaulted_GetRef();
+			Delete.Domain = SceneObjectDomain;
+			Delete.EntityId = Object.Id;
+			Delete.ExpectedRevision = Record.Revision;
+			Delete.TargetRevision = Record.Revision + 1;
+			Delete.bDelete = true;
+		}
+	}
     if (!AppendPrefabObjects(InPrefab, InOrigin, Request, OutError)) return false;
-    return ExecuteInventoryWorldEdit(Plan, nullptr, Request, System->MakeServerAuthority(System->GetWorldId(), TEXT("World.ApplyPrefab")), OutResult, OutError);
+    return ExecuteInventoryWorldEdit(Plan, nullptr, Request,
+		System->MakeServerAuthority(System->GetWorldId(), Plan.ObjectAction), OutResult, OutError);
 }
 
 
@@ -738,7 +786,7 @@ bool UVoxelModule::BuildPrefabFromEdits(const TArray<FVoxelCellEdit>& Edits, con
 			if (OutError.IsEmpty()) OutError = TEXT("Prefab scene object record identity is invalid");
 			return false;
 		}
-		if (const ASceneObjectActor* Actor = Cast<ASceneObjectActor>(FindSceneActor(Object.Id)))
+		if (const ASceneObjectActor* Actor = Scene ? Scene->GetSceneActor<ASceneObjectActor>(Object.Id.ToString(), false) : nullptr)
 		{
 			if (!Actor->GetActorTransform().Equals(Object.Transform, 0.001))
 			{

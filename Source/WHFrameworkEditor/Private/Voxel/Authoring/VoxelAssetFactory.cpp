@@ -4,7 +4,7 @@
 
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
-#include "Asset/Authoring/AssetStartingTemplateDialog.h"
+#include "Common/Asset/AssetTemplateDialog.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
@@ -12,71 +12,105 @@
 #include "UObject/StrongObjectPtr.h"
 #include "Voxel/Authoring/VoxelAsset.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
-#include "Voxel/Authoring/VoxelStartingTemplateSettings.h"
+#include "Voxel/Authoring/VoxelEditorSettings.h"
 
 #define LOCTEXT_NAMESPACE "VoxelAssetFactory"
 
 namespace
 {
-	const FVoxelStartingCategory* FindCategory(const FAssetStartingTemplateType& Type)
+	constexpr TCHAR BlockoutPrefix[] = TEXT("BasicBlockout:");
+
+	bool IsVoxelTemplateCategory(const FVoxelTemplateCategory& Category)
 	{
-		const auto& Categories = GetDefault<UVoxelStartingTemplateSettings>()->Categories;
-		for (const UClass* Class = Type.AssetClass; Class; Class = Class->GetSuperClass())
+		return !Category.Category.IsNone() && (Category.SourceClass.IsNull() ||
+			Category.SourceClass.ToSoftObjectPath() == FSoftObjectPath(UVoxelAsset::StaticClass()));
+	}
+
+	void GetTemplates(const FAssetTemplateType&, TArray<FAssetTemplate>& Out, FName&)
+	{
+		auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+		TSet<FSoftObjectPath> AddedTemplates;
+		const auto AddTemplate = [&Registry, &Out, &AddedTemplates](const FAssetData& Asset, FName Category)
 		{
-			for (const FVoxelStartingCategory& Entry : Categories)
+			const FSoftObjectPath Path = Asset.GetSoftObjectPath();
+			if (!Asset.IsValid() || AddedTemplates.Contains(Path))
 			{
-				if (Entry.Category == Type.Category && Entry.SourceClass.ToSoftObjectPath() == FSoftObjectPath(Class)) return &Entry;
+				return;
+			}
+			const UVoxelTemplate* SavedTemplate = Cast<UVoxelTemplate>(Asset.GetAsset());
+			if (!SavedTemplate || SavedTemplate->TemplateAsset.IsNull() || SavedTemplate->GetOutermost()->IsDirty())
+			{
+				return;
+			}
+			const FAssetData Source = Registry.GetAssetByObjectPath(SavedTemplate->TemplateAsset.ToSoftObjectPath());
+			const UClass* SourceClass = Source.GetClass();
+			if (!SourceClass || !SourceClass->IsChildOf(UVoxelAsset::StaticClass()) ||
+				(SavedTemplate->TemplateAsset.IsValid() && SavedTemplate->TemplateAsset->GetOutermost()->IsDirty()))
+			{
+				return;
+			}
+			AddedTemplates.Add(Path);
+			const FName Group = Category.IsNone() ? SavedTemplate->TemplateCategory : Category;
+			const FText Label = SavedTemplate->DisplayName.IsEmpty() ? FText::FromName(Asset.AssetName) : SavedTemplate->DisplayName;
+			Out.Add({FName(*Path.ToString()), Group.IsNone() ? Label :
+				FText::Format(LOCTEXT("CategorizedTemplate", "{0} / {1}"), FText::FromName(Group), Label),
+				SavedTemplate->Description, SavedTemplate->TemplateAsset.ToSoftObjectPath()});
+		};
+
+		TSet<FName> Blockouts;
+		for (const FVoxelTemplateCategory& Category : GetDefault<UVoxelEditorSettings>()->Categories)
+		{
+			if (!IsVoxelTemplateCategory(Category))
+			{
+				continue;
+			}
+			if (!Category.Blocks.IsEmpty() && !Blockouts.Contains(Category.Category))
+			{
+				Blockouts.Add(Category.Category);
+				Out.Add({FName(*(FString(BlockoutPrefix) + Category.Category.ToString())),
+					FText::Format(LOCTEXT("Basic", "Basic {0}"), FText::FromName(Category.Category)),
+					LOCTEXT("Blocks", "Editable voxel meshes."), {}});
+			}
+			if (!Category.DefaultTemplate.IsNull())
+			{
+				AddTemplate(Registry.GetAssetByObjectPath(Category.DefaultTemplate.ToSoftObjectPath()), Category.Category);
+			}
+			for (const TSoftObjectPtr<UVoxelTemplate>& Alternative : Category.Alternatives)
+			{
+				AddTemplate(Registry.GetAssetByObjectPath(Alternative.ToSoftObjectPath()), Category.Category);
 			}
 		}
-		return nullptr;
-	}
 
-	void GetTemplates(const FAssetStartingTemplateType& Type, TArray<FAssetStartingTemplate>& Out, FName& DefaultKey)
-	{
-		const FVoxelStartingCategory* Category = FindCategory(Type);
-		if (Category && !Category->Blocks.IsEmpty())
+		TArray<FAssetData> SavedTemplates;
+		Registry.GetAssetsByClass(UVoxelTemplate::StaticClass()->GetClassPathName(), SavedTemplates, true);
+		SavedTemplates.Sort([](const FAssetData& A, const FAssetData& B) { return A.PackageName.LexicalLess(B.PackageName); });
+		for (const FAssetData& Asset : SavedTemplates)
 		{
-			DefaultKey = TEXT("BasicBlockout");
-			Out.Add({DefaultKey, FText::Format(LOCTEXT("Basic", "Basic {0}"), FText::FromName(Category->Category)),
-				LOCTEXT("Blocks", "Editable voxel meshes."), {}});
-		}
-		auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
-		TArray<FAssetData> Presets;
-		Registry.GetAssetsByClass(UVoxelAssetPreset::StaticClass()->GetClassPathName(), Presets, true);
-		Presets.Sort([](const FAssetData& A, const FAssetData& B) { return A.PackageName.LexicalLess(B.PackageName); });
-		for (const FAssetData& Asset : Presets)
-		{
-			const UVoxelAssetPreset* Preset = Cast<UVoxelAssetPreset>(Asset.GetAsset());
-			if (!Preset || Preset->TemplateAsset.IsNull() || Preset->GetOutermost()->IsDirty()) continue;
-			const FSoftObjectPath Path = Asset.GetSoftObjectPath();
-			const bool bDefault = Category && Category->DefaultTemplate.ToSoftObjectPath() == Path;
-			if (Category && !bDefault && Preset->StartingCategory != Type.Category &&
-				!Category->Alternatives.ContainsByPredicate([&Path](const auto& Alt) { return Alt.ToSoftObjectPath() == Path; })) continue;
-			const FAssetData Source = Registry.GetAssetByObjectPath(Preset->TemplateAsset.ToSoftObjectPath());
-			const UClass* SourceClass = Source.GetClass();
-			if (!SourceClass || !Type.AssetClass->IsChildOf(SourceClass) || (Preset->TemplateAsset.IsValid() && Preset->TemplateAsset->GetOutermost()->IsDirty())) continue;
-			const FName Key(*Path.ToString());
-			Out.Add({Key, Preset->DisplayName.IsEmpty() ? FText::FromName(Asset.AssetName) : Preset->DisplayName,
-				Preset->Description, Preset->TemplateAsset.ToSoftObjectPath()});
-			if (bDefault) DefaultKey = Key;
+			AddTemplate(Asset, NAME_None);
 		}
 	}
 
-	bool PrepareStartingData(const FAssetStartingTemplateType& Type, const FAssetStartingTemplate& Choice, FVoxelAssetData& OutData, FString& Error)
+	bool PrepareTemplateData(const FAssetTemplate& Choice, FVoxelAssetData& OutData, FString& Error)
 	{
-		// GetTransientPackage is /Engine/Transient. Its temporary identity and paths are replaced in FactoryCreateNew.
-		TStrongObjectPtr<UVoxelAsset> Draft(NewObject<UVoxelAsset>(GetTransientPackage(), Type.AssetClass, NAME_None, RF_Transient));
+		// Final package creation assigns the asset's persistent identity and paths.
+		TStrongObjectPtr<UVoxelAsset> Draft(NewObject<UVoxelAsset>(GetTransientPackage(), NAME_None, RF_Transient));
 		Draft->InitializeNewAsset();
-		if (Choice.Key == TEXT("BasicBlockout"))
+		FString Key = Choice.Key.ToString();
+		if (Key.RemoveFromStart(BlockoutPrefix))
 		{
-			const FVoxelStartingCategory* Category = FindCategory(Type);
-			if (!Category || Category->Blocks.IsEmpty() || Draft->Data.Palette.IsEmpty())
+			const FName CategoryName(*Key);
+			const FVoxelTemplateCategory* Category = GetDefault<UVoxelEditorSettings>()->Categories.FindByPredicate(
+				[CategoryName](const FVoxelTemplateCategory& Entry)
+				{
+					return Entry.Category == CategoryName && IsVoxelTemplateCategory(Entry) && !Entry.Blocks.IsEmpty();
+				});
+			if (!Category || Draft->Data.Palette.IsEmpty())
 			{
 				Error = TEXT("The selected blockout has no editable meshes or palette.");
 				return false;
 			}
 			Draft->Data.Parts.Reset();
-			for (const FVoxelStartingBlock& Block : Category->Blocks)
+			for (const FVoxelTemplateBlock& Block : Category->Blocks)
 			{
 				FVoxelAssetPart* Mesh = Draft->Data.Parts.FindByPredicate([&](const FVoxelAssetPart& Part) { return Part.Name == Block.Mesh; });
 				if (!Mesh)
@@ -95,53 +129,39 @@ namespace
 			OutData = MoveTemp(Draft->Data);
 			return true;
 		}
-		UVoxelAssetPreset* Preset = Cast<UVoxelAssetPreset>(FSoftObjectPath(Choice.Key.ToString()).TryLoad());
-		if (!Preset || Preset->GetOutermost()->IsDirty())
+		UVoxelTemplate* SavedTemplate = Cast<UVoxelTemplate>(FSoftObjectPath(Choice.Key.ToString()).TryLoad());
+		if (!SavedTemplate || SavedTemplate->GetOutermost()->IsDirty())
 		{
-			Error = TEXT("Save the starting template before creating an asset from it.");
+			Error = TEXT("Save the template before creating an asset from it.");
 			return false;
 		}
 		TMap<FName, FLinearColor> Colors;
-		for (const FVoxelPresetColorParameter& Color : Preset->ColorParameters) Colors.Add(Color.Name, Color.DefaultColor);
-		return FVoxelAssetEditing::BuildPresetCandidate(*Draft, *Preset, Colors, OutData, Error);
+		for (const FVoxelTemplateColorParameter& Color : SavedTemplate->ColorParameters) Colors.Add(Color.Name, Color.DefaultColor);
+		return FVoxelAssetEditing::BuildTemplateCandidate(*Draft, *SavedTemplate, Colors, OutData, Error);
 	}
 }
 
 bool UVoxelAssetFactory::ConfigureProperties()
 {
 	PickedClass = nullptr;
-	StartingData = {};
-	TArray<FAssetStartingTemplateType> SourceTypes;
-	FAssetStartingTemplateDialog::GetSourceTypes(ParentClass, SourceTypes);
-	TArray<FAssetStartingTemplateType> Types;
-	for (const FAssetStartingTemplateType& Type : SourceTypes)
+	TemplateData = {};
+	const TArray<FAssetTemplateType> Types{{UVoxelAsset::StaticClass(), NAME_None, UVoxelAsset::StaticClass()->GetDisplayNameText()}};
+	FAssetTemplateType Type;
+	FAssetTemplate Template;
+	if (!FAssetTemplateDialog::Pick(LOCTEXT("CreateVoxel", "Create Voxel Asset"), Types, GetTemplates, Type, Template))
 	{
-		Types.Add(Type);
-		TSet<FName> Seen;
-		for (const FVoxelStartingCategory& Category : GetDefault<UVoxelStartingTemplateSettings>()->Categories)
-		{
-			const FAssetStartingTemplateType Variant{Type.AssetClass, Category.Category,
-				FText::Format(LOCTEXT("TypedCategory", "{0} / {1}"), Type.Label, FText::FromName(Category.Category))};
-			if (!Category.Category.IsNone() && !Seen.Contains(Category.Category) && FindCategory(Variant))
-			{
-				Seen.Add(Category.Category);
-				Types.Add(Variant);
-			}
-		}
+		return false;
 	}
-	FAssetStartingTemplateType Type;
-	FAssetStartingTemplate Template;
-	if (!FAssetStartingTemplateDialog::Pick(LOCTEXT("CreateVoxel", "Create Voxel Asset"), Types, GetTemplates, Type, Template)) return false;
 	if (!Template.Key.IsNone())
 	{
 		FString Error;
-		if (!PrepareStartingData(Type, Template, StartingData, Error))
+		if (!PrepareTemplateData(Template, TemplateData, Error))
 		{
 			FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Error));
 			return false;
 		}
 	}
-	PickedClass = Type.AssetClass;
+	PickedClass = UVoxelAsset::StaticClass();
 	return true;
 }
 
@@ -194,47 +214,47 @@ UObject* UVoxelAssetFactory::FactoryCreateNew(UClass* InClass, UObject* InParent
 	}
 	UVoxelAsset* Asset = NewObject<UVoxelAsset>(InParent, AssetClass, InName, InFlags | RF_Transactional);
 	Asset->InitializeNewAsset();
-	if (StartingData.Id.IsValid())
+	if (TemplateData.Id.IsValid())
 	{
-		StartingData.Id = Asset->Data.Id;
-		StartingData.Name = Asset->Data.Name;
-		Asset->SetManagedPaths(StartingData);
-		Asset->Data = MoveTemp(StartingData);
-		StartingData = {};
+		TemplateData.Id = Asset->Data.Id;
+		TemplateData.Name = Asset->Data.Name;
+		Asset->SetManagedPaths(TemplateData);
+		Asset->Data = MoveTemp(TemplateData);
+		TemplateData = {};
 	}
 	return Asset;
 }
 
-UVoxelStartingTemplateFactory::UVoxelStartingTemplateFactory()
+UVoxelTemplateFactory::UVoxelTemplateFactory()
 {
-	SupportedClass = UVoxelAssetPreset::StaticClass();
+	SupportedClass = UVoxelTemplate::StaticClass();
 	bCreateNew = true;
 	bEditAfterNew = true;
 }
 
-uint32 UVoxelStartingTemplateFactory::GetMenuCategories() const
+uint32 UVoxelTemplateFactory::GetMenuCategories() const
 {
 	return GetDefault<UVoxelAssetFactory>()->GetMenuCategories();
 }
 
-TArray<FAssetCategoryPath> UVoxelStartingTemplateFactory::GetAssetMenuPathsForCategory(FName InCategory) const
+TArray<FAssetCategoryPath> UVoxelTemplateFactory::GetAssetMenuPathsForCategory(FName InCategory) const
 {
 	return GetDefault<UVoxelAssetFactory>()->GetAssetMenuPathsForCategory(InCategory);
 }
 
-FString UVoxelStartingTemplateFactory::GetDefaultNewAssetName() const
+FString UVoxelTemplateFactory::GetDefaultNewAssetName() const
 {
-	return TEXT("VP_NewStartingTemplate");
+	return TEXT("VT_NewTemplate");
 }
 
-FText UVoxelStartingTemplateFactory::GetDisplayName() const
+FText UVoxelTemplateFactory::GetDisplayName() const
 {
-	return UVoxelAssetPreset::StaticClass()->GetDisplayNameText();
+	return UVoxelTemplate::StaticClass()->GetDisplayNameText();
 }
 
-UObject* UVoxelStartingTemplateFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
+UObject* UVoxelTemplateFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
-	return NewObject<UVoxelAssetPreset>(Parent, Class, Name, Flags | RF_Transactional);
+	return NewObject<UVoxelTemplate>(Parent, Class, Name, Flags | RF_Transactional);
 }
 
 #undef LOCTEXT_NAMESPACE

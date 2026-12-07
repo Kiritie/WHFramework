@@ -1,22 +1,24 @@
 #include "Asset/Creator/AssetCreationPlan.h"
+#include "AssetRegistry/ARFilter.h"
+#include "UObject/CoreRedirects.h"
 
 #include "Asset/Creator/AssetCreator.h"
+#include "Common/Asset/AssetBuild.h"
 #include "Asset/Creator/AssetCreationField.h"
 #include "Asset/Creator/AssetPublicationRecord.h"
 #include "AssetDeleteModel.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "AssetToolsModule.h"
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimSequenceBase.h"
-#include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterAssetEditorService.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "Engine/DataAsset.h"
+#include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
+#include "Misc/NamePermissionList.h"
 #include "Misc/PackageName.h"
 #include "Misc/PackagePath.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
 #include "Misc/SecureHash.h"
 #include "Misc/ScopeExit.h"
 #include "ObjectTools.h"
@@ -31,15 +33,25 @@
 #include "UObject/TextProperty.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/UnrealType.h"
-#include "Voxel/Authoring/VoxelAsset.h"
-#include "Voxel/Authoring/VoxelAssetBuildCommit.h"
 #include "Voxel/VoxelEditorAssetIO.h"
 
 namespace AssetCreation
 {
 	TMap<FName, FAssetCreationTemplate> Templates;
-	TSet<FName> FileTemplateNames;
-	uint64 TemplateRegistryRevision = 0;
+	TMap<const UClass*, FAssetCreationSource> Sources;
+
+	const FAssetCreationSource* FindSource(const UClass* Class)
+	{
+		for (; Class; Class = Class->GetSuperClass())
+		{
+			if (const FAssetCreationSource* Source = Sources.Find(Class))
+			{
+				return Source;
+			}
+		}
+		return nullptr;
+	}
+
 	const FName RecordKey(TEXT("AssetCreatorRecord"));
 	const FName PreparedKey(TEXT("AssetCreatorPrepared"));
 	const FName OutputsKey(TEXT("AssetCreatorOutputPackages"));
@@ -131,75 +143,6 @@ namespace AssetCreation
 		return true;
 	}
 
-	FString TemplatePath()
-	{
-		return FPaths::ProjectConfigDir() / TEXT("AssetCreatorTemplates.json");
-	}
-
-	void LoadTemplates()
-	{
-		FString Text;
-		const bool bLoaded = FFileHelper::LoadFileToString(Text, *TemplatePath());
-		static FString LoadedText;
-		static bool bWasLoaded = false;
-		static bool bInitialized = false;
-		static uint64 LoadedRevision = 0;
-		if (bInitialized && bLoaded == bWasLoaded && Text == LoadedText && LoadedRevision == TemplateRegistryRevision) return;
-		for (FName Name : FileTemplateNames) Templates.Remove(Name);
-		FileTemplateNames.Reset();
-		bInitialized = true;
-		bWasLoaded = bLoaded;
-		LoadedText = Text;
-		LoadedRevision = TemplateRegistryRevision;
-		if (!bLoaded) return;
-		TArray<TSharedPtr<FJsonValue>> Entries;
-		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Entries)) return;
-		bool bProgress = true;
-		while (bProgress && !Entries.IsEmpty())
-		{
-			bProgress = false;
-			for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
-			{
-				const TSharedPtr<FJsonValue>& Entry = Entries[Index];
-				const TSharedPtr<FJsonObject> Object = Entry.IsValid() ? Entry->AsObject() : nullptr;
-				FString NameText;
-				FString BaseText;
-				if (!Object || !Object->TryGetStringField(TEXT("name"), NameText) || !Object->TryGetStringField(TEXT("base"), BaseText))
-				{
-					Entries.RemoveAt(Index);
-					continue;
-				}
-				const FName Name(*NameText);
-				const FAssetCreationTemplate* Base = Templates.Find(FName(*BaseText));
-				if (Name.IsNone() || Templates.Contains(Name))
-				{
-					Entries.RemoveAt(Index);
-					continue;
-				}
-				if (!Base) continue;
-				FAssetCreationTemplate Template = *Base;
-				Template.Name = Name;
-				Object->TryGetStringField(TEXT("sourceParameters"), Template.DefaultSourceParameters);
-				const TSharedPtr<FJsonObject>* Fields = nullptr;
-				if (Object->TryGetObjectField(TEXT("defaults"), Fields))
-				{
-					for (const auto& Field : (*Fields)->Values)
-					{
-						FString Value;
-						if (Field.Value->TryGetString(Value) && Template.Fields.Contains(FName(*Field.Key)))
-						{
-							Template.Defaults.Add(FName(*Field.Key), Value);
-						}
-					}
-				}
-				Templates.Add(Name, MoveTemp(Template));
-				FileTemplateNames.Add(Name);
-				Entries.RemoveAt(Index);
-				bProgress = true;
-			}
-		}
-	}
-
 	FString Json(const TSharedRef<FJsonObject>& Object)
 	{
 		FString Result;
@@ -260,8 +203,10 @@ namespace AssetCreation
 	}
 
 
-	const FString PublicationRoot(TEXT("/Game/Assets/Publications/"));
-	const FString CatalogPackage = PublicationRoot + TEXT("DA_PublicationCatalog");
+	const FString PublicationRoot(TEXT("/Game/__ExternalAsset__/Publications"));
+	const FString CatalogId(TEXT("C3930E8E65334E6C807EC59229099BF0"));
+	const FString CatalogPackage = PublicationRoot / CatalogId;
+	const FName PublicationFolderPermissionOwner(TEXT("AssetCreatorPublications"));
 
 	IAssetRegistry& PublicationRegistry()
 	{
@@ -275,7 +220,7 @@ namespace AssetCreation
 
 	UAssetPublicationCatalog* GetPublicationCatalog()
 	{
-		const FString ObjectPath = CatalogPackage + TEXT(".DA_PublicationCatalog");
+		const FString ObjectPath = CatalogPackage + TEXT(".") + CatalogId;
 		if (!FPackageName::DoesPackageExist(CatalogPackage)) return nullptr;
 		return LoadObject<UAssetPublicationCatalog>(nullptr, *ObjectPath);
 	}
@@ -283,7 +228,17 @@ namespace AssetCreation
 	bool FindPublicationAssets(TMap<FGuid, UAssetPublicationRecord*>& OutRecords, FString& OutError)
 	{
 		TArray<FAssetData> Assets;
-		PublicationRegistry().GetAssetsByClass(UAssetPublicationRecord::StaticClass()->GetClassPathName(), Assets);
+		FARFilter Filter;
+		Filter.PackagePaths.Add(FName(*PublicationRoot));
+		const FTopLevelAssetPath RecordClass = UAssetPublicationRecord::StaticClass()->GetClassPathName();
+		Filter.ClassPaths.Add(RecordClass);
+		TArray<FCoreRedirectObjectName> PreviousNames;
+		FCoreRedirects::FindPreviousNames(ECoreRedirectFlags::Type_Class, FCoreRedirectObjectName(RecordClass), PreviousNames);
+		for (const FCoreRedirectObjectName& Name : PreviousNames)
+		{
+			Filter.ClassPaths.Emplace(Name.PackageName, Name.ObjectName);
+		}
+		PublicationRegistry().GetAssets(Filter, Assets);
 		for (const FAssetData& Asset : Assets)
 		{
 			if (!FPackageName::DoesPackageExist(Asset.PackageName.ToString())) continue;
@@ -348,7 +303,7 @@ namespace AssetCreation
 		UAssetPublicationRecord* Asset = Records.FindRef(Request.PublicationId);
 		if (!Asset)
 		{
-			const FString Package = PublicationRoot + TEXT("DA_Publication_") + Request.PublicationId.ToString(EGuidFormats::Digits);
+			const FString Package = PublicationRoot / Request.PublicationId.ToString(EGuidFormats::Digits);
 			Asset = Cast<UAssetPublicationRecord>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationRecord::StaticClass(), Package, OutError));
 			if (!Asset) return false;
 		}
@@ -428,32 +383,6 @@ namespace AssetCreation
 	{
 		if (!FindPublicationAssets(Records, OutError)) return false;
 		if (GetPublicationCatalog()) return true;
-		const FString Path = FPaths::ProjectConfigDir() / TEXT("AssetReferences.json");
-		if (IFileManager::Get().FileExists(*Path))
-		{
-			FString Text;
-			TArray<TSharedPtr<FJsonValue>> Legacy;
-			if (!FFileHelper::LoadFileToString(Text, *Path) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Legacy))
-			{
-				OutError = TEXT("Cannot migrate publication references: ") + Path;
-				return false;
-			}
-			for (const TSharedPtr<FJsonValue>& Value : Legacy)
-			{
-				const TSharedPtr<FJsonObject> Entry = Value.IsValid() ? Value->AsObject() : nullptr;
-				FGuid PublicationId;
-				FString Id;
-				FString Target;
-				if (!Entry || !Entry->TryGetStringField(TEXT("publicationId"), Id) || !FGuid::Parse(Id, PublicationId) ||
-					!Entry->TryGetStringField(TEXT("target"), Target))
-				{
-					OutError = TEXT("Invalid legacy publication record in ") + Path;
-					return false;
-				}
-				if (Records.Contains(PublicationId) || Target.StartsWith(TEXT("/Game/Automation/"))) continue;
-				if (!SavePublicationRecord(Entry.ToSharedRef(), Records, OutError)) return false;
-			}
-		}
 		return SavePublicationCatalog(Records, OutError);
 	}
 
@@ -668,30 +597,44 @@ namespace AssetCreation
 	}
 }
 
+void FAssetCreationPlan::SetPublicationFolderHidden(bool bHidden)
+{
+	if (IsRunningCommandlet())
+	{
+		return;
+	}
+	if (bHidden)
+	{
+		FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().GetFolderPermissionList()
+			->AddDenyListItem(AssetCreation::PublicationFolderPermissionOwner, *AssetCreation::PublicationRoot);
+	}
+	else if (FModuleManager::Get().IsModuleLoaded(TEXT("AssetTools")))
+	{
+		FModuleManager::GetModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().GetFolderPermissionList()
+			->UnregisterOwner(AssetCreation::PublicationFolderPermissionOwner);
+	}
+}
+
 bool FAssetCreationPlan::Register(FAssetCreationTemplate InTemplate)
 {
 	if (InTemplate.Name.IsNone() || !InTemplate.DefinitionClass || !InTemplate.DefinitionClass->IsChildOf(UDataAsset::StaticClass()) ||
 		InTemplate.Version < 1 || !FPackageName::IsValidLongPackageName(InTemplate.Root) ||
-		(AssetCreation::Templates.Contains(InTemplate.Name) && !AssetCreation::FileTemplateNames.Contains(InTemplate.Name)))
+		AssetCreation::Templates.Contains(InTemplate.Name))
 	{
 		return false;
 	}
 	const FName Name = InTemplate.Name;
-	if (AssetCreation::FileTemplateNames.Remove(Name)) AssetCreation::Templates.Remove(Name);
 	AssetCreation::Templates.Add(Name, MoveTemp(InTemplate));
-	++AssetCreation::TemplateRegistryRevision;
 	return true;
 }
 
 void FAssetCreationPlan::Unregister(FName InName)
 {
-	if (!AssetCreation::FileTemplateNames.Contains(InName) && AssetCreation::Templates.Remove(InName))
-		++AssetCreation::TemplateRegistryRevision;
+	AssetCreation::Templates.Remove(InName);
 }
 
 TArray<FName> FAssetCreationPlan::GetTemplates()
 {
-	AssetCreation::LoadTemplates();
 	TArray<FName> Names;
 	AssetCreation::Templates.GetKeys(Names);
 	Names.Sort(FNameLexicalLess());
@@ -700,86 +643,116 @@ TArray<FName> FAssetCreationPlan::GetTemplates()
 
 const FAssetCreationTemplate* FAssetCreationPlan::FindTemplate(FName InName)
 {
-	AssetCreation::LoadTemplates();
 	return AssetCreation::Templates.Find(InName);
 }
 
-bool FAssetCreationPlan::SaveTemplate(FName InName, const FAssetCreationRequest& InRequest, FString& OutError)
+bool FAssetCreationPlan::RegisterSource(UClass* InClass, FAssetCreationSource InSource)
+{
+	if (!InClass || !InSource.GetId || !InSource.GetBuild || !InSource.Validate || AssetCreation::Sources.Contains(InClass))
+	{
+		return false;
+	}
+	AssetCreation::Sources.Add(InClass, MoveTemp(InSource));
+	return true;
+}
+
+void FAssetCreationPlan::UnregisterSource(UClass* InClass)
+{
+	AssetCreation::Sources.Remove(InClass);
+}
+
+bool FAssetCreationPlan::IsBuildSource(const UClass* InClass)
+{
+	return AssetCreation::FindSource(InClass) != nullptr;
+}
+
+bool FAssetCreationPlan::HasSourcePublication(const FSoftObjectPath& InSource)
+{
+	const UAssetPublicationCatalog* Catalog = AssetCreation::GetPublicationCatalog();
+	if (!Catalog || InSource.IsNull()) return false;
+	if (Catalog->SourceRequests.ContainsByPredicate([&](const FAssetCreationRequest& Request)
+	{
+		return Request.Source == InSource && !Request.Target.IsNull();
+	}))
+	{
+		return true;
+	}
+	return Catalog->Records.ContainsByPredicate([&](const TSoftObjectPtr<UAssetPublicationRecord>& Reference)
+	{
+		const UAssetPublicationRecord* Record = Reference.LoadSynchronous();
+		return Record && Record->Request.Source == InSource && !Record->Request.Target.IsNull();
+	});
+}
+
+bool FAssetCreationPlan::ReadSourceRequest(const FSoftObjectPath& InSource, FName InTemplate, FAssetCreationRequest& OutRequest)
+{
+	const UAssetPublicationCatalog* Catalog = AssetCreation::GetPublicationCatalog();
+	if (!Catalog) return false;
+	const int32 Index = Catalog->SourceRequests.FindLastByPredicate([&](const FAssetCreationRequest& Request)
+	{
+		return Request.Source == InSource && (InTemplate.IsNone() || Request.Template == InTemplate);
+	});
+	if (Index == INDEX_NONE) return false;
+	OutRequest = Catalog->SourceRequests[Index];
+	return true;
+}
+
+bool FAssetCreationPlan::SaveSourceRequests(const TArray<FAssetCreationRequest>& InRequests, FString& OutError)
 {
 	using namespace AssetCreation;
-	const FAssetCreationTemplate* Base = FindTemplate(InRequest.Template);
-	if (!Base || InName.IsNone() || Templates.Contains(InName))
+	if (InRequests.IsEmpty()) return true;
+	for (const FAssetCreationRequest& Request : InRequests)
 	{
-		OutError = TEXT("Template name is empty, already used, or its base template is unavailable.");
-		return false;
-	}
-	TArray<TSharedPtr<FJsonValue>> Entries;
-	FString Text;
-	const FString Path = TemplatePath();
-	const bool bExists = IFileManager::Get().FileExists(*Path);
-	if (bExists && (!FFileHelper::LoadFileToString(Text, *Path) ||
-		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Entries)))
-	{
-		OutError = TEXT("Cannot read the existing Asset Creator templates.");
-		return false;
-	}
-	for (const TSharedPtr<FJsonValue>& Value : Entries)
-	{
-		const TSharedPtr<FJsonObject> Existing = Value.IsValid() ? Value->AsObject() : nullptr;
-		FString ExistingName;
-		if (Existing && Existing->TryGetStringField(TEXT("name"), ExistingName) && FName(*ExistingName) == InName)
+		if (Request.Source.IsNull() || !FindTemplate(Request.Template))
 		{
-			OutError = TEXT("Template name is already used in the template file.");
-			return false;
+			return Fail(OutError, TEXT("Invalid source publication configuration: ") + Request.Source.ToString());
 		}
 	}
-	TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
-	Entry->SetStringField(TEXT("name"), InName.ToString());
-	Entry->SetStringField(TEXT("base"), InRequest.Template.ToString());
-	TSharedRef<FJsonObject> Defaults = MakeShared<FJsonObject>();
-	for (const auto& Field : InRequest.Fields)
+	TMap<FGuid, UAssetPublicationRecord*> Records;
+	if (!LoadPublicationAssets(Records, OutError)) return false;
+	UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+	if (!Catalog) return Fail(OutError, TEXT("The publication catalog is unavailable."));
+	TArray<FAssetCreationRequest> Previous = Catalog->SourceRequests;
+	const bool bWasDirty = Catalog->GetOutermost()->IsDirty();
+	for (const FAssetCreationRequest& Request : InRequests)
 	{
-		if (Base->Fields.Contains(Field.Key)) Defaults->SetStringField(Field.Key.ToString(), Field.Value);
+		Catalog->SourceRequests.RemoveAll([&](const FAssetCreationRequest& Entry)
+		{
+			return Entry.Source == Request.Source && Entry.Template == Request.Template;
+		});
+		Catalog->SourceRequests.Add(Request);
 	}
-	Entry->SetObjectField(TEXT("defaults"), Defaults);
-	Entry->SetStringField(TEXT("sourceParameters"), InRequest.SourceParameters);
-	Entries.Add(MakeShared<FJsonValueObject>(Entry));
-	Text.Reset();
-	const FString Temporary = TemplatePath() + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".tmp");
-	if (!FJsonSerializer::Serialize(Entries, TJsonWriterFactory<>::Create(&Text)) ||
-		!FFileHelper::SaveStringToFile(Text, *Temporary) ||
-		!IFileManager::Get().Move(*TemplatePath(), *Temporary, true, true))
-	{
-		IFileManager::Get().Delete(*Temporary);
-		OutError = TEXT("Cannot save the Asset Creator templates.");
-		return false;
-	}
-	LoadTemplates();
-	return Templates.Contains(InName);
+	if (FVoxelEditorAssetIO::Save(Catalog, OutError)) return true;
+	Catalog->SourceRequests = MoveTemp(Previous);
+	Catalog->GetOutermost()->SetDirtyFlag(bWasDirty);
+	return false;
 }
 
 TArray<FVoxelAssetProduct> FAssetCreationPlan::GetSlotProducts(const UObject& Source, const TArray<FName>& Kinds)
 {
 	TArray<FVoxelAssetProduct> Products;
-	const UVoxelAsset* Voxel = Cast<UVoxelAsset>(&Source);
-	const UCharacterAsset* Character = Cast<UCharacterAsset>(&Source);
-	if (!Voxel && !Character) return Products;
-	const FVoxelAssetBuild& Build = Character ? Character->LastBuild : Voxel->LastBuild;
-	const FGuid Id = Character ? Character->Id : Voxel->Data.Id;
+	const FAssetCreationSource* Adapter = AssetCreation::FindSource(Source.GetClass());
+	if (!Adapter) return Products;
+	const FVoxelAssetBuild& Build = Adapter->GetBuild(Source);
+	const FGuid Id = Adapter->GetId(Source);
 	for (FName Kind : Kinds)
 	{
 		for (const FVoxelAssetProduct& Product : Build.Products)
 		{
-			if (Product.Kind != Kind) continue;
-			const bool bAssetProduct = Product.Source == Id;
-			const bool bPartProduct = Kind == TEXT("PartMesh") && Voxel && Voxel->Data.Parts.ContainsByPredicate([&Product](const FVoxelAssetPart& Part)
+			if (Product.Kind == Kind && (Product.Source == Id || (Adapter->IsPartProduct && Adapter->IsPartProduct(Source, Product))))
 			{
-				return Part.Id == Product.Source;
-			});
-			if (bAssetProduct || bPartProduct) Products.Add(Product);
+				Products.Add(Product);
+			}
 		}
 	}
 	return Products;
+}
+
+FString FAssetCreationPlan::ResolveTargetRoot(const FAssetCreationTemplate& InTemplate, const FSoftObjectPath& InSource)
+{
+	const UObject* Source = InSource.TryLoad();
+	const FAssetCreationSource* Adapter = Source ? AssetCreation::FindSource(Source->GetClass()) : nullptr;
+	return Adapter && Adapter->ResolveRoot ? Adapter->ResolveRoot(*Source, InTemplate.Root) : InTemplate.Root;
 }
 
 bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetCreationPlan& OutPlan, FString& OutError)
@@ -796,7 +769,12 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	OutPlan.Request = InRequest;
 	OutPlan.bExplicitPublicationId = InRequest.PublicationId.IsValid();
 	OutPlan.bCreate = InRequest.Target.IsNull();
-	if (OutPlan.bCreate && OutPlan.Request.SourceParameters.IsEmpty()) OutPlan.Request.SourceParameters = Template->DefaultSourceParameters;
+	if (OutPlan.bCreate && OutPlan.Request.SourceParameters.IsEmpty())
+	{
+		FAssetCreationRequest Stored;
+		OutPlan.Request.SourceParameters = ReadSourceRequest(InRequest.Source, InRequest.Template, Stored)
+			? Stored.SourceParameters : Template->DefaultSourceParameters;
+	}
 	if (Template->NormalizeRequest && !Template->NormalizeRequest(OutPlan.Request, OutError))
 	{
 		return false;
@@ -844,15 +822,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		{
 			return Fail(OutError, TEXT("Invalid asset name or relative path."));
 		}
-		FString Root = Template->Root;
-		if (UVoxelAsset* Source = OutPlan.Request.Source.IsNull() ? nullptr : Cast<UVoxelAsset>(OutPlan.Request.Source.TryLoad()))
-		{
-			Root = Source->ResolvePublicationRoot(Root);
-		}
-		else if (const UCharacterAsset* Character = Cast<UCharacterAsset>(OutPlan.Request.Source.ResolveObject()))
-		{
-			Root = Character->ResolvePublicationRoot(Root);
-		}
+		const FString Root = ResolveTargetRoot(*Template, OutPlan.Request.Source);
 		OutPlan.Package = Root / Relative / (TEXT("DA_") + Name);
 		if (!FPackageName::IsValidLongPackageName(OutPlan.Package))
 		{
@@ -860,6 +830,13 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		}
 		if (FPackageName::DoesPackageExist(OutPlan.Package) || FindPackage(nullptr, *OutPlan.Package))
 		{
+			const FSoftObjectPath Target(OutPlan.Package + TEXT(".") + FPackageName::GetLongPackageAssetName(OutPlan.Package));
+			if (const UObject* Ready = Target.TryLoad(); Ready && Ready->GetOutermost()->GetMetaData().GetValue(Ready, PendingKey) == OutPlan.Request.RequestId.ToString())
+			{
+				FAssetCreationRequest Retry = OutPlan.Request;
+				Retry.Target = Target;
+				return Preview(Retry, OutPlan, OutError);
+			}
 			return Fail(OutError, TEXT("Create target name conflicts with an existing asset: ") + OutPlan.Package);
 		}
 	}
@@ -921,7 +898,11 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	TStrongObjectPtr<UObject> Candidate(Existing ? DuplicateObject<UObject>(Existing, GetTransientPackage()) :
 		NewObject<UObject>(GetTransientPackage(), Template->DefinitionClass));
 	UObject* Baseline = Existing ? Existing : Template->DefinitionClass->GetDefaultObject();
-	OutPlan.Identity = Existing ? Existing->GetPrimaryAssetId() : FPrimaryAssetId(Baseline->GetPrimaryAssetId().PrimaryAssetType, AssetName);
+	OutPlan.Identity = Baseline->GetPrimaryAssetId();
+	if (!Existing && OutPlan.Identity.PrimaryAssetType.IsValid())
+	{
+		OutPlan.Identity.PrimaryAssetName = AssetName;
+	}
 	if (!OutPlan.Identity.IsValid() && Template->DefinitionClass->IsChildOf(UPrimaryDataAsset::StaticClass())) return Fail(OutError, TEXT("Definition has no valid primary asset identity."));
 	if (!Existing && OutPlan.Identity.IsValid())
 	{
@@ -1021,9 +1002,8 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		const FSoftObjectPath SourcePath = Bound && !Bound->Source.IsNull() ? Bound->Source : InRequest.Source;
 		if (SourcePath.IsNull() && !Bound) continue;
 		UObject* Source = SourcePath.TryLoad();
-		const UCharacterAsset* Character = Cast<UCharacterAsset>(Source);
-		const UVoxelAsset* Voxel = Cast<UVoxelAsset>(Source);
-		if (!Character && !Voxel)
+		const FAssetCreationSource* Adapter = Source ? FindSource(Source->GetClass()) : nullptr;
+		if (!Adapter)
 		{
 			if (!Bound) continue;
 			return Fail(OutError, TEXT("Missing or unsupported build source: ") + SourcePath.ToString());
@@ -1032,12 +1012,10 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		if (!State)
 		{
 			FAssetCreationSourceState SlotState;
-			const bool bValid = Character ? FCharacterAssetEditorService::ValidateSource(*Source, SlotState, OutError) :
-				FAssetCreator::ValidateVoxelSource(*Source, SlotState, OutError);
-			if (!bValid) return false;
+			if (!Adapter->Validate(*Source, SlotState, OutError)) return false;
 			State = &ValidatedSources.Add(SourcePath, SlotState);
 		}
-		const FGuid SourceId = Character ? Character->Id : Voxel->Data.Id;
+		const FGuid SourceId = Adapter->GetId(*Source);
 		if (Bound && Bound->Build.IsValid() && Bound->Build != State->Build)
 			return Fail(OutError, TEXT("Selected build is stale for ") + Slot.Key.ToString());
 		const TArray<FVoxelAssetProduct> Products = GetSlotProducts(*Source, Slot.Value);
@@ -1152,10 +1130,10 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	}
 	// Validate the same generated data that Execute will write, on the transient
 	// candidate. Existing definitions may not yet contain a published model.
-	if (Template->ApplyGeneratedFields)
+	if (Template->ApplyGeneratedFields && !OutPlan.Request.Source.IsNull())
 	{
 		UObject* GeneratedSource = InRequest.Source.TryLoad();
-		if (!GeneratedSource || !Template->ApplyGeneratedFields(*GeneratedSource, *Candidate, OutError)) return false;
+		if (!GeneratedSource || !Template->ApplyGeneratedFields(*GeneratedSource, OutPlan.Request, *Candidate, OutError)) return false;
 	}
 	if (Template->ValidatePreview)
 	{
@@ -1164,6 +1142,36 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	else if (Template->Validate && !Template->Validate(*Candidate, OutError)) return false;
 	OutPlan.Steps.Insert((Existing ? TEXT("Update ") : TEXT("Create ")) + OutPlan.Package + TEXT("  ") + OutPlan.Identity.ToString(), 0);
 	return true;
+}
+
+namespace AssetCreation
+{
+	void CollectPublicationOutputs(const FAssetCreationTemplate& InTemplate, UObject& InTarget, TArray<FString>& OutPackages)
+	{
+		if (InTemplate.CollectOutputs)
+		{
+			InTemplate.CollectOutputs(InTarget, OutPackages);
+		}
+		if (!InTemplate.Fields.Contains(TEXT("Icon")))
+		{
+			return;
+		}
+		FCreationField Icon;
+		if (Icon.Find(InTarget, TEXT("Icon")))
+		{
+			const FObjectPropertyBase* Property = CastField<FObjectPropertyBase>(Icon.Property);
+			const UTexture2D* Texture = Property ? Cast<UTexture2D>(Property->GetObjectPropertyValue(Icon.Value)) : nullptr;
+			if (Texture && Texture->GetOutermost() != InTarget.GetOutermost())
+			{
+				const FString Package = Texture->GetOutermost()->GetName();
+				const FString IconRoot = FPackageName::GetPackageMountPoint(InTarget.GetOutermost()->GetName(), false).ToString() / TEXT("Textures/Icon/");
+				if (Package.StartsWith(IconRoot) && FPackageName::DoesPackageExist(Package))
+				{
+					OutPackages.AddUnique(Package);
+				}
+			}
+		}
+	}
 }
 
 bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* OutPackages) const
@@ -1248,7 +1256,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 		Target = NewObject<UObject>(CreatePackage(*Package), Template->DefinitionClass, AssetName, RF_Public | RF_Standalone | RF_Transactional);
 		FAssetRegistryModule::AssetCreated(Target);
 	}
-	if ((bPrepared || bCompleted) && Template->CollectOutputs) Template->CollectOutputs(*Target, ProductPackages);
+	if (bPrepared || bCompleted) CollectPublicationOutputs(*Template, *Target, ProductPackages);
 	for (const FString& Name : ProductPackages) Packages.FindOrAdd(Name, TEXT("Pending"));
 	UPackage* TargetPackage = Target->GetOutermost();
 	FMetaData& Metadata = TargetPackage->GetMetaData();
@@ -1321,7 +1329,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 				}
 			}
 			const bool bStage = Name == Package && !bPrepared;
-			if (bStage && Template->ApplyGeneratedFields)
+			if (bStage && Template->ApplyGeneratedFields && !Request.Source.IsNull())
 			{
 				UObject* Source = Request.Source.ResolveObject();
 				GeneratedSnapshot.Reset(DuplicateObject<UObject>(Target, GetTransientPackage()));
@@ -1330,7 +1338,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 					Target->Modify();
 					Changed.Add(Target);
 				}
-				if (!Source || !Template->ApplyGeneratedFields(*Source, *Target, OutResult))
+				if (!Source || !Template->ApplyGeneratedFields(*Source, Request, *Target, OutResult))
 				{
 					UndoFields();
 					if (bNew)
@@ -1371,7 +1379,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 			if (bStage)
 			{
 				if (!Changed.Contains(Target)) Target->Modify();
-				if (Template->CollectOutputs) Template->CollectOutputs(*Target, ProductPackages);
+				CollectPublicationOutputs(*Template, *Target, ProductPackages);
 				for (const FString& Product : ProductPackages) Packages.FindOrAdd(Product, TEXT("Pending"));
 				ProductPackages.Sort();
 				Metadata.SetValue(Target, PendingKey, *Request.RequestId.ToString());
@@ -1425,8 +1433,21 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 		for (const FName FieldName : Template->GeneratedFields)
 		{
 			const FProperty* Property = FindFProperty<FProperty>(Target->GetClass(), FieldName);
-			if (!Property || !Property->Identical_InContainer(Target, Saved))
+			if (!Property)
+			{
 				return Reject(Package, TEXT("Saved generated field differs: ") + FieldName.ToString());
+			}
+			if (!Property->Identical_InContainer(Target, Saved))
+			{
+				FString Expected;
+				FString Actual;
+				Property->ExportText_InContainer(0, Expected, Target, nullptr, Target, PPF_None);
+				Property->ExportText_InContainer(0, Actual, Saved, nullptr, Saved, PPF_None);
+				if (Actual.Replace(*Disk.Root, TEXT("")) != Expected)
+				{
+					return Reject(Package, TEXT("Saved generated field differs: ") + FieldName.ToString());
+				}
+			}
 		}
 		if (Template->Validate && !Template->Validate(*Saved, OutResult))
 		{
@@ -1509,10 +1530,11 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	FAssetCreator::RefreshReferences();
 	OutResult = (bCompleted ? TEXT("Reused ") : TEXT("Saved ")) + Target->GetPathName();
 	if (!OutputCleanupWarning.IsEmpty()) OutResult += TEXT("; ") + OutputCleanupWarning;
-	if (UVoxelAsset* Source = Cast<UVoxelAsset>(Request.Source.ResolveObject()))
+	if (UObject* Source = Request.Source.ResolveObject())
 	{
+		const FAssetCreationSource* Adapter = FindSource(Source->GetClass());
 		FString CleanupWarning;
-		if (!FVoxelAssetBuildCommit::CleanupRetired(*Source, CleanupWarning))
+		if (Adapter && Adapter->Cleanup && !Adapter->Cleanup(*Source, CleanupWarning))
 		{
 			OutResult += TEXT("; ") + CleanupWarning;
 		}
@@ -1536,7 +1558,7 @@ bool FAssetCreationPlan::CanOwnPublicationOutput(const FSoftObjectPath& InPath, 
 	}
 	const FAssetData Asset = FAssetRegistryModule::GetRegistry().GetAssetByObjectPath(Path);
 	const UClass* Class = Asset.GetClass();
-	return !Class || (!Class->IsChildOf(UCharacterAsset::StaticClass()) && !Class->IsChildOf(UVoxelAsset::StaticClass()));
+	return !IsBuildSource(Class);
 }
 
 bool FAssetCreationPlan::SetPublicationOwnership(const FGuid& InPublicationId, const TArray<FString>& InOwnedOutputs, FString& OutError)
@@ -1711,7 +1733,7 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 			// A prior partial deletion may already have removed this package.
 			continue;
 		}
-		if (Asset->IsA<UCharacterAsset>() || Asset->IsA<UVoxelAsset>())
+		if (IsBuildSource(Asset->GetClass()))
 		{
 			return Fail(OutError, TEXT("A source asset cannot be deleted by its publication: ") + Path);
 		}
@@ -1750,50 +1772,60 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 	}
 	FString TemplateName;
 	Record->TryGetStringField(TEXT("template"), TemplateName);
-	const FAssetCreationTemplate* Template = FindTemplate(FName(*TemplateName));
-	UObject* Source = Template && Template->DisconnectSource && !SourcePath.IsEmpty() ? FSoftObjectPath(SourcePath).TryLoad() : nullptr;
-	TMap<FName, FString> SourceBefore;
-	bool bSourceChanged = false;
-	bool bKeepSourceChanges = false;
+	UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+	TArray<FAssetCreationRequest> DraftsBefore;
+	TArray<FAssetCreationRequest> DetachedDrafts;
+	bool bDetachDraft = false;
+	bool bOtherDraftReferences = false;
+	if (Catalog)
+	{
+		DetachedDrafts = Catalog->SourceRequests;
+		const FSoftObjectPath TargetPath(Target);
+		TSet<FSoftObjectPath> DeletedOutputs;
+		for (const FString& Path : OutPaths) DeletedOutputs.Add(CanonicalReference(FSoftObjectPath(Path)));
+		for (FAssetCreationRequest& Draft : DetachedDrafts)
+		{
+			if (Draft.Source == SourceAssetPath && Draft.Template == FName(*TemplateName) && CanonicalReference(Draft.Target) == CanonicalReference(TargetPath))
+			{
+				Draft.Target.Reset();
+				Draft.PublicationId.Invalidate();
+				Draft.RequestId.Invalidate();
+				for (auto Slot = Draft.Slots.CreateIterator(); Slot; ++Slot)
+				{
+					if (DeletedOutputs.Contains(CanonicalReference(Slot.Value().Product))) Slot.RemoveCurrent();
+				}
+				bDetachDraft = true;
+			}
+			else
+			{
+				bOtherDraftReferences |= DeletedOutputs.Contains(CanonicalReference(Draft.Target));
+				for (const TPair<FName, FAssetCreationSlot>& Slot : Draft.Slots)
+				{
+					bOtherDraftReferences |= DeletedOutputs.Contains(CanonicalReference(Slot.Value.Product));
+				}
+			}
+		}
+	}
+	bool bDraftsChanged = false;
+	bool bKeepDraftChanges = false;
 	ON_SCOPE_EXIT
 	{
-		if (bSourceChanged && !bKeepSourceChanges)
+		if (bDraftsChanged && !bKeepDraftChanges)
 		{
-			for (const TPair<FName, FString>& Entry : SourceBefore)
-			{
-				if (FProperty* Field = FindFProperty<FProperty>(Source->GetClass(), Entry.Key))
-					Field->ImportText_Direct(*Entry.Value, Field->ContainerPtrToValuePtr<void>(Source), Source, PPF_None);
-			}
+			Catalog->SourceRequests = MoveTemp(DraftsBefore);
 			FString RestoreError;
-			if (!FVoxelEditorAssetIO::Save(Source, RestoreError)) OutError += TEXT("; failed to restore source: ") + RestoreError;
+			if (!FVoxelEditorAssetIO::Save(Catalog, RestoreError)) OutError += TEXT("; failed to restore publication settings: ") + RestoreError;
 		}
 	};
-	if (bExecute && Source)
+	if (bExecute && Catalog && bDetachDraft)
 	{
-		if (Source->GetOutermost()->IsDirty()) return Fail(OutError, TEXT("Save the publication source before deleting its outputs."));
-		for (const FName FieldName : Template->SourceDeletionFields)
-		{
-			FProperty* Field = FindFProperty<FProperty>(Source->GetClass(), FieldName);
-			if (!Field) return Fail(OutError, TEXT("Publication source deletion field is unavailable: ") + FieldName.ToString());
-			FString& Before = SourceBefore.Add(FieldName);
-			Field->ExportTextItem_Direct(Before, Field->ContainerPtrToValuePtr<void>(Source), nullptr, Source, PPF_None);
-		}
-		bSourceChanged = true;
-		if (!Template->DisconnectSource(*Source, OutPaths, OutError)) return false;
-		bSourceChanged = false;
-		for (const auto& Entry : SourceBefore)
-		{
-			const FProperty* Field = FindFProperty<FProperty>(Source->GetClass(), Entry.Key);
-			FString After;
-			Field->ExportTextItem_Direct(After, Field->ContainerPtrToValuePtr<void>(Source), nullptr, Source, PPF_None);
-			bSourceChanged |= After != Entry.Value;
-		}
-		if (bSourceChanged)
-		{
-			if (!FVoxelEditorAssetIO::Save(Source, OutError)) return false;
-			const FString Filename = FPackageName::LongPackageNameToFilename(Source->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
-			FAssetRegistryModule::GetRegistry().ScanModifiedAssetFiles({Filename});
-		}
+		if (Catalog->GetOutermost()->IsDirty()) return Fail(OutError, TEXT("Save the publication catalog before deleting its outputs."));
+		DraftsBefore = MoveTemp(Catalog->SourceRequests);
+		Catalog->SourceRequests = MoveTemp(DetachedDrafts);
+		bDraftsChanged = true;
+		if (!FVoxelEditorAssetIO::Save(Catalog, OutError)) return false;
+		const FString Filename = FPackageName::LongPackageNameToFilename(Catalog->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension());
+		FAssetRegistryModule::GetRegistry().ScanModifiedAssetFiles({Filename});
 	}
 	if (!Objects.IsEmpty())
 	{
@@ -1811,7 +1843,6 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 				{
 					const TWeakObjectPtr<UAnimSequenceBase>* Owner = AnimationControllers.Find(Reference.Referencer);
 					if (Reference.Referencer && !DeleteModel.IsObjectInPendingDeletes(Reference.Referencer) &&
-						(bExecute || !Source || (Reference.Referencer != Source && !Reference.Referencer->IsIn(Source))) &&
 						(!Owner || Owner->Get() != Pending->GetObject()))
 					{
 						References.AddUnique(FString::Printf(TEXT("%s <- %s"), *Pending->GetObject()->GetPathName(), *Reference.Referencer->GetPathName()));
@@ -1820,11 +1851,12 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 			}
 			for (const FName Reference : DeleteModel.GetAssetReferences())
 			{
-				if (bExecute || !Source || Reference != Source->GetOutermost()->GetFName()) References.AddUnique(Reference.ToString());
+				if (!bExecute && Catalog && bDetachDraft && !bOtherDraftReferences && Reference == Catalog->GetOutermost()->GetFName()) continue;
+				References.AddUnique(Reference.ToString());
 			}
 			if (References.IsEmpty())
 			{
-				if (!bExecute && Source) return true;
+				if (!bExecute && bDetachDraft && !bOtherDraftReferences) return true;
 				OutError = TEXT("Unreal Editor refused to delete the outputs; the publication record was retained.");
 			}
 			else
@@ -1858,7 +1890,7 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		}
 	};
 	const int32 DeletedCount = Assets.IsEmpty() ? 0 : ObjectTools::DeleteAssets(Assets, false);
-	if (DeletedCount > 0) bKeepSourceChanges = true;
+	if (DeletedCount > 0) bKeepDraftChanges = true;
 	if (DeletedCount != Assets.Num())
 	{
 		OutError = FString::Printf(TEXT("Deleted %d of %d loaded outputs. The publication record was retained; refresh and retry deletion.\n\n%s"),
@@ -1877,7 +1909,7 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		return false;
 	}
 	bDeleted = true;
-	bKeepSourceChanges = true;
+	bKeepDraftChanges = true;
 	return RemoveReference(InPublicationId, OutError);
 }
 
@@ -1903,7 +1935,6 @@ bool FAssetCreationPlan::ReadPublicationReferences(TArray<TSharedPtr<FJsonValue>
 bool FAssetCreationPlan::SyncReferences(FString& OutError)
 {
 	using namespace AssetCreation;
-	LoadTemplates();
 	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
 	Registry.SearchAllAssets(true);
 	const bool bMigrated = GetPublicationCatalog() != nullptr;

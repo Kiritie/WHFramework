@@ -14,6 +14,12 @@ UTaskAssetFactory::UTaskAssetFactory(const FObjectInitializer& ObjectInitializer
 	PickedClass = UTaskAsset::StaticClass();
 }
 
+bool UTaskAssetFactory::ConfigureProperties()
+{
+	PickedClass = SupportedClass;
+	return true;
+}
+
 UObject* UTaskAssetFactory::FactoryCreateNew(UClass* Class, UObject* InParent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
 	UTaskAsset* Asset = Cast<UTaskAsset>(Super::FactoryCreateNew(Class, InParent, Name, Flags | RF_Transactional, Context, Warn));

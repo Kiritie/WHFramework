@@ -25,6 +25,6 @@ FStepEditorCommands::FStepEditorCommands()
 #define LOCTEXT_NAMESPACE "StepEditorTypes"
 void FStepEditorCommands::RegisterCommands()
 {
-	UI_COMMAND(OpenStepEditorWindow, "Step Editor", "Open the step graph editor", EUserInterfaceActionType::Button, FInputChord());
+	UI_COMMAND(OpenStepEditorWindow, "Step Editor", "Open the step graph for the current world.", EUserInterfaceActionType::Button, FInputChord());
 }
 #undef LOCTEXT_NAMESPACE

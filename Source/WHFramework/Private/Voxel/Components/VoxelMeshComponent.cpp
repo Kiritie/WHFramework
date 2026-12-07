@@ -34,7 +34,8 @@ FBoxSphereBounds UVoxelMeshComponent::CalcBounds(
 bool UVoxelMeshComponent::Apply(
 	const FVoxelMeshBuffers& InMesh,
 	const double InBlockSize,
-	UMaterialInterface* InMaterial)
+	UMaterialInterface* InMaterial,
+	const int32 InSectionIndex)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_MeshApplyGT);
 	check(IsInGameThread());
@@ -43,7 +44,7 @@ bool UVoxelMeshComponent::Apply(
 	if (!InMaterial ||
 		!FMath::IsFinite(
 			InBlockSize) ||
-		InBlockSize <= 0.0 ||
+		InBlockSize <= 0.0 || InSectionIndex < INDEX_NONE ||
 		!InMesh.Validate())
 	{
 		return false;
@@ -57,9 +58,13 @@ bool UVoxelMeshComponent::Apply(
 		FVector(
 			InBlockSize));
 
-	ClearAllMeshSections();
-	SetProcMeshSection(0, FProcMeshSection());
-	FProcMeshSection& Section = *GetProcMeshSection(0);
+	const int32 SectionIndex = InSectionIndex == INDEX_NONE ? 0 : InSectionIndex;
+	if (InSectionIndex == INDEX_NONE)
+	{
+		ClearAllMeshSections();
+	}
+	SetProcMeshSection(SectionIndex, FProcMeshSection());
+	FProcMeshSection& Section = *GetProcMeshSection(SectionIndex);
 	Section.ProcVertexBuffer.SetNumUninitialized(InMesh.Vertices.Num());
 	for (int32 Index = 0; Index < InMesh.Vertices.Num(); ++Index)
 	{
@@ -84,11 +89,9 @@ bool UVoxelMeshComponent::Apply(
 		Section.ProcIndexBuffer.Append({uint32(First), uint32(Second), uint32(Third)});
 	}
 	Section.bEnableCollision = false;
-	SetProcMeshSection(0, Section);
+	SetProcMeshSection(SectionIndex, Section);
 
-	SetMaterial(
-		0,
-		InMaterial);
+	SetMaterial(SectionIndex, InMaterial);
 
 #if !UE_BUILD_SHIPPING
 	const double Milliseconds =

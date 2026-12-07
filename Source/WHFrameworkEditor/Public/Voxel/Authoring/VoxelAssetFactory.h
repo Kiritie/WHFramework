@@ -23,16 +23,16 @@ public:
 private:
 	/** Materialized before package creation. The final asset supplies its own identity and output paths. */
 	UPROPERTY(Transient)
-	FVoxelAssetData StartingData;
+	FVoxelAssetData TemplateData;
 };
 
 UCLASS()
-class WHFRAMEWORKEDITOR_API UVoxelStartingTemplateFactory : public UFactory
+class WHFRAMEWORKEDITOR_API UVoxelTemplateFactory : public UFactory
 {
 	GENERATED_BODY()
 
 public:
-	UVoxelStartingTemplateFactory();
+	UVoxelTemplateFactory();
 	virtual uint32 GetMenuCategories() const override;
 	virtual TArray<FAssetCategoryPath> GetAssetMenuPathsForCategory(FName InCategory) const override;
 	virtual FText GetDisplayName() const override;

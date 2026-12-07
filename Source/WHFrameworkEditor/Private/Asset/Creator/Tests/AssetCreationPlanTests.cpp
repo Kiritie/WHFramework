@@ -3,8 +3,10 @@
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "Asset/Creator/Tests/AssetCreationPlanTestDefinition.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
+#include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
 #include "ObjectTools.h"
@@ -121,9 +123,16 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	FAssetRegistryModule::AssetCreated(Collision);
 	Assets.Add(Collision);
 	const FName TemplateName(TEXT("PackageRecoveryFixture"));
+	FGuid FixturePublicationId;
 	ON_SCOPE_EXIT
 	{
 		AssetCreation::FailNextSaveForPackage.Reset();
+		if (FixturePublicationId.IsValid())
+		{
+			FString CleanupError;
+			const bool bRemoved = FAssetCreationPlan::RemoveReference(FixturePublicationId, CleanupError);
+			TestTrue(TEXT("Remove the fixture publication: ") + CleanupError, bRemoved);
+		}
 		FAssetCreationPlan::Unregister(TemplateName);
 		ObjectTools::DeleteObjectsUnchecked(Assets);
 	};
@@ -144,6 +153,7 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	FAssetCreationRequest CollisionRequest;
 	CollisionRequest.Template = TemplateName;
 	CollisionRequest.Name = TEXT("Collision");
+	CollisionRequest.RelativePath = TEXT("Collision");
 	FAssetCreationPlan CollisionPlan;
 	TestFalse(TEXT("A new publication cannot reuse an occupied target path"), FAssetCreationPlan::Preview(CollisionRequest, CollisionPlan, Result));
 	TestTrue(TEXT("Collision reports the occupied path"), Result.Contains(TEXT("Create target name conflicts")));
@@ -163,6 +173,7 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	Request.Source.Reset();
 	const bool bReady = FAssetCreationPlan::Preview(Request, Plan, Result);
 	if (!TestTrue(TEXT("Ready to publish three packages: ") + Result, bReady)) return false;
+	FixturePublicationId = Plan.Request.PublicationId;
 	AssetCreation::FailNextSaveForPackage = LastPackage;
 	TMap<FString, FString> Packages;
 	TestFalse(TEXT("Failure of last related package rejects publication"), Plan.Execute(Result, &Packages));
@@ -180,6 +191,68 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Retry verifies remaining package"), Packages.FindRef(LastPackage), FString(TEXT("Verified")));
 	TestTrue(TEXT("Completed request can be reopened"), FAssetCreationPlan::ReadRequest(*Target, Reopened, Result));
 	TestEqual(TEXT("Completed request keeps its stable identity"), Reopened.RequestId, Request.RequestId);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetPublicationPresetTest, "WHFramework.Asset.Creator.PresetRoundTrip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAssetPublicationPresetTest::RunTest(const FString& Parameters)
+{
+	const FName TemplateName(TEXT("PublicationPresetTest"));
+	const FName FieldName(TEXT("Label"));
+	FAssetCreationTemplate Template;
+	Template.Name = TemplateName;
+	Template.Root = TEXT("/Game/Automation");
+	Template.DefinitionClass = UAssetCreationPlanTestDefinition::StaticClass();
+	Template.Fields = {FieldName};
+	if (!TestTrue(TEXT("Register fixture publication template"), FAssetCreationPlan::Register(MoveTemp(Template))))
+	{
+		return false;
+	}
+
+	const FString Path = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("PublicationPreset"), TEXT(".json"));
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().Delete(*Path);
+		FAssetCreationPlan::Unregister(TemplateName);
+	};
+
+	FAssetCreationRequest Source;
+	Source.Template = TemplateName;
+	Source.Name = TEXT("Original");
+	Source.Fields.Add(FieldName, TEXT("Preset value"));
+	FAssetCreationRequest Destination;
+	Destination.Template = TemplateName;
+	Destination.Name = TEXT("Destination");
+	Destination.RelativePath = TEXT("Existing/Folder");
+	Destination.Slots.Add(FieldName);
+	Destination.KeepCurrent.Add(FieldName);
+	const TArray<FName> RegisteredTemplates = FAssetCreationPlan::GetTemplates();
+	FString Error;
+	if (!TestTrue(TEXT("Export field-only preset without a source"), FAssetCreationPlan::ExportPreset(Source, Path, Error)) ||
+		!TestTrue(TEXT("Import field-only preset without a source"), FAssetCreationPlan::ImportPreset(Destination, Path, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+
+	TestEqual(TEXT("Apply the saved field"), Destination.Fields.FindRef(FieldName), FString(TEXT("Preset value")));
+	TestFalse(TEXT("Remove the conflicting product binding"), Destination.Slots.Contains(FieldName));
+	TestFalse(TEXT("Remove the conflicting keep-current override"), Destination.KeepCurrent.Contains(FieldName));
+	TestEqual(TEXT("Keep the destination name"), Destination.Name, FString(TEXT("Destination")));
+	TestEqual(TEXT("Keep the destination directory"), Destination.RelativePath, FString(TEXT("Existing/Folder")));
+	TestTrue(TEXT("Preset does not add a publication template"), FAssetCreationPlan::GetTemplates() == RegisteredTemplates);
+
+	Source.SourceParameters = TEXT("{\"bIncludeAnimations\":false}");
+	Destination.Source = FSoftObjectPath(TEXT("/Game/Automation/OtherSource.OtherSource"));
+	if (!TestTrue(TEXT("Export source parameters with fields"), FAssetCreationPlan::ExportPreset(Source, Path, Error)) ||
+		!TestTrue(TEXT("Import source parameters with fields"), FAssetCreationPlan::ImportPreset(Destination, Path, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	TestEqual(TEXT("Round-trip source parameters"), Destination.SourceParameters, Source.SourceParameters);
 	return true;
 }
 

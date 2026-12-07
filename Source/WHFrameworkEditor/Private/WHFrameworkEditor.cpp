@@ -21,12 +21,15 @@
 #include "Ability/InventoryMeshDataCustomization.h"
 #include "Asset/AssetEditor.h"
 #include "Asset/Creator/AssetCreator.h"
-#include "Asset/Creator/AssetCreationPlan.h"
+#include "Asset/Creator/VoxelAssetCreator.h"
 #include "Camera/CameraEditor.h"
 #include "Character/Base/CharacterBase.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Character/Asset/CharacterAssetDefinition.h"
 #include "Character/Asset/CharacterAssetThumbnailRenderer.h"
+#include "Scene/Object/Asset/ObjectAsset.h"
+#include "Scene/Object/Asset/ObjectAssetDefinition.h"
+#include "Scene/Object/Asset/ObjectAssetThumbnailRenderer.h"
 #include "Editor/UnrealEdEngine.h"
 #include "FSM/FSMEditor.h"
 #include "Gameplay/WHGameMode.h"
@@ -44,7 +47,6 @@
 #include "Voxel/VoxelModuleCustomization.h"
 #include "Voxel/VoxelSceneEditorToolset.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
-#include "Voxel/Voxels/Data/VoxelData.h"
 
 #define LOCTEXT_NAMESPACE "FWHFrameworkEditorModule"
 
@@ -64,11 +66,13 @@ void FWHFrameworkEditorModule::StartupModule()
 
 	// Startup modules
 	StartupEditorModules();
-	FAssetCreator::RegisterVoxelTemplate();
+	FAssetCreator::RegisterBuildSources();
+	FVoxelAssetCreator::RegisterTemplates();
 	RegisterVoxelAssetEditor();
 	if (!IsRunningCommandlet())
 	{
 		UThumbnailManager::Get().RegisterCustomRenderer(UCharacterAsset::StaticClass(), UCharacterAssetThumbnailRenderer::StaticClass());
+		UThumbnailManager::Get().RegisterCustomRenderer(UObjectAsset::StaticClass(), UObjectAssetThumbnailRenderer::StaticClass());
 		if (UToolsetRegistry::IsAvailable())
 		{
 			RegisterVoxelSceneToolset();
@@ -116,10 +120,10 @@ void FWHFrameworkEditorModule::ShutdownModule()
 	if (!IsRunningCommandlet() && UObjectInitialized())
 	{
 		UThumbnailManager::Get().UnregisterCustomRenderer(UCharacterAsset::StaticClass());
+		UThumbnailManager::Get().UnregisterCustomRenderer(UObjectAsset::StaticClass());
 	}
-	FAssetCreator::UnregisterTargetAdapter(UVoxelData::StaticClass());
-	FAssetCreationPlan::Unregister(TEXT("Voxel"));
-	FAssetCreationPlan::Unregister(TEXT("Generic"));
+	FVoxelAssetCreator::UnregisterTemplates();
+	FAssetCreator::UnregisterBuildSources();
 	UnregisterVoxelAssetEditor();
 	ShutdownEditorModules();
 }
@@ -225,7 +229,8 @@ void FWHFrameworkEditorModule::ShutdownEditorModules()
 void FWHFrameworkEditorModule::RegisterMenus()
 {
 	FToolMenuOwnerScoped OwnerScoped(this);
-	UCharacterAssetDefinition::RegisterStartingTemplateMenu();
+	UCharacterAssetDefinition::RegisterTemplateMenu();
+	UObjectAssetDefinition::RegisterTemplateMenu();
 
 	UToolMenu* WindowMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
 	{
@@ -234,19 +239,13 @@ void FWHFrameworkEditorModule::RegisterMenus()
 			Section1.AddSubMenu(
 				"WHFramework",
 				LOCTEXT("WHFramework", "WHFramework"),
-				LOCTEXT("WHFramework_ToolTip", "WHFramework"),
+				LOCTEXT("WHFramework_ToolTip", "Open WHFramework editors and tools."),
 				FNewToolMenuDelegate(),
 				false,
-				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Persona.AssetActions.CreateAnimAsset")
+				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Settings")
 			);
 		}
 	}
-	UToolMenu* FrameworkMenu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Window.WHFramework"));
-	FToolMenuSection& AssetSection = FrameworkMenu->FindOrAddSection(TEXT("Asset"), LOCTEXT("AssetTools", "Asset"));
-	AssetSection.AddMenuEntry(TEXT("OpenAssetCreator"), LOCTEXT("AssetCreator", "Asset Creator"),
-		LOCTEXT("CreateDefinitions", "Create and update asset definitions"), FSlateIcon(),
-		FUIAction(FExecuteAction::CreateLambda([] { FAssetCreator::OpenWindow(); })));
-
 	FAchievementEditorModule::Get().RegisterMenus(PluginCommands);
 	FAssetEditorModule::Get().RegisterMenus(PluginCommands);
 	FCameraEditorModule::Get().RegisterMenus(PluginCommands);

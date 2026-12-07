@@ -35,7 +35,7 @@ TSharedPtr<FVoxelPrefabEditCapture, ESPMode::ThreadSafe> FVoxelPrefabEditCapture
 				for (const TPair<int32, FVoxelBlockState>& Pair : Overlay.Blocks)
 				{
 					if (!bSuccess || Job->bCancelled.Load()) return;
-					if (Pair.Key < 0 || Pair.Key >= 4096)
+					if (Pair.Key < 0 || Pair.Key >= VoxelBlock::Volume)
 					{
 						Error = TEXT("A committed prefab edit has an invalid cell index.");
 						bSuccess = false;

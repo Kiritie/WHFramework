@@ -33,21 +33,25 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Voxel|AI")
 	bool Generate(const FString& InPrompt, FString& OutError);
+	bool GenerateWithImages(const FString& InPrompt, const TArray<FAIRequestImage>& InImages, FString& OutError);
 
 	UFUNCTION(BlueprintCallable, Category = "Voxel|AI")
 	bool Confirm(FString& OutError);
 
 	UFUNCTION(BlueprintCallable, Category = "Voxel|AI")
 	void Cancel();
+	void Discard();
+	bool IsGenerating() const;
 
 	UFUNCTION(BlueprintPure, Category = "Voxel|AI")
 	FString GetStatus() const { return Status; }
+	bool HasStatusError() const { return bStatusError; }
 
 	UFUNCTION(BlueprintPure, Category = "Voxel|AI")
 	FString GetCandidateDetails() const { return CandidateDetails; }
 
 	UFUNCTION(BlueprintPure, Category = "Voxel|AI")
-	bool HasCandidate() const { return !Candidate.IsEmpty(); }
+	bool HasCandidate() const { return !Candidate.IsEmpty() || !ObjectPreview.IsEmpty(); }
 
 	UPROPERTY(EditAnywhere, Instanced, Category = "Voxel|AI")
 	TObjectPtr<UVoxelSceneAIOptions> Settings;
@@ -68,7 +72,7 @@ public:
 	int32 MaxCells = 4096;
 
 private:
-	void SetStatus(FString InStatus);
+	void SetStatus(FString InStatus, bool bInError = false);
 	void Complete(const FAIRequestResult& InResult);
 	void ClearCandidate();
 
@@ -83,8 +87,10 @@ private:
 	uint64 FrozenVoxelWorldEpoch = 0;
 	uint64 FrozenRegistryHash = 0;
 	TArray<FVoxelCellEdit> Candidate;
-	TMap<uint16, FColor> CandidateColors;
+	TArray<FIntVector> ObjectPreview;
+	FString CandidateArguments;
 	FString CandidateDetails;
 	float CandidateValidationElapsed = 0.f;
 	FString Status;
+	bool bStatusError = false;
 };

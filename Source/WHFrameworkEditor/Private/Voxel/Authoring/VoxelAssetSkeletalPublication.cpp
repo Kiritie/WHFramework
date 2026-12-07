@@ -17,7 +17,6 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Voxel/Authoring/VoxelAsset.h"
-#include "Voxel/Authoring/VoxelAssetPublication.h"
 #include "Voxel/VoxelEditorAssetIO.h"
 
 namespace VoxelSkeletalPublicationPrivate

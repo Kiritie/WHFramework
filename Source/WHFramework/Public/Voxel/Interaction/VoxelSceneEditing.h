@@ -23,6 +23,10 @@ struct WHFRAMEWORK_API FVoxelSceneEditContext
 	TArray<FPrimaryAssetId> AllowedTypes;
 	int32 MaxCells = 4096;
 	FString WorldContextJson;
+	FString ObjectContextJson;
+	TSet<FString> AllowedObjects;
+	TMap<FGuid, uint64> ObservedObjects;
+	double BlockSizeCm = 0.0;
 	bool bHasWorldContext = false;
 	bool bObservedCellsComplete = false;
 	TMap<FIntVector, FVoxelBlockState> ObservedCells;
@@ -46,7 +50,7 @@ class WHFRAMEWORK_API FVoxelSceneEditing
 {
 public:
 	static TArray<uint16> GetValidStateExamples(const FVoxelRegistrySnapshot& InRegistry, const FVoxelRuntimeDefinition& InDefinition);
-	static bool BuildSchema(const TArray<FPrimaryAssetId>& InAllowedTypes, FString& OutJson);
+	static bool BuildSchema(const TArray<FPrimaryAssetId>& InAllowedTypes, FString& OutJson, bool bIncludeObjects = false);
 	static bool ValidateContext(const FVoxelSceneEditContext& InContext, const FVoxelRegistrySnapshot& InRegistry, TMap<FString, uint16>& OutTypes, FString& OutError);
 	static bool BuildPlan(const FVoxelSceneEditContext& InContext, const FVoxelRegistrySnapshot& InRegistry, const FVoxelWorldRuntime& InWorld, const FVoxelShapeRegistry& InShapes, const FString& InArguments, TArray<FVoxelCellEdit>& OutCells, FString& OutSummary, FString& OutError);
 	static bool MakeSnapshot(const FIntVector& InOrigin, const FVoxelRegistrySnapshot& InRegistry, const FVoxelOverlaySnapshotSet& InSnapshot, const TArray<FVoxelCellEdit>& InCells, FVoxelSceneSnapshot& OutSnapshot, FString& OutError, const TAtomic<bool>* InCancelled = nullptr);

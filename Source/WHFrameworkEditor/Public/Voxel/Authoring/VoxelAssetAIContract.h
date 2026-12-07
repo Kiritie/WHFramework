@@ -2,7 +2,6 @@
 
 #include "CoreMinimal.h"
 #include "AI/Generation/AIModelRequestOptions.h"
-#include "Engine/EngineTypes.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "AI/AIRequest.h"
 #include "VoxelAssetAIContract.generated.h"
@@ -29,11 +28,6 @@ class WHFRAMEWORKEDITOR_API UVoxelAssetAIOptions : public UAIModelRequestOptions
 	GENERATED_BODY()
 
 public:
-	// Kept in the request session. Preview snapshots file bytes; sending does not reread the paths.
-	UPROPERTY(EditAnywhere, Transient, meta = (FilePathFilter = "png,jpg,jpeg"))
-	TArray<FFilePath> ReferenceImages;
-
-
 	UPROPERTY(EditAnywhere)
 	EVoxelAssetAIScope Scope = EVoxelAssetAIScope::Content;
 
@@ -49,7 +43,6 @@ struct FVoxelAssetAIGroup
 {
 	FString Summary;
 	TArray<FVoxelAssetEdit> Edits;
-	bool bSelected = true;
 };
 
 class WHFRAMEWORKEDITOR_API FVoxelAssetAIContract

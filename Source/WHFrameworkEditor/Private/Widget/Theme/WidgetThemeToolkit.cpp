@@ -66,7 +66,7 @@ namespace
 	public:
 		virtual FText GetName() const override
 		{
-			return LOCTEXT("AssetName", "Theme Asset");
+			return LOCTEXT("AssetName", "Widget Theme");
 		}
 		virtual FColor GetTypeColor() const override
 		{
@@ -105,8 +105,10 @@ void RegisterWidgetThemeAssetEditor()
 		{
 			FToolMenuOwnerScoped Owner(TEXT("WidgetThemeEditor"));
 			UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window.WHFramework");
-			FToolMenuSection& Section = Menu->FindOrAddSection("Interface", FrameworkAssetCategories::Interface());
-			Section.AddMenuEntry("OpenDefaultWidgetTheme", LOCTEXT("OpenDefaultTheme", "Open project widget theme"), FText(), FSlateIcon(),
+			FToolMenuSection& Section = Menu->FindOrAddSection("Widget", LOCTEXT("WidgetTools", "Widget"));
+			Section.AddMenuEntry("OpenDefaultWidgetTheme", LOCTEXT("OpenDefaultTheme", "Open Project Widget Theme"),
+				LOCTEXT("OpenDefaultThemeTooltip", "Edit the default widget theme for this project."),
+				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Details"),
 								 FUIAction(FExecuteAction::CreateLambda(
 									 []
 									 {
@@ -116,17 +118,19 @@ void RegisterWidgetThemeAssetEditor()
 										 }
 									 })));
 			FToolMenuSection& AssetSection = Menu->FindOrAddSection("Asset", LOCTEXT("AssetTools", "Asset"));
-			AssetSection.AddMenuEntry("ShowExternalAssetFolders", LOCTEXT("ShowExternalAssetFolders", "Show External Asset Folders in Content Browser"), FText(), FSlateIcon(),
+			AssetSection.AddMenuEntry("ShowExternalAssetFolders", LOCTEXT("ShowExternalAssetFolders", "Show External Asset Folders"),
+				LOCTEXT("ShowExternalAssetFoldersTooltip", "Show or hide external asset folders in the Content Browser."),
+				FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.FolderOpen"),
 								 FUIAction(FExecuteAction::CreateLambda(
 											   []
 											   {
-												   auto* Settings = GetMutableDefault<UWidgetThemeEditorSettings>();
+												   auto* Settings = GetMutableDefault<UWidgetThemeEditorPreferences>();
 												   Settings->bHideExternalAssetFolders = !Settings->bHideExternalAssetFolders;
 												   Settings->SaveConfig();
-												   UWidgetThemeEditorSettings::ApplyFolderVisibility();
+												   UWidgetThemeEditorPreferences::ApplyFolderVisibility();
 											   }),
 										   FCanExecuteAction(),
-										   FIsActionChecked::CreateLambda([] { return !GetDefault<UWidgetThemeEditorSettings>()->bHideExternalAssetFolders; })),
+										   FIsActionChecked::CreateLambda([] { return !GetDefault<UWidgetThemeEditorPreferences>()->bHideExternalAssetFolders; })),
 								 EUserInterfaceActionType::ToggleButton);
 		}));
 	if (!ThemeActions)

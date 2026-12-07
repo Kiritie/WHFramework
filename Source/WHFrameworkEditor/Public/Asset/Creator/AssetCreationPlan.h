@@ -6,6 +6,7 @@
 #include "AssetCreationPlan.generated.h"
 
 class UVoxelAsset;
+struct FVoxelAssetBuild;
 class FJsonValue;
 struct FVoxelAssetProduct;
 struct FAssetCreationPlan;
@@ -16,6 +17,16 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationSourceState
 	FGuid Revision;
 	FString Hash;
 	FGuid Build;
+};
+
+struct WHFRAMEWORKEDITOR_API FAssetCreationSource
+{
+	TFunction<FGuid(const UObject&)> GetId;
+	TFunction<const FVoxelAssetBuild&(const UObject&)> GetBuild;
+	TFunction<bool(UObject&, FAssetCreationSourceState&, FString&)> Validate;
+	TFunction<FString(const UObject&, const FString&)> ResolveRoot;
+	TFunction<bool(const UObject&, const FVoxelAssetProduct&)> IsPartProduct;
+	TFunction<bool(UObject&, FString&)> Cleanup;
 };
 
 struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
@@ -35,7 +46,7 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	TArray<FName> RequiredSlots;
 	TMap<FName, FString> Defaults;
 	FString DefaultSourceParameters;
-	UScriptStruct* SourceSettingsType = nullptr;
+	TArray<UScriptStruct*> SourceSettingsTypes;
 	TArray<FName> SourceSettingsFields;
 	// GUID fields that select a part of the main voxel source.
 	TArray<FName> SourcePartFields;
@@ -44,6 +55,9 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	// Source validation supplies the revision, content hash and optional build ID used by preview and commit.
 	TFunction<bool(UObject&, FAssetCreationSourceState&, FString&)> ValidateSource;
 	TFunction<FString(const UObject&)> SourceDefaults;
+	// Presets contain reusable settings, not a source, build or publication identity.
+	TFunction<bool(UObject*, const FString&, FString&, bool&, FString&)> ExportPresetParameters;
+	TFunction<bool(UObject*, const FString&, FString&, FString&)> ImportPresetParameters;
 	TFunction<bool(FAssetCreationRequest&, FString&)> NormalizeRequest;
 	TFunction<bool(UObject&, FAssetCreationRequest&, FString&)> InitializeSourceFields;
 	TFunction<UObject*(UObject&, FName)> FieldOwner;
@@ -52,11 +66,8 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	TFunction<bool(UObject&, const FAssetCreationPlan&, TMap<FString, FString>&, TArray<FString>&, FString&)> PrepareProducts;
 	// Generated fields are stored in the target asset.
 	TArray<FName> GeneratedFields;
-	TFunction<bool(UObject&, UObject&, FString&)> ApplyGeneratedFields;
+	TFunction<bool(UObject&, const FAssetCreationRequest&, UObject&, FString&)> ApplyGeneratedFields;
 	TFunction<void(const UObject&, TArray<FString>&)> CollectOutputs;
-	// Fields modified when disconnecting this publication from its source.
-	TArray<FName> SourceDeletionFields;
-	TFunction<bool(UObject&, const TArray<FString>&, FString&)> DisconnectSource;
 };
 
 USTRUCT()
@@ -148,11 +159,20 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	bool bExplicitPublicationId = false;
 	bool bFieldsChanged = false;
 
+	static void SetPublicationFolderHidden(bool bHidden);
 	static bool Register(FAssetCreationTemplate InTemplate);
 	static void Unregister(FName InName);
+	static bool RegisterSource(UClass* InClass, FAssetCreationSource InSource);
+	static void UnregisterSource(UClass* InClass);
+	static bool IsBuildSource(const UClass* InClass);
+	static bool HasSourcePublication(const FSoftObjectPath& InSource);
+	static bool ReadSourceRequest(const FSoftObjectPath& InSource, FName InTemplate, FAssetCreationRequest& OutRequest);
+	static bool SaveSourceRequests(const TArray<FAssetCreationRequest>& InRequests, FString& OutError);
+	static bool ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError);
+	static bool ImportPreset(FAssetCreationRequest& InOutRequest, const FString& InPath, FString& OutError);
 	static TArray<FName> GetTemplates();
 	static const FAssetCreationTemplate* FindTemplate(FName InName);
-	static bool SaveTemplate(FName InName, const FAssetCreationRequest& InRequest, FString& OutError);
+	static FString ResolveTargetRoot(const FAssetCreationTemplate& InTemplate, const FSoftObjectPath& InSource);
 	static TArray<FVoxelAssetProduct> GetSlotProducts(const UObject& Source, const TArray<FName>& Kinds);
 	static bool Preview(const FAssetCreationRequest& InRequest, FAssetCreationPlan& OutPlan, FString& OutError);
 	bool Execute(FString& OutResult, TMap<FString, FString>* OutPackages = nullptr) const;

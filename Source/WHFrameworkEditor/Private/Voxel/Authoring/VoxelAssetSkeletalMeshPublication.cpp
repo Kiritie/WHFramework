@@ -1,4 +1,3 @@
-#include "Asset/Creator/AssetCreator.h"
 #include "VoxelAssetBuildMeshUpdate.h"
 
 #include "Animation/Skeleton.h"
@@ -224,11 +223,6 @@ namespace VoxelSkeletalMeshPublicationPrivate
 		OutReport = TEXT("Updated and saved: ") + Target.GetPathName();
 		return true;
 	}
-}
-
-bool FAssetCreator::UpdateSkeletalMesh(USkeletalMesh& InTarget, USkeletalMesh& InBuilt, FString& OutReport)
-{
-	return VoxelSkeletalMeshPublicationPrivate::Update(InTarget, InBuilt, [](USkeletalMesh& Mesh, FString& Error) { return FVoxelEditorAssetIO::Save(&Mesh, Error); }, OutReport);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

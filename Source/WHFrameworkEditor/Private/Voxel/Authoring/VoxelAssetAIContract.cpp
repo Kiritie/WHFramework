@@ -1,5 +1,7 @@
 #include "Voxel/Authoring/VoxelAssetAIContract.h"
 
+#include "Common/Asset/AssetDesignImages.h"
+
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -371,34 +373,37 @@ bool FVoxelAssetAIContract::ValidateJson(const TSharedPtr<FJsonValue>& InValue, 
 bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelAssetAIOptions& InOptions, const FString& InPrompt, FAIRequestInput& OutInput, FString& OutError)
 {
 	OutInput = FAIRequestInput();
-	if (InOptions.ReferenceImages.Num() > 4)
+	TArray<TSharedPtr<FJsonValue>> DesignDirections;
+	for (const auto& Direction : UE::WHFramework::AssetDesignImages::Directions<FVoxelAssetAISettings>)
 	{
-		OutError = TEXT("Up to four reference images are allowed, each at most 2 MiB.");
-		return false;
-	}
-	IImageWrapperModule* Images = InOptions.ReferenceImages.IsEmpty() ? nullptr : FModuleManager::LoadModulePtr<IImageWrapperModule>(TEXT("ImageWrapper"));
-	for (const FFilePath& File : InOptions.ReferenceImages)
-	{
-		const FString Extension = FPaths::GetExtension(File.FilePath).ToLower();
+		const FString Path = (InAsset.AISettings.*Direction.Path).FilePath.TrimStartAndEnd();
+		if (Path.IsEmpty())
+		{
+			continue;
+		}
+		IImageWrapperModule* Images = FModuleManager::LoadModulePtr<IImageWrapperModule>(TEXT("ImageWrapper"));
+		const FString Filename = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir(), Path);
+		const FString Extension = FPaths::GetExtension(Filename).ToLower();
 		const EImageFormat Format = Extension == TEXT("png") ? EImageFormat::PNG : (Extension == TEXT("jpg") || Extension == TEXT("jpeg")) ? EImageFormat::JPEG : EImageFormat::Invalid;
-		const int64 Size = IFileManager::Get().FileSize(*File.FilePath);
+		const int64 Size = IFileManager::Get().FileSize(*Filename);
 		if (!Images || Format == EImageFormat::Invalid || Size <= 0 || Size > 2 * 1024 * 1024)
 		{
-			OutError = TEXT("Reference images must be readable local PNG or JPEG files of at most 2 MiB each.");
+			OutError = FString::Printf(TEXT("The %s design image must be a readable PNG or JPEG file of at most 2 MiB."), Direction.Key);
 			return false;
 		}
 		FAIRequestImage Image;
-		Image.DisplayName = FPaths::GetCleanFilename(File.FilePath);
+		Image.DisplayName = FPaths::GetCleanFilename(Filename);
 		Image.MimeType = Format == EImageFormat::PNG ? TEXT("image/png") : TEXT("image/jpeg");
 		const TSharedPtr<IImageWrapper> Wrapper = Images->CreateImageWrapper(Format);
-		if (!FFileHelper::LoadFileToArray(Image.Bytes, *File.FilePath) || Image.Bytes.Num() > 2 * 1024 * 1024 ||
+		if (!FFileHelper::LoadFileToArray(Image.Bytes, *Filename) || Image.Bytes.Num() > 2 * 1024 * 1024 ||
 			!Wrapper.IsValid() || !Wrapper->SetCompressed(Image.Bytes.GetData(), Image.Bytes.Num()) ||
 			Wrapper->GetWidth() <= 0 || Wrapper->GetHeight() <= 0 || Wrapper->GetWidth() > 4096 || Wrapper->GetHeight() > 4096)
 		{
-			OutError = TEXT("A reference image could not be decoded or exceeds 4096 x 4096 pixels.");
+			OutError = FString::Printf(TEXT("The %s design image could not be decoded or exceeds 4096 x 4096 pixels."), Direction.Key);
 			return false;
 		}
 		OutInput.Images.Add(MoveTemp(Image));
+		DesignDirections.Add(MakeShared<FJsonValueString>(Direction.Key));
 	}
 	if (InOptions.Scope == EVoxelAssetAIScope::None || (InOptions.Scope != EVoxelAssetAIScope::Content && !InOptions.ScopeId.IsValid()))
 	{
@@ -520,15 +525,26 @@ bool FVoxelAssetAIContract::BuildInput(const UVoxelAsset& InAsset, const UVoxelA
 	}
 
 	ContextObject->SetBoolField(TEXT("HasExternalSkeleton"), !InAsset.Data.Skeleton.IsNull());
-	ContextObject->SetStringField(TEXT("OmittedData"), TEXT("Asset paths, reference images, material paths are omitted. Partial scopes omit unrelated cells, clips, poses, sockets and collision, rather than emptying the actual source. Selection scope includes only selected cell records and selected part/ancestor metadata, existing palettes and bone metadata. Do not overwrite omitted data."));
+	if (!DesignDirections.IsEmpty())
+	{
+		ContextObject->SetArrayField(TEXT("AttachedDesignImageDirections"), MoveTemp(DesignDirections));
+	}
+	ContextObject->SetStringField(TEXT("OmittedData"), TEXT("Asset, image and material paths are omitted. Partial scopes omit unrelated cells, clips, poses, sockets and collision, rather than emptying the actual source. Selection scope includes only selected cell records and selected part/ancestor metadata, existing palettes and bone metadata. Do not overwrite omitted data."));
 	FJsonSerializer::Serialize(ContextObject, TJsonWriterFactory<>::Create(&OutInput.ContextJson));
 	OutInput.FunctionName = TEXT("propose_content_edits");
 	OutInput.FunctionDescription = TEXT("Propose independently reviewable groups of typed edits to an editable voxel source. This creates a candidate only; the user accepts it locally.");
 	OutInput.ParametersSchemaJson = BuildSchema();
 	OutInput.Prompt = InPrompt;
-	OutInput.Instructions = TEXT("Produce editable voxel geometry, bones, or animation keyframes by calling the supplied function exactly once. Do not generate code, file paths, shell commands, game rules, damage, abilities, or asset loading instructions. Respect the provided scope and all locally locked parts, bones, clips, layers and palette. Layers are ordered; never remove or reorder a locked layer. CubicHermite tangents are derivatives per frame, rotation tangent components are Roll/Pitch/Yaw degrees per frame. Layer keys use rig-reference-relative additive composition, not an arbitrary identity delta. Keep stable GUIDs for existing objects; use new UUIDs for additions. Names are display labels. Group dependent operations together: creating a part and filling it is one group. Use FillBox and existing palettes for compact constructive geometry; per-cell coordinates are integers at the selected part's CellSizeCm. Preserve parent transforms and unrelated cells. FTransform fields are Rotation quaternion, Translation in cm, Scale3D; use unit quaternions and positive scale. SetKey Target is clip GUID and Secondary is bone GUID; Key.Frame is the frame. Box min/max are inclusive. RetimeClip Count is the new number of frames. Never change paths, unlock data, or replace an external skeleton. For external skeletons preserve every bone reference pose. Never claim a model is animated unless clips contain the required tracks. For Selection scope only change the selected part's cells at the original Selection coordinates; do not add parts, alter part transforms, create or edit palettes, or change bones. Local validation may reject the proposal; provide a concise summary and no claim of successful publication.");
+	OutInput.Instructions = TEXT("Produce editable voxel geometry, bones, or animation keyframes by calling the supplied function exactly once. Do not generate code, file paths, shell commands, game rules, damage, abilities, or asset loading instructions. Respect the provided scope and all locally locked parts, bones, clips, layers and palette. Layers are ordered; never remove or reorder a locked layer. CubicHermite tangents are derivatives per frame, rotation tangent components are Roll/Pitch/Yaw degrees per frame. Layer keys use rig-reference-relative additive composition, not an arbitrary identity delta. Keep stable GUIDs for existing objects; use new UUIDs for additions. Names are display labels. Group dependent operations together: creating a part and filling it is one group. Preserve parent transforms and unrelated cells. FTransform fields are Rotation quaternion, Translation in cm, Scale3D; use unit quaternions and positive scale. SetKey Target is clip GUID and Secondary is bone GUID; Key.Frame is the frame. Box min/max are inclusive. RetimeClip Count is the new number of frames. Never change paths, unlock data, or replace an external skeleton. For external skeletons preserve every bone reference pose. Never claim a model is animated unless clips contain the required tracks. For Selection scope only change the selected part's cells at the original Selection coordinates; do not add parts, alter part transforms, create or edit palettes, or change bones. Local validation may reject the proposal; provide a concise summary and no claim of successful publication.");
 	OutInput.Instructions += TEXT(" DrawLine uses Target as the part, Secondary as the palette, Minimum and Maximum as inclusive endpoints, and Count as brush width. MoveKeys and CopyKeys use Target as clip, Secondary as bone, Minimum.X and Maximum.X as inclusive frame bounds, and Count as the signed frame offset.");
-	OutInput.Instructions += TEXT(" Variable-size voxel parts use AddCuboid: Target is the part, Cuboid.MinimumCm and Cuboid.SizeCm specify the independent part-local position and positive X/Y/Z dimensions in centimeters, and Cuboid.Palette and Cuboid.Weights specify appearance and skinning. Cuboids must not overlap. Use large cuboids for continuous regions with identical material and weights, retaining smaller cuboids where the visible shape or appearance changes. PackPartCuboids converts an existing uniform-grid part without changing its occupied geometry, palette or weights. Do not mix legacy Cells and Cuboids in one part. Exact grid-selection scope cannot change Cuboids.");
+	if (!OutInput.Images.IsEmpty())
+	{
+		OutInput.Instructions += TEXT(" AttachedDesignImageDirections lists the viewing direction of each attached design image in attachment order.");
+	}
+	OutInput.Instructions += TEXT(" Follow the user's requested voxel mode. Fixed grid, uniform-grid voxels, 固定格子, and 固定尺寸体素 mean use fixed-size Cells. For a new or empty part, use SetPart with Part.bVariableSizeVoxels false and set Part.CellSizeCm to the requested cube edge in centimeters before filling it. Preserve the part's GUID, parent, transform, and other metadata. Use positive CellSizeCm between 0.125 and 25, and grid coordinates as integers at that cell size. FillBox uses inclusive grid endpoints. Do not change the cell size of an occupied part unless the user asks to.");
+	OutInput.Instructions += TEXT(" Variable-size voxels, cuboids, 可变长宽高, and 不等尺寸体素 mean use Cuboids. Use this mode for new geometry on a new or empty part when no mode is specified. AddCuboid works directly on an empty part. Target is the part; Cuboid.MinimumCm and Cuboid.SizeCm give its part-local position and independent positive X/Y/Z dimensions in centimeters. Use large non-overlapping cuboids, one per continuous solid where shape, material and weights allow.");
+	OutInput.Instructions += TEXT(" Preserve the representation of occupied parts unless the user requests conversion. PackPartCuboids converts occupied grid cells without changing their geometry, palette or weights. Do not mix Cells and Cuboids in one part. Exact grid-selection scope can only edit the original fixed-grid cell selection.");
+	OutInput.Instructions += TEXT(" Honor requested colors. When editing an existing part without a color request, match its nearby materials. For a new subject without a color request, choose colors appropriate to the described object and materials. Reuse a matching palette entry or use SetPalette to add a new entry with normalized linear RGBA values, then assign its GUID to the affected cells or cuboids. Preserve existing palette entries and unrelated materials unless the user asks to recolor them.");
 	OutInput.Instructions += TEXT(" EraseCuboidRegion and PaintCuboidRegion use Cuboid.MinimumCm and Cuboid.SizeCm as a part-local box; PaintCuboidRegion changes only occupied space to Cuboid.Palette while retaining skin weights. These operations split intersected voxels and preserve the unaffected volume.");
 	OutInput.Instructions += TEXT(" BindCuboidRegion replaces skin weights only inside the specified occupied box using Cuboid.Weights. Influences must reference existing bones, have positive finite weights, and sum to one.");
 	OutInput.Instructions += TEXT(" ReplaceCuboid identifies an existing voxel by its exact OriginalCuboidMinimumCm and replaces it with Cuboid; all resulting voxels must remain non-overlapping.");

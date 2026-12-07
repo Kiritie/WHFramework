@@ -1,12 +1,12 @@
 #pragma once
 
-#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetAuthoringPreviewScene.h"
 
 #include "CoreMinimal.h"
 #include "SEditorViewport.h"
 #include "UObject/StrongObjectPtr.h"
 #include "EditorViewportClient.h"
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoring.h"
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 
 class FAdvancedPreviewScene;

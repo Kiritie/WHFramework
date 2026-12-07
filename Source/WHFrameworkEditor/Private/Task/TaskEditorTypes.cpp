@@ -28,7 +28,7 @@ bool FTaskClassFilter::IsClassAllowed(UClass* InClass)
 // Commands
 void FTaskEditorCommands::RegisterCommands()
 {
-	UI_COMMAND(OpenTaskEditorWindow, "Task Editor", "Bring up TaskEditor window", EUserInterfaceActionType::Button, FInputChord());
+	UI_COMMAND(OpenTaskEditorWindow, "Task Editor", "Open the task graphs for the current world.", EUserInterfaceActionType::Button, FInputChord());
 }
 
 

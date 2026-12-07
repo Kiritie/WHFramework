@@ -6,9 +6,6 @@
 #include "Engine/World.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
-#include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
-#include "Scene/Object/Voxel/VoxelSceneObjectRegistry.h"
-#include "Voxel/Interaction/VoxelEditTransaction.h"
 #include "Voxel/Interaction/VoxelEditTransaction.h"
 #include "Voxel/Chunks/VoxelSectionKey.h"
 #include "Voxel/Runtime/VoxelRegistry.h"
@@ -26,7 +23,7 @@ TArray<uint16> FVoxelSceneEditing::GetValidStateExamples(const FVoxelRegistrySna
 	return Examples;
 }
 
-bool FVoxelSceneEditing::BuildSchema(const TArray<FPrimaryAssetId>& InAllowedTypes, FString& OutJson)
+bool FVoxelSceneEditing::BuildSchema(const TArray<FPrimaryAssetId>& InAllowedTypes, FString& OutJson, bool bIncludeObjects)
 {
 	auto Scalar = [](const TCHAR* InType)
 	{
@@ -51,13 +48,37 @@ bool FVoxelSceneEditing::BuildSchema(const TArray<FPrimaryAssetId>& InAllowedTyp
 	Cell->SetBoolField(TEXT("additionalProperties"), false);
 	const TSharedRef<FJsonObject> Cells = Scalar(TEXT("array"));
 	Cells->SetObjectField(TEXT("items"), Cell);
-	Cells->SetStringField(TEXT("description"), TEXT("Return at least one cell and no more than MaxCells cells."));
+	Cells->SetStringField(TEXT("description"), TEXT("Include only the changed cells, up to MaxCells."));
 	const TSharedRef<FJsonObject> RootProperties = MakeShared<FJsonObject>();
 	RootProperties->SetObjectField(TEXT("Summary"), Scalar(TEXT("string")));
 	RootProperties->SetObjectField(TEXT("Cells"), Cells);
 	const TSharedRef<FJsonObject> Schema = Scalar(TEXT("object"));
 	Schema->SetObjectField(TEXT("properties"), RootProperties);
-	Schema->SetArrayField(TEXT("required"), {MakeShared<FJsonValueString>(TEXT("Summary")), MakeShared<FJsonValueString>(TEXT("Cells"))});
+	TArray<TSharedPtr<FJsonValue>> Required{MakeShared<FJsonValueString>(TEXT("Summary")), MakeShared<FJsonValueString>(TEXT("Cells"))};
+	if (bIncludeObjects)
+	{
+		const TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> ObjectRequired;
+		for (const TCHAR* Field : {TEXT("Action"), TEXT("Id"), TEXT("Type")})
+		{
+			Fields->SetObjectField(Field, Scalar(TEXT("string")));
+			ObjectRequired.Add(MakeShared<FJsonValueString>(Field));
+		}
+		for (const TCHAR* Field : {TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("Yaw")})
+		{
+			Fields->SetObjectField(Field, Scalar(TEXT("integer")));
+			ObjectRequired.Add(MakeShared<FJsonValueString>(Field));
+		}
+		const TSharedRef<FJsonObject> Item = Scalar(TEXT("object"));
+		Item->SetObjectField(TEXT("properties"), Fields);
+		Item->SetArrayField(TEXT("required"), ObjectRequired);
+		Item->SetBoolField(TEXT("additionalProperties"), false);
+		const TSharedRef<FJsonObject> Objects = Scalar(TEXT("array"));
+		Objects->SetObjectField(TEXT("items"), Item);
+		RootProperties->SetObjectField(TEXT("Objects"), Objects);
+		Required.Add(MakeShared<FJsonValueString>(TEXT("Objects")));
+	}
+	Schema->SetArrayField(TEXT("required"), Required);
 	Schema->SetBoolField(TEXT("additionalProperties"), false);
 	OutJson.Reset();
 	return FJsonSerializer::Serialize(Schema, TJsonWriterFactory<>::Create(&OutJson));
@@ -230,13 +251,21 @@ bool FVoxelSceneEditing::BuildPlan(const FVoxelSceneEditContext& InContext, cons
 	if (!FVoxelSceneEditing::ValidateContext(InContext, InRegistry, Types, OutError)) return false;
 	TSharedPtr<FJsonObject> Root;
 	const TArray<TSharedPtr<FJsonValue>>* Cells = nullptr;
+	const bool bIncludeObjects = !InContext.ObjectContextJson.IsEmpty();
 	FString Summary;
 	if (InArguments.Len() > (4 * 1024 * 1024) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(InArguments), Root) || !Root.IsValid() ||
-		Root->Values.Num() != 2 || !Root->TryGetStringField(TEXT("Summary"), Summary) || Summary.Len() > 4096 ||
-		!Root->TryGetArrayField(TEXT("Cells"), Cells) || Cells->IsEmpty() || Cells->Num() > InContext.MaxCells)
+		Root->Values.Num() != (bIncludeObjects ? 3 : 2) || !Root->TryGetStringField(TEXT("Summary"), Summary) || Summary.Len() > 4096 ||
+		!Root->TryGetArrayField(TEXT("Cells"), Cells) || (!bIncludeObjects && Cells->IsEmpty()) || Cells->Num() > InContext.MaxCells)
 	{
 		OutError = TEXT("The scene proposal is malformed, empty or exceeds its limits.");
 		return false;
+	}
+	if (Cells->IsEmpty())
+	{
+		OutCells.Reset();
+		OutSummary = MoveTemp(Summary);
+		OutError.Reset();
+		return true;
 	}
 	TSet<FIntVector> Seen;
 	TArray<FVoxelCellEdit> Candidate;
@@ -321,7 +350,7 @@ bool FVoxelSceneEditing::BuildPlan(const FVoxelSceneEditContext& InContext, cons
 			return false;
 		}
 	}
-	if (Candidate.IsEmpty() || Candidate.Num() > InContext.MaxCells)
+	if ((!bIncludeObjects && Candidate.IsEmpty()) || Candidate.Num() > InContext.MaxCells)
 	{
 		OutError = TEXT("The validated scene edit is empty or exceeds the cell limit.");
 		return false;

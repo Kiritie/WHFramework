@@ -43,6 +43,7 @@ public:
 	bool Build(const TArray<UVoxelSceneObjectData*>& InDefinitions, FString& OutError);
 	void Reset();
 	const FVoxelSceneObjectDataRuntime* Find(const FPrimaryAssetId& InId) const;
+	const TMap<FPrimaryAssetId, FVoxelSceneObjectDataRuntime>& GetDefinitions() const { return Definitions; }
 	static bool HasSupport(const FVoxelSceneObjectDataRuntime& InDefinition, const FIntVector& InAnchor, uint8 InYaw, const FVoxelRegistrySnapshot& InBlocks, const FVoxelShapeRegistry& InShapes, TFunctionRef<bool(const FIntVector&, FVoxelBlockState&)> InRead, bool& OutReady);
 	static FIntVector Rotate(const FIntVector& InOffset, uint8 InYaw);
 	static int32 FindPartAtCell(const FVoxelSceneObjectDataRuntime& InDefinition, const FIntVector& InAnchor, uint8 InYaw, const FIntVector& InCell);

@@ -143,6 +143,7 @@ void UAbilityCharacterState_Death::OnPresentationEnter(UFiniteStateBase* Last, c
 {
 	Super::OnPresentationEnter(Last, State);
 	AAbilityCharacterBase* Character = GetAgent<AAbilityCharacterBase>();
+	Character->GetInteractionComponent()->SetInteractable(false);
 	Character->GetCharacterMovement()->Activate(true);
 	Character->GetCharacterMovement()->SetComponentTickEnabled(true);
 	if (DeathMontage && Character->GetMesh()->GetAnimInstance() && !IsDeathPresentationFinished())

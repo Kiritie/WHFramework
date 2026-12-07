@@ -72,6 +72,7 @@ void FWHFrameworkEditorStyle::FStyle::Initialize()
 
 	Set("AssetModifierEditor.OpenAssetModifierEditorWindow", new IMAGE_BRUSH_SVG(TEXT("Icon_AssetModifierEditor_40"), Icon40x40));
 	Set("AssetModifierEditor.OpenAssetCreatorWindow", new IMAGE_BRUSH_SVG(TEXT("Icon_AssetCreator_40"), Icon40x40));
+	Set("AssetModifierEditor.OpenImageGeneratorWindow", new FSlateBrush(*FAppStyle::GetBrush("ClassIcon.Texture2D")));
 	Set("VoxelAsset.IK", new FSlateVectorImageBrush(FPaths::EnginePluginsDir() / TEXT("Animation/IKRig/Content/Slate/IKRig.svg"), Icon16x16));
 	for (const TCHAR* Name : {TEXT("NewPart"), TEXT("NewBone"), TEXT("NewAnimation"), TEXT("Validate"), TEXT("Build"), TEXT("Import"), TEXT("Screenshot"), TEXT("Lighting"), TEXT("Focus"), TEXT("Relocate"), TEXT("Geometry")})
 	{

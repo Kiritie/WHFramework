@@ -2,23 +2,23 @@
 #include "Character/CharacterEditorSelectionDetails.h"
 
 #include "AdvancedPreviewScene.h"
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoring.h"
 #include "Async/Async.h"
-#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
-#include "Asset/Authoring/AssetAuthoringToolbar.h"
-#include "Asset/Authoring/AssetAuthoringWorkspace.h"
-#include "Asset/Authoring/AssetSourceTextureEditor.h"
-#include "Asset/Authoring/AssetAuthoringToolPanels.h"
-#include "Asset/Authoring/SAssetAnimationTimelinePanel.h"
-#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
-#include "Asset/Authoring/SAssetSourceImagePreview.h"
+#include "Common/Asset/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetAuthoringToolbar.h"
+#include "Common/Asset/AssetAuthoringWorkspace.h"
+#include "Common/Asset/AssetSourceTextureEditor.h"
+#include "Common/Asset/AssetAuthoringToolPanels.h"
+#include "Common/Asset/SAssetAnimationTimelinePanel.h"
+#include "Common/Asset/SAssetAuthoringDetailsPanel.h"
+#include "Common/Asset/SAssetSourceImagePreview.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterStartingTemplate.h"
+#include "Character/Asset/CharacterTemplate.h"
 #include "Character/CharacterGeometryTools.h"
 #include "Character/Asset/CharacterAssetEditorService.h"
-#include "Character/Asset/CharacterSourceGeometry.h"
-#include "Character/Asset/CharacterSkinWeightStroke.h"
+#include "Common/Asset/AssetMeshSourceGeometry.h"
+#include "Common/Asset/AssetSkinWeightStroke.h"
 #include "Character/Generation/SCharacterGenerationPanel.h"
 #include "Character/Outliner/SCharacterOutliner.h"
 #include "Components/MeshComponent.h"
@@ -140,14 +140,20 @@ namespace
 			}
 
 			Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, LastBuild)));
+			Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, GenerationSettings)));
+			Builder.HideCategory(TEXT("Design Images"));
 			Builder.HideCategory(TEXT("Source"));
+			if (Asset->Data.Bones.IsEmpty() && (Asset->Inputs.IsEmpty() || !Asset->GetSourceMesh()))
+			{
+				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, SourceIKRig)));
+			}
 			if (!Asset->Data.Materials.IsEmpty() || Asset->MaterialOverrides.IsEmpty())
 			{
 				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, MaterialOverrides)));
 			}
 			IDetailCategoryBuilder& Settings = Builder.EditCategory(TEXT("Asset"), LOCTEXT("AssetSettings", "Asset"), ECategoryPriority::Important);
 			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, Id)));
-			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, DisplayName)));
+			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName), UAssetBase::StaticClass()));
 			Builder.EditCategory(TEXT("Icon"), LOCTEXT("AssetIcon", "Icon"), ECategoryPriority::Important);
 			IDetailCategoryBuilder& Build = Builder.EditCategory(TEXT("Build"), LOCTEXT("AssetBuild", "Build"), ECategoryPriority::Important);
 			SAssetAuthoringDetailsPanel::AddLODSettings(Builder, Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, LOD)), &Build);
@@ -366,7 +372,7 @@ public:
 		const int32 SoloIndex = ResolveSoloPart(Source.Data, SoloPart);
 		const bool bShowMesh = bRigged || Source.Data.Faces.IsEmpty() || Source.Data.Faces.ContainsByPredicate([&Source, SoloIndex](const FCharacterSourceFace& Face)
 		{
-			return CharacterGeometry::IsPartVisible(Source.Data, Face.Part, SoloIndex);
+			return AssetMeshSourceGeometry::IsPartVisible(Source.Data, Face.Part, SoloIndex);
 		});
 		if (!bShowMesh && StaticMesh->GetStaticMesh())
 		{
@@ -418,6 +424,14 @@ public:
 		return true;
 	}
 
+	void ShowGeneratedModel(UStaticMesh* Preview)
+	{
+		Mesh->SetVisibility(false);
+		StaticMesh->SetStaticMesh(Preview);
+		StaticMesh->EmptyOverrideMaterials();
+		StaticMesh->SetVisibility(true);
+	}
+
 	void FocusContent()
 	{
 		const USkeletalMesh* Skeletal = GetMesh();
@@ -441,7 +455,7 @@ public:
 		{
 			const int32* Part = PartByMaterial.Find(Materials[Index].ImportedMaterialSlotName);
 			if (!Part) continue;
-			const bool bVisible = CharacterGeometry::IsPartVisible(Data, *Part, SoloIndex);
+			const bool bVisible = AssetMeshSourceGeometry::IsPartVisible(Data, *Part, SoloIndex);
 			bAnyVisible |= bVisible;
 			if (Mesh->IsMaterialSectionShown(Index, 0) != bVisible)
 			{
@@ -586,7 +600,8 @@ protected:
 					Overlay(TEXT("Skeleton"), LOCTEXT("ShowSkeleton", "Skeleton"), LOCTEXT("ShowSkeletonTip", "Show the skeleton and current selection."),
 						&SCharacterViewport::bShowSkeleton, FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.Skeleton")),
 					Overlay(TEXT("Collision"), LOCTEXT("ShowCollision", "Collision"), LOCTEXT("ShowCollisionTip", "Show collision, sockets and IK chains."), &SCharacterViewport::bShowCollision),
-					Overlay(TEXT("ShowWeights"), LOCTEXT("ShowWeights", "Show Weights"), LOCTEXT("ShowWeightsTip", "Display the selected bone’s skin weights in the reference pose."), &SCharacterViewport::bShowWeights), Solo);
+					Overlay(TEXT("ShowWeights"), LOCTEXT("ShowWeights", "Show Weights"), LOCTEXT("ShowWeightsTip", "Display the selected bone’s skin weights in the reference pose."), &SCharacterViewport::bShowWeights), Solo,
+					EAssetPreviewGrid::Character);
 			});
 	}
 
@@ -768,7 +783,13 @@ bool FCharacterEditor::Refresh(FString* OutPreviewError)
 	const double Frame = GetAnimationFrame();
 	const bool bPlaying = bPlayingAnimation;
 	FString Error;
-	const bool bPreviewReady = Viewport.IsValid() && Viewport->Refresh(*Source, Error, bSoloSelectedPart ? SelectedMeshPart : FGuid());
+	const bool bShowingGenerated = Viewport.IsValid() && GeneratedPreviewMesh.IsValid() && CanGenerateModel();
+	if (bShowingGenerated)
+	{
+		Viewport->ShowGeneratedModel(GeneratedPreviewMesh.Get());
+	}
+	const bool bPreviewReady = bShowingGenerated ||
+		(Viewport.IsValid() && Viewport->Refresh(*Source, Error, bSoloSelectedPart ? SelectedMeshPart : FGuid()));
 	if (!Error.IsEmpty()) Status = FText::FromString(Error);
 	if (OutPreviewError) *OutPreviewError = MoveTemp(Error);
 	RefreshSourcePanels();
@@ -807,7 +828,7 @@ void FCharacterEditor::RefreshSourcePanels()
 {
 	if (Outliner)
 	{
-		Outliner->Refresh(*Source);
+		Outliner->Refresh(*Source, GeneratedImport && CanGenerateModel() ? &GeneratedImport->Data : nullptr);
 	}
 	SelectMeshPart(SelectedMeshPart);
 	if (TimelinePanel) TimelinePanel->RefreshTracks();
@@ -936,36 +957,108 @@ void FCharacterEditor::Import(const FString& Filename)
 
 bool FCharacterEditor::CanGenerateModel() const
 {
-	return Source && Source->Data.Vertices.IsEmpty() && Source->Data.Corners.IsEmpty() && Source->Data.Faces.IsEmpty() &&
+	return Source && Source->Data.Bones.IsEmpty() && Source->Data.Animations.IsEmpty() && Source->AnimationFiles.IsEmpty() &&
 		!Source->Inputs.ContainsByPredicate([](const FVoxelAssetProduct& Input)
 		{
 			return Input.Kind == TEXT("SkeletalMesh") || Input.Kind == TEXT("StaticMesh");
 		});
 }
 
-bool FCharacterEditor::ImportGeneratedModel(const FString& Filename, FString& OutError)
+bool FCharacterEditor::PreviewGeneratedModel(const FString& Filename, const FCharacterGenerationSettings& Settings, FString& OutError)
 {
-	if (!CanGenerateModel())
+	if (!CanGenerateModel() || !Viewport)
 	{
-		OutError = LOCTEXT("GenerationNeedsEmptyMesh", "This character asset already contains a mesh. Open an empty character asset to import the generated model.").ToString();
+		OutError = LOCTEXT("GenerationNeedsUnriggedMesh", "Open a character without a skeleton or imported mesh references to preview the generated model.").ToString();
+		return false;
+	}
+	TUniquePtr<FCharacterPreparedImport> Prepared = MakeUnique<FCharacterPreparedImport>();
+	if (!FCharacterAssetEditorService::PrepareImport(*Source, Filename, *Prepared, OutError))
+	{
+		return false;
+	}
+	FBox3f Bounds(ForceInit);
+	for (const FCharacterSourceVertex& Vertex : Prepared->Data.Vertices)
+	{
+		Bounds += Vertex.Position;
+	}
+	const float Height = Bounds.GetSize().Z;
+	if (!Bounds.IsValid || !FMath::IsFinite(Height) || Height <= UE_SMALL_NUMBER)
+	{
+		OutError = LOCTEXT("InvalidGeneratedBounds", "The generated mesh must have a valid vertical size.").ToString();
+		return false;
+	}
+	float Scale = 1.f;
+	if (Settings.Size == ECharacterGenerationSize::TargetHeight)
+	{
+		if (!FMath::IsFinite(Settings.TargetHeightCm) || Settings.TargetHeightCm < 1.f)
+		{
+			OutError = LOCTEXT("InvalidGeneratedHeight", "The target height must be at least one centimeter.").ToString();
+			return false;
+		}
+		Scale = Settings.TargetHeightCm / Height;
+	}
+	if (Settings.Orientation == ECharacterGenerationOrientation::Default)
+	{
+		// Both Tripo sources produce a +X-facing native GLB in Unreal coordinates.
+		const FQuat4f Rotation(FVector3f::UpVector, UE_HALF_PI);
+		for (FCharacterSourceVertex& Vertex : Prepared->Data.Vertices)
+		{
+			Vertex.Position = Rotation.RotateVector(Vertex.Position);
+		}
+		for (FCharacterSourceCorner& Corner : Prepared->Data.Corners)
+		{
+			Corner.Normal = Rotation.RotateVector(Corner.Normal);
+			Corner.Tangent = Rotation.RotateVector(Corner.Tangent);
+		}
+	}
+	for (FCharacterSourceVertex& Vertex : Prepared->Data.Vertices)
+	{
+		Vertex.Position.Z -= Bounds.Min.Z;
+		Vertex.Position *= Scale;
+	}
+	TStrongObjectPtr<UCharacterAsset> PreviewSource(NewObject<UCharacterAsset>(GetTransientPackage(), NAME_None, RF_Transient));
+	PreviewSource->MaterialOverrides = Source->MaterialOverrides;
+	Swap(PreviewSource->Data, Prepared->Data);
+	UStaticMesh* Preview = FCharacterAssetEditorService::CreatePreviewStaticMesh(*PreviewSource, OutError);
+	Swap(PreviewSource->Data, Prepared->Data);
+	if (!Preview)
+	{
+		return false;
+	}
+	GeneratedImport = MoveTemp(Prepared);
+	GeneratedPreviewMesh.Reset(Preview);
+	Viewport->ShowGeneratedModel(Preview);
+	Viewport->FocusContent();
+	RefreshSourcePanels();
+	return true;
+}
+
+bool FCharacterEditor::ApplyGeneratedModel(FString& OutError)
+{
+	if (!GeneratedImport || !CanGenerateModel() || FCharacterAssetEditorService::HasLocalEdits(*Source))
+	{
+		OutError = LOCTEXT("GeneratedPreviewStale", "The character changed since this preview was made. Discard the preview.").ToString();
 		return false;
 	}
 	FString Report;
-	if (!FCharacterAssetEditorService::Import(*Source, Filename, Report))
+	if (!FCharacterAssetEditorService::ApplyImport(*Source, MoveTemp(*GeneratedImport), Report))
 	{
-		OutError = Report;
-		Status = FText::FromString(Report);
+		OutError = MoveTemp(Report);
 		return false;
 	}
-	Status = Report.IsEmpty() ? LOCTEXT("GeneratedModelImported", "Generated character model imported.") : FText::FromString(Report);
-	FString PreviewError;
-	if (!Refresh(&PreviewError))
+	DiscardGeneratedModel();
+	if (!Report.IsEmpty())
 	{
-		OutError = PreviewError.IsEmpty() ? LOCTEXT("GeneratedPreviewUnavailable", "The model imported, but the viewport could not display it.").ToString() : MoveTemp(PreviewError);
-		Status = FText::FromString(OutError);
-		return false;
+		Status = FText::FromString(Report);
 	}
 	return true;
+}
+
+void FCharacterEditor::DiscardGeneratedModel()
+{
+	GeneratedImport.Reset();
+	GeneratedPreviewMesh.Reset();
+	Refresh();
 }
 
 void FCharacterEditor::Build()
@@ -1122,7 +1215,7 @@ bool FCharacterEditor::BeginViewportInteraction(const FVector& Origin, const FVe
 		return false;
 	}
 	const int32 Index = static_cast<int32>(Bone - Source->Data.Bones.GetData());
-	WeightStroke = MakeUnique<FCharacterSkinWeightStroke>(Source->Data, Index, WeightRadius, WeightStrength, bErase);
+	WeightStroke = MakeUnique<FAssetSkinWeightStroke>(Source->Data, Index, WeightRadius, WeightStrength, bErase);
 	FCharacterSkinWeightHit Hit;
 	if (!WeightStroke->FindHit(Origin, Direction, Hit))
 	{
@@ -1215,7 +1308,7 @@ void FCharacterEditor::SelectMeshUnderCursor(const FVector& Origin, const FVecto
 			}
 		}
 		const int32 SoloPart = SCharacterViewport::ResolveSoloPart(Data, bSoloSelectedPart ? SelectedMeshPart : FGuid());
-		const FCharacterSkinWeightStroke Surface(Data, INDEX_NONE, 0.0, 0.0f, false, PreviewPositions, SoloPart);
+		const FAssetSkinWeightStroke Surface(Data, INDEX_NONE, 0.0, 0.0f, false, PreviewPositions, SoloPart);
 		Surface.FindHit(Origin, Direction, Hit);
 	}
 	const FGuid Id = Data.Parts.IsValidIndex(Hit.Part) ? Data.Parts[Hit.Part].Id : FGuid();
@@ -1241,7 +1334,7 @@ void FCharacterEditor::ContinueViewportInteraction(const FVector& Origin, const 
 
 void FCharacterEditor::EndViewportInteraction(bool bCancel)
 {
-	TUniquePtr<FCharacterSkinWeightStroke> Stroke = MoveTemp(WeightStroke);
+	TUniquePtr<FAssetSkinWeightStroke> Stroke = MoveTemp(WeightStroke);
 	if (bCancel || !Stroke || Stroke->GetWeights().IsEmpty())
 	{
 		return;
@@ -1264,7 +1357,7 @@ void FCharacterEditor::DrawViewportOverlay(FPrimitiveDrawInterface& Draw) const
 	const bool bAnimationSelected = GetActiveAnimation() != nullptr;
 	if (Viewport->ShowsGrid())
 	{
-		AssetAuthoringPreviewScene::DrawGrid(Draw);
+		AssetAuthoringPreviewScene::DrawGrid(Draw, EAssetPreviewGrid::Character);
 	}
 	if (SelectedMeshBounds.IsValid && !bAnimationSelected)
 	{
@@ -1367,7 +1460,7 @@ void FCharacterEditor::RefreshViewportWeights()
 		VisibleVertices.Init(false, Data.Vertices.Num());
 		for (const FCharacterSourceFace& Face : Data.Faces)
 		{
-			if (CharacterGeometry::IsPartVisible(Data, Face.Part, Solo))
+			if (AssetMeshSourceGeometry::IsPartVisible(Data, Face.Part, Solo))
 			{
 				for (int32 CornerIndex : {Face.Corners.X, Face.Corners.Y, Face.Corners.Z})
 				{
@@ -2314,7 +2407,7 @@ void FCharacterEditor::ExtendToolbar(FToolBarBuilder& Builder)
 		case ESection::Build:
 			SectionBuilder.AddToolBarButton(Action(&FCharacterEditor::Validate), NAME_None, LOCTEXT("Validate", "Validate"),
 				LOCTEXT("ValidateTip", "Validate the current source data."), Icon(TEXT("VoxelAsset.Validate")));
-			if (!Source->IsA<UCharacterStartingTemplate>())
+			if (!Source->IsA<UCharacterTemplate>())
 			{
 				SectionBuilder.AddToolBarButton(Action(&FCharacterEditor::Build), NAME_None, LOCTEXT("BuildAsset", "Build"),
 					LOCTEXT("BuildTip", "Build UE skeletal assets from the current source."), Icon(TEXT("VoxelAsset.Build")));
@@ -2413,19 +2506,36 @@ TSharedRef<SDockTab> FCharacterEditor::SpawnTab(FName Tab)
 		{
 			const TWeakPtr<FCharacterEditor> WeakEditor = SharedThis(this);
 			SAssignNew(GenerationPanel, SCharacterGenerationPanel)
+				.SourceAsset(Source)
 				.CanGenerate([WeakEditor]
 				{
 					const TSharedPtr<FCharacterEditor> Editor = WeakEditor.Pin();
 					return Editor && Editor->CanGenerateModel();
 				})
-				.ImportModel([WeakEditor](const FString& Filename, FString& OutError)
+				.PreviewModel([WeakEditor](const FString& Filename, const FCharacterGenerationSettings& Settings, FString& OutError)
 				{
 					if (const TSharedPtr<FCharacterEditor> Editor = WeakEditor.Pin())
 					{
-						return Editor->ImportGeneratedModel(Filename, OutError);
+						return Editor->PreviewGeneratedModel(Filename, Settings, OutError);
 					}
 					OutError = LOCTEXT("GenerationEditorClosed", "The Character Editor is closed.").ToString();
 					return false;
+				})
+				.ApplyModel([WeakEditor](FString& OutError)
+				{
+					if (const TSharedPtr<FCharacterEditor> Editor = WeakEditor.Pin())
+					{
+						return Editor->ApplyGeneratedModel(OutError);
+					}
+					OutError = LOCTEXT("GenerationEditorClosed", "The Character Editor is closed.").ToString();
+					return false;
+				})
+				.DiscardModel([WeakEditor]
+				{
+					if (const TSharedPtr<FCharacterEditor> Editor = WeakEditor.Pin())
+					{
+						Editor->DiscardGeneratedModel();
+					}
 				});
 		}
 		return SNew(SDockTab)[GenerationPanel.ToSharedRef()];

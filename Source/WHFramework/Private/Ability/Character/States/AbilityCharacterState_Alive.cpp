@@ -2,6 +2,7 @@
 #include "Ability/Character/AbilityCharacterBase.h"
 #include "AI/Base/AIControllerBase.h"
 #include "Character/Components/CharacterMovementComponentBase.h"
+#include "Common/Interaction/InteractionComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "FSM/Components/FSMComponent.h"
@@ -46,6 +47,7 @@ void UAbilityCharacterState_Alive::OnPresentationEnter(UFiniteStateBase* Last, c
     if (AAbilityCharacterBase* Character = GetAgent<AAbilityCharacterBase>())
     {
         Character->Execute_SetActorVisible(Character, true);
+        Character->GetInteractionComponent()->SetInteractable(true);
         TryResumeMovement();
     }
 }

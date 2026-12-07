@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Animation/Authoring/AnimationAuthoringTypes.h"
+#include "Common/Animation/AnimationAuthoringTypes.h"
 #include "Engine/Texture.h"
 #include "CharacterEditorSelectionDetails.generated.h"
 

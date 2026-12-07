@@ -18,7 +18,7 @@ uint32 UWidgetThemeFactory::GetMenuCategories() const
 
 FText UWidgetThemeFactory::GetDisplayName() const
 {
-	return NSLOCTEXT("WidgetTheme", "ThemeAsset", "Theme Asset");
+	return NSLOCTEXT("WidgetTheme", "ThemeAsset", "Widget Theme");
 }
 
 UObject* UWidgetThemeFactory::FactoryCreateNew(UClass* Class, UObject* InParent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)

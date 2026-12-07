@@ -4,7 +4,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Character/Asset/CharacterAssetEditorService.h"
-#include "Character/Asset/CharacterSourceGeometry.h"
+#include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Engine/StaticMesh.h"
 #include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
@@ -24,10 +24,13 @@ namespace
 		return FBase64::Decode(TEXT("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC"), PNG);
 	}
 
-	bool WriteCharacterGLTFFixture(const FString& Filename, const FString& Sidecar = FString())
+	bool WriteCharacterGLTFFixture(const FString& Filename, const FString& Sidecar = FString(), bool bPurpleBaseColor = false)
 	{
 		TArray<uint8> PNG;
-		if (!ReadCharacterFixturePNG(PNG))
+		const bool bReadImage = bPurpleBaseColor
+			? FBase64::Decode(TEXT("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAACHSURBVHhe7dChAQAACIAwT/dz7bwAYYXI7N6ZDYNNAxhsGsBg0wAGmwYw2DSAwaYBDDYNYLBpAINNAxhsGsBg0wAGmwYw2DSAwaYBDDYNYLBpAINNAxhsGsBg0wAGmwYw2DSAwaYBDDYNYLBpAINNAxhsGsBg0wAGmwYw2DSAwaYBDDYNYLB5glriwvpShr8AAAAASUVORK5CYII="), PNG)
+			: ReadCharacterFixturePNG(PNG);
+		if (!bReadImage)
 		{
 			return false;
 		}
@@ -88,6 +91,40 @@ namespace
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterPurpleBaseColorImportTest, "WHFramework.Character.Asset.PurpleBaseColorImport",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCharacterPurpleBaseColorImportTest::RunTest(const FString& Parameters)
+{
+	const FGuid Id = FGuid::NewGuid();
+	const FString Filename = FPaths::ProjectSavedDir() / TEXT("Automation") / (TEXT("CharacterPurple_") + Id.ToString(EGuidFormats::Digits) + TEXT(".glb"));
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(Filename), true);
+	ON_SCOPE_EXIT { IFileManager::Get().Delete(*Filename); };
+	if (!TestTrue(TEXT("Write purple base color fixture"), WriteCharacterGLTFFixture(Filename, FString(), true)))
+	{
+		return false;
+	}
+	UPackage* Package = CreatePackage(*(TEXT("/Game/Developers/Temp/CA_Purple_") + Id.ToString(EGuidFormats::Digits)));
+	TStrongObjectPtr<UCharacterAsset> Source(NewObject<UCharacterAsset>(Package, TEXT("CA_Purple"), RF_Transient | RF_Transactional));
+	Source->Id = Id;
+	ON_SCOPE_EXIT { Package->SetDirtyFlag(false); };
+	FString Error;
+	if (!FCharacterAssetEditorService::Import(*Source, Filename, Error))
+	{
+		AddError(Error);
+		return false;
+	}
+	if (!TestTrue(TEXT("Base color texture imported"), Source->Data.Materials.Num() == 1 &&
+		Source->Data.Textures.IsValidIndex(Source->Data.Materials[0].BaseColorTexture)))
+	{
+		return false;
+	}
+	const FCharacterSourceTexture& Texture = Source->Data.Textures[Source->Data.Materials[0].BaseColorTexture];
+	TestTrue(TEXT("Base color remains sRGB"), Texture.bSRGB);
+	TestEqual(TEXT("Base color is not treated as a normal map"), Texture.Compression.GetValue(), TC_Default);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterGLBImportTest, "WHFramework.Character.Asset.UnriggedTexturedGLB",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -103,8 +140,8 @@ bool FCharacterGLBImportTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	ON_SCOPE_EXIT { IFileManager::Get().Delete(*Filename); };
-	const FString PackageName = TEXT("/Game/__ExternalAsset__/Temp/CA_Fixture_") + Suffix;
-	const FString ImportDirectory = FPaths::ProjectContentDir() / TEXT("__ExternalAsset__/Temp/Character");
+	const FString PackageName = TEXT("/Game/Developers/Temp/CA_Fixture_") + Suffix;
+	const FString ImportDirectory = FPaths::ProjectContentDir() / TEXT("Developers/Temp/Character");
 	TArray<FString> PackagesBefore;
 	IFileManager::Get().FindFilesRecursive(PackagesBefore, *ImportDirectory, TEXT("*.uasset"), true, false, false);
 	PackagesBefore.Sort();
@@ -176,7 +213,7 @@ bool FCharacterGLTFImportTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	const FString PackageName = TEXT("/Game/__ExternalAsset__/Temp/CA_GLTF_") + Suffix;
+	const FString PackageName = TEXT("/Game/Developers/Temp/CA_GLTF_") + Suffix;
 	UPackage* Package = CreatePackage(*PackageName);
 	TStrongObjectPtr<UCharacterAsset> Source(NewObject<UCharacterAsset>(Package, TEXT("CA_GLTF"), RF_Transient | RF_Transactional));
 	Source->Id = Id;
@@ -268,7 +305,7 @@ bool FCharacterOBJImportTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	const FString PackageName = TEXT("/Game/__ExternalAsset__/Temp/CA_OBJ_") + Suffix;
+	const FString PackageName = TEXT("/Game/Developers/Temp/CA_OBJ_") + Suffix;
 	UPackage* Package = CreatePackage(*PackageName);
 	TStrongObjectPtr<UCharacterAsset> Source(NewObject<UCharacterAsset>(Package, TEXT("CA_OBJ"), RF_Transient | RF_Transactional));
 	Source->Id = Id;

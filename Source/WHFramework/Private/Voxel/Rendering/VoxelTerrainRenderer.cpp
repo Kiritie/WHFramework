@@ -3496,7 +3496,7 @@ void FVoxelTerrainRendererState::AdvanceRootPreparations(const double InDeadline
 			for (const auto& Atom : Pending.Resources->Atoms)
 			{
 				if (Atom->Evidence.Owner.Kind != EVoxelFineOwnerKind::F0 && Atom->Evidence.Owner.Kind != EVoxelFineOwnerKind::F1Plus) continue;
-				FinePriority = FVoxelTerrainWorkSelection::Promote(FinePriority, Module.GetSectionMovementPriority(Atom->Section, Priority));
+				FinePriority = FVoxelTerrainWorkSelection::Promote(FinePriority, Module.GetSectionUpdatePriority(Atom->Section, Priority));
 			}
 			if (FinePriority.SourceStableKey.IsValid()) Priority = FinePriority;
 		}

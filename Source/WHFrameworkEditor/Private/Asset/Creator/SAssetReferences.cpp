@@ -1,6 +1,6 @@
 #include "Asset/Creator/SAssetReferences.h"
 
-#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
+#include "Common/Asset/SAssetAuthoringDetailsPanel.h"
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "Asset/Creator/AssetCreator.h"
 #include "Asset/Creator/AssetPublicationRecord.h"

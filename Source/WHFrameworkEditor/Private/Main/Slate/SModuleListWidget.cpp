@@ -326,6 +326,9 @@ void SModuleListWidget::OnCreate()
 		]
 	];
 
+	const UModuleEditorSettings* Settings = GetDefault<UModuleEditorSettings>();
+	bDefaults = Settings->bDefaultIsDefaults;
+	bEditing = Settings->bDefaultIsEditing;
 	GConfig->GetBool(TEXT("/Script/WHFrameworkEditor.ModuleEditorSettings"), TEXT("bDefaults"), bDefaults, GModuleEditorIni);
 	GConfig->GetBool(TEXT("/Script/WHFrameworkEditor.ModuleEditorSettings"), TEXT("bEditing"), bEditing, GModuleEditorIni);
 }

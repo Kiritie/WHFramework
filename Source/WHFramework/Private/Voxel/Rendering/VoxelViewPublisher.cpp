@@ -696,7 +696,7 @@ FVoxelViewPublisher::FGroupPriority FVoxelViewPublisher::BoundsPriority(const TC
 		}
 		if (InStage == 0 && BestForBounds.Service.SourceStableKey.IsValid())
 		{
-			BestForBounds.Service = Module.GetFineMovementPriority(Bounds, BestForBounds.Service);
+			BestForBounds.Service = Module.GetFineUpdatePriority(Bounds, BestForBounds.Service);
 			BestForBounds.SourcePriority = BestForBounds.Service.SourcePriority;
 			BestForBounds.DistanceScore = BestForBounds.Service.DistanceCells;
 			BestForBounds.ObserverDistance = FMath::Square(BestForBounds.DistanceScore * CellSize);

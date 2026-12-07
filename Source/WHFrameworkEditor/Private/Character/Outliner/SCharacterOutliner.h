@@ -8,6 +8,7 @@
 class UCharacterAsset;
 class SAssetAuthoringOutliner;
 struct FAssetSourceTexture;
+struct FCharacterSourceData;
 
 enum class ECharacterOutlinerAttachment : uint8
 {
@@ -73,7 +74,7 @@ public:
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs);
-	void Refresh(const UCharacterAsset& InSource);
+	void Refresh(const UCharacterAsset& InSource, const FCharacterSourceData* InPreview = nullptr);
 	void SelectReferenceImage(int32 InIndex);
 	void SelectAnimationClip(FGuid Id);
 	void SelectBoneInTree(FName Name);
@@ -110,8 +111,8 @@ private:
 	using FItemPtr = TSharedPtr<FItem>;
 
 	FItemPtr AddItem(TArray<FItemPtr>& OutItems, EItem InType, FString InKey, const FText& InLabel);
-	void AddMeshes(const FItemPtr& Group);
-	void AddBones(const FItemPtr& Group);
+	void AddMeshes(const FItemPtr& Group, const FCharacterSourceData& Data);
+	void AddBones(const FItemPtr& Group, const FCharacterSourceData& Data);
 	void AddImage(const FAssetSourceTexture& Image, int32 Index, EItem InType, const FItemPtr& Group);
 	static TOptional<FCharacterOutlinerItemKey> GetItemKey(const FItem& Item);
 	TSharedRef<ITableRow> MakeRow(FItemPtr Item, const TSharedRef<STableViewBase>& Owner);
@@ -121,6 +122,7 @@ private:
 	void RevealItem(const FString& Key, const FString& GroupKey, ESelectInfo::Type Selection, TConstArrayView<FString> Ancestors = {});
 
 	const UCharacterAsset* Source = nullptr;
+	const FCharacterSourceData* Preview = nullptr;
 	TArray<FItemPtr> Roots;
 	TMap<FString, FItemPtr> Items;
 	TMap<FString, bool> ExpandedItems;

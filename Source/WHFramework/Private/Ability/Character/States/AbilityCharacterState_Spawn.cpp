@@ -99,6 +99,7 @@ void UAbilityCharacterState_Spawn::OnPresentationEnter(UFiniteStateBase* Last, c
     Super::OnPresentationEnter(Last, State);
     if (AAbilityCharacterBase* Character = GetAgent<AAbilityCharacterBase>())
     {
+        Character->GetInteractionComponent()->SetInteractable(false);
         Character->GetCharacterMovement()->StopMovementImmediately();
         Character->GetCharacterMovement()->DisableMovement();
         Character->GetCharacterMovement()->Deactivate();

@@ -806,15 +806,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FThemeFolderTest, "WHFramework.WidgetTheme.Edit
 								 EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FThemeFolderTest::RunTest(const FString& Parameters)
 {
-	UWidgetThemeEditorSettings* Settings = GetMutableDefault<UWidgetThemeEditorSettings>();
+	UWidgetThemeEditorPreferences* Settings = GetMutableDefault<UWidgetThemeEditorPreferences>();
 	const bool bOriginalHide = Settings->bHideExternalAssetFolders;
 	ON_SCOPE_EXIT
 	{
 		Settings->bHideExternalAssetFolders = bOriginalHide;
-		UWidgetThemeEditorSettings::ApplyFolderVisibility();
+		UWidgetThemeEditorPreferences::ApplyFolderVisibility();
 	};
 	Settings->bHideExternalAssetFolders = true;
-	UWidgetThemeEditorSettings::ApplyFolderVisibility();
+	UWidgetThemeEditorPreferences::ApplyFolderVisibility();
 	auto Visibility = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get().GetFolderPermissionList();
 	for (const FString& StyleRoot : FWidgetThemeEditorService::GetCreationRoots())
 	{
@@ -827,7 +827,7 @@ bool FThemeFolderTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Imported UI resources visible"), Visibility->PassesStartsWithFilter(TEXT("/Game/UI")));
 	TestTrue(TEXT("Similar sibling folder remains visible"), Visibility->PassesStartsWithFilter(TEXT("/Game/__ExternalAsset__Other")));
 	Settings->bHideExternalAssetFolders = false;
-	UWidgetThemeEditorSettings::ApplyFolderVisibility();
+	UWidgetThemeEditorPreferences::ApplyFolderVisibility();
 	TestTrue(TEXT("Explicit show restores the external root"), Visibility->PassesStartsWithFilter(TEXT("/Game/__ExternalAsset__")));
 	return true;
 }
@@ -876,12 +876,12 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FThemeTreeAndLayoutTest, "WHFramework.WidgetThe
 bool FThemeTreeAndLayoutTest::RunTest(const FString& Parameters)
 {
 	using namespace WidgetThemeEditorTests;
-	TGuardValue<bool> PrefixDisplayGuard(GetMutableDefault<UWidgetThemeEditorSettings>()->bShowStyleTagPrefix, false);
-	TestEqual(TEXT("Type root labels hide the shared UI.Style prefix"), UWidgetThemeEditorSettings::GetStyleTagDisplayName(WidgetStyleTags::Button).ToString(), FString(TEXT("Button")));
+	TGuardValue<bool> PrefixDisplayGuard(GetMutableDefault<UWidgetThemeEditorPreferences>()->bShowStyleTagPrefix, false);
+	TestEqual(TEXT("Type root labels hide the shared UI.Style prefix"), UWidgetThemeEditorPreferences::GetStyleTagDisplayName(WidgetStyleTags::Button).ToString(), FString(TEXT("Button")));
 	TestTrue(TEXT("Hidden display prefixes leave the actual Tag identity intact"), WidgetStyleTags::Button.GetTag().ToString().StartsWith(TEXT("UI.Style.")));
-	GetMutableDefault<UWidgetThemeEditorSettings>()->bShowStyleTagPrefix = true;
-	TestEqual(TEXT("The display preference can reveal the complete Tag"), UWidgetThemeEditorSettings::GetStyleTagDisplayName(WidgetStyleTags::Button).ToString(), WidgetStyleTags::Button.GetTag().ToString());
-	GetMutableDefault<UWidgetThemeEditorSettings>()->bShowStyleTagPrefix = false;
+	GetMutableDefault<UWidgetThemeEditorPreferences>()->bShowStyleTagPrefix = true;
+	TestEqual(TEXT("The display preference can reveal the complete Tag"), UWidgetThemeEditorPreferences::GetStyleTagDisplayName(WidgetStyleTags::Button).ToString(), WidgetStyleTags::Button.GetTag().ToString());
+	GetMutableDefault<UWidgetThemeEditorPreferences>()->bShowStyleTagPrefix = false;
 	FFixture Fixture;
 	FString Error;
 	UWidgetTheme* Owner = Fixture.Theme(TEXT("DA_TreeOwner"));

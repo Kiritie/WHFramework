@@ -56,10 +56,9 @@ class WHFRAMEWORKEDITOR_API UModuleEditorSettings : public UObject
 public:
 	UModuleEditorSettings();
 
-public:
-	UPROPERTY(Config, EditAnywhere, Category = "List")
+	UPROPERTY(Config, EditAnywhere, Category = "Module List", meta = (DisplayName = "Show Defaults Initially"))
 	bool bDefaultIsDefaults;
 
-	UPROPERTY(Config, EditAnywhere, Category = "List")
+	UPROPERTY(Config, EditAnywhere, Category = "Module List", meta = (DisplayName = "Enable Editing Initially"))
 	bool bDefaultIsEditing;
 };

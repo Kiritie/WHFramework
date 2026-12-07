@@ -589,7 +589,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 			CapturedSections.Add(Key);
 			auto& Candidate = Candidates.AddDefaulted_GetRef();
 			Candidate.Index = Operations.Add({Key, true});
-			Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
+			Candidate.Priority = Module.GetSectionUpdatePriority(Key, Demand->ServicePriority);
 			Candidate.FirstQueuedSeconds = Body->QueuedAt;
 			Candidate.Sequence = Body->QueueSerial;
 			Candidate.EstimatedMicroseconds = StepCostMicroseconds;
@@ -603,7 +603,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, false});
-		Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
+		Candidate.Priority = Module.GetSectionUpdatePriority(Key, Demand->ServicePriority);
 		Candidate.FirstQueuedSeconds = Body && Body->RequestedStamp == Stamp ? Body->QueuedAt : QueuedAt;
 		Candidate.Sequence = Data->Stamp.Token;
 		Candidate.EstimatedMicroseconds = StepCostMicroseconds;
@@ -684,7 +684,7 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 		CapturedSections.Add(Key);
 		auto& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Operations.Add({Key, !bGenerate});
-		if (Demand) Candidate.Priority = Module.GetSectionMovementPriority(Key, Demand->ServicePriority);
+		if (Demand) Candidate.Priority = Module.GetSectionUpdatePriority(Key, Demand->ServicePriority);
 		else if (bGenerate) Candidate.Priority = {EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 		else Candidate.Priority = {EVoxelTerrainServiceBand::P6, 0.0, 0.0, MAX_int32, OwnerId};
 		Candidate.FirstQueuedSeconds = Body->QueuedAt;
@@ -694,6 +694,19 @@ void FVoxelCollisionPresenter::Tick(const TMap<FIntVector, FVoxelExactDemand>& I
 	};
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionCollectCandidates);
+		Module.VisitRecentSectionEdits([&](const FIntVector& Key)
+		{
+			if (FPlatformTime::Seconds() >= CollectionDeadline) return false;
+			if (auto* Body = FindBody(Key); Body && Body->GroupAnchor)
+			{
+				AddBodyCandidate(FindBody(Body->GroupAnchor.GetValue()));
+			}
+			else
+			{
+				AddDemandCandidate(Key);
+			}
+			return true;
+		});
 		Module.VisitMovementSections([&](const FIntVector& Key)
 		{
 			if (FPlatformTime::Seconds() >= CollectionDeadline) return;
@@ -946,6 +959,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 				InBody.bHasFailure = false;
 				InBody.RequestedStamp = {};
 				InBody.InstalledStamp = {};
+				InBody.InstalledOverlayVersion.Reset();
 				InBody.bInstalledFromFineGeometry = false;
 				InBody.Receipt = {};
 				InBody.QueuedAt = FPlatformTime::Seconds();
@@ -1025,7 +1039,7 @@ void FVoxelCollisionPresenter::AdvanceBody(const FIntVector& InSection, FBodyRec
 	}
 	const auto* CurrentDemand = FindCollisionDemand(InSection, Module.GetCurrentInterest().Exact);
 	const FVoxelTerrainServicePriority ServicePriority = CurrentDemand &&
-		(CurrentDemand->bCollision || CurrentDemand->bWarmupCollision) ? Module.GetSectionMovementPriority(InSection, CurrentDemand->ServicePriority) :
+		(CurrentDemand->bCollision || CurrentDemand->bWarmupCollision) ? Module.GetSectionUpdatePriority(InSection, CurrentDemand->ServicePriority) :
 		FVoxelTerrainServicePriority{EVoxelTerrainServiceBand::P2, 0.0, 0.0, 0, OwnerId};
 	const auto Retirement = Module.GetPhysicsRetirement();
 	if (!InBody.PreparingComponent->BeginDetachedCook(Scheduler, Consumer, InBody.PreparingLease,
@@ -1383,7 +1397,7 @@ void FVoxelCollisionPresenter::RequestCollision(const FIntVector& InSection, con
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_CollisionRequest);
 	FVoxelExactDemand Demand = InPlannedDemand;
-	Demand.ServicePriority = Module.GetSectionMovementPriority(InSection, Demand.ServicePriority);
+	Demand.ServicePriority = Module.GetSectionUpdatePriority(InSection, Demand.ServicePriority);
 	const auto* Data = Module.GetRuntime()->FindSection(InSection);
 	const bool bCanUseEarlyFineGeometry = UsesClientFineGeometry(Module);
 	if (!IsCollisionSectionCurrent(Data, bCanUseEarlyFineGeometry)) return;

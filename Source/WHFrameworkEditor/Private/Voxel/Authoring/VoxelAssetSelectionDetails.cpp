@@ -1,6 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetSelectionDetails.h"
 
-#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
+#include "Common/Asset/SAssetAuthoringDetailsPanel.h"
 #include "Async/Async.h"
 #include "DetailWidgetRow.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"

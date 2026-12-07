@@ -1,7 +1,7 @@
 #include "Character/CharacterEditor.h"
 
 #include "Animation/AnimSequence.h"
-#include "Asset/Authoring/AssetSourceTextureEditor.h"
+#include "Common/Asset/AssetSourceTextureEditor.h"
 #include "AssetExportTask.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Character/Asset/CharacterAssetEditorService.h"

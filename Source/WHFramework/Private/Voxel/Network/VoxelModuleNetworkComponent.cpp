@@ -344,7 +344,8 @@ bool UVoxelModuleNetworkComponent::IsSessionReady() const
 
 void UVoxelModuleNetworkComponent::SetAuthorizedObserver(
 	AActor* InObserver,
-	const bool bInAllowBuild)
+	const bool bInAllowBuild,
+	const bool bInRegisterStreamingSource)
 {
 	if (AuthorizedObserver.Get() != InObserver || bObserverCanBuild != bInAllowBuild)
 	{
@@ -355,6 +356,12 @@ void UVoxelModuleNetworkComponent::SetAuthorizedObserver(
 	}
 	AuthorizedObserver = InObserver;
 	bObserverCanBuild = bInAllowBuild;
+	bRegisterObserverStreamingSource = bInRegisterStreamingSource;
+	if (!bRegisterObserverStreamingSource && SourceId.IsValid())
+	{
+		if (UVoxelModule* VoxelModule = Module.Get()) VoxelModule->UnregisterSource(SourceId);
+		SourceId.Invalidate();
+	}
 }
 
 AActor* UVoxelModuleNetworkComponent::GetAuthorizedObserver() const
@@ -1667,6 +1674,7 @@ if (bInServer && InMessage.Kind == EVoxelMessage::RepresentationRequest)
 
 void UVoxelModuleNetworkComponent::RefreshInterest(const double InNow)
 {
+	if (!bRegisterObserverStreamingSource) return;
 	auto* VoxelModule = Module.Get();
 	auto* Observer = GetAuthorizedObserver();
 	if (!VoxelModule || !Observer || !VoxelModule->IsReady()) return;

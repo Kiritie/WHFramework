@@ -427,6 +427,12 @@ void UVoxelAgentComponent::BeginBreak()
 	LastPulse = -10.0;
 }
 
+const FVoxelBreakProgress* UVoxelAgentComponent::GetBreakProgress() const
+{
+	return bHeld && bBreakActive && BreakProgress.AssetId.IsValid() && BreakProgress.DurationMilliseconds > 0
+		? &BreakProgress : nullptr;
+}
+
 void UVoxelAgentComponent::EndBreak()
 {
 	bHeld = false;
@@ -1009,6 +1015,17 @@ void UVoxelAgentComponent::TickComponent(
 
 			bBreakActive =
 				true;
+			BreakProgress = {};
+			const UVoxelModule* Terrain = Module.Get();
+			FVoxelBlockState Block;
+			if (Terrain && Terrain->GetRuntime()->TryGetBlock(BreakTarget, Block))
+			{
+				const FVoxelRuntimeDefinition* Definition = Terrain->GetRegistry()->Find(Block.TypeId);
+				if (Definition && Definition->bBreakable)
+				{
+					BreakProgress = {Definition->AssetID, Now, Definition->BreakMilliseconds};
+				}
+			}
 		}
 
 		if (!Send(

@@ -11,6 +11,9 @@ struct FVoxelAssetSettingsFields
 	UPROPERTY(EditAnywhere, Category = "Build")
 	FVoxelAssetLOD LOD;
 
+	UPROPERTY(EditAnywhere, Category = "Animation", meta = (AllowedClasses = "/Script/IKRig.IKRigDefinition", DisplayName = "SourceIKRig"))
+	FSoftObjectPath SourceIKRig;
+
 	UPROPERTY(EditAnywhere, Category = "Build")
 	bool bStaticFoliageWind = false;
 };

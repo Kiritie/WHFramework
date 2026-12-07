@@ -144,7 +144,12 @@ EInventoryResultCode FSceneObjectInventoryDomainBridge::ProjectSupports(TArray<F
 		const ESceneObjectSupportQuery Support = FSceneObjectSupportGeometry::CollectPlacement(*SceneModule->GetWorld(), *Data, Record, Actor,
 			Record.bVoxelGrid ? &ReadRef : nullptr, Record.bVoxelGrid ? &GatherRef : nullptr, OutError, Candidates, &Replaced);
 		if (Support == ESceneObjectSupportQuery::NeedsData) return EInventoryResultCode::WorldNotReady;
-		if (Support != ESceneObjectSupportQuery::Ready) return EInventoryResultCode::SourcePreparationFailed;
+		if (Support != ESceneObjectSupportQuery::Ready)
+		{
+			OutError = FString::Printf(TEXT("%s: %s at %s (yaw %.0f)"), *OutError, *Record.ObjectData.ToString(),
+				*Record.VoxelAnchor.ToString(), Record.Transform.Rotator().Yaw);
+			return EInventoryResultCode::SourcePreparationFailed;
+		}
 		TArray<uint8> Bytes;
 		if (!FSceneObjectRecordCodec::Encode(Record, Bytes, OutError)) return EInventoryResultCode::SourcePreparationFailed;
 		if (RedoIndex == INDEX_NONE && Stored && Bytes == Stored->Bytes && !bHasSceneChanges) continue;
@@ -920,6 +925,8 @@ bool FSceneObjectInventoryDomainBridge::ValidatePrepared(const FGuid& InTransact
 		if (PlacementResult != ESceneObjectPlacementOverlap::Clear)
 		{
 			if (OutError.IsEmpty()) OutError = PlacementResult == ESceneObjectPlacementOverlap::NeedsData ? TEXT("SceneObject.PlacementNeedsData") : TEXT("SceneObject.PlacementObstructed");
+			OutError = FString::Printf(TEXT("%s: %s at %s (yaw %.0f)"), *OutError, *Expected->ObjectData.ToString(),
+				*Expected->VoxelAnchor.ToString(), Expected->Transform.Rotator().Yaw);
 			return false;
 		}
 		if (!ValidateSupportGeometry(*Data, *Expected, Actor)) return false;

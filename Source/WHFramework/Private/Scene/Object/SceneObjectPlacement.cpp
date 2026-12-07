@@ -314,6 +314,10 @@ ESceneObjectPlacementOverlap FSceneObjectPlacement::QueryTerrainWithBlockReader(
 			for (int32 X = Min.X; X <= Max.X; ++X)
 			{
 				const ESceneObjectPlacementOverlap Result = CheckCell(FIntVector(X, Y, Z));
+				if (OutError && Result == ESceneObjectPlacementOverlap::Overlap)
+				{
+					*OutError = FString::Printf(TEXT("SceneObject.VoxelOverlap at (%d, %d, %d)"), X, Y, Z);
+				}
 				if (Result != ESceneObjectPlacementOverlap::Clear) return Result;
 			}
 	for (const FIntVector& Cell : CustomSources.Sources)

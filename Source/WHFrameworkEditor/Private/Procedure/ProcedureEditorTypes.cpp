@@ -24,6 +24,6 @@ FProcedureEditorCommands::FProcedureEditorCommands()
 void FProcedureEditorCommands::RegisterCommands()
 {
 #define LOCTEXT_NAMESPACE "ProcedureEditorCommands"
-    UI_COMMAND(OpenProcedureEditorWindow, "Procedure Editor", "打开流程图编辑器", EUserInterfaceActionType::Button, FInputChord());
+    UI_COMMAND(OpenProcedureEditorWindow, "Procedure Editor", "Open the default procedure graph for the current world.", EUserInterfaceActionType::Button, FInputChord());
 #undef LOCTEXT_NAMESPACE
 }

@@ -53,4 +53,8 @@ public:
 	// The explicit index must not block deleting one of its records through the publication workflow.
 	UPROPERTY(VisibleAnywhere, Category = "Publications", meta = (Untracked, DisplayThumbnail = "false"))
 	TArray<TSoftObjectPtr<UAssetPublicationRecord>> Records;
+
+	// Editable publication defaults are independent of the last applied request.
+	UPROPERTY()
+	TArray<FAssetCreationRequest> SourceRequests;
 };

@@ -8,11 +8,11 @@
 #include "InventoryPickupActor.generated.h"
 
 class USphereComponent;
-class UMaterialBillboardComponent;
 class UWidgetComponent;
 class UMeshComponent;
 class UInventoryModule;
 class UInteractionComponent;
+class ACharacter;
 
 /** 任意库存物品的世界投影。库存快照是唯一物品真值，Actor 不直接增删物品。 */
 UCLASS(Blueprintable)
@@ -35,6 +35,7 @@ public:
     void SetPickupCollisionProfile(FName InProfile);
     void SetPickupPublished(bool bInPublished);
     FName GetPickupAction() const;
+    bool IsWithinPickupReach(const AActor& InInteractor) const;
 
     UFUNCTION(BlueprintPure)
     FGuid GetInventoryId() const;
@@ -46,9 +47,16 @@ public:
     FPrimaryAssetId GetPublicItemId() const;
 
 protected:
+    virtual void Tick(float InDeltaSeconds) override;
+
     UPROPERTY(EditDefaultsOnly, Category="Presentation")
     bool bCastPresentationShadow = true;
 
+    UPROPERTY(EditDefaultsOnly, Category="Interaction", meta=(ClampMin="0.0", Units="cm"))
+    float PickupReach = 0.0f;
+
+    virtual void OnEnterInteractionRange(IInteractionAgentInterface* InAgent) override;
+    virtual void OnLeaveInteractionRange(IInteractionAgentInterface* InAgent) override;
     virtual void OnEnterInteract(IInteractionAgentInterface* InAgent) override;
     virtual void OnLeaveInteract(IInteractionAgentInterface* InAgent) override;
 
@@ -67,9 +75,6 @@ protected:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly)
     TObjectPtr<UWidgetComponent> IconPresentation;
-
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly)
-    TObjectPtr<UMaterialBillboardComponent> MaterialIconPresentation;
 
     UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly)
     TObjectPtr<UMeshComponent> MeshPresentation;
@@ -97,13 +102,20 @@ private:
     FDelegateHandle CommitHandle;
     FDelegateHandle DeleteHandle;
     FTimerHandle PresentationRetry;
+    TSet<TWeakObjectPtr<ACharacter>> CharactersInReach;
     FPrimaryAssetId PresentationItemId;
+    FTransform PresentationRestTransform;
+    double VoxelMotionStartSeconds = 0.0;
+    bool bCheckGroundClearance = false;
     double PresentationDeadline = 0.0;
     void HandleCommit(const FInventoryChangeSet& InChanges);
     void HandleDeleted(const FGuid& InInventoryId);
     bool RefreshFromSnapshot();
     void RefreshVisual();
     void SetHighlighted(bool bInHighlighted);
+
+    UFUNCTION()
+    void OnNearbyCharacterMoved(float InDeltaSeconds, FVector InOldLocation, FVector InOldVelocity);
 
     UFUNCTION()
     void OnRep_Presentation();

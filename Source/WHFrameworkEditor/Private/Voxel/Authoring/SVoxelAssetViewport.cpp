@@ -1,11 +1,11 @@
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
 
-#include "Asset/Authoring/SAssetMeshLODViewport.h"
+#include "Common/Asset/SAssetMeshLODViewport.h"
 
 #include "AdvancedPreviewScene.h"
-#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
-#include "Asset/Authoring/AssetAuthoringWorkspace.h"
-#include "Asset/Authoring/AssetSourceTextureEditor.h"
+#include "Common/Asset/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetAuthoringWorkspace.h"
+#include "Common/Asset/AssetSourceTextureEditor.h"
 #include "Async/Async.h"
 #include "Async/ParallelFor.h"
 #include "Components/DirectionalLightComponent.h"
@@ -351,7 +351,7 @@ TSharedPtr<SWidget> SVoxelAssetViewport::BuildViewportToolbar()
 			const FVoxelAssetCommands& Commands = FVoxelAssetCommands::Get();
 			AssetAuthoringPreviewScene::AddShowOptions(*ShowMenu, LOCTEXT("PartsDisplay", "Meshes"), FToolMenuEntry::InitMenuEntry(Commands.Grid),
 				FToolMenuEntry::InitMenuEntry(Commands.Skeleton), FToolMenuEntry::InitMenuEntry(Commands.Collision),
-				FToolMenuEntry::InitMenuEntry(Commands.ShowWeights), FToolMenuEntry::InitMenuEntry(Commands.SoloSelectedPart));
+				FToolMenuEntry::InitMenuEntry(Commands.ShowWeights), FToolMenuEntry::InitMenuEntry(Commands.SoloSelectedPart), EAssetPreviewGrid::Voxel);
 		});
 }
 
@@ -757,7 +757,7 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 	}
 	if (Owner->bShowGrid)
 	{
-		AssetAuthoringPreviewScene::DrawGrid(*InPDI);
+		AssetAuthoringPreviewScene::DrawGrid(*InPDI, EAssetPreviewGrid::Voxel);
 	}
 	if (Owner->bShowSkeleton)
 	{

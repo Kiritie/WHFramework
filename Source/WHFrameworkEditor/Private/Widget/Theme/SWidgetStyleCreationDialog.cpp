@@ -118,7 +118,7 @@ void SWidgetStyleCreationDialog::Construct(const FArguments& InArgs)
 		.AutoHeight()[Row(TEXT("Parent Tag"), SNew(SComboButton)
 												  .IsEnabled(bTypeLocked)
 												  .OnGetMenuContent(this, &SWidgetStyleCreationDialog::BuildParentMenu)
-												  .ButtonContent()[SNew(STextBlock).Text_Lambda([this] { return UWidgetThemeEditorSettings::GetStyleTagDisplayName(ParentTag); })])];
+												  .ButtonContent()[SNew(STextBlock).Text_Lambda([this] { return UWidgetThemeEditorPreferences::GetStyleTagDisplayName(ParentTag); })])];
 	auto RootLabel = [](const FString& Root)
 	{
 		const int32 Separator = Root.Find(TEXT("/"), ESearchCase::CaseSensitive, ESearchDir::FromStart, 1);
@@ -175,7 +175,7 @@ void SWidgetStyleCreationDialog::Construct(const FArguments& InArgs)
 										 SNew(SComboButton)
 											 .IsEnabled_Lambda([this] { return SourceTheme.IsValid(); })
 											 .OnGetMenuContent(this, &SWidgetStyleCreationDialog::BuildSourceMenu)
-											 .ButtonContent()[SNew(STextBlock).Text_Lambda([this] { return UWidgetThemeEditorSettings::GetStyleTagDisplayName(SourceTag); })])];
+											 .ButtonContent()[SNew(STextBlock).Text_Lambda([this] { return UWidgetThemeEditorPreferences::GetStyleTagDisplayName(SourceTag); })])];
 		Body->AddSlot().AutoHeight()[AssociatedFields];
 	}
 	Body->AddSlot().FillHeight(1).Padding(4)[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this] { return FText::FromString(Report); })];
@@ -201,7 +201,7 @@ TSharedRef<SWidget> SWidgetStyleCreationDialog::BuildSourceMenu()
 		EWidgetStyleKind Type;
 		if (FWidgetThemeEditorService::Kind(StyleTag, Type) && Type == Kind)
 		{
-			Menu.AddMenuEntry(UWidgetThemeEditorSettings::GetStyleTagDisplayName(StyleTag), FText::FromString(FWidgetThemeEditorService::DescribeTag(SourceTheme.Get(), StyleTag)),
+			Menu.AddMenuEntry(UWidgetThemeEditorPreferences::GetStyleTagDisplayName(StyleTag), FText::FromString(FWidgetThemeEditorService::DescribeTag(SourceTheme.Get(), StyleTag)),
 							  FSlateIcon(), FUIAction(FExecuteAction::CreateSPLambda(this, [this, StyleTag] { SourceTag = StyleTag; })));
 		}
 	}
@@ -221,7 +221,7 @@ TSharedRef<SWidget> SWidgetStyleCreationDialog::BuildParentMenu()
 		EWidgetStyleKind Type;
 		if (FWidgetThemeEditorService::Kind(StyleTag, Type) && Type == Kind)
 		{
-			Menu.AddMenuEntry(UWidgetThemeEditorSettings::GetStyleTagDisplayName(StyleTag), FText::FromName(StyleTag.GetTagName()), FSlateIcon(),
+			Menu.AddMenuEntry(UWidgetThemeEditorPreferences::GetStyleTagDisplayName(StyleTag), FText::FromName(StyleTag.GetTagName()), FSlateIcon(),
 							  FUIAction(FExecuteAction::CreateSPLambda(this,
 																	   [this, StyleTag]
 																	   {

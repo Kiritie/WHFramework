@@ -1,13 +1,12 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Asset/AssetEditor.h"
-#include "Kismet/GameplayStatics.h"
 
 #include "IAssetTools.h"
-#include "ISettingsSection.h"
 #include "WHFrameworkSlateStatics.h"
 #include "Asset/AssetEditorTypes.h"
 #include "Asset/Creator/AssetCreator.h"
+#include "Asset/ImageGenerator/SImageGenerator.h"
 #include "Asset/AssetSourceEditorToolset.h"
 #include "Asset/Slate/SAssetModifierEditorWidget.h"
 #include "Misc/CoreDelegates.h"
@@ -49,6 +48,7 @@ void FAssetEditorModule::StartupModule()
 
 void FAssetEditorModule::ShutdownModule()
 {
+	SImageGenerator::CloseWindow();
 	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(AssetModifierEditorTabName);
 	FCoreDelegates::OnAllModuleLoadingPhasesComplete.RemoveAll(this);
 	if (!IsRunningCommandlet() && UToolsetRegistry::IsAvailable())
@@ -63,28 +63,6 @@ void FAssetEditorModule::RegisterToolsets()
 	UToolsetRegistry::RegisterToolsetClass(UAssetSourceEditorToolset::StaticClass());
 }
 
-void FAssetEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
-{
-	GAssetEditorIni = GConfig->GetDestIniFilename(TEXT("AssetModifierEditor"), *UGameplayStatics::GetPlatformName(), *FPaths::GeneratedConfigDir());
-	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(TEXT("Project"), TEXT("Asset"), TEXT("Asset Modifier Editor"), FText::FromString(TEXT("Asset Modifier Editor")), FText::FromString(TEXT("Configure the asset modifier editor plugin")), GetMutableDefault<UAssetModifierEditorSettings>());
-	if(SettingsSection.IsValid())
-	{
-		SettingsSection->OnModified().BindRaw(this, &FAssetEditorModule::HandleSettingsSaved);
-	}
-}
-
-void FAssetEditorModule::UnRegisterSettings(ISettingsModule* SettingsModule)
-{
-	SettingsModule->UnregisterSettings(TEXT("Project"), TEXT("Asset"), TEXT("Asset Modifier Editor"));
-}
-
-bool FAssetEditorModule::HandleSettingsSaved()
-{
-	UAssetModifierEditorSettings* AssetModifierEditorSetting = GetMutableDefault<UAssetModifierEditorSettings>();
-	AssetModifierEditorSetting->SaveConfig();
-	return true;
-}
-
 void FAssetEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Commands)
 {
 	Commands->MapAction(
@@ -94,14 +72,20 @@ void FAssetEditorModule::RegisterCommands(const TSharedPtr<FUICommandList>& Comm
 	Commands->MapAction(
 		FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow,
 		FExecuteAction::CreateLambda([] { FAssetCreator::OpenWindow(); }));
+	Commands->MapAction(
+		FAssetModifierEditorCommands::Get().OpenImageGeneratorWindow,
+		FExecuteAction::CreateStatic(&SImageGenerator::OpenWindow));
 }
 
 void FAssetEditorModule::RegisterMenus(const TSharedPtr<FUICommandList>& Commands)
 {
 	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands, TEXT("Asset"), NSLOCTEXT("FrameworkWindowMenu", "Asset", "Asset"));
-	
+	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow, Commands, TEXT("Asset"), NSLOCTEXT("FrameworkWindowMenu", "Asset", "Asset"));
+	AddWindowMenu(FAssetModifierEditorCommands::Get().OpenImageGeneratorWindow, Commands, TEXT("AI"), NSLOCTEXT("FrameworkWindowMenu", "AI", "AI"));
+
 	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetModifierEditorWindow, Commands);
 	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenAssetCreatorWindow, Commands);
+	AddToolbarMenu(FAssetModifierEditorCommands::Get().OpenImageGeneratorWindow, Commands);
 }
 
 void FAssetEditorModule::RegisterAssetTypeAction(IAssetTools& AssetTools, EAssetTypeCategories::Type AssetCategory, TArray<TSharedPtr<IAssetTypeActions>>& AssetTypeActions)

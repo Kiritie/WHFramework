@@ -2,7 +2,7 @@
 
 #include "Async/Async.h"
 #include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterSourceGeometry.h"
+#include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Character/CharacterEditor.h"
 #include "Character/Outliner/CharacterOutlinerReferenceDrag.h"
 #include "DetailWidgetRow.h"
@@ -383,7 +383,7 @@ bool FCharacterEditor::CanEditObjectReference(FName Property, FGuid Owner) const
 	{
 		if (ObjectDetailsData->GetStruct() != FCharacterMeshPartDetails::StaticStruct() || SelectedMeshPart != Owner) return false;
 		const int32 Root = Data.Parts.IndexOfByPredicate([Owner](const FCharacterSourceMeshPart& Part) { return Part.Id == Owner; });
-		if (Root == INDEX_NONE || CharacterGeometry::IsPartLocked(Data, Root)) return false;
+		if (Root == INDEX_NONE || AssetMeshSourceGeometry::IsPartLocked(Data, Root)) return false;
 		const TBitArray<> Branch = GetMeshBranch(Data, Root);
 		for (TConstSetBitIterator<> It(Branch); It; ++It)
 		{

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Asset/Creator/AssetBuild.h"
+#include "Common/Asset/AssetBuild.h"
 #include "UObject/Object.h"
 #include "CharacterGeometryTools.generated.h"
 

@@ -30,7 +30,7 @@ bool FModuleClassFilter::IsClassAllowed(UClass* InClass)
 // Commands
 void FModuleEditorCommands::RegisterCommands()
 {
-	UI_COMMAND(OpenModuleEditorWindow, "Module Editor", "Bring up ModuleEditor window", EUserInterfaceActionType::Button, FInputGesture());
+	UI_COMMAND(OpenModuleEditorWindow, "Module Editor", "Configure modules for the current level.", EUserInterfaceActionType::Button, FInputGesture());
 
 	FUICommandInfo::MakeCommandInfo(AsShared(), SaveModuleEditor, FName("SaveModuleEditor"),
 		LOCTEXT("SaveModuleEditor", "Save"),

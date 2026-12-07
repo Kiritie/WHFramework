@@ -1,6 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetReferences.h"
 
-#include "Asset/Authoring/SAssetAuthoringDetailsPanel.h"
+#include "Common/Asset/SAssetAuthoringDetailsPanel.h"
 #include "Async/Async.h"
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
@@ -43,6 +43,7 @@ namespace
 			const TSharedRef<FStructOnScope> Fields = MakeShared<FStructOnScope>(FVoxelAssetSettingsFields::StaticStruct());
 			auto& Values = *reinterpret_cast<FVoxelAssetSettingsFields*>(Fields->GetStructMemory());
 			Values.LOD = Source->Data.LOD;
+			Values.SourceIKRig = Source->Data.SourceIKRig;
 			Values.bStaticFoliageWind = Source->Data.bStaticFoliageWind;
 			const auto Provider = MakeShared<FStructOnScopeStructureDataProvider>(Fields);
 			const auto Revision = MakeShared<FGuid>(Source->Revision);
@@ -60,6 +61,7 @@ namespace
 						const auto& Values = *reinterpret_cast<const FVoxelAssetSettingsFields*>(Fields->GetStructMemory());
 						FVoxelAssetData Candidate = Source->Data;
 						if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD)) Candidate.LOD = Values.LOD;
+						else if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, SourceIKRig)) Candidate.SourceIKRig = Values.SourceIKRig;
 						else if (Candidate.Bones.IsEmpty()) Candidate.bStaticFoliageWind = Values.bStaticFoliageWind;
 						FString Error;
 						if (FVoxelAssetEditing::Commit(*Source, *Revision, Candidate, LOCTEXT("EditSettings", "Edit Voxel Asset Settings"), Error))
@@ -84,15 +86,26 @@ namespace
 			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName), UAssetBase::StaticClass()));
 			for (const FName Internal : {
 				GET_MEMBER_NAME_CHECKED(UVoxelAsset, Data), GET_MEMBER_NAME_CHECKED(UVoxelAsset, Revision),
-				GET_MEMBER_NAME_CHECKED(UVoxelAsset, History), GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild)})
+				GET_MEMBER_NAME_CHECKED(UVoxelAsset, History), GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild),
+				GET_MEMBER_NAME_CHECKED(UVoxelAsset, AISettings)})
 			{
 				if (const FProperty* Property = FindFProperty<FProperty>(Source->GetClass(), Internal))
 				{
 					Builder.HideProperty(Internal, Property->GetOwnerStruct());
 				}
 			}
+			Builder.HideCategory(TEXT("Design Images"));
 			Builder.EditCategory(TEXT("Icon"), LOCTEXT("Icon", "Icon"), ECategoryPriority::Important);
 			IDetailCategoryBuilder& Build = Builder.EditCategory(TEXT("Build"), LOCTEXT("Build", "Build"), ECategoryPriority::Important);
+			if (!Source->Data.Bones.IsEmpty())
+			{
+				const FName RetargetField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, SourceIKRig);
+				IDetailCategoryBuilder& Animation = Builder.EditCategory(TEXT("Animation"), LOCTEXT("Animation", "Animation"), ECategoryPriority::Important);
+				if (IDetailPropertyRow* Retarget = Animation.AddExternalStructureProperty(Provider, RetargetField))
+				{
+					Bind(*Retarget, RetargetField);
+				}
+			}
 			const FName LODField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD);
 			if (IDetailPropertyRow* LODRow = Build.AddExternalStructureProperty(Provider, LODField))
 			{

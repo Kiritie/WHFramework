@@ -1,24 +1,24 @@
 #include "Character/Asset/CharacterAssetEditorService.h"
 
 #include "Animation/AnimSequence.h"
-#include "Animation/Authoring/AnimationAuthoring.h"
-#include "Animation/Authoring/AnimationAuthoringImport.h"
+#include "Common/Animation/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoringImport.h"
 #include "Animation/PoseAsset.h"
 #include "Animation/Skeleton.h"
 #include "Animation/AnimCurveMetadata.h"
-#include "Asset/Authoring/AssetAuthoringMeshLOD.h"
-#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetAuthoringPreviewScene.h"
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "AssetToolsModule.h"
 #include "AssetCompilingManager.h"
 #include "IAssetTools.h"
 #include "AssetRegistry/AssetRegistryModule.h"
-#include "Character/Asset/CharacterAnimationImportPipeline.h"
+#include "Common/Asset/AssetAnimationImportPipeline.h"
 #include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterStartingTemplate.h"
-#include "Character/Asset/CharacterRigAttachments.h"
-#include "Character/Asset/CharacterSourceGeometry.h"
-#include "Character/Asset/CharacterSourceMaterials.h"
+#include "Character/Asset/CharacterTemplate.h"
+#include "Common/Asset/AssetRigAttachments.h"
+#include "Common/Asset/AssetMeshSourceGeometry.h"
+#include "Common/Asset/AssetMeshSourceMaterials.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "ControlRigObjectBinding.h"
 #include "Dom/JsonObject.h"
@@ -31,7 +31,7 @@
 #include "Engine/TextureCube.h"
 #include "Rig/IKRigDefinition.h"
 #include "Retargeter/IKRetargeter.h"
-#include "Asset/Authoring/AssetAuthoringRetarget.h"
+#include "Common/Asset/AssetAuthoringRetarget.h"
 #include "InterchangeAssetImportData.h"
 #include "InterchangeManager.h"
 #include "InterchangeGenericAssetsPipeline.h"
@@ -174,7 +174,7 @@ namespace CharacterAssetEditing
 			}
 		}
 		TArray<FAnimationAuthoringBone> Bones;
-		CharacterGeometry::GetAuthoringBones(Source.Data, Bones);
+		AssetMeshSourceGeometry::GetAuthoringBones(Source.Data, Bones);
 		return FAnimationAuthoring::Validate(Bones, Source.Data.Animations, Error);
 	}
 
@@ -204,6 +204,29 @@ namespace CharacterAssetEditing
 			}
 		}
 		return true;
+	}
+
+	bool PreservePublishedSkeleton(const UCharacterAsset& Source, USkeletalMesh& Mesh, const FString& BuildDirectory,
+		FString& Error, bool bSave)
+	{
+		USkeleton* Skeleton = Mesh.GetSkeleton();
+		USkeleton* Published = Source.GetPublishedAnimationSkeleton();
+		if (!Skeleton || !Published || Skeleton == Published ||
+			!HasMatchingBindPose(Skeleton->GetReferenceSkeleton(), Published->GetReferenceSkeleton()))
+		{
+			return true;
+		}
+		if (!Skeleton->GetOutermost()->GetName().StartsWith(BuildDirectory + TEXT("/")))
+		{
+			Error = TEXT("Import an owned skeleton before applying compatibility to a published rig.");
+			return false;
+		}
+		Skeleton->AddCompatibleSkeletonSoft(Published);
+		Published->ForEachCurveMetaData([Skeleton](FName Name, const FCurveMetaData& Curve)
+		{
+			Skeleton->AccumulateCurveMetaData(Name, Curve.Type.bMaterial, Curve.Type.bMorphtarget);
+		});
+		return !bSave || FAssetBuildFiles::Save(Skeleton, Error);
 	}
 
 	bool PreserveAnimationReference(const UCharacterAsset& Source, USkeletalMesh& Mesh, USkeletalMesh& Reference,
@@ -549,7 +572,7 @@ namespace CharacterAssetEditing
 	{
 	public:
 		FCharacterImport()
-			: Directory(TEXT("/Game/__ExternalAsset__/Temp/Character") / FGuid::NewGuid().ToString(EGuidFormats::Digits))
+			: Directory(TEXT("/Game/Developers/Temp/Character") / FGuid::NewGuid().ToString(EGuidFormats::Digits))
 		{
 		}
 
@@ -628,7 +651,7 @@ namespace CharacterAssetEditing
 		const TArray<FAnimationAuthoringClip>& Previous, TArray<FAnimationAuthoringClip>& Result, FString& Error)
 	{
 		TArray<FAnimationAuthoringBone> Bones;
-		CharacterGeometry::GetAuthoringBones(Rig, Bones);
+		AssetMeshSourceGeometry::GetAuthoringBones(Rig, Bones);
 		for (UObject* Object : Import.Objects)
 		{
 			UAnimSequence* Sequence = Cast<UAnimSequence>(Object);
@@ -689,7 +712,7 @@ namespace CharacterAssetEditing
 		Pipeline->MeshPipeline->bImportStaticMeshes = false;
 		Pipeline->MaterialPipeline->bImportMaterials = false;
 		Pipeline->AnimationPipeline->bImportAnimations = true;
-		TStrongObjectPtr<UCharacterAnimationImportPipeline> AnimationImportPipeline(NewObject<UCharacterAnimationImportPipeline>());
+		TStrongObjectPtr<UAssetAnimationImportPipeline> AnimationImportPipeline(NewObject<UAssetAnimationImportPipeline>());
 		const FCharacterSourceBone& Root = Rig.Bones[0];
 		AnimationImportPipeline->SetReferenceRoot(Root.Name, Root.LocalTransform.GetScale3D());
 		FCharacterImport Import;
@@ -716,7 +739,7 @@ namespace CharacterAssetEditing
 	{
 		for (const SlotType& Slot : Slots)
 		{
-			if (!CharacterMaterials::Read(Slot.MaterialSlotName, Slot.MaterialInterface, Import.Directory, Data, Error))
+			if (!AssetMeshSourceMaterials::Read(Slot.MaterialSlotName, Slot.MaterialInterface, Import.Directory, Data, Error))
 			{
 				return false;
 			}
@@ -767,7 +790,7 @@ namespace CharacterAssetEditing
 					MaterialSlots.Add(*Existing);
 					continue;
 				}
-				if (!CharacterMaterials::Read(Slot.MaterialSlotName, Slot.MaterialInterface, Import.Directory, Data, Error))
+				if (!AssetMeshSourceMaterials::Read(Slot.MaterialSlotName, Slot.MaterialInterface, Import.Directory, Data, Error))
 				{
 					return false;
 				}
@@ -784,7 +807,7 @@ namespace CharacterAssetEditing
 				MaterialSlots.Add(NewSlot);
 			}
 			const int32 FirstCorner = Data.Corners.Num();
-			if (!CharacterGeometry::ReadMesh(*Source.Mesh, MaterialSlots, Source.Name, Source.Key, Data, Error))
+			if (!AssetMeshSourceGeometry::ReadMesh(*Source.Mesh, MaterialSlots, Source.Name, Source.Key, Data, Error))
 			{
 				return false;
 			}
@@ -806,24 +829,14 @@ namespace CharacterAssetEditing
 		TArray<UObject*>& Created, FString& Error, TMap<const UObject*, FName>* SourceNames = nullptr)
 	{
 		TArray<UMaterialInterface*> Materials;
-		if (!CharacterMaterials::Write(Source.Data, Directory, Materials, Created, Error, SourceNames))
+		if (!AssetMeshSourceMaterials::Write(Source.Data, Source.MaterialOverrides, Directory, Materials, Created, Error, SourceNames))
 		{
 			return false;
 		}
 		for (int32 Index = 0; Index < Source.Data.Materials.Num(); ++Index)
 		{
 			const FName Name = Source.Data.Materials[Index].Name;
-			UMaterialInterface* Material = Materials[Index];
-			if (const auto* Override = Source.MaterialOverrides.Find(Name))
-			{
-				Material = Override->LoadSynchronous();
-				if (!Material)
-				{
-					Error = TEXT("Resolve the material override for slot: ") + Name.ToString();
-					return false;
-				}
-			}
-			Slots.Emplace(Material, Name, Name);
+			Slots.Emplace(Materials[Index], Name, Name);
 		}
 		for (const auto& Override : Source.MaterialOverrides)
 		{
@@ -947,10 +960,8 @@ namespace CharacterAssetEditing
 		FVoxelAssetBuild& Build, TArray<UObject*>& Created, FString& Error)
 	{
 		UIKRigDefinition* Rig = NewCharacterBuildObject<UIKRigDefinition>(Directory);
-		UIKRetargeter* Retargeter = NewCharacterBuildObject<UIKRetargeter>(Directory);
-		Created.Append({Rig, Retargeter});
-		if (!AssetAuthoringRetarget::ConfigureRig(*Rig, Mesh, Error) ||
-			!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *Rig, Error))
+		Created.Add(Rig);
+		if (!AssetAuthoringRetarget::ConfigureRig(*Rig, Mesh, Error))
 		{
 			return false;
 		}
@@ -958,6 +969,10 @@ namespace CharacterAssetEditing
 		RigProduct.Source = Source.Id;
 		RigProduct.Kind = TEXT("IKRig");
 		RigProduct.Asset = FSoftObjectPath(Rig);
+		if (Source.SourceIKRig.IsNull()) return true;
+		UIKRetargeter* Retargeter = NewCharacterBuildObject<UIKRetargeter>(Directory);
+		Created.Add(Retargeter);
+		if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *Rig, Source.SourceIKRig, Error)) return false;
 		FVoxelAssetProduct& RetargetProduct = Build.Products.AddDefaulted_GetRef();
 		RetargetProduct.Source = Source.Id;
 		RetargetProduct.Kind = TEXT("Retargeter");
@@ -972,7 +987,7 @@ namespace CharacterAssetEditing
 		{
 			UIKRigDefinition* Rig = NewCharacterBuildObject<UIKRigDefinition>(Directory);
 			Created.Add(Rig);
-			if (!CharacterRigAttachments::ConfigureRuntimeIK(Source.Data, Mesh, *Rig, Error))
+			if (!AssetRigAttachments::ConfigureRuntimeIK(Source.Data, Mesh, *Rig, Error))
 			{
 				return false;
 			}
@@ -1012,7 +1027,7 @@ namespace CharacterAssetEditing
 			USkeletalMeshComponent* Subject = AssetAuthoringPreviewScene::AddSkeletalIconSubject(Scene, Mesh);
 			Subject->SetComponentSpaceTransformsDoubleBuffering(false);
 			TArray<FAnimationAuthoringBone> Bones;
-			CharacterGeometry::GetAuthoringBones(Source.Data, Bones);
+			AssetMeshSourceGeometry::GetAuthoringBones(Source.Data, Bones);
 			FAnimationAuthoringRig Rig;
 			if (!FAnimationAuthoring::CompileRig(Bones, Rig, Error))
 			{
@@ -1050,7 +1065,7 @@ namespace CharacterAssetEditing
 			Error = TEXT("Add and weight a character skeleton before building native skeletal assets.");
 			return false;
 		}
-		if (!ValidateEmbeddedSettings(Source, Error) || !CharacterRigAttachments::Validate(Source.Data, Error))
+		if (!ValidateEmbeddedSettings(Source, Error) || !AssetRigAttachments::Validate(Source.Data, Error))
 		{
 			return false;
 		}
@@ -1085,7 +1100,7 @@ namespace CharacterAssetEditing
 		USkeleton* Skeleton = NewCharacterBuildObject<USkeleton>(Directory);
 		USkeletalMesh* Mesh = NewCharacterBuildObject<USkeletalMesh>(Directory);
 		Created.Append({Skeleton, Mesh});
-		if (!CharacterGeometry::WriteMesh(Source.Data, Materials, *Mesh, *Skeleton, Error) ||
+		if (!AssetMeshSourceGeometry::WriteMesh(Source.Data, Materials, *Mesh, *Skeleton, Error) ||
 			!AssetAuthoringMeshLOD::Apply(*Mesh, Source.LOD, Error))
 		{
 			return false;
@@ -1116,8 +1131,9 @@ namespace CharacterAssetEditing
 				return false;
 			}
 		}
-		if (!CharacterRigAttachments::ApplyMeshSockets(Source.Data, *Mesh, Error) ||
-			!CharacterRigAttachments::ApplyCollision(Source.Data, *Physics, Error) ||
+		if (!PreservePublishedSkeleton(Source, *Mesh, Directory, Error, false)) return false;
+		if (!AssetRigAttachments::ApplyMeshSockets(Source.Data, *Mesh, Error) ||
+			!AssetRigAttachments::ApplyCollision(Source.Data, *Mesh, *Physics, Error) ||
 			!AddBuildRigProducts(Source, *Mesh, Directory, Created, Error))
 		{
 			return false;
@@ -1161,7 +1177,7 @@ namespace CharacterAssetEditing
 			}
 			UAnimSequence* Sequence = NewCharacterBuildObject<UAnimSequence>(Directory);
 			Created.Add(Sequence);
-			if (!CharacterGeometry::WriteAnimation(Source.Data, Clip, *Mesh, *Sequence, Error))
+			if (!AssetMeshSourceGeometry::WriteAnimation(Source.Data, Clip, *Mesh, *Sequence, Error))
 			{
 				return false;
 			}
@@ -1220,7 +1236,8 @@ namespace CharacterAssetEditing
 
 FString FCharacterAssetEditorService::Fingerprint(const UCharacterAsset& Source)
 {
-	FString Content = TEXT("CharacterNativeGraph10") + Source.Id.ToString() + Source.FileHash + CharacterAssetEditing::BuildAssetStem(Source);
+	FString Content = TEXT("CharacterNativeGraph16") + Source.Id.ToString() + Source.FileHash + CharacterAssetEditing::BuildAssetStem(Source);
+	Content += AssetAuthoringRetarget::FingerprintSourceRig(Source.SourceIKRig);
 	const FVoxelAssetThumbnailFraming& Framing = Source.ThumbnailFraming;
 	Content += FString::Printf(TEXT("|%d|%s|%s|%.17g|%.17g|%.17g|"), Framing.bUseCustomBounds,
 		*Framing.Center.ToString(), *Framing.HalfExtent.ToString(), Framing.DistanceScale, Framing.PitchOffset, Framing.YawOffset);
@@ -1275,11 +1292,11 @@ FString FCharacterAssetEditorService::Fingerprint(const UCharacterAsset& Source)
 		{
 			Content += FAssetBuildFiles::PackageHash(SkeletonPackage);
 		}
-		if (const USkeleton* Published = Source.GetPublishedAnimationSkeleton())
-		{
-			Content += TEXT("|PublishedAnimationSkeleton1|") + Published->GetPathName() +
-				FAssetBuildFiles::PackageHash(Published->GetOutermost()->GetName());
-		}
+	}
+	if (const USkeleton* Published = Source.GetPublishedAnimationSkeleton())
+	{
+		Content += TEXT("|PublishedAnimationSkeleton1|") + Published->GetPathName() +
+			FAssetBuildFiles::PackageHash(Published->GetOutermost()->GetName());
 	}
 	TArray<FName> Slots;
 	Source.MontageSlotGroups.GetKeys(Slots);
@@ -1312,6 +1329,14 @@ FString FCharacterAssetEditorService::Fingerprint(const UCharacterAsset& Source)
 
 bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs,
 	bool* OutRequiresRigReplacementConfirmation)
+{
+	FCharacterPreparedImport Prepared;
+	return PrepareImport(Source, Filename, Prepared, Error, bReplaceEditedInputs, OutRequiresRigReplacementConfirmation) &&
+		ApplyImport(Source, MoveTemp(Prepared), Error);
+}
+
+bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, const FString& Filename,
+	FCharacterPreparedImport& Prepared, FString& Error, bool bReplaceEditedInputs, bool* OutRequiresRigReplacementConfirmation)
 {
 	using namespace CharacterAssetEditing;
 	Error.Reset();
@@ -1354,6 +1379,8 @@ bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString
 	Pipeline->MeshPipeline->bCreatePhysicsAsset = false;
 	Pipeline->MaterialPipeline->bReuseExistingMaterials = false;
 	Pipeline->MaterialPipeline->TexturePipeline->bAllowNonPowerOfTwo = true;
+	// Material inputs carry the texture role; color-based guessing can classify purple albedo as a normal map.
+	Pipeline->MaterialPipeline->TexturePipeline->bDetectNormalMapTexture = false;
 	Pipeline->AnimationPipeline->bImportAnimations = bFBX;
 	FCharacterImport Import;
 	TArray<FString> Warnings;
@@ -1367,7 +1394,7 @@ bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString
 	Textures.Sort([](const UObject& Left, const UObject& Right) { return Left.GetPathName() < Right.GetPathName(); });
 	for (UObject* Texture : Textures)
 	{
-		if (CharacterMaterials::ReadTexture(CastChecked<UTexture>(Texture), Data, Error) == INDEX_NONE)
+		if (AssetMeshSourceMaterials::ReadTexture(CastChecked<UTexture>(Texture), Data, Error) == INDEX_NONE)
 		{
 			return false;
 		}
@@ -1414,7 +1441,7 @@ bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString
 			Error = TEXT("The FBX skeletal mesh has no skeleton.");
 			return false;
 		}
-		if (!CharacterGeometry::ReadMesh(*Mesh, Data, Error) || !ReadEmbeddedMaterials(Mesh->GetMaterials(), Import, Data, Error))
+		if (!AssetMeshSourceGeometry::ReadMesh(*Mesh, Data, Error) || !ReadEmbeddedMaterials(Mesh->GetMaterials(), Import, Data, Error))
 		{
 			return false;
 		}
@@ -1429,11 +1456,11 @@ bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString
 				Bone.bLocked = Previous->bLocked;
 			}
 		}
-		CharacterRigAttachments::PreserveForReimport(Source.Data, Data, Warnings);
-		CharacterRigAttachments::ReadMeshSockets(*Mesh, Data);
+		AssetRigAttachments::PreserveForReimport(Source.Data, Data, Warnings);
+		AssetRigAttachments::ReadMeshSockets(*Mesh, Data);
 		if (const UPhysicsAsset* Physics = Mesh->GetPhysicsAsset(); Physics && Data.Collision.IsEmpty())
 		{
-			CharacterRigAttachments::ReadCollision(*Physics, Data);
+			AssetRigAttachments::ReadCollision(*Physics, Data);
 		}
 		TArray<FAnimationAuthoringClip> Previous;
 		for (const FAnimationAuthoringClip& Clip : Source.Data.Animations)
@@ -1470,16 +1497,29 @@ bool FCharacterAssetEditorService::Import(UCharacterAsset& Source, const FString
 	}
 	PreserveCharacterSurfaceIds(Data.Textures, Source.Data.Textures);
 	PreserveCharacterSurfaceIds(Data.Materials, Source.Data.Materials);
+	Prepared.Data = MoveTemp(Data);
+	Prepared.AnimationFiles = MoveTemp(Files);
+	Prepared.File = IFileManager::Get().ConvertToRelativePath(*Absolute);
+	Prepared.Hash = Hash;
+	Prepared.Warnings = FString::Join(Warnings, TEXT("\n"));
+	return true;
+}
+
+bool FCharacterAssetEditorService::ApplyImport(UCharacterAsset& Source, FCharacterPreparedImport&& Prepared, FString& Error)
+{
+	using namespace CharacterAssetEditing;
+	Error.Reset();
+	if (!CanEdit(Source, Error)) return false;
 	const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "Import", "Import Character Source"));
 	Source.Modify();
-	Source.Data = MoveTemp(Data);
+	Source.Data = MoveTemp(Prepared.Data);
 	Source.ImportedDataHash = EmbeddedDataHash(Source.Data);
 	Source.Inputs.Reset();
-	Source.AnimationFiles = MoveTemp(Files);
-	Source.SourceFile = IFileManager::Get().ConvertToRelativePath(*Absolute);
-	Source.FileHash = Hash;
+	Source.AnimationFiles = MoveTemp(Prepared.AnimationFiles);
+	Source.SourceFile = MoveTemp(Prepared.File);
+	Source.FileHash = MoveTemp(Prepared.Hash);
 	Source.MarkPackageDirty();
-	Error = FString::Join(Warnings, TEXT("\n"));
+	Error = MoveTemp(Prepared.Warnings);
 	return true;
 }
 
@@ -1593,7 +1633,7 @@ USkeletalMesh* FCharacterAssetEditorService::CreatePreviewMesh(UCharacterAsset& 
 	}
 	USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(), NAME_None, RF_Transient);
 	USkeleton* Skeleton = NewObject<USkeleton>(GetTransientPackage(), NAME_None, RF_Transient);
-	return CharacterGeometry::WriteMesh(Source.Data, Materials, *Mesh, *Skeleton, Error, bVisiblePartsOnly,
+	return AssetMeshSourceGeometry::WriteMesh(Source.Data, Materials, *Mesh, *Skeleton, Error, bVisiblePartsOnly,
 		OutPreviewPartsBySlot ? &PreviewSlots : nullptr) ? Mesh : nullptr;
 }
 
@@ -1615,12 +1655,12 @@ UStaticMesh* FCharacterAssetEditorService::CreatePreviewStaticMesh(UCharacterAss
 		}
 	}
 	UStaticMesh* Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
-	return CharacterGeometry::WriteMesh(Source.Data, Materials, *Mesh, Error, bVisiblePartsOnly, SoloPart) ? Mesh : nullptr;
+	return AssetMeshSourceGeometry::WriteMesh(Source.Data, Materials, *Mesh, Error, bVisiblePartsOnly, SoloPart) ? Mesh : nullptr;
 }
 
 void FCharacterAssetEditorService::GetAuthoringBones(const UCharacterAsset& Source, TArray<FAnimationAuthoringBone>& Bones)
 {
-	CharacterGeometry::GetAuthoringBones(Source.Data, Bones);
+	AssetMeshSourceGeometry::GetAuthoringBones(Source.Data, Bones);
 }
 
 bool FCharacterAssetEditorService::HasLocalEdits(const UCharacterAsset& Source)
@@ -1661,8 +1701,8 @@ bool FCharacterAssetEditorService::ValidateAuthoringData(UCharacterAsset& Source
 	}
 	if (!Source.Data.Vertices.IsEmpty() || !Source.Data.Faces.IsEmpty())
 	{
-		return CharacterGeometry::Validate(Source.Data, Error) && ValidateEmbeddedSettings(Source, Error) &&
-			CharacterRigAttachments::Validate(Source.Data, Error);
+		return AssetMeshSourceGeometry::Validate(Source.Data, Error) && ValidateEmbeddedSettings(Source, Error) &&
+			AssetRigAttachments::Validate(Source.Data, Error);
 	}
 	const USkeletalMesh* Mesh = Source.GetSourceMesh();
 	if (!Mesh || !Mesh->GetSkeleton())
@@ -1676,9 +1716,9 @@ bool FCharacterAssetEditorService::ValidateAuthoringData(UCharacterAsset& Source
 bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error)
 {
 	using namespace CharacterAssetEditing;
-	if (Source.IsA<UCharacterStartingTemplate>())
+	if (Source.IsA<UCharacterTemplate>())
 	{
-		Error = TEXT("Create a character asset from the starting template before building native assets.");
+		Error = TEXT("Create a character asset from the template before building native assets.");
 		return false;
 	}
 	if (!CanEdit(Source, Error)) return false;
@@ -1830,6 +1870,7 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 		}
 		if (!PreserveAnimationReference(Source, *BuiltMesh, *Reference, Directory, Error)) return false;
 	}
+	if (!PreservePublishedSkeleton(Source, *BuiltMesh, Directory, Error, true)) return false;
 	if (!Source.MontageSlotGroups.IsEmpty() && BuiltMesh->GetSkeleton()->GetOutermost()->GetName().StartsWith(Directory + TEXT("/")))
 	{
 		for (const auto& Slot : Source.MontageSlotGroups)

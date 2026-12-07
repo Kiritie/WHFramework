@@ -3,11 +3,9 @@
 #pragma once
 #include "WHFrameworkEditorStyle.h"
 #include "WHFrameworkEditorTypes.h"
-#include "AssetEditorTypes.generated.h"
 
 class UAssetModifierBase;
 
-FString GAssetEditorIni;
 
 //////////////////////////////////////////////////////////////////////////
 // Commands
@@ -26,6 +24,7 @@ public:
 public:
 	TSharedPtr< FUICommandInfo > OpenAssetModifierEditorWindow;
 	TSharedPtr<FUICommandInfo> OpenAssetCreatorWindow;
+	TSharedPtr<FUICommandInfo> OpenImageGeneratorWindow;
 };
 
 //////////////////////////////////////////////////////////////////////////
@@ -37,15 +36,4 @@ public:
 
 public:
 	virtual bool IsClassAllowed(UClass* InClass) override;
-};
-
-//////////////////////////////////////////////////////////////////////////
-// EditorSettings
-UCLASS(config = AssetModifierEditor, configdonotcheckdefaults)
-class WHFRAMEWORKEDITOR_API UAssetModifierEditorSettings : public UObject
-{
-	GENERATED_BODY()
-
-public:
-	UAssetModifierEditorSettings();
 };

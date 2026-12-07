@@ -1,9 +1,11 @@
 #include "Voxel/Authoring/VoxelAssetBaker.h"
 #include "Asset/Creator/AssetBuildFiles.h"
-#include "Asset/Authoring/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetStaticMeshAttachments.h"
+#include "Common/Asset/AssetStaticMeshBuild.h"
 
-#include "Animation/Authoring/AnimationAuthoring.h"
-#include "Animation/Authoring/AnimationAuthoringImport.h"
+#include "Common/Animation/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoringImport.h"
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/AnimSequence.h"
@@ -15,14 +17,13 @@
 #include "BoneWeights.h"
 #include "Camera/CameraTypes.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "Asset/Authoring/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetAuthoringPreviewScene.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "EditorFramework/AssetImportData.h"
 #include "Editor/UnrealEdEngine.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSourceData.h"
-#include "Engine/StaticMeshSocket.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
 #include "Engine/Texture2D.h"
@@ -36,7 +37,7 @@
 #include "RigEditor/IKRigController.h"
 #include "Retargeter/IKRetargeter.h"
 #include "RetargetEditor/IKRetargeterController.h"
-#include "Asset/Authoring/AssetAuthoringRetarget.h"
+#include "Common/Asset/AssetAuthoringRetarget.h"
 #include "JsonObjectConverter.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -696,16 +697,8 @@ UMaterialInterface* FVoxelAssetBaker::CreateMaterial(const FVoxelAssetPalette& I
 	{
 		AddFoliageWind(*Material);
 	}
-	if (!Material->SetMaterialUsage(MATUSAGE_SkeletalMesh))
-	{
-		OutError = TEXT("The palette material cannot be used by a skeletal mesh.");
-		return nullptr;
-	}
-	if (!Material->SetMaterialUsage(MATUSAGE_InstancedStaticMeshes))
-	{
-		OutError = TEXT("The palette material cannot be used by an instanced static mesh.");
-		return nullptr;
-	}
+	Material->SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+	Material->SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, true);
 	Material->PostEditChange();
 	OutError.Reset();
 	return Material;
@@ -1072,20 +1065,10 @@ bool FVoxelAssetBuildJob::SetStaticCollision(UStaticMesh& InMesh, const FGuid& I
 			if (!Part) { Error = TEXT("Collision part is unavailable."); return false; }
 			Transform = Transform.GetRelativeTransform(FVoxelAssetMesh::PartPivotTransform(*Part, PartTransforms.FindChecked(InOnlyPart)));
 		}
-		FKBoxElem Box;
-		Box.SetName(Collision.Name);
-		Box.Center = Transform.GetTranslation();
-		Box.Rotation = Transform.Rotator();
-		const FVector Size = Collision.ExtentCm * Transform.GetScale3D().GetAbs() * 2.0;
-		if (!FAnimationAuthoring::IsFiniteTransform(Transform) || Size.ContainsNaN() || Size.GetMin() <= 0.0 || Size.GetMax() > TNumericLimits<float>::Max())
+		if (!AssetStaticMeshAttachments::AddCollisionBox(*Body, Collision.Name, Collision.ExtentCm, Transform, Error))
 		{
-			Error = TEXT("Static collision dimensions exceed the supported range.");
 			return false;
 		}
-		Box.X = Size.X;
-		Box.Y = Size.Y;
-		Box.Z = Size.Z;
-		Body->AggGeom.BoxElems.Add(Box);
 	}
 	Body->InvalidatePhysicsData();
 	Body->CreatePhysicsMeshes();
@@ -1119,17 +1102,10 @@ bool FVoxelAssetBuildJob::SetStaticSockets(UStaticMesh& InMesh, const FGuid& InO
 			if (!Part) { Error = TEXT("Socket part is unavailable."); return false; }
 			Transform = Transform.GetRelativeTransform(FVoxelAssetMesh::PartPivotTransform(*Part, PartTransforms.FindChecked(InOnlyPart)));
 		}
-		if (!FAnimationAuthoring::IsFiniteTransform(Transform))
+		if (!AssetStaticMeshAttachments::AddSocket(InMesh, Source.Name, Transform, Error))
 		{
-			Error = TEXT("Static socket relative transform exceeds the supported range.");
 			return false;
 		}
-		UStaticMeshSocket* Socket = NewObject<UStaticMeshSocket>(&InMesh, NAME_None, RF_Transactional);
-		Socket->SocketName = Source.Name;
-		Socket->RelativeLocation = Transform.GetTranslation();
-		Socket->RelativeRotation = Transform.Rotator();
-		Socket->RelativeScale = Transform.GetScale3D();
-		InMesh.Sockets.Add(Socket);
 	}
 	return true;
 }
@@ -1161,8 +1137,7 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 	{
 		return false;
 	}
-	OutMesh->SetNumSourceModels(1 + Data.LOD.Levels.Num());
-	FMeshBuildSettings& Settings = OutMesh->GetSourceModel(0).BuildSettings;
+	FMeshBuildSettings Settings;
 	Settings.bRecomputeNormals = false;
 	Settings.bRecomputeTangents = false;
 	Settings.bGenerateLightmapUVs = true;
@@ -1174,26 +1149,20 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 		OutMesh->GetStaticMaterials().Emplace(Interfaces[MaterialIndex], SlotNames[MaterialIndex]);
 	}
 	const int32 BaseTriangleCount = Description.Triangles().Num();
-	OutMesh->CreateMeshDescription(0, MoveTemp(Description));
-	OutMesh->CommitMeshDescription(0);
-	OutMesh->bAutoComputeLODScreenSize = false;
-	OutMesh->GetSourceModel(0).ScreenSize.Default = 1.0f;
-	for (int32 LODIndex = 1; LODIndex < OutMesh->GetNumSourceModels(); ++LODIndex)
+	if (!AssetStaticMeshBuild::SetSource(*OutMesh, MoveTemp(Description), Data.LOD.Levels, Settings, Error))
 	{
-		FStaticMeshSourceModel& Source = OutMesh->GetSourceModel(LODIndex);
-		Source.BuildSettings = Settings;
-		Source.ReductionSettings.BaseLODModel = 0;
-		const FAssetMeshLODLevel& Level = Data.LOD.Levels[LODIndex - 1];
-		Source.ReductionSettings.PercentTriangles = Level.TriangleRatio;
-		if (UsesStaticFoliageWind(Data) && LODIndex == OutMesh->GetNumSourceModels() - 1 &&
-			FMath::CeilToInt(BaseTriangleCount * Source.ReductionSettings.PercentTriangles) < 64)
+		return false;
+	}
+	if (UsesStaticFoliageWind(Data) && !Data.LOD.Levels.IsEmpty())
+	{
+		FMeshReductionSettings& Farthest = OutMesh->GetSourceModel(Data.LOD.Levels.Num()).ReductionSettings;
+		if (FMath::CeilToInt(BaseTriangleCount * Farthest.PercentTriangles) < 64)
 		{
 			// UE's triangle criterion clamps the target to 64. The farthest foliage LOD can
 			// use the same attribute-aware reducer's vertex criterion for small models.
-			Source.ReductionSettings.TerminationCriterion = EStaticMeshReductionTerimationCriterion::Vertices;
-			Source.ReductionSettings.PercentVertices = Source.ReductionSettings.PercentTriangles;
+			Farthest.TerminationCriterion = EStaticMeshReductionTerimationCriterion::Vertices;
+			Farthest.PercentVertices = Farthest.PercentTriangles;
 		}
-		Source.ScreenSize.Default = Level.ScreenSize;
 	}
 	KeepAlive.Emplace(OutMesh);
 	const bool bIncludeSeparate = InKind == TEXT("CombinedStaticMesh");
@@ -1201,29 +1170,14 @@ bool FVoxelAssetBuildJob::BuildStaticMesh(const FVoxelAssetMeshResult& InMesh, c
 	{
 		return false;
 	}
-	TArray<FText> BuildErrors;
-	OutMesh->Build(true, &BuildErrors);
-	if (!BuildErrors.IsEmpty())
+	if (!AssetStaticMeshBuild::Build(*OutMesh, Error))
 	{
-		Error = BuildErrors[0].ToString();
 		return false;
 	}
-	const TArray<UObject*> MeshObjects{OutMesh};
-	FAssetCompilingManager::Get().FinishCompilationForObjects(MeshObjects);
 	const FStaticMeshRenderData* RenderData = OutMesh->GetRenderData();
-	if (!RenderData || RenderData->LODResources.Num() != OutMesh->GetNumSourceModels())
-	{
-		Error = TEXT("Static LOD build did not produce every requested level. Check the configured mesh reduction provider.");
-		return false;
-	}
 	for (int32 LODIndex = 0; LODIndex < RenderData->LODResources.Num(); ++LODIndex)
 	{
 		const FStaticMeshLODResources& LOD = RenderData->LODResources[LODIndex];
-		if (LOD.GetNumTriangles() == 0)
-		{
-			Error = TEXT("Static LOD build produced empty geometry.");
-			return false;
-		}
 		Build.Warnings.Add(FString::Printf(TEXT("%s LOD%d: %u triangles, %d sections."), *InName.ToString(), LODIndex, LOD.GetNumTriangles(), LOD.Sections.Num()));
 	}
 	return bPreview || SaveProduct(*OutMesh, InSource, InKind);
@@ -1606,12 +1560,13 @@ bool FVoxelAssetBuildJob::BuildRetargetAssets()
 		if (!SaveProduct(*IKRig, Data.Id, TEXT("IKRig"))) return false;
 	}
 	if (!BuildRuntimeIKRig()) return false;
+	if (Data.SourceIKRig.IsNull()) return true;
 	const FString RetargeterPath = AssetPath(Data.Paths.Animations, TEXT("RTG_"), Data.Name, Data.Id);
 	UIKRetargeter* Retargeter = Cast<UIKRetargeter>(Reuse(*UIKRetargeter::StaticClass(), RetargeterPath, Data.Id, TEXT("Retargeter"), bFound));
 	if (bFound) return Retargeter != nullptr;
 	Retargeter = Cast<UIKRetargeter>(Create(*UIKRetargeter::StaticClass(), RetargeterPath));
 	if (!Retargeter) return false;
-	if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *IKRig, Error)) return false;
+	if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *IKRig, Data.SourceIKRig, Error)) return false;
 	return SaveProduct(*Retargeter, Data.Id, TEXT("Retargeter"));
 }
 
@@ -2155,9 +2110,10 @@ FString FVoxelAssetBaker::SourceFingerprint(const FVoxelAssetData& InData,
 {
 	const bool bFoliageWind = UsesStaticFoliageWind(InData);
 	FString Hash = FVoxelAssetEditing::Fingerprint(InData, false, bFoliageWind);
+	Hash += AssetAuthoringRetarget::FingerprintSourceRig(InData.SourceIKRig);
 	if (!InData.Bones.IsEmpty())
 	{
-		Hash = FMD5::HashAnsiString(*(Hash + TEXT(":SkeletalProducts-v2")));
+		Hash = FMD5::HashAnsiString(*(Hash + TEXT(":SkeletalProducts-v7")));
 		if (InData.RuntimeIKChains.IsEmpty())
 		{
 			Hash += TEXT(":RuntimeIKRig-v1");

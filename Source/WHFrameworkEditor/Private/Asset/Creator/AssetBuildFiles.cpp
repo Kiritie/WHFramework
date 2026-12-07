@@ -1,6 +1,6 @@
 #include "Asset/Creator/AssetBuildFiles.h"
 
-#include "Asset/Creator/AssetBuild.h"
+#include "Common/Asset/AssetBuild.h"
 #include "HAL/FileManager.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"

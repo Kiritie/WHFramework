@@ -55,17 +55,8 @@ public:
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;
 #endif
 
-	UPROPERTY(Config, EditAnywhere, Category = "Authoring")
-	TArray<FName> AllowedFrameworkNativeModules = {
-		TEXT("CoreUObject"),	TEXT("Engine"),		  TEXT("UMG"),		   TEXT("SlateCore"),		TEXT("CommonUI"),		  TEXT("CommonInput"),
-		TEXT("InputCore"),		TEXT("GameplayTags"), TEXT("WHFramework"), TEXT("WHFrameworkCore"), TEXT("WHFrameworkSlate"), TEXT("WHFrameworkEditor"),
-		TEXT("BlueprintGraph"), TEXT("UnrealEd"),	  TEXT("Kismet"),	   TEXT("KismetCompiler"),	TEXT("UMGEditor")};
-	UPROPERTY(Config, EditAnywhere, Category = "Authoring")
-	TArray<FString> AllowedFrameworkPluginRoots = {
-		TEXT("/CommonUI"),	  TEXT("/EnhancedInput"),		TEXT("/GameplayAbilities"), TEXT("/Paper2D"), TEXT("/ProceduralMeshComponent"),
-		TEXT("/StructUtils"), TEXT("/WHFrameworkUtilities")};
 	virtual FName GetCategoryName() const override
 	{
-		return TEXT("Widget");
+		return TEXT("WHFramework");
 	}
 };

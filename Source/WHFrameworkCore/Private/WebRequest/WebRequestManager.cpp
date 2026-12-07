@@ -285,6 +285,7 @@ FGuid FWebRequestManager::SendWebRequestWithOptions(const FString& InUrl, EWebRe
 	Request->SetURL(InUrl);
 	Request->SetVerb(InMethod == EWebRequestMethod::Post ? TEXT("POST") : TEXT("GET"));
 	Request->SetTimeout(InOptions.TimeoutSeconds);
+	Request->SetActivityTimeout(InOptions.TimeoutSeconds);
 	Request->SetHeader(TEXT("Content-Type"), TEXT("application/json; charset=utf-8"));
 	for (const auto& Header : InHeadMap.GetSource())
 	{

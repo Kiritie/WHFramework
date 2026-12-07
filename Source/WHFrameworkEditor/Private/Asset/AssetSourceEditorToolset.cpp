@@ -15,6 +15,7 @@
 #include "IAssetTools.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
 #include "Misc/PackageName.h"
 #include "Misc/SecureHash.h"
 #include "ScopedTransaction.h"
@@ -22,6 +23,45 @@
 #include "UObject/Package.h"
 #include "UObject/ObjectRedirector.h"
 #include "UObject/UnrealType.h"
+
+FString UAssetSourceEditorToolset::ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath)
+{
+	FAssetCreationRequest Request;
+	FString Error;
+	if (!FAssetCreationPlan::ReadSourceRequest(FSoftObjectPath(SourcePath), FName(*TemplateName), Request)) return TEXT("Error: No saved source request.");
+	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true)) return TEXT("Error: Could not create preset directory.");
+	return FAssetCreationPlan::ExportPreset(Request, FilePath, Error) ? TEXT("Preset exported: ") + FilePath : TEXT("Error: ") + Error;
+}
+
+FString UAssetSourceEditorToolset::ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bApply)
+{
+	FAssetCreationRequest Request;
+	FString Error;
+	if (!FAssetCreationPlan::ReadSourceRequest(FSoftObjectPath(SourcePath), FName(*TemplateName), Request)) return TEXT("Error: No saved source request.");
+	if (!FAssetCreationPlan::ImportPreset(Request, FilePath, Error)) return TEXT("Error: ") + Error;
+	FAssetCreationPlan Plan;
+	if (!FAssetCreationPlan::Preview(Request, Plan, Error)) return TEXT("Error: ") + Error;
+	if (bApply && !FAssetCreationPlan::SaveSourceRequests({Request}, Error)) return TEXT("Error: ") + Error;
+	return bApply ? TEXT("Preset imported after publication preview.") : TEXT("Preset and publication preview succeeded; no request was saved.");
+}
+
+FString UAssetSourceEditorToolset::RepublishSavedSourceSettings(const FString& TargetPath, bool bApply)
+{
+	UObject* Target = FSoftObjectPath(TargetPath).TryLoad();
+	if (!Target) return TEXT("Error: Publication target could not be loaded.");
+	FAssetCreationRequest Request;
+	FAssetCreationRequest Stored;
+	FString Error;
+	if (!FAssetCreationPlan::ReadRequest(*Target, Request, Error)) return TEXT("Error: ") + Error;
+	if (!FAssetCreationPlan::ReadSourceRequest(Request.Source, Request.Template, Stored)) return TEXT("Error: No saved source request.");
+	Request.SourceParameters = Stored.SourceParameters;
+	Request.Build = Stored.Build;
+	FAssetCreationPlan Plan;
+	if (!FAssetCreationPlan::Preview(Request, Plan, Error)) return TEXT("Error: ") + Error;
+	if (!bApply) return TEXT("Publication preview succeeded; no changes applied.");
+	FString Result;
+	return Plan.Execute(Result) ? Result : TEXT("Error: ") + Result;
+}
 
 FString UAssetSourceEditorToolset::RefreshPublicationReferences()
 {

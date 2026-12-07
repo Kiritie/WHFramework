@@ -1,0 +1,155 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Framework/Commands/UIAction.h"
+#include "Widgets/SCompoundWidget.h"
+#include "Widgets/Views/STreeView.h"
+
+class UObjectAsset;
+class SAssetAuthoringOutliner;
+struct FAssetSourceTexture;
+struct FCharacterSourceData;
+
+enum class EObjectOutlinerAttachment : uint8
+{
+	None,
+	Socket,
+	IK,
+	Collision,
+	Pose
+};
+
+enum class EObjectOutlinerItemType : uint8
+{
+	Part,
+	Bone,
+	Animation,
+	Socket,
+	IK,
+	Collision,
+	ReferenceImage,
+	Texture,
+	Material,
+	Pose
+};
+
+struct FObjectOutlinerItemKey
+{
+	EObjectOutlinerItemType Type = EObjectOutlinerItemType::Part;
+	FGuid Id;
+	int32 ImageIndex = INDEX_NONE;
+};
+
+struct FObjectOutlinerItemState
+{
+	bool bVisible = true;
+	bool bLocked = false;
+	bool bCanEdit = true;
+};
+
+class SObjectOutliner final : public SCompoundWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SObjectOutliner) {}
+		SLATE_ARGUMENT(TFunction<FName()>, ReadSelectedBone)
+		SLATE_ARGUMENT(TFunction<void(FName)>, SelectBone)
+		SLATE_ARGUMENT(TFunction<FGuid()>, ReadSelectedMeshPart)
+		SLATE_ARGUMENT(TFunction<void(FGuid)>, SelectMeshPart)
+		SLATE_ARGUMENT(TFunction<void(FGuid)>, SelectAnimation)
+		SLATE_ARGUMENT(TFunction<void(FGuid)>, RemoveAnimation)
+		SLATE_ARGUMENT(FUIAction, NewBone)
+		SLATE_ARGUMENT(FUIAction, NewAnimation)
+		SLATE_ARGUMENT(TFunction<void()>, ImportAnimation)
+		SLATE_ARGUMENT(TFunction<void(const FString&)>, ReimportAnimation)
+		SLATE_ARGUMENT(TFunction<void()>, AddReferenceImage)
+		SLATE_ARGUMENT(TFunction<void(int32)>, RemoveReferenceImage)
+		SLATE_ARGUMENT(TFunction<void(bool, int32)>, SelectImage)
+		SLATE_ARGUMENT(TFunction<void(int32)>, SelectMaterial)
+		SLATE_ARGUMENT(TFunction<FObjectOutlinerItemState(const FObjectOutlinerItemKey&)>, ReadItemState)
+		SLATE_ARGUMENT(TFunction<void(const FObjectOutlinerItemKey&, bool)>, SetItemVisibility)
+		SLATE_ARGUMENT(TFunction<bool(const FObjectOutlinerItemKey&, FName, FText&, bool)>, RenameItem)
+		SLATE_ARGUMENT(TFunction<void(EObjectOutlinerAttachment, FGuid)>, SelectAttachment)
+		SLATE_ARGUMENT(TFunction<void(EObjectOutlinerAttachment)>, AddAttachment)
+		SLATE_ARGUMENT(TFunction<void(EObjectOutlinerAttachment, FGuid)>, RemoveAttachment)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs);
+	void Refresh(const UObjectAsset& InSource, const FCharacterSourceData* InPreview = nullptr);
+	void SelectReferenceImage(int32 InIndex);
+	void SelectAnimationClip(FGuid Id);
+	void SelectBoneInTree(FName Name);
+	void SelectMeshPartInTree(FGuid Id);
+	void SelectAttachmentInTree(EObjectOutlinerAttachment Type, FGuid Id);
+
+private:
+	enum class EItem : uint8
+	{
+		None = 0,
+		MeshGroup,
+		BoneGroup,
+		AnimationGroup,
+		MaterialGroup,
+		SocketGroup,
+		IKGroup,
+		CollisionGroup,
+		ImageGroup,
+		PoseGroup,
+		Mesh,
+		Section,
+		Bone,
+		Animation,
+		Material,
+		Texture,
+		Reference,
+		Socket,
+		IK,
+		Collision,
+		Pose
+	};
+
+	struct FItem;
+	using FItemPtr = TSharedPtr<FItem>;
+
+	FItemPtr AddItem(TArray<FItemPtr>& OutItems, EItem InType, FString InKey, const FText& InLabel);
+	void AddMeshes(const FItemPtr& Group, const FCharacterSourceData& Data);
+	void AddBones(const FItemPtr& Group, const FCharacterSourceData& Data);
+	void AddImage(const FAssetSourceTexture& Image, int32 Index, EItem InType, const FItemPtr& Group);
+	static TOptional<FObjectOutlinerItemKey> GetItemKey(const FItem& Item);
+	TSharedRef<ITableRow> MakeRow(FItemPtr Item, const TSharedRef<STableViewBase>& Owner);
+	void HandleSelection(FItemPtr Item, ESelectInfo::Type Selection);
+	TSharedPtr<SWidget> MakeContextMenu(FItemPtr Item);
+	FUIAction MakeDeleteAction(FItemPtr Item);
+	void RevealItem(const FString& Key, const FString& GroupKey, ESelectInfo::Type Selection, TConstArrayView<FString> Ancestors = {});
+
+	const UObjectAsset* Source = nullptr;
+	const FCharacterSourceData* Preview = nullptr;
+	TArray<FItemPtr> Roots;
+	TMap<FString, FItemPtr> Items;
+	TMap<FString, bool> ExpandedItems;
+	TSet<FString> VisibleItems;
+	FString Search;
+	EItem Filter = EItem::None;
+	bool bTreeWasSearching = false;
+	TSharedPtr<STreeView<FItemPtr>> Tree;
+	TSharedPtr<SAssetAuthoringOutliner> OutlinerFrame;
+	TFunction<FName()> ReadSelectedBone;
+	TFunction<void(FName)> SelectBone;
+	TFunction<FGuid()> ReadSelectedMeshPart;
+	TFunction<void(FGuid)> SelectMeshPart;
+	TFunction<void(FGuid)> SelectAnimation;
+	TFunction<void(FGuid)> RemoveAnimation;
+	FUIAction NewBone;
+	FUIAction NewAnimation;
+	TFunction<void()> ImportAnimation;
+	TFunction<void(const FString&)> ReimportAnimation;
+	TFunction<void()> AddReferenceImage;
+	TFunction<void(int32)> RemoveReferenceImage;
+	TFunction<void(bool, int32)> SelectImage;
+	TFunction<void(int32)> SelectMaterial;
+	TFunction<FObjectOutlinerItemState(const FObjectOutlinerItemKey&)> ReadItemState;
+	TFunction<void(const FObjectOutlinerItemKey&, bool)> SetItemVisibility;
+	TFunction<bool(const FObjectOutlinerItemKey&, FName, FText&, bool)> RenameItem;
+	TFunction<void(EObjectOutlinerAttachment, FGuid)> SelectAttachment;
+	TFunction<void(EObjectOutlinerAttachment)> AddAttachment;
+	TFunction<void(EObjectOutlinerAttachment, FGuid)> RemoveAttachment;
+};

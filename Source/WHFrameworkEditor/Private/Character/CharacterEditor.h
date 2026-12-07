@@ -2,9 +2,11 @@
 
 #include "Toolkits/AssetEditorToolkit.h"
 #include "EditorUndoClient.h"
+#include "UObject/StrongObjectPtr.h"
 
 class UCharacterAsset;
-class FCharacterSkinWeightStroke;
+class UStaticMesh;
+class FAssetSkinWeightStroke;
 class FPrimitiveDrawInterface;
 class SCharacterGenerationPanel;
 class SCharacterOutliner;
@@ -19,7 +21,9 @@ class FStructOnScope;
 struct FAnimationAuthoringClip;
 struct FAnimationAuthoringKey;
 struct FAnimationAuthoringRig;
+struct FCharacterGenerationSettings;
 struct FCharacterSourceBone;
+struct FCharacterPreparedImport;
 struct FAssetSourceTexture;
 struct FCharacterOutlinerItemKey;
 struct FCharacterOutlinerItemState;
@@ -102,7 +106,9 @@ private:
 	void TransferSourcePackage(bool bImport);
 	void Import(const FString& Filename);
 	bool CanGenerateModel() const;
-	bool ImportGeneratedModel(const FString& Filename, FString& OutError);
+	bool PreviewGeneratedModel(const FString& Filename, const FCharacterGenerationSettings& Settings, FString& OutError);
+	bool ApplyGeneratedModel(FString& OutError);
+	void DiscardGeneratedModel();
 	void ImportAnimation(FString Filename);
 	void OpenAnimationImport();
 	void Build();
@@ -140,6 +146,8 @@ private:
 	UCharacterAsset* Source = nullptr;
 	TSharedPtr<SCharacterViewport> Viewport;
 	TSharedPtr<SCharacterGenerationPanel> GenerationPanel;
+	TUniquePtr<FCharacterPreparedImport> GeneratedImport;
+	TStrongObjectPtr<UStaticMesh> GeneratedPreviewMesh;
 	TSharedPtr<SCharacterOutliner> Outliner;
 	TSharedPtr<SAssetAnimationTimelinePanel> TimelinePanel;
 	TWeakPtr<IDetailsView> AssetDetails;
@@ -166,7 +174,7 @@ private:
 	FName SelectedMeshPartName;
 	FBox SelectedMeshBounds{ForceInit};
 	int32 SelectedMeshFaces = 0;
-	TUniquePtr<FCharacterSkinWeightStroke> WeightStroke;
+	TUniquePtr<FAssetSkinWeightStroke> WeightStroke;
 	TArray<FTransform> ReferencePose;
 	TArray<TPair<FVector, FLinearColor>> ViewportWeights;
 	ECharacterAuthoringMode AuthoringMode = ECharacterAuthoringMode::Select;

@@ -1,6 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetAutoBinding.h"
 
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoring.h"
 
 bool FVoxelAssetAutoBinding::Initialize(const TArray<FAnimationAuthoringBone>& InBones,
 	const TArray<FGuid>& InInfluenceBones, int32 InCount, FString& OutError)

@@ -14,7 +14,6 @@
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Voxel/Authoring/VoxelAsset.h"
-#include "Voxel/Authoring/VoxelAssetPublication.h"
 #include "Voxel/VoxelEditorAssetIO.h"
 
 namespace VoxelStaticMeshPublicationPrivate

@@ -775,7 +775,7 @@ bool FVoxelViewManager::SubmitFineShardAdmission(const FVoxelFineShardKey& InKey
 	// 窗口外仅供碰撞的网格没有渲染发布优先级，但仍按自身需求提交构建。
 	const auto* Planned = Worker && Demand ? &Demand->ServicePriority : FindFineShardServicePriority(InKey);
 	if (!Planned) return false;
-	const auto Priority = Module.GetFineMovementPriority(ShardCellBounds(InKey), *Planned);
+	const auto Priority = Module.GetFineUpdatePriority(ShardCellBounds(InKey), *Planned);
 	Request.ServiceBand = Priority.Band;
 	Request.SourcePriority = Priority.SourcePriority;
 	Request.SourceStableKey = Priority.SourceStableKey;
@@ -921,7 +921,7 @@ void FVoxelViewManager::RefreshFineShardWorkQueue(const FVoxelFineShardKey& InKe
 	{
 		if (Slot->bWaitingAdmissionCapacity) Band = 0;
 		else if (Demand->ServicePriority.Band != EVoxelTerrainServiceBand::None && (Slot->PendingRequest.IsSet() || Slot->bDependencyWake))
-			Band = int32(Module.GetFineMovementPriority(ShardCellBounds(InKey), Demand->ServicePriority).Band);
+			Band = int32(Module.GetFineUpdatePriority(ShardCellBounds(InKey), Demand->ServicePriority).Band);
 	}
 	SetFineShardWorkQueue(*Slot, Band);
 }
@@ -1108,7 +1108,7 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 		FVoxelTerrainServiceCandidate& Candidate = Candidates.AddDefaulted_GetRef();
 		Candidate.Index = Captured.Add({Key, NewSlotLane, bEventReady});
 		EventCandidates += bEventReady ? 1 : 0;
-		Candidate.Priority = Module.GetFineMovementPriority(ShardCellBounds(Key), Demand->ServicePriority);
+		Candidate.Priority = Module.GetFineUpdatePriority(ShardCellBounds(Key), Demand->ServicePriority);
 		Candidate.FirstQueuedSeconds = Slot ? Slot->FirstQueuedSeconds : Demand->FirstQueuedSeconds;
 		Candidate.Sequence = Slot ? Slot->QueueSequence : Demand->QueueSequence;
 		Candidate.EstimatedMicroseconds = FineShardAdmissionCostMicroseconds;
@@ -1121,7 +1121,7 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(Voxel_FineMovementAdmission);
 			const double MovementDeadline = FMath::Lerp(StartedScanning, ScanDeadline, 0.5);
-			const auto OfferMovementSection = [&](const FIntVector& Section)
+			const auto OfferSection = [&](const FIntVector& Section)
 			{
 				for (int32 Side = VoxelBlock::Size; Side <= 64; Side *= 2)
 				{
@@ -1139,17 +1139,24 @@ void FVoxelViewManager::ProcessFineShardAdmissions(const double InDeadline)
 				}
 				return false;
 			};
+			Module.VisitRecentSectionEdits([&](const FIntVector& Section)
+			{
+				if (RemainingScans <= 32 || FPlatformTime::Seconds() >= MovementDeadline) return false;
+				--RemainingScans;
+				OfferSection(Section);
+				return true;
+			});
 			if (Module.HasMovementSectionDemands())
 			{
-				RemainingScans -= Module.ScanMovementSectionDemands(FineMovementAdmissionCursor, 32, MovementDeadline,
-					[&](const FIntVector& Section) { OfferMovementSection(Section); });
+				RemainingScans -= Module.ScanMovementSectionDemands(FineMovementAdmissionCursor, RemainingScans - 32, MovementDeadline,
+					[&](const FIntVector& Section) { OfferSection(Section); });
 			}
 			else
 			{
 				Module.VisitMovementSections([&](const FIntVector& Section)
 				{
 					if (RemainingScans <= 32 || FPlatformTime::Seconds() >= MovementDeadline) return;
-					if (OfferMovementSection(Section)) --RemainingScans;
+					if (OfferSection(Section)) --RemainingScans;
 				});
 			}
 		}
@@ -1297,7 +1304,7 @@ bool FVoxelViewManager::RequestFineShard(const FVoxelFineShardKey& InKey, const 
 	const auto Registry = Module.GetRegistry();
 	const auto Shapes = Module.GetShapes();
 	if (!Demand || !Generator || !Registry || !Shapes) return false;
-	const auto Priority = Module.GetFineMovementPriority(ShardCellBounds(InKey), Demand->ServicePriority);
+	const auto Priority = Module.GetFineUpdatePriority(ShardCellBounds(InKey), Demand->ServicePriority);
 	FFineShardSlot* Slot = FineShardSlots.Find(InKey);
 	if (!Slot)
 	{
@@ -1757,7 +1764,7 @@ bool FVoxelViewManager::RequestF0Fine(const FIntVector& InSection, const uint64 
 	const auto Shapes = Module.GetShapes();
 	if (!Section || Section->Status != EVoxelSectionStatus::DataReady || Section->CommittedRevision != InRevision ||
 		!Demand || !Demand->bFineRender || !Registry || !Shapes) return false;
-	const auto Priority = Module.GetSectionMovementPriority(InSection, Demand->ServicePriority);
+	const auto Priority = Module.GetSectionUpdatePriority(InSection, Demand->ServicePriority);
 	const FVoxelFineShardKey Key{InSection * VoxelBlock::Size, VoxelBlock::Size};
 	ON_SCOPE_EXIT { RefreshFineShardWorkQueue(Key); };
 	FFineShardSlot* Slot = FineShardSlots.Find(Key);
@@ -1932,7 +1939,7 @@ void FVoxelViewManager::EnqueueFinePresentation(const FVoxelFineShardKey& InKey)
 	const auto* Priority = FindFineShardServicePriority(InKey);
 	if (!Priority) return;
 	Slot->bPresentationComplete = false;
-	const uint8 Band = static_cast<uint8>(Module.GetFineMovementPriority(ShardCellBounds(InKey), *Priority).Band);
+	const uint8 Band = static_cast<uint8>(Module.GetFineUpdatePriority(ShardCellBounds(InKey), *Priority).Band);
 	if (Slot->PresentationQueueIndex != INDEX_NONE)
 	{
 		if (Band == Slot->PresentationQueueBand) return;
@@ -2085,8 +2092,11 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 	const double ScanDeadline = StartedScanning + (Deadline - StartedScanning) * 0.5;
 	FVoxelTerrainRenderer& Renderer = Publisher->GetTerrainRenderer();
 	FVoxelTerrainServiceCandidateSet CandidateSet;
-	const auto RequiresCollision = [&](const FIntVector& Section)
+	const auto RequiresCollision = [&](const FIntVector& Section, const FVoxelFineOwner& Owner, const FVoxelFinePresentedAtom* Existing)
 	{
+		// 客户端已经显示的同一近景区段可就地更新。移动仍单独校验新版本的碰撞回执。
+		if (Module.GetWorld()->GetNetMode() == NM_Client && Owner.Kind == EVoxelFineOwnerKind::F0 &&
+			Existing && Existing->Evidence.Owner == Owner) return false;
 		const auto* Demand = GetViewInterest().Exact.Find(Section);
 		return Module.FindMovementCollisionDemand(Section) || (Demand &&
 			(Demand->bMovementCriticalCollision || Demand->bWarmupCollision || Demand->bSimulation));
@@ -2112,11 +2122,13 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 			{
 				const FIntVector Section = Key.Min / VoxelBlock::Size + FIntVector(AtomIndex % AtomSide,
 					(AtomIndex / AtomSide) % AtomSide, AtomIndex / (AtomSide * AtomSide));
+				const auto& Atom = Slot->RenderAtoms[AtomIndex];
+				const auto* Existing = Renderer.FindPresentedAtom(Section);
 				const uint64 AtomMask = 1ull << AtomIndex;
 				if ((Slot->CollisionWaitMask & AtomMask) != 0)
 				{
 					// 联机碰撞还取决于区段数据与远端版本，两者就绪时未必会发出物理碰撞通知。
-					if (RequiresCollision(Section) && !Module.IsCollisionReady(Section))
+					if (Atom && RequiresCollision(Section, Atom->Evidence.Owner, Existing) && !Module.IsCollisionReady(Section))
 					{
 						bHasWait = true;
 						continue;
@@ -2129,8 +2141,6 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 					continue;
 				}
 				if (Key.SideCells > VoxelBlock::Size && GetInputRoot().FineWanted.Contains(Section) && IsFineGeometryPrepared(Section)) continue;
-				const auto& Atom = Slot->RenderAtoms[AtomIndex];
-				const auto* Existing = Renderer.FindPresentedAtom(Section);
 				bAllWaitingOrPresented = Atom && Existing && Existing->Evidence.Owner == Atom->Evidence.Owner &&
 					Existing->Evidence.Content == Atom->Evidence.Content;
 			}
@@ -2161,7 +2171,7 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 		if (!Priority) return false;
 		FVoxelTerrainServiceCandidate Candidate;
 		Candidate.Index = Slot->OrderIndex;
-		Candidate.Priority = MovementPriority ? *MovementPriority : Module.GetFineMovementPriority(ShardCellBounds(Key), *Priority);
+		Candidate.Priority = Module.GetFineUpdatePriority(ShardCellBounds(Key), *Priority);
 		Candidate.FirstQueuedSeconds = Slot->PresentationQueuedAt;
 		Candidate.Sequence = Slot->QueueSequence;
 		Candidate.EstimatedMicroseconds = FineShardPresentationCostMicroseconds;
@@ -2169,6 +2179,16 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 		CandidateSet.Add(Candidate);
 		return true;
 	};
+	Module.VisitRecentSectionEdits([&](const FIntVector& Section)
+	{
+		if (FPlatformTime::Seconds() >= ScanDeadline) return false;
+		for (int32 Side = VoxelBlock::Size; Side <= 64; Side *= 2)
+		{
+			FIntVector Min;
+			if (FVoxelFineSpatial::TrySnap(Section * VoxelBlock::Size, Side, Min) && Offer({Min, Side})) break;
+		}
+		return true;
+	});
 	bool bMovementCandidate = false;
 	const bool bHasMovementDemands = Module.HasMovementSectionDemands();
 	// 准备预算可能每帧只够推进一次。跨帧保留连续移动优先次数，让邻近可见区块也能进入发布。
@@ -2513,11 +2533,11 @@ bool FVoxelViewManager::PrepareFineShardPresentations(const double InDeadline, F
 				bWaitingForShard = true;
 				continue;
 			}
-			if (const auto* Existing = Renderer.FindPresentedAtom(Section); Existing &&
-				Existing->Evidence.Owner == Atom->Evidence.Owner && Existing->Evidence.Content == Atom->Evidence.Content) continue;
+			const auto* Existing = Renderer.FindPresentedAtom(Section);
+			if (Existing && Existing->Evidence.Owner == Atom->Evidence.Owner && Existing->Evidence.Content == Atom->Evidence.Content) continue;
 			Slot.bCycleNeedsPresentation = true;
 			// 全窗口后台碰撞不应延迟已准备好的远处画面；近身、预热和模拟仍要求先有真实物理回执。
-			const bool bAtomRequiresCollision = RequiresCollision(Section);
+			const bool bAtomRequiresCollision = RequiresCollision(Section, Atom->Evidence.Owner, Existing);
 			if (bAtomRequiresCollision && !Module.IsCollisionReady(Section))
 			{
 				// 碰撞回执到达前不创建 Native 事务，避免封存失败后重复准备和合并。

@@ -89,7 +89,7 @@ public:
 	void AdvanceTerrainNetwork(FVoxelTerrainFrameContext& InFrame);
 	bool AdvanceDeferredWorldControl();
 	void OnTerrainWorldStopping();
-	void SetAuthorizedObserver(AActor* InObserver, bool bInAllowBuild);
+	void SetAuthorizedObserver(AActor* InObserver, bool bInAllowBuild, bool bInRegisterStreamingSource = true);
 	AActor* GetAuthorizedObserver() const;
 	static bool IsRepresentationInRangeForView(const FVector& InObserverCell, EVoxelRepresentationWireType InType,
 		const FVoxelGenerationBounds& InBounds, const FVoxelStreamingSourceView& InView);
@@ -161,6 +161,7 @@ private:
 
 	TWeakObjectPtr<UVoxelModule> Module;
 	TWeakObjectPtr<AActor> AuthorizedObserver;
+	bool bRegisterObserverStreamingSource = true;
 	FVoxelNetworkTransfer Transfer;
 	TSharedPtr<FVoxelOverlayNetworkState, ESPMode::ThreadSafe> OverlayNetwork;
 	TSet<FIntVector> GameplayInterest;

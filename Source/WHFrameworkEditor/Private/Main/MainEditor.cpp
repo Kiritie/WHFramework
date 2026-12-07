@@ -44,7 +44,7 @@ void FMainEditorModule::ShutdownModule()
 void FMainEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 {
 	GModuleEditorIni = GConfig->GetDestIniFilename(TEXT("ModuleEditor"), *UGameplayStatics::GetPlatformName(), *FPaths::GeneratedConfigDir());
-	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(TEXT("Project"), TEXT("Module"), TEXT("Module Editor"), FText::FromString(TEXT("Module Editor")), FText::FromString(TEXT("Configure the Module editor plugin")), GetMutableDefault<UModuleEditorSettings>());
+	const ISettingsSectionPtr SettingsSection = SettingsModule->RegisterSettings(TEXT("Project"), TEXT("WHFramework"), TEXT("ModuleEditor"), LOCTEXT("ModuleEditorSettings", "Module Editor"), LOCTEXT("ModuleEditorSettingsTooltip", "Set the initial display modes for the module list."), GetMutableDefault<UModuleEditorSettings>());
 	if(SettingsSection.IsValid())
 	{
 		SettingsSection->OnModified().BindRaw(this, &FMainEditorModule::HandleSettingsSaved);
@@ -53,7 +53,7 @@ void FMainEditorModule::RegisterSettings(ISettingsModule* SettingsModule)
 
 void FMainEditorModule::UnRegisterSettings(ISettingsModule* SettingsModule)
 {
-	SettingsModule->UnregisterSettings(TEXT("Project"), TEXT("Module"), TEXT("Module Editor"));
+	SettingsModule->UnregisterSettings(TEXT("Project"), TEXT("WHFramework"), TEXT("ModuleEditor"));
 }
 
 bool FMainEditorModule::HandleSettingsSaved()

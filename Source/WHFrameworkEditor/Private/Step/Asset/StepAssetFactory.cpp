@@ -14,6 +14,12 @@ UStepAssetFactory::UStepAssetFactory(const FObjectInitializer& ObjectInitializer
 	PickedClass = UStepAsset::StaticClass();
 }
 
+bool UStepAssetFactory::ConfigureProperties()
+{
+	PickedClass = SupportedClass;
+	return true;
+}
+
 UObject* UStepAssetFactory::FactoryCreateNew(UClass* Class, UObject* InParent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
 	if(!Class || !Class->IsChildOf(UStepAsset::StaticClass()) || !InParent)

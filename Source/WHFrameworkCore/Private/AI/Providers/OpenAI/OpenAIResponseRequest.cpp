@@ -1,5 +1,7 @@
 #include "AI/Providers/OpenAI/OpenAIResponseRequest.h"
 
+#include "AI/Generation/AIModelCredential.h"
+
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/PlatformMisc.h"
@@ -153,10 +155,10 @@ bool FOpenAIResponseRequest::Start(const FAIRequestSettings& InSettings, const F
 		OutError = LOCTEXT("InvalidKeyVariable", "Configure the API key environment variable name.");
 		return false;
 	}
-	FString Credential = FPlatformMisc::GetEnvironmentVariable(*InSettings.KeyEnvironmentVariable);
+	FString Credential = UE::WHFramework::AI::ResolveModelCredential(InSettings.KeyEnvironmentVariable);
 	if (Credential.IsEmpty())
 	{
-		OutError = FText::Format(LOCTEXT("MissingKey", "Environment variable {0} is empty."), FText::FromString(InSettings.KeyEnvironmentVariable));
+		OutError = FText::Format(LOCTEXT("MissingKey", "Set the API key for {0} in Project Settings > AI Model, or set its environment variable."), FText::FromString(InSettings.KeyEnvironmentVariable));
 		return false;
 	}
 	if (Credential.Contains(TEXT("\r")) || Credential.Contains(TEXT("\n")))

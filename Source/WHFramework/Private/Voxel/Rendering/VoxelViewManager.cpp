@@ -1695,7 +1695,7 @@ bool FVoxelViewManager::ResolveTaskServicePriority(const EVoxelTaskKind InKind, 
 	{
 		return false;
 	}
-	OutPriority = FineCells.IsValid ? Module.GetFineMovementPriority(FineCells, *Priority) : *Priority;
+	OutPriority = FineCells.IsValid ? Module.GetFineUpdatePriority(FineCells, *Priority) : *Priority;
 	if (FVoxelTerrainWorkSelection::IsNear(OutPriority.Band))
 	{
 		InOutWorkClass = EVoxelWorkClass::Critical;

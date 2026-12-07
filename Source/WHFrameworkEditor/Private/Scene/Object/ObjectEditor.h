@@ -1,0 +1,191 @@
+#pragma once
+
+#include "Toolkits/AssetEditorToolkit.h"
+#include "EditorUndoClient.h"
+#include "UObject/StrongObjectPtr.h"
+
+class UObjectAsset;
+class UStaticMesh;
+class FAssetSkinWeightStroke;
+class FPrimitiveDrawInterface;
+class SObjectGenerationPanel;
+class SObjectOutliner;
+class SObjectViewport;
+class SAssetAnimationTimelinePanel;
+class SAssetAuthoringDetailsPanel;
+class SAssetSourceImagePreview;
+class FToolBarBuilder;
+class IDetailsView;
+class IStructureDetailsView;
+class FStructOnScope;
+struct FAnimationAuthoringClip;
+struct FAnimationAuthoringKey;
+struct FAnimationAuthoringRig;
+struct FObjectGenerationSettings;
+struct FCharacterSourceBone;
+struct FObjectPreparedImport;
+struct FAssetSourceTexture;
+struct FObjectOutlinerItemKey;
+struct FObjectOutlinerItemState;
+enum class EObjectOutlinerAttachment : uint8;
+
+enum class EObjectAuthoringMode : uint8
+{
+	None,
+	Select,
+	Weights
+};
+
+class FObjectEditor : public FAssetEditorToolkit, public FEditorUndoClient
+{
+public:
+	FObjectEditor();
+	virtual ~FObjectEditor() override;
+	void Open(UObjectAsset& InSource, EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host);
+
+	virtual FName GetToolkitFName() const override { return TEXT("ObjectEditor"); }
+	virtual FText GetBaseToolkitName() const override;
+	virtual FString GetWorldCentricTabPrefix() const override { return TEXT("Object"); }
+	virtual FLinearColor GetWorldCentricTabColorScale() const override { return FLinearColor(0.34f, 0.52f, 0.7f); }
+	virtual void RegisterTabSpawners(const TSharedRef<FTabManager>& Manager) override;
+	virtual void UnregisterTabSpawners(const TSharedRef<FTabManager>& Manager) override;
+	virtual void PostUndo(bool bSuccess) override;
+	virtual void PostRedo(bool bSuccess) override;
+
+private:
+	TSharedRef<SDockTab> SpawnTab(FName Tab);
+	void ExtendToolbar(FToolBarBuilder& Builder);
+	void OpenGeometryTools();
+	TSharedRef<SWidget> MakeTransferMenu();
+	bool CanExportBuiltProduct(bool bAnimation) const;
+	void ExportBuiltProduct(bool bAnimation);
+	bool CanExportSelectedImage() const;
+	void ExportSelectedImage();
+	TSharedRef<SWidget> MakeModeMenu();
+	TSharedRef<SWidget> MakeModeTools();
+	TSharedRef<SWidget> MakeDetails();
+	TSharedRef<SWidget> MakeSelectionDetails();
+	void RefreshSelectionDetails();
+	TSharedPtr<FStructOnScope> ReadObjectDetails() const;
+	void ApplyObjectDetails();
+	bool CanEditObjectDetails() const;
+	void RegisterObjectReferencePicker(IDetailsView& Details);
+	bool CanEditObjectReference(FName Property, FGuid Owner) const;
+	bool SetObjectReference(FName Property, FGuid Owner, FGuid Reference);
+	void SelectRigAttachment(EObjectOutlinerAttachment Kind, FGuid Id);
+	void AddRigAttachment(EObjectOutlinerAttachment Kind);
+	void RemoveRigAttachment(EObjectOutlinerAttachment Kind, FGuid Id);
+	TSharedPtr<FStructOnScope> ReadRigAttachmentDetails() const;
+	FName ReadRigAttachmentName() const;
+	void ApplyRigAttachmentDetails();
+	void PreviewSelectedPose();
+	FText GetSelectionHeading() const;
+	FText GetViewportSummary() const;
+	TSharedRef<SWidget> MakeTimelinePanel();
+	void RefreshSourcePanels();
+	void RefreshBuildReferences();
+	void AddReferenceImage();
+	void RemoveReferenceImage(int32 Index);
+	void SelectImage(bool bReferenceImage, int32 Index);
+	void SelectMaterial(int32 Index);
+	const FAssetSourceTexture* GetSelectedImage() const;
+	FObjectOutlinerItemState ReadOutlinerItemState(const FObjectOutlinerItemKey& Item) const;
+	void SetOutlinerItemVisibility(const FObjectOutlinerItemKey& Item, bool bVisible);
+	bool RenameOutlinerItem(const FObjectOutlinerItemKey& Item, FName Name, FText& Error, bool bCommit);
+	void CommitObjectEdit(const FText& Description, TFunction<void(UObjectAsset&)> Apply, TFunction<void(UObjectAsset&)> Revert);
+	bool IsRigAttachmentLocked(EObjectOutlinerAttachment Kind, FGuid Id) const;
+	void RefreshImagePreview();
+	void SelectMeshObject(FGuid Id);
+	void SelectMeshPart(FGuid Id);
+	void RefreshPartVisibility();
+	void SelectMeshUnderCursor(const FVector& Origin, const FVector& Direction);
+	bool SelectBoneUnderCursor(const FVector& Origin, const FVector& Direction);
+	void SelectBone(FName Name);
+	bool Refresh(FString* OutPreviewError = nullptr);
+	void OpenSourceImport(bool bAnimation);
+	void TransferSourcePackage(bool bImport);
+	void Import(const FString& Filename);
+	bool CanGenerateModel() const;
+	bool PreviewGeneratedModel(const FString& Filename, const FObjectGenerationSettings& Settings, FString& OutError);
+	bool ApplyGeneratedModel(FString& OutError);
+	void DiscardGeneratedModel();
+	void ImportAnimation(FString Filename);
+	void OpenAnimationImport();
+	void Build();
+	void Validate();
+	void CreateAnimation();
+	void RemoveAnimation(FGuid Id);
+	bool CanCreateAnimation() const;
+	void EditAnimationKey(bool bRemove);
+	bool ReadAnimationKey(FAnimationAuthoringKey& Key) const;
+	void OpenAnimationKeyDetails();
+	void OnAnimationDetailsEdited();
+	TSharedPtr<FStructOnScope> ReadClipDetails() const;
+	bool ApplyClipDetails();
+	void AutoBindUnweightedVertices();
+	void SelectAnimation(FGuid Clip, bool bReload = false);
+	void SelectAnimationInOutliner(FGuid Clip);
+	const FAnimationAuthoringClip* GetActiveAnimation() const;
+	const FCharacterSourceBone* GetSelectedBone() const;
+	double GetAnimationFrame() const;
+	void AdvanceAnimation(float DeltaSeconds);
+	void ScrubAnimation(double Frame);
+	bool CommitAnimation(const FAnimationAuthoringClip& Clip, const FGuid& Revision, const FText& Description);
+	void LoadAnimationPreview(double Frame, bool bPlay);
+	bool ApplyPreviewPose(const FAnimationAuthoringClip& Clip, double Frame);
+	void SetAuthoringMode(EObjectAuthoringMode InMode);
+	FText GetAuthoringModeLabel() const;
+	bool BeginViewportInteraction(const FVector& Origin, const FVector& Direction, bool bErase);
+	void ContinueViewportInteraction(const FVector& Origin, const FVector& Direction);
+	void EndViewportInteraction(bool bCancel);
+	void DrawViewportOverlay(FPrimitiveDrawInterface& Draw) const;
+	void RefreshViewportWeights();
+	void UpdateReferencePose();
+	void AddBone();
+	bool CanAddBone() const;
+	UObjectAsset* Source = nullptr;
+	TSharedPtr<SObjectViewport> Viewport;
+	TSharedPtr<SObjectGenerationPanel> GenerationPanel;
+	TUniquePtr<FObjectPreparedImport> GeneratedImport;
+	TStrongObjectPtr<UStaticMesh> GeneratedPreviewMesh;
+	TSharedPtr<SObjectOutliner> Outliner;
+	TSharedPtr<SAssetAnimationTimelinePanel> TimelinePanel;
+	TWeakPtr<IDetailsView> AssetDetails;
+	bool bInitializing = false;
+	FDelegateHandle SourcePackageDirtyHandle;
+	TSharedPtr<IStructureDetailsView> SelectionDetails;
+	TWeakPtr<SAssetAuthoringDetailsPanel> SelectionDetailsPanel;
+	TSharedPtr<SAssetSourceImagePreview> ImagePreview;
+	int32 SelectedImageIndex = INDEX_NONE;
+	int32 SelectedMaterialIndex = INDEX_NONE;
+	bool bSelectedImageIsReference = false;
+	TSharedPtr<FStructOnScope> AnimationDetailsData;
+	TSharedPtr<FStructOnScope> RigAttachmentDetailsData;
+	TSharedPtr<FStructOnScope> ObjectDetailsData;
+	EObjectOutlinerAttachment SelectedAttachmentKind{};
+	FGuid SelectedAttachment;
+	bool bApplyingAnimationDetails = false;
+	bool bEditingAnimationKey = false;
+	FGuid ActiveAnimation;
+	FGuid AnimationLayer;
+	FGuid AnimationRevision = FGuid::NewGuid();
+	FGuid SelectedMeshPart;
+	bool bSoloSelectedPart = false;
+	FName SelectedMeshPartName;
+	FBox SelectedMeshBounds{ForceInit};
+	int32 SelectedMeshFaces = 0;
+	TUniquePtr<FAssetSkinWeightStroke> WeightStroke;
+	TArray<FTransform> ReferencePose;
+	TArray<TPair<FVector, FLinearColor>> ViewportWeights;
+	EObjectAuthoringMode AuthoringMode = EObjectAuthoringMode::Select;
+	double PreviewFrame = 0.0;
+	TUniquePtr<FAnimationAuthoringRig> PreviewRig;
+	TArray<FTransform> PreviewLocalPose;
+	TArray<FTransform> PreviewComponentPose;
+	float PlaybackRate = 1.0f;
+	bool bPlayingAnimation = false;
+	float WeightRadius = 5.0f;
+	float WeightStrength = 0.35f;
+	FName SelectedBone;
+	FText Status;
+};

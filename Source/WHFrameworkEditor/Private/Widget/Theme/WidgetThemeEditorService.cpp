@@ -1,5 +1,6 @@
 #include "Widget/Theme/WidgetThemeEditorService.h"
 #include "Widget/Theme/WidgetTheme.h"
+#include "Widget/Theme/WidgetThemeEditorSettings.h"
 #include "Widget/Theme/WidgetThemeSettings.h"
 #include "Widget/Theme/WidgetThemeResolver.h"
 #include "Widget/Style/CommonBrushStyle.h"
@@ -160,7 +161,7 @@ namespace WidgetThemeEdit
 		{
 			return false;
 		}
-		const auto* Settings = GetDefault<UWidgetThemeSettings>();
+		const UWidgetThemeEditorSettings* Settings = GetDefault<UWidgetThemeEditorSettings>();
 		if (Path.StartsWith(TEXT("/Script/")))
 		{
 			FString Module = Path.Mid(8);

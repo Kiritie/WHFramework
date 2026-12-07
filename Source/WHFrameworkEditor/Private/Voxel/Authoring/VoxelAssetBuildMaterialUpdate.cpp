@@ -125,6 +125,10 @@ namespace VoxelMaterialBuildPrivate
 		Target.GetEditorOnlyData()->WorldPositionOffset = WorldPositionOffset;
 		Target.BlendMode = Source.BlendMode;
 		Target.TwoSided = Source.TwoSided;
+		if (Source.GetUsageByFlag(MATUSAGE_SkeletalMesh))
+		{
+			Target.SetUsageByFlag(MATUSAGE_SkeletalMesh, true);
+		}
 		if (Source.GetUsageByFlag(MATUSAGE_InstancedStaticMeshes))
 		{
 			Target.SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, true);
@@ -153,8 +157,14 @@ bool FVoxelBuildMaterialCopyTest::RunTest(const FString& Parameters)
 	Palette.Emissive = 0.0f;
 	TStrongObjectPtr<UMaterial> Target(Cast<UMaterial>(FVoxelAssetBaker::CreateMaterial(Palette, GetTransientPackage(), NAME_None, false, Error)));
 	if (!TestTrue(TEXT("Generated material fixtures are available"), Source.IsValid() && Target.IsValid())) return false;
+	TestTrue(TEXT("Generated material supports skeletal meshes"), Source->GetUsageByFlag(MATUSAGE_SkeletalMesh));
+	TestTrue(TEXT("Generated material supports instanced static meshes"), Source->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes));
+	Target->SetUsageByFlag(MATUSAGE_SkeletalMesh, false);
+	Target->SetUsageByFlag(MATUSAGE_InstancedStaticMeshes, false);
 	const FGuid PreviousColorGuid = Target->GetEditorOnlyData()->BaseColor.Expression->MaterialExpressionGuid;
 	if (!TestTrue(TEXT("A generated material can update an existing object"), VoxelMaterialBuildPrivate::CopyMaterial(*Target.Get(), *Source.Get(), Error))) return false;
+	TestTrue(TEXT("Updated material supports skeletal meshes"), Target->GetUsageByFlag(MATUSAGE_SkeletalMesh));
+	TestTrue(TEXT("Updated material supports instanced static meshes"), Target->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes));
 	TestEqual(TEXT("The material blend mode is updated"), Target->BlendMode, Source->BlendMode);
 	TestEqual(TEXT("The roughness setting is updated"), Target->GetEditorOnlyData()->Roughness.Constant, Source->GetEditorOnlyData()->Roughness.Constant);
 	TestTrue(TEXT("Base color references a copied expression owned by the target"), Target->GetEditorOnlyData()->BaseColor.Expression && Target->GetEditorOnlyData()->BaseColor.Expression->GetOuter() == Target.Get());

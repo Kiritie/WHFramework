@@ -96,9 +96,6 @@ private:
     UPROPERTY(meta = (BindWidget))
     TObjectPtr<UCommonImageN> Icon;
 
-    UPROPERTY(meta = (BindWidgetOptional))
-    TObjectPtr<UCommonTextBlockN> IconFallbackName;
-
     UPROPERTY(meta = (BindWidget))
     TObjectPtr<UCommonTextBlockN> Count;
 
@@ -125,6 +122,7 @@ private:
     FText DisplayTooltip;
     TWeakObjectPtr<UObject> DisplayIcon;
     bool bHasDisplay = false;
+    bool bShowFrame = true;
     double CooldownEnd = 0.0;
     float CooldownDuration = 0.f;
     FTimerHandle CooldownTimer;

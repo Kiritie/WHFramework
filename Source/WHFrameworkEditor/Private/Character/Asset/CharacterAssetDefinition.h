@@ -17,16 +17,16 @@ public:
 	virtual FText GetAssetDisplayName(const FAssetData& AssetData) const override;
 	virtual EAssetCommandResult OpenAssets(const FAssetOpenArgs& OpenArgs) const override;
 	virtual bool CanImport() const override { return false; }
-	static void RegisterStartingTemplateMenu();
+	static void RegisterTemplateMenu();
 };
 
 UCLASS()
-class UCharacterStartingTemplateDefinition : public UCharacterAssetDefinition
+class UCharacterTemplateDefinition : public UCharacterAssetDefinition
 {
 	GENERATED_BODY()
 
 public:
-	UCharacterStartingTemplateDefinition();
+	UCharacterTemplateDefinition();
 };
 
 UCLASS()
@@ -46,12 +46,12 @@ private:
 };
 
 UCLASS()
-class UCharacterStartingTemplateFactory : public UFactory
+class UCharacterTemplateFactory : public UFactory
 {
 	GENERATED_BODY()
 
 public:
-	UCharacterStartingTemplateFactory();
+	UCharacterTemplateFactory();
 	virtual bool ConfigureProperties() override;
 	virtual FString GetDefaultNewAssetName() const override;
 	virtual UObject* FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn) override;

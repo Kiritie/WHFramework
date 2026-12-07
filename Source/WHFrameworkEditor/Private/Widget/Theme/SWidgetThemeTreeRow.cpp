@@ -38,7 +38,7 @@ void SWidgetThemeTreeRow::Construct(const FArguments& InArgs, const TSharedRef<S
 			[
 				SNew(STextBlock)
 				.Font(FCoreStyle::GetDefaultFontStyle(Item->bRoot ? "Bold" : "Regular", Item->bRoot ? 11 : 10))
-				.Text_Lambda([Item] { return UWidgetThemeEditorSettings::GetStyleTagDisplayName(Item->Tag); })
+				.Text_Lambda([Item] { return UWidgetThemeEditorPreferences::GetStyleTagDisplayName(Item->Tag); })
 				.OverflowPolicy(ETextOverflowPolicy::Ellipsis)
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 2.f, 0.f)

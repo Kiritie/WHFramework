@@ -1,18 +1,30 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Character/Asset/CharacterAsset.h"
 
-class UCharacterAsset;
 class USkeletalMesh;
 class UStaticMesh;
 struct FAnimationAuthoringBone;
 struct FAssetCreationSourceState;
+
+struct FCharacterPreparedImport
+{
+	FCharacterSourceData Data;
+	TArray<FCharacterAnimationFile> AnimationFiles;
+	FString File;
+	FString Hash;
+	FString Warnings;
+};
 
 class WHFRAMEWORKEDITOR_API FCharacterAssetEditorService
 {
 public:
 	static bool Import(UCharacterAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs = false,
 		bool* OutRequiresRigReplacementConfirmation = nullptr);
+	static bool PrepareImport(const UCharacterAsset& Source, const FString& Filename, FCharacterPreparedImport& Prepared,
+		FString& Error, bool bReplaceEditedInputs = false, bool* OutRequiresRigReplacementConfirmation = nullptr);
+	static bool ApplyImport(UCharacterAsset& Source, FCharacterPreparedImport&& Prepared, FString& Error);
 	static bool HasLocalEdits(const UCharacterAsset& Source);
 	static bool ImportAnimation(UCharacterAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs = false);
 	static bool Build(UCharacterAsset& Source, FString& Error);

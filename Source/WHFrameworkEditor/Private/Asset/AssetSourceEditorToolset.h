@@ -10,6 +10,18 @@ class UAssetSourceEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** Export the stored publication request as a reusable preset. */
+	UFUNCTION(meta = (AICallable))
+	static FString ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath);
+
+	/** Import a preset into the stored request after a successful publication preview. */
+	UFUNCTION(meta = (AICallable))
+	static FString ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bApply);
+
+	/** Preview or republish an existing target with its saved source settings. */
+	UFUNCTION(meta = (AICallable))
+	static FString RepublishSavedSourceSettings(const FString& TargetPath, bool bApply);
+
 	/** 根据实际发布目标刷新引用面板数据。 */
 	UFUNCTION(meta = (AICallable))
 	static FString RefreshPublicationReferences();

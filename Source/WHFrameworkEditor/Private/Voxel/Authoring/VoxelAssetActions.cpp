@@ -20,7 +20,7 @@
 #include "Voxel/Authoring/VoxelAssetThumbnailRenderer.h"
 #include "VoxelAssetIconSource.h"
 #include "Voxel/Authoring/SVoxelAssetAI.h"
-#include "Voxel/Authoring/VoxelAssetPresetCreation.h"
+#include "Voxel/Authoring/VoxelTemplateCreation.h"
 #include "ContentBrowserMenuContexts.h"
 #include "Misc/MessageDialog.h"
 
@@ -310,14 +310,14 @@ void RegisterVoxelAssetEditor()
 	{
 		FToolMenuOwnerScoped Owner(TEXT("VoxelAssetEditor"));
 		UToolMenu* AssetMenu = UToolMenus::Get()->ExtendMenu(TEXT("ContentBrowser.AssetContextMenu.VoxelAsset"));
-		AssetMenu->FindOrAddSection(TEXT("GetAssetActions")).AddDynamicEntry(TEXT("VoxelStartingTemplateActions"),
+		AssetMenu->FindOrAddSection(TEXT("GetAssetActions")).AddDynamicEntry(TEXT("VoxelTemplateActions"),
 			FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Assets)
 			{
 				const auto* Selection = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Assets);
 				if (!Selection || Selection->SelectedAssets.Num() != 1) return;
 				const FAssetData Source = Selection->SelectedAssets[0];
-				Assets.AddMenuEntry(TEXT("CreateVoxelStartingTemplate"), LOCTEXT("StartingTemplate", "Create Starting Template…"),
-					LOCTEXT("StartingTemplateHelp", "Use this saved voxel source as the model for a reusable starting template."),
+				Assets.AddMenuEntry(TEXT("CreateVoxelTemplate"), LOCTEXT("Template", "Create Template…"),
+					LOCTEXT("TemplateHelp", "Use this saved voxel source as the model for a reusable template."),
 					FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([Source]
 					{
 						if (UVoxelAsset* Asset = Cast<UVoxelAsset>(Source.GetAsset()))
@@ -325,10 +325,10 @@ void RegisterVoxelAssetEditor()
 							FString Message;
 							if (Asset->GetOutermost()->IsDirty() || !FPackageName::DoesPackageExist(Asset->GetOutermost()->GetName()))
 							{
-								FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("SaveTemplateSource", "Save the voxel source before creating a starting template."));
+								FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("SaveTemplateSource", "Save the voxel source before creating a template."));
 								return;
 							}
-							FVoxelAssetPresetCreation::CreateWithDialog(*Asset, Message);
+							FVoxelTemplateCreation::CreateWithDialog(*Asset, Message);
 						}
 					})));
 			}));

@@ -36,6 +36,7 @@ bool UInteractionCondition_AbilityPickUp::Evaluate_Implementation(const FInterac
     const AInventoryPickupActor* Pickup = Cast<AInventoryPickupActor>(InContext.Target);
     const APlayerController* Player = InContext.Player;
     return Pickup && Pickup->GetInventoryId().IsValid() && Pickup->GetPublicCount() > 0 && !Pickup->GetPickupAction().IsNone()
+        && InContext.Interactor && Pickup->IsWithinPickupReach(*InContext.Interactor)
         && Player && Player->FindComponentByClass<UInventoryNetworkComponent>();
 }
 

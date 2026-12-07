@@ -8,7 +8,8 @@ UENUM()
 enum class EAIModelWorkload : uint8
 {
 	Language,
-	Geometry
+	Geometry,
+	Image
 };
 
 USTRUCT()
@@ -37,6 +38,11 @@ struct WHFRAMEWORKCORE_API FAIModelProfile
 	UPROPERTY(EditAnywhere, Category = "Connection", meta = (DisplayName = "API Key Environment Variable"))
 	FString KeyEnvironmentVariable;
 
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(EditAnywhere, Transient, NonTransactional, Category = "Connection", meta = (DisplayName = "API Key", PasswordField = "true", ToolTip = "Enter a key to update the encrypted local credential for this environment variable name. The environment variable takes precedence when set."))
+	FString LocalApiKeyInput;
+#endif
+
 	UPROPERTY(EditAnywhere, Category = "Limits", meta = (ClampMin = "1", ClampMax = "3600"))
 	float TimeoutSeconds = 180.0f;
 
@@ -58,26 +64,33 @@ struct WHFRAMEWORKCORE_API FAIModelProfile
 	FName GetRequestAdapter() const { return Protocol.IsNone() ? Provider : Protocol; }
 };
 
-/** Project-wide AI model profiles. Credentials are resolved from environment variables. */
-UCLASS(BlueprintType, Config = Game, DefaultConfig, meta = (DisplayName = "Model Profiles"))
+/** Project-wide AI model profiles. Credentials are local to the environment or Windows account. */
+UCLASS(BlueprintType, Config = Game, DefaultConfig, meta = (DisplayName = "AI Model"))
 class WHFRAMEWORKCORE_API UAIModelSettings : public UDeveloperSettings
 {
 	GENERATED_BODY()
 
 public:
-	virtual FName GetCategoryName() const override { return TEXT("AI Model"); }
+	virtual FName GetCategoryName() const override { return TEXT("WHFramework"); }
 	virtual void PostInitProperties() override;
 	virtual void PostReloadConfig(FProperty* PropertyThatWasLoaded) override;
 
+#if WITH_EDITOR
+	virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
+#endif
+
 	const FAIModelProfile* FindDefaultModel(EAIModelWorkload Workload) const;
 
-	UPROPERTY(Config, EditAnywhere, Category = "Defaults", meta = (GetOptions = "GetLanguageProfiles"))
+	UPROPERTY(Config, EditAnywhere, Category = "Default Profiles", meta = (GetOptions = "GetLanguageProfiles"))
 	FName LanguageModelProfile;
 
-	UPROPERTY(Config, EditAnywhere, Category = "Defaults", meta = (GetOptions = "GetGeometryProfiles"))
+	UPROPERTY(Config, EditAnywhere, Category = "Default Profiles", meta = (GetOptions = "GetGeometryProfiles"))
 	FName GeometryModelProfile;
 
-	UPROPERTY(Config, EditAnywhere, Category = "Models", meta = (TitleProperty = "Id"))
+	UPROPERTY(Config, EditAnywhere, Category = "Default Profiles", meta = (GetOptions = "GetImageProfiles"))
+	FName ImageModelProfile;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Model Profiles", meta = (TitleProperty = "Id"))
 	TArray<FAIModelProfile> ModelProfiles;
 
 private:
@@ -86,6 +99,9 @@ private:
 
 	UFUNCTION()
 	TArray<FString> GetGeometryProfiles() const;
+
+	UFUNCTION()
+	TArray<FString> GetImageProfiles() const;
 
 	TArray<FString> GetProfileOptions(EAIModelWorkload Workload) const;
 	void MigrateLegacyProfiles();

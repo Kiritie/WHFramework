@@ -20,5 +20,6 @@ public:
 	bool Apply(
 		const FVoxelMeshBuffers& InMesh,
 		double InBlockSize,
-		UMaterialInterface* InMaterial);
+		UMaterialInterface* InMaterial,
+		int32 InSectionIndex = INDEX_NONE);
 };

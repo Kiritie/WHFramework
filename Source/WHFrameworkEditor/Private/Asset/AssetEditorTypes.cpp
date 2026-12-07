@@ -10,8 +10,9 @@
 // Commands
 void FAssetModifierEditorCommands::RegisterCommands()
 {
-	UI_COMMAND(OpenAssetModifierEditorWindow, "Asset Modifier Editor", "Bring up AssetModifierEditor window", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::T));
-	UI_COMMAND(OpenAssetCreatorWindow, "Asset Creator", "Open Asset Creator", EUserInterfaceActionType::Button, FInputChord());
+	UI_COMMAND(OpenAssetModifierEditorWindow, "Asset Modifier Editor", "Apply modifiers to selected assets.", EUserInterfaceActionType::Button, FInputChord(EModifierKey::Control, EKeys::T));
+	UI_COMMAND(OpenAssetCreatorWindow, "Asset Creator", "Create or update published assets.", EUserInterfaceActionType::Button, FInputChord());
+	UI_COMMAND(OpenImageGeneratorWindow, "Image Generator", "Generate images and import selected results as textures.", EUserInterfaceActionType::Button, FInputChord());
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -27,12 +28,6 @@ FAssetModifierClassFilter::FAssetModifierClassFilter()
 bool FAssetModifierClassFilter::IsClassAllowed(UClass* InClass)
 {
 	return FClassViewerFilterBase::IsClassAllowed(InClass);
-}
-
-//////////////////////////////////////////////////////////////////////////
-// EditorSettings
-UAssetModifierEditorSettings::UAssetModifierEditorSettings()
-{
 }
 
 #undef LOCTEXT_NAMESPACE

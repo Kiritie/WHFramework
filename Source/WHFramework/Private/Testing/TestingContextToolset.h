@@ -12,6 +12,10 @@ public:
 	UFUNCTION(meta = (AIRuntimeCallable, AIAccessMode = "Read"))
 	static FString ListPlayerContexts();
 
+	/** 查询与球体相交的碰撞对象。Center 和 Radius 使用世界厘米，可选择以当前玩家为球心。 */
+	UFUNCTION(meta = (AIRuntimeCallable, AIAccessMode = "Read"))
+	static FString GetObjectsInSphere(FVector Center, float Radius, bool bUsePlayerCenter = false, const FString& PlayerContext = TEXT(""));
+
 	/** 开始记录当前玩家为指定目标执行的游玩过程。 */
 	UFUNCTION(meta = (AIRuntimeCallable, AIAccessMode = "Write"))
 	static FString BeginPlayerTestingSession(const FString& Goal, const FString& PlayerContext = TEXT(""));

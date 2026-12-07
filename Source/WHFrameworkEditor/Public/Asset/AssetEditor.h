@@ -24,12 +24,6 @@ public:
 	virtual void ShutdownModule() override;
 
 public:
-	virtual void RegisterSettings(ISettingsModule* SettingsModule) override;
-
-	virtual void UnRegisterSettings(ISettingsModule* SettingsModule) override;
-
-	virtual bool HandleSettingsSaved() override;
-	
 	virtual void RegisterCommands(const TSharedPtr<FUICommandList>& Commands) override;
 
 	virtual void RegisterMenus(const TSharedPtr<FUICommandList>& Commands) override;

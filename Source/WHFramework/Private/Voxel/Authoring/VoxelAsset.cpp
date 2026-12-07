@@ -42,6 +42,22 @@ void UVoxelAsset::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
 void UVoxelAsset::PostLoad()
 {
 	Super::PostLoad();
+#if WITH_EDITORONLY_DATA
+	if (!AISettings.ReferenceImages_DEPRECATED.IsEmpty())
+	{
+		// The old generator stored images in front, back, left, right order.
+		FFilePath* LegacyOrder[] = {&AISettings.Front, &AISettings.Back, &AISettings.Left, &AISettings.Right};
+		const int32 Count = FMath::Min(AISettings.ReferenceImages_DEPRECATED.Num(), static_cast<int32>(UE_ARRAY_COUNT(LegacyOrder)));
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			if (LegacyOrder[Index]->FilePath.IsEmpty())
+			{
+				*LegacyOrder[Index] = MoveTemp(AISettings.ReferenceImages_DEPRECATED[Index]);
+			}
+		}
+		AISettings.ReferenceImages_DEPRECATED.Reset();
+	}
+#endif
 	Data.ClearLegacyOutlinerLocks();
 	Revision = FGuid::NewGuid();
 }
@@ -55,8 +71,6 @@ void UVoxelAsset::PostDuplicate(EDuplicateMode::Type InMode)
 		Data.Name = GetFName();
 		Revision = FGuid::NewGuid();
 		LastBuild = FVoxelAssetBuild();
-		if (GenericPublication.TargetAsset) GenericPublication.AssetClass = GenericPublication.TargetAsset->GetClass();
-		GenericPublication.TargetAsset = nullptr;
 #if WITH_EDITOR
 		SetManagedPaths(Data);
 #endif
@@ -143,8 +157,9 @@ void UVoxelAsset::SetManagedPaths(FVoxelAssetData& InOutData, const FString& InD
 
 TArray<FName> UVoxelAsset::GetRecoveryProperties() const
 {
-	return {GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild), GET_MEMBER_NAME_CHECKED(UVoxelAsset, GenericPublication),
-		GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming), GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName)};
+	return {GET_MEMBER_NAME_CHECKED(UVoxelAsset, LastBuild),
+		GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming), GET_MEMBER_NAME_CHECKED(UVoxelAsset, AISettings),
+		GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName)};
 }
 
 void UVoxelAsset::PostEditChangeProperty(FPropertyChangedEvent& InEvent)

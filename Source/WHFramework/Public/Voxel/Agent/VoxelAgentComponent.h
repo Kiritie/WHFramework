@@ -16,6 +16,13 @@ class UVoxelModuleNetworkComponent;
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FVoxelPlacementReply, const FVoxelEditReply&);
 
+struct FVoxelBreakProgress
+{
+	FPrimaryAssetId AssetId;
+	double StartedSeconds = 0.0;
+	int32 DurationMilliseconds = 0;
+};
+
 UCLASS(
 	ClassGroup = (Voxel),
 	meta = (BlueprintSpawnableComponent))
@@ -66,6 +73,7 @@ public:
 
 	UFUNCTION(BlueprintCallable)
 	void EndBreak();
+	const FVoxelBreakProgress* GetBreakProgress() const;
 
 	UFUNCTION(BlueprintCallable)
 	bool PlaceSelected();
@@ -201,6 +209,7 @@ private:
 
 	bool bHeld = false;
 	bool bBreakActive = false;
+	FVoxelBreakProgress BreakProgress;
 	uint8 PlacementYaw = 0;
 
 	uint64 ObservedWorldEpoch = 0;

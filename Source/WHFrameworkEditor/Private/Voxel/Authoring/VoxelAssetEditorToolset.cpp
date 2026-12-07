@@ -21,7 +21,6 @@
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/Authoring/VoxelAssetFactory.h"
 #include "Voxel/Authoring/VoxelAssetGeometryTools.h"
-#include "Asset/Creator/AssetCreator.h"
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "UObject/MetaData.h"
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
@@ -422,7 +421,7 @@ FString UVoxelAssetEditorToolset::CopySourceData(const FString& SourcePath, cons
 	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor || !Source || !Target || Source == Target ||
 		!FGuid::Parse(ExpectedSourceRevision, SourceRevision) || !FGuid::Parse(ExpectedTargetRevision, TargetRevision) ||
 		Source->Revision != SourceRevision || Target->Revision != TargetRevision || Source->GetOutermost()->IsDirty() ||
-		Target->LastBuild.Id.IsValid() || Target->GenericPublication.TargetAsset)
+		Target->LastBuild.Id.IsValid() || FAssetCreationPlan::HasSourcePublication(FSoftObjectPath(Target)))
 	{
 		return TEXT("Error: use a saved source and an unbound target with current revisions and PIE stopped.");
 	}
@@ -703,81 +702,6 @@ FString UVoxelAssetEditorToolset::BuildSource(const FString& SourcePath)
 	const FString BuildOutput = Toolkit->Output.StartsWith(PreviousOutput)
 		? Toolkit->Output.RightChop(PreviousOutput.Len()) : Toolkit->Output;
 	return TEXT("Error: voxel build did not complete. Editor output: ") + BuildOutput.Left(4096);
-}
-
-FString UVoxelAssetEditorToolset::ConfigurePublication(const FString& SourcePath, const FString& ExpectedRevision, const FString& AssetName, const FString& RelativePath, const FString& AssetClassPath)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	FGuid Revision;
-	if (!Source || !FGuid::Parse(ExpectedRevision, Revision) || Source->Revision != Revision)
-	{
-		return TEXT("Error: source is missing or its revision changed; read it again before editing.");
-	}
-	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
-	{
-		return TEXT("Error: configure publication with PIE and simulation stopped.");
-	}
-	if (AssetName.IsEmpty() || RelativePath.StartsWith(TEXT("/")) || RelativePath.Contains(TEXT("\\")) || RelativePath.Contains(TEXT("..")))
-	{
-		return TEXT("Error: provide an asset name and a relative publication path without parent segments.");
-	}
-	UClass* AssetClass = AssetClassPath.IsEmpty() ? nullptr : LoadObject<UClass>(nullptr, *AssetClassPath);
-	if (!Source->GenericPublication.TargetAsset)
-	{
-		const TArray<UClass*> Allowed = FAssetCreator::GetPublicationAssetClasses();
-		if (!AssetClass || AssetClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists) ||
-			!Allowed.ContainsByPredicate([AssetClass](const UClass* Base) { return AssetClass->IsChildOf(Base); }))
-		{
-			return TEXT("Error: choose a concrete publication class supported by the publisher.");
-		}
-	}
-	FVoxelAssetPublicationSettings Settings = Source->GenericPublication;
-	Settings.AssetName = FName(*AssetName);
-	Settings.RelativePath = RelativePath;
-	if (!Settings.TargetAsset) Settings.AssetClass = AssetClass;
-	const FVoxelAssetPublicationSettings Previous = Source->GenericPublication;
-	if (FAssetCreator::GetTargetPackage(*Source, Settings).IsEmpty()) return TEXT("Error: the publication name or path is invalid for this content mount.");
-	if (FVoxelAssetPublicationSettings::StaticStruct()->CompareScriptStruct(&Previous, &Settings, 0)) return TEXT("Publication settings are unchanged.");
-	const FScopedTransaction Transaction(NSLOCTEXT("VoxelAssetEditorToolset", "ConfigurePublication", "Configure voxel publication"));
-	Source->Modify();
-	Source->GenericPublication = MoveTemp(Settings);
-	Source->Revision = FGuid::NewGuid();
-	Source->MarkPackageDirty();
-	Source->PostEditChange();
-	return TEXT("Publication settings applied; save the source before publishing.");
-}
-
-FString UVoxelAssetEditorToolset::BindPublicationTarget(const FString& SourcePath, const FString& ExpectedRevision, const FString& TargetPath)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	UObject* Target = LoadObject<UObject>(nullptr, *TargetPath);
-	FGuid Revision;
-	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor || !Source || !Target ||
-		!FGuid::Parse(ExpectedRevision, Revision) || Source->Revision != Revision || !Target->IsAsset() ||
-		Target->GetOutermost()->IsDirty() || !FPackageName::DoesPackageExist(Target->GetOutermost()->GetName()) ||
-		!Source->IsPublicationPath(Target->GetOutermost()->GetName()))
-	{
-		return TEXT("Error: provide the current source and a saved publication target in the same content mount with PIE stopped.");
-	}
-	const TArray<UClass*> Allowed = FAssetCreator::GetPublicationAssetClasses();
-	if (!Allowed.ContainsByPredicate([Target](const UClass* Base) { return Target->IsA(Base); }))
-		return TEXT("Error: the publication target class is not supported.");
-	const FScopedTransaction Transaction(NSLOCTEXT("VoxelAssetEditorToolset", "BindPublicationTarget", "Bind voxel publication target"));
-	Source->Modify();
-	Source->GenericPublication.TargetAsset = Target;
-	Source->GenericPublication.AssetClass = Target->GetClass();
-	Source->Revision = FGuid::NewGuid();
-	Source->MarkPackageDirty();
-	Source->PostEditChange();
-	return TEXT("Publication target bound; save the source before publishing.");
-}
-
-FString UVoxelAssetEditorToolset::PublishSource(const FString& SourcePath)
-{
-	UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
-	if (!Source) return TEXT("Error: voxel source not found.");
-	FString Report;
-	return FAssetCreator::Publish(*Source, Report) ? TEXT("Published: ") + Report : TEXT("Error: ") + Report;
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

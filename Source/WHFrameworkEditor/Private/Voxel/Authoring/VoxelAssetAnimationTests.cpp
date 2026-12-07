@@ -1,4 +1,4 @@
-#include "Animation/Authoring/AnimationAuthoring.h"
+#include "Common/Animation/AnimationAuthoring.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 

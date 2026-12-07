@@ -2,7 +2,7 @@
 
 #include "Async/Async.h"
 #include "Character/Asset/CharacterAsset.h"
-#include "Character/Asset/CharacterRigAttachments.h"
+#include "Common/Asset/AssetRigAttachments.h"
 #include "Character/Outliner/SCharacterOutliner.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
@@ -104,7 +104,7 @@ void FCharacterEditor::AddRigAttachment(ECharacterOutlinerAttachment Kind)
 	if (Kind == ECharacterOutlinerAttachment::Pose)
 	{
 		FString Error;
-		if (!CharacterRigAttachments::CapturePose(Data, GetActiveAnimation(), GetAnimationFrame(), Pose, Error))
+		if (!AssetRigAttachments::CapturePose(Data, GetActiveAnimation(), GetAnimationFrame(), Pose, Error))
 		{
 			Status = FText::FromString(Error);
 			return;

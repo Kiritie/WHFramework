@@ -6,7 +6,7 @@
 #include "VoxelAssetEditing.generated.h"
 
 class UVoxelAsset;
-class UVoxelAssetPreset;
+class UVoxelTemplate;
 
 UENUM()
 enum class EVoxelAssetEdit : uint8
@@ -220,7 +220,7 @@ struct FVoxelAssetPresentationEdit
 class WHFRAMEWORKEDITOR_API FVoxelAssetEditing
 {
 public:
-	static bool BuildPresetCandidate(const UVoxelAsset& InAsset, const UVoxelAssetPreset& InPreset, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices = nullptr);
+	static bool BuildTemplateCandidate(const UVoxelAsset& InAsset, const UVoxelTemplate& InTemplate, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices = nullptr);
 	// 派生资产归源资产所在的内容挂载点；源资产本身仍由用户选择位置。
 	static FString ManagedRoot(const UVoxelAsset& InAsset);
 	static void SetManagedPaths(const UVoxelAsset& InAsset, FVoxelAssetData& InOutData, const FString& InDomain = FString());
