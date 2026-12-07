@@ -1846,9 +1846,9 @@ bool FAssetCreationPlan::DeletePublication(const FGuid& InPublicationId, bool bE
 		{
 			for (const TPair<UObject*, TWeakObjectPtr<UAnimSequenceBase>>& Pair : AnimationControllers)
 			{
-				if (UAnimSequenceBase* Sequence = Pair.Value.Get())
+				if (UAnimSequenceBase* Sequence = Pair.Value.Get(); Sequence && Sequence->IsAsset())
 				{
-					Sequence->GetController().SetModel(Sequence->GetDataModelInterface());
+					CastChecked<IAnimationDataController>(Pair.Key)->SetModel(Sequence->GetDataModelInterface());
 				}
 			}
 		}

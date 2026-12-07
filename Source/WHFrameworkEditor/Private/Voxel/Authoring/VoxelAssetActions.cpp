@@ -1,6 +1,10 @@
 #include "Voxel/Authoring/VoxelAssetActions.h"
 
 #include "AssetToolsModule.h"
+#include "Character/Asset/CharacterAsset.h"
+#include "Character/Asset/CharacterTemplate.h"
+#include "Scene/Object/Asset/ObjectAsset.h"
+#include "Scene/Object/Asset/ObjectTemplate.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Editor.h"
 #include "HAL/FileManager.h"
@@ -38,7 +42,7 @@ namespace VoxelAssetEditorRegistration
 	struct FPendingOwnedDirectory
 	{
 		FString Directory;
-		TWeakObjectPtr<UVoxelAsset> Owner;
+		TWeakObjectPtr<UObject> Owner;
 	};
 	TMap<FString, FPendingOwnedDirectory> PendingDirectories;
 	TMap<FString, FPendingOwnedDirectory> DirectoriesToCleanup;
@@ -75,6 +79,28 @@ namespace VoxelAssetEditorRegistration
 		return false;
 	}
 
+	FString GetOwnedDirectory(const UObject* InSource)
+	{
+		if (const UVoxelAsset* Source = Cast<UVoxelAsset>(InSource))
+		{
+			FString Error;
+			if (Source->Data.Id.IsValid() && FVoxelAssetEditing::ValidateUniqueIdentity(*Source, Error) &&
+				FVoxelAssetEditing::ValidateManagedPaths(*Source, Error))
+			{
+				return Source->GetManagedRoot() / Source->Data.Id.ToString(EGuidFormats::Digits);
+			}
+		}
+		else if (const UCharacterAsset* Character = Cast<UCharacterAsset>(InSource); Character && !Character->IsA<UCharacterTemplate>())
+		{
+			return Character->GetManagedDirectory();
+		}
+		else if (const UObjectAsset* Object = Cast<UObjectAsset>(InSource); Object && !Object->IsA<UObjectTemplate>())
+		{
+			return Object->GetManagedDirectory();
+		}
+		return FString();
+	}
+
 	void AddOwnedAssetsToDelete(const TArray<UObject*>& InObjects, TSet<UObject*>& OutObjects)
 	{
 		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
@@ -85,22 +111,12 @@ namespace VoxelAssetEditorRegistration
 		}
 		for (UObject* Object : InObjects)
 		{
-			UVoxelAsset* Source = Cast<UVoxelAsset>(Object);
-			if (!Source || !Source->Data.Id.IsValid())
-			{
-				continue;
-			}
-			FString Error;
-			if (!FVoxelAssetEditing::ValidateUniqueIdentity(*Source, Error) || !FVoxelAssetEditing::ValidateManagedPaths(*Source, Error))
-			{
-				continue;
-			}
-			const FString Directory = Source->GetManagedRoot() / Source->Data.Id.ToString(EGuidFormats::Digits);
-			PendingDirectories.Add(Source->GetOutermost()->GetName(), FPendingOwnedDirectory{Directory, Source});
-			// The delete dialog must include packages that have not yet been discovered
-			// by the registry's background scan, not just assets already in memory.
+			const FString Directory = GetOwnedDirectory(Object);
+			if (Directory.IsEmpty()) continue;
+
 			TArray<FAssetData> Assets;
-			FindOwnedAssets(Registry, Directory, Assets);
+			if (!FindOwnedAssets(Registry, Directory, Assets) || HasUnindexedPackages(Directory, Assets)) continue;
+			PendingDirectories.Add(Object->GetOutermost()->GetName(), FPendingOwnedDirectory{Directory, Object});
 			TSet<FName> OwnedPackages;
 			for (const FAssetData& Asset : Assets)
 			{
@@ -209,7 +225,7 @@ namespace VoxelAssetEditorRegistration
 			DirectoriesToCleanup.Reset();
 			for (const TPair<FString, FPendingOwnedDirectory>& Entry : Directories)
 			{
-				const UVoxelAsset* Owner = Entry.Value.Owner.Get();
+				const UObject* Owner = Entry.Value.Owner.Get();
 				// DeleteSingleObject clears the asset flags before garbage collection;
 				// a cancelled source remains an asset even if it was never saved.
 				if ((Owner && Owner->IsAsset()) || FPackageName::DoesPackageExist(Entry.Key)) continue;
@@ -218,7 +234,8 @@ namespace VoxelAssetEditorRegistration
 				TArray<FString> DirectoriesToInspect = {FPaths::GetPath(Placeholder)};
 				FGuid SourceId;
 				FString IconPlaceholder;
-				if (FGuid::ParseExact(FPaths::GetCleanFilename(Entry.Value.Directory), EGuidFormats::Digits, SourceId) && SourceId.IsValid() &&
+				if (Entry.Value.Directory.Contains(TEXT("/__ExternalAsset__/Voxels/")) &&
+					FGuid::ParseExact(FPaths::GetCleanFilename(Entry.Value.Directory), EGuidFormats::Digits, SourceId) && SourceId.IsValid() &&
 					VoxelAssetIconSource::Resolve(Entry.Value.Directory / (SourceId.ToString(EGuidFormats::Digits) + TEXT(".png")), IconPlaceholder))
 				{
 					DirectoriesToInspect.AddUnique(FPaths::GetPath(IconPlaceholder));
@@ -227,7 +244,7 @@ namespace VoxelAssetEditorRegistration
 				{
 					TArray<FString> Files;
 					IFileManager::Get().FindFilesRecursive(Files, *Directory, TEXT("*"), true, false);
-					bool bOnlyOwnedIconSources = true;
+					bool bOnlyOwnedIconSources = Files.IsEmpty() || Entry.Value.Directory.Contains(TEXT("/__ExternalAsset__/Voxels/"));
 					for (const FString& File : Files)
 					{
 						FGuid FileId;

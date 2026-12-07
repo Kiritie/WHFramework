@@ -28,6 +28,7 @@ public:
 	static bool HasLocalEdits(const UCharacterAsset& Source);
 	static bool ImportAnimation(UCharacterAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs = false);
 	static bool Build(UCharacterAsset& Source, FString& Error);
+	static bool CleanupRetired(UCharacterAsset& Source, FString& OutWarning);
 	static bool ValidateAuthoringData(UCharacterAsset& Source, FString& Error);
 	static USkeletalMesh* CreatePreviewMesh(UCharacterAsset& Source, FString& Error, bool bVisiblePartsOnly = false,
 		TMap<FName, int32>* OutPreviewPartsBySlot = nullptr);

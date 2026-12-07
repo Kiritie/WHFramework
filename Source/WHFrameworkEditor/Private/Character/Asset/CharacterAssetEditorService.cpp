@@ -68,6 +68,7 @@
 #include "String/ParseLines.h"
 #include "UObject/Package.h"
 #include "Asset/Creator/AssetBuildFiles.h"
+#include "Asset/Creator/AssetBuildCleanup.h"
 
 namespace CharacterAssetEditing
 {
@@ -86,11 +87,16 @@ namespace CharacterAssetEditing
 		return {};
 	}
 
+	FString LegacyBuildDirectory(const UCharacterAsset& Source)
+	{
+		return FPaths::GetPath(FPaths::GetPath(Source.GetManagedDirectory())) / TEXT("Character") /
+			Source.Id.ToString(EGuidFormats::Digits) / TEXT("Build");
+	}
+
 	void RecordRetiredProducts(const UCharacterAsset& Source, FVoxelAssetBuild& Build)
 	{
 		const FString Directory = Source.GetManagedDirectory();
-		const FString OldDirectory = FPaths::GetPath(FPaths::GetPath(Directory)) / TEXT("Character") /
-			Source.Id.ToString(EGuidFormats::Digits) / TEXT("Build");
+		const FString OldDirectory = LegacyBuildDirectory(Source);
 		Build.RetiredProducts = Source.LastBuild.RetiredProducts;
 		for (const FVoxelAssetProduct& Previous : Source.LastBuild.Products)
 		{
@@ -328,8 +334,9 @@ namespace CharacterAssetEditing
 		const UIKRigDefinition* Rig = Cast<UIKRigDefinition>(LoadProduct(Source.Id, TEXT("IKRig")));
 		const UIKRetargeter* Retargeter = Cast<UIKRetargeter>(LoadProduct(Source.Id, TEXT("Retargeter")));
 		if (!Mesh || !Skeleton || !Physics || Mesh->GetSkeleton() != Skeleton || Mesh->GetPhysicsAsset() != Physics ||
-			Physics->GetPreviewMesh() != Mesh || !Rig || Rig->GetPreviewMesh() != Mesh || !Retargeter ||
-			Retargeter->GetIKRig(ERetargetSourceOrTarget::Target) != Rig)
+			Physics->GetPreviewMesh() != Mesh || !Rig || Rig->GetPreviewMesh() != Mesh ||
+			(!Source.SourceIKRig.IsNull() && !Retargeter) ||
+			(Retargeter && Retargeter->GetIKRig(ERetargetSourceOrTarget::Target) != Rig))
 		{
 			Error = TEXT("The built mesh, skeleton, physics asset and retarget products do not reference each other correctly.");
 			return false;
@@ -1193,6 +1200,8 @@ namespace CharacterAssetEditing
 		}
 		Source.AppendBuildReferences(Build.Products);
 		FAssetCompilingManager::Get().FinishCompilationForObjects(Created);
+		if (!ValidateEmbeddedProducts(Source, Build, Error)) return false;
+
 		for (UObject* Object : Created)
 		{
 			if (UAnimSequence* Sequence = Cast<UAnimSequence>(Object))
@@ -1222,7 +1231,7 @@ namespace CharacterAssetEditing
 				}
 			}
 		}
-		if (!ValidatePackages(Build.Products, Error) || !ValidateEmbeddedProducts(Source, Build, Error))
+		if (!ValidatePackages(Build.Products, Error))
 		{
 			return false;
 		}
@@ -1713,6 +1722,12 @@ bool FCharacterAssetEditorService::ValidateAuthoringData(UCharacterAsset& Source
 	return ValidateSlots(*Mesh, Source, Error);
 }
 
+bool FCharacterAssetEditorService::CleanupRetired(UCharacterAsset& Source, FString& OutWarning)
+{
+	return FAssetBuildCleanup::Cleanup(Source, Source.LastBuild, Source.GetManagedDirectory(), Source.Id,
+		CharacterAssetEditing::LegacyBuildDirectory(Source), OutWarning);
+}
+
 bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error)
 {
 	using namespace CharacterAssetEditing;
@@ -1722,6 +1737,18 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 		return false;
 	}
 	if (!CanEdit(Source, Error)) return false;
+	const FString ManagedDirectory = Source.GetManagedDirectory();
+	if (!FAssetBuildCleanup::Recover(Source, Source.LastBuild, ManagedDirectory, Source.Id, Error)) return false;
+	bool bSavedBuild = false;
+	ON_SCOPE_EXIT
+	{
+		if (!bSavedBuild) return;
+		FString Warning;
+		if (!CleanupRetired(Source, Warning))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("Build cleanup for %s: %s"), *Source.GetPathName(), *Warning);
+		}
+	};
 	if (!AssetAuthoringMeshLOD::Validate(Source.LOD.Levels, Error)) return false;
 	if (!Source.Data.Vertices.IsEmpty())
 	{
@@ -1730,10 +1757,12 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 		if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error) &&
 			ValidateEmbeddedProducts(Source, Source.LastBuild, Error))
 		{
-			return !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
+			bSavedBuild = !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
+			return bSavedBuild;
 		}
 		Error.Reset();
-		return BuildEmbeddedCharacter(Source, Hash, Error);
+		bSavedBuild = BuildEmbeddedCharacter(Source, Hash, Error);
+		return bSavedBuild;
 	}
 	for (const FVoxelAssetProduct& Input : Source.Inputs)
 	{
@@ -1754,7 +1783,8 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 	const FString Hash = Fingerprint(Source);
 	if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error))
 	{
-		return !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
+		bSavedBuild = !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
+		return bSavedBuild;
 	}
 	FVoxelAssetBuild Build;
 	Build.Id = FGuid::NewGuid();
@@ -1964,6 +1994,7 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 	RecordRetiredProducts(Source, Build);
 	Build.bSaved = true;
 	bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+	bSavedBuild = bComplete;
 	return bComplete;
 }
 

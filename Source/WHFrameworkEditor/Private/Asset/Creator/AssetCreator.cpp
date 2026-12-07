@@ -33,6 +33,7 @@ void FAssetCreator::RegisterBuildSources()
 	Character.GetBuild = [](const UObject& Source) -> const FVoxelAssetBuild& { return CastChecked<UCharacterAsset>(&Source)->LastBuild; };
 	Character.Validate = &FCharacterAssetEditorService::ValidateSource;
 	Character.ResolveRoot = [](const UObject& Source, const FString& Root) { return CastChecked<UCharacterAsset>(&Source)->ResolvePublicationRoot(Root); };
+	Character.Cleanup = [](UObject& Source, FString& Error) { return FCharacterAssetEditorService::CleanupRetired(*CastChecked<UCharacterAsset>(&Source), Error); };
 	FAssetCreationPlan::RegisterSource(UCharacterAsset::StaticClass(), MoveTemp(Character));
 
 	FAssetCreationSource Object;
@@ -40,6 +41,7 @@ void FAssetCreator::RegisterBuildSources()
 	Object.GetBuild = [](const UObject& Source) -> const FVoxelAssetBuild& { return CastChecked<UObjectAsset>(&Source)->LastBuild; };
 	Object.Validate = &FObjectAssetEditorService::ValidateSource;
 	Object.ResolveRoot = [](const UObject& Source, const FString& Root) { return CastChecked<UObjectAsset>(&Source)->ResolvePublicationRoot(Root); };
+	Object.Cleanup = [](UObject& Source, FString& Error) { return FObjectAssetEditorService::CleanupRetired(*CastChecked<UObjectAsset>(&Source), Error); };
 	FAssetCreationPlan::RegisterSource(UObjectAsset::StaticClass(), MoveTemp(Object));
 
 	FObjectAssetEditorService::RegisterPublicationTemplate();
