@@ -1,19 +1,76 @@
 #include "Common/Asset/AssetRigAttachments.h"
 
+#include "Character/Asset/CharacterAsset.h"
 #include "Common/Animation/AnimationAuthoring.h"
 #include "Common/Asset/AssetMeshSourceData.h"
 #include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
+#include "Misc/Change.h"
+#include "Misc/ITransaction.h"
+#include "Misc/TransactionObjectEvent.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "Rig/IKRigDefinition.h"
 #include "RigEditor/IKRigController.h"
+#include "Scene/Object/Asset/ObjectAsset.h"
+#include "ScopedTransaction.h"
+#include "Voxel/Authoring/VoxelAsset.h"
 
 namespace AssetRigAttachments
 {
 	namespace
 	{
+		constexpr TCHAR SocketEditContext[] = TEXT("WHFramework.Asset.SocketEdit");
+
+		FVoxelAssetSocket* FindSourceSocket(UObject& Source, FGuid Id)
+		{
+			TArray<FVoxelAssetSocket>* Sockets = nullptr;
+			if (UCharacterAsset* Character = Cast<UCharacterAsset>(&Source))
+			{
+				Sockets = &Character->Data.Sockets;
+			}
+			else if (UObjectAsset* Object = Cast<UObjectAsset>(&Source))
+			{
+				Sockets = &Object->Data.Sockets;
+			}
+			else if (UVoxelAsset* Voxel = Cast<UVoxelAsset>(&Source))
+			{
+				Sockets = &Voxel->Data.Sockets;
+			}
+			return Sockets ? Sockets->FindByPredicate([Id](const FVoxelAssetSocket& Socket) { return Socket.Id == Id; }) : nullptr;
+		}
+
+		class FSocketEditChange final : public FCommandChange
+		{
+		public:
+			FSocketEditChange(const FVoxelAssetSocket& InBefore, const FVoxelAssetSocket& InAfter)
+				: Before(InBefore), After(InAfter)
+			{
+			}
+
+			void Apply(UObject* Object) override { Set(*Object, After); }
+			void Revert(UObject* Object) override { Set(*Object, Before); }
+			FString ToString() const override { return TEXT("Asset socket properties"); }
+			SIZE_T GetSize() const override { return sizeof(*this); }
+
+		private:
+			static void Set(UObject& Source, const FVoxelAssetSocket& Value)
+			{
+				if (FVoxelAssetSocket* Socket = FindSourceSocket(Source, Value.Id))
+				{
+					*Socket = Value;
+					if (UVoxelAsset* Voxel = Cast<UVoxelAsset>(&Source))
+					{
+						Voxel->Revision = FGuid::NewGuid();
+					}
+				}
+			}
+
+			FVoxelAssetSocket Before;
+			FVoxelAssetSocket After;
+		};
+
 		const FCharacterSourceBone* FindBone(const FCharacterSourceData& Data, FGuid Id)
 		{
 			return Id.IsValid() ? Data.Bones.FindByPredicate([Id](const FCharacterSourceBone& Bone) { return Bone.Id == Id; }) : nullptr;
@@ -43,6 +100,45 @@ namespace AssetRigAttachments
 			}
 			return false;
 		}
+	}
+
+	bool CommitSocketEdit(UObject& Source, const FVoxelAssetSocket& Edited, const FText& Label)
+	{
+		const FVoxelAssetSocket* Existing = FindSourceSocket(Source, Edited.Id);
+		if (!Existing || Existing->bLocked || Edited.bLocked || Edited.Name != Existing->Name ||
+			FVoxelAssetSocket::StaticStruct()->CompareScriptStruct(Existing, &Edited, 0))
+		{
+			return false;
+		}
+		// 事务只记录插槽，避免复制整份网格、贴图和动画源数据。
+		const FScopedTransaction Transaction(SocketEditContext, Label, &Source);
+		auto Change = MakeUnique<FSocketEditChange>(*Existing, Edited);
+		Change->Apply(&Source);
+		if (GUndo && Source.HasAnyFlags(RF_Transactional))
+		{
+			GUndo->StoreUndo(&Source, MoveTemp(Change));
+		}
+		Source.MarkPackageDirty();
+		return true;
+	}
+
+	bool MatchUndoContext(const UObject* Source, const FTransactionContext& Context,
+		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects, bool& bOutSocketEdit)
+	{
+		bOutSocketEdit = false;
+		if (!Source || Context.Context != SocketEditContext)
+		{
+			return Source != nullptr;
+		}
+
+		// 自定义插槽事务由 PrimaryObject 标识。常规序列化事务另外报送参与对象。
+		const bool bChangedSourceObject = TransactionObjects.ContainsByPredicate([Source](const auto& Entry)
+		{
+			const UObject* ChangedObject = Entry.Key;
+			return ChangedObject && (ChangedObject == Source || ChangedObject->IsIn(Source));
+		});
+		bOutSocketEdit = Context.PrimaryObject == Source && !bChangedSourceObject;
+		return Context.PrimaryObject == Source || bChangedSourceObject;
 	}
 
 	bool Validate(const FCharacterSourceData& Data, FString& Error)

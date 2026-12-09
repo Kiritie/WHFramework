@@ -12,6 +12,21 @@ class UMaterialInterface;
 class USkeletalMesh;
 class USkeleton;
 
+/** Fallback texture bindings for FBX files whose PBR inputs were not recognized on import. */
+USTRUCT()
+struct WHFRAMEWORK_API FCharacterBlenderFBXMaterial
+{
+	GENERATED_BODY()
+
+	/** Exact imported texture name to use when the FBX does not supply a recognized roughness input. */
+	UPROPERTY(EditAnywhere, Category = "Import", meta = (DisplayName = "Roughness Texture"))
+	FName ShininessExponentTexture;
+
+	/** Exact imported texture name to use when the FBX does not supply a recognized metallic input. */
+	UPROPERTY(EditAnywhere, Category = "Import", meta = (DisplayName = "Metallic Texture"))
+	FName ReflectionFactorTexture;
+};
+
 USTRUCT()
 struct WHFRAMEWORK_API FCharacterAnimationFile
 {
@@ -164,6 +179,10 @@ public:
 	FVoxelAssetBuild LastBuild;
 
 #if WITH_EDITORONLY_DATA
+	/** Optional fallback bindings keyed by imported material slot. Recognized FBX material inputs take priority. */
+	UPROPERTY(EditAnywhere, AdvancedDisplay, Category = "Import", meta = (DisplayName = "FBX Material Texture Fallbacks"))
+	TMap<FName, FCharacterBlenderFBXMaterial> BlenderFBXMaterials;
+
 	// Retained producer identity for sources migrated from another asset type.
 	UPROPERTY()
 	FString SourceProvenance;

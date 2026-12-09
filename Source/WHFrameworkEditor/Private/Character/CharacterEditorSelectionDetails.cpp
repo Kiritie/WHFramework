@@ -461,9 +461,18 @@ bool FCharacterEditor::SetObjectReference(FName Property, FGuid Owner, FGuid Ref
 		};
 		CommitObjectEdit(LOCTEXT("AssignMaterialImage", "Assign Character Material Image"), Write(Index), Write(Previous));
 	}
-	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this))]
+	const bool bMeshAssignment = Property == GET_MEMBER_NAME_CHECKED(FCharacterMeshPartDetails, Material);
+	const int32 MaterialIndex = SelectedMaterialIndex;
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this)), bMeshAssignment, MaterialIndex]
 	{
-		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin()) Editor->Refresh();
+		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin())
+		{
+			if (bMeshAssignment) Editor->Refresh();
+			else {
+				Editor->RefreshMaterialPreview(TSet<int32>{MaterialIndex});
+				Editor->RefreshBuildReferences();
+			}
+		}
 	});
 	return true;
 }
@@ -487,7 +496,9 @@ void FCharacterEditor::ApplyObjectDetails()
 	};
 	bool bChanged = false;
 	bool bRefreshMesh = false;
+	bool bRefreshReferences = !Source->GetOutermost()->IsDirty();
 	bool bRefreshImage = false;
+	TSet<int32> MaterialSlots;
 	const UStruct* Type = ObjectDetailsData->GetStruct();
 	const uint8* Memory = ObjectDetailsData->GetStructMemory();
 	FCharacterSourceData& Data = Source->Data;
@@ -542,7 +553,9 @@ void FCharacterEditor::ApplyObjectDetails()
 				};
 			};
 			CommitObjectEdit(LOCTEXT("EditMaterial", "Edit Character Material"), Write(Updated, {}), Write(Material, PreviousOverride));
-			bChanged = bRefreshMesh = true;
+			bChanged = true;
+			MaterialSlots.Add(SelectedMaterialIndex);
+			bRefreshReferences |= bSharedChanged;
 		}
 	}
 	else if (Type == FCharacterImageDetails::StaticStruct() && GetSelectedImage())
@@ -568,12 +581,24 @@ void FCharacterEditor::ApplyObjectDetails()
 					Entry.Compression = Value.Compression;
 				}, Before, After);
 			bChanged = bRefreshImage = true;
-			bRefreshMesh = !bSelectedImageIsReference && (Before.bSRGB != After.bSRGB || Before.Compression != After.Compression);
+			if (!bSelectedImageIsReference)
+			{
+				for (int32 Index = 0; Index < Data.Materials.Num(); ++Index)
+				{
+					const FCharacterSourceMaterial& Material = Data.Materials[Index];
+					if (Material.BaseColorTexture == SelectedImageIndex || Material.NormalTexture == SelectedImageIndex ||
+						Material.MetallicRoughnessTexture == SelectedImageIndex || Material.RoughnessTexture == SelectedImageIndex ||
+						Material.MetallicTexture == SelectedImageIndex)
+					{
+						MaterialSlots.Add(Index);
+					}
+				}
+			}
 		}
 	}
 
 	if (!bChanged) return;
-	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this)), bRefreshMesh, bRefreshImage]
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this)), bRefreshMesh, bRefreshImage, bRefreshReferences, MaterialSlots = MoveTemp(MaterialSlots)]
 	{
 		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin())
 		{
@@ -583,7 +608,8 @@ void FCharacterEditor::ApplyObjectDetails()
 			}
 			else
 			{
-				Editor->RefreshSourcePanels();
+				Editor->RefreshMaterialPreview(MaterialSlots);
+				if (bRefreshReferences) Editor->RefreshBuildReferences();
 				if (bRefreshImage) Editor->RefreshImagePreview();
 			}
 		}

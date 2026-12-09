@@ -940,7 +940,7 @@ bool UVoxelModule::CanDiscardOnHostTermination() const
 	return !IsPersistenceEnabled();
 }
 
-bool UVoxelModule::CanStopWorld(FString& OutError, const bool bDiscardDirty) const
+bool UVoxelModule::CanPrepareWorldStop(const bool bDiscardDirty, FString& OutError) const
 {
 	if (bSceneTransitionActive || TerrainFrameContext.IsActive() || IsWorldSaveSuspended() ||
 		bWorldStartInProgress || bPartialWorldRetirementInProgress)
@@ -956,12 +956,49 @@ bool UVoxelModule::CanStopWorld(FString& OutError, const bool bDiscardDirty) con
 		OutError = TEXT("Voxel world still owns unsaved or in-flight state");
 		return false;
 	}
+	OutError.Reset();
+	return true;
+}
+
+bool UVoxelModule::CanStopWorld(FString& OutError, const bool bDiscardDirty) const
+{
+	if (!CanPrepareWorldStop(bDiscardDirty, OutError)) return false;
 	if (!bWorldRetirementStarted && NavigationPresenter && NavigationPresenter->HasReaders())
 	{
 		OutError = TEXT("Voxel navigation still has active readers");
 		return false;
 	}
-	OutError.Reset();
+	if (!bWorldRetirementStarted && NavigationPresenter && NavigationPresenter->IsWaitingForWorldStop())
+	{
+		OutError = TEXT("Voxel navigation shutdown is still draining");
+		return false;
+	}
+	return true;
+}
+
+EVoxelWorldStopPreparation UVoxelModule::PrepareWorldStop(const uint64 InWorldEpoch, const bool bDiscardDirty, FString& OutError)
+{
+	check(IsInGameThread());
+	if (InWorldEpoch != Epoch)
+	{
+		OutError = TEXT("Voxel world shutdown preparation belongs to another world epoch");
+		return EVoxelWorldStopPreparation::Rejected;
+	}
+	if (!CanPrepareWorldStop(bDiscardDirty, OutError)) return EVoxelWorldStopPreparation::Rejected;
+	if (bWorldRetirementStarted || !NavigationPresenter) return EVoxelWorldStopPreparation::Ready;
+	TGuardValue<bool> SceneTransition(bSceneTransitionActive, true);
+	return NavigationPresenter->AdvanceWorldStopPreparation()
+		? EVoxelWorldStopPreparation::Ready : EVoxelWorldStopPreparation::Waiting;
+}
+
+bool UVoxelModule::CancelWorldStopPreparation(const uint64 InWorldEpoch)
+{
+	check(IsInGameThread());
+	if (InWorldEpoch != Epoch || bWorldRetirementStarted || bSceneTransitionActive || TerrainFrameContext.IsActive()) return false;
+	if (NavigationPresenter)
+	{
+		NavigationPresenter->CancelWorldStopPreparation();
+	}
 	return true;
 }
 
@@ -1053,14 +1090,12 @@ bool UVoxelModule::StopWorldInternal(const bool bDiscardDirty, FString& OutError
 		OutError = TEXT("World contains scene owners awaiting an actual committed SaveGame cut");
 		return false;
 	}
+	TGuardValue<bool> SceneTransition(bSceneTransitionActive, true);
 	if (!bWorldRetirementStarted && NavigationPresenter && !NavigationPresenter->TryCloseForWorldStop())
 	{
 		OutError = TEXT("Voxel world control must wait for actual navigation readers to release their inputs");
 		return false;
 	}
-
-
-	TGuardValue<bool> SceneTransition(bSceneTransitionActive, true);
 	if (!bWorldRetirementStarted)
 	{
 		bWorldRetirementDiscarded = bDiscardDirty && HasUnpersistedRetirementState();

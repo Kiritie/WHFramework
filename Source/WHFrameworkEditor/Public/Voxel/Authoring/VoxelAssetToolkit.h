@@ -70,7 +70,7 @@ public:
 	virtual ~FVoxelAssetToolkit() override;
 
 	void Init(EToolkitMode::Type InMode, const TSharedPtr<IToolkitHost>& InHost, UVoxelAsset* InAsset, TSharedPtr<SWidget> InAIWidget = nullptr);
-	void Refresh(bool bInRefreshViewport = true);
+	void Refresh(bool bInRefreshViewport = true, bool bInRefreshTree = true);
 	void SourceChanged();
 	void PreviewCandidate(const FVoxelAssetData& InCandidate, FName InOwner = NAME_None);
 	void ClearCandidate();
@@ -84,7 +84,7 @@ public:
 	/** Settings may be edited while a candidate is displayed. */
 	bool CanEditSettings() const;
 	bool ApplyEdits(const TArray<FVoxelAssetEdit>& InEdits, const FText& InLabel, bool bInAllowUnlock = false,
-		TFunction<void()> InOnCommitted = {}, TOptional<FVoxelAssetPresentationEdit> InPresentation = {});
+		TFunction<void()> InOnCommitted = {}, TOptional<FVoxelAssetPresentationEdit> InPresentation = {}, bool bInRefreshTree = true);
 
 	virtual FName GetToolkitFName() const override;
 	virtual FText GetBaseToolkitName() const override;
@@ -99,6 +99,8 @@ public:
 	virtual bool IsSaveAssetAsVisible() const override;
 	virtual void PostUndo(bool bInSuccess) override;
 	virtual void PostRedo(bool bInSuccess) override;
+	virtual bool MatchesContext(const FTransactionContext& InContext,
+		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const override;
 	virtual void AddReferencedObjects(FReferenceCollector& InCollector) override;
 	virtual FString GetReferencerName() const override;
 
@@ -158,6 +160,8 @@ private:
 	bool CanRemoveAnimationKey() const;
 	void SavePose();
 	void CapturePose(const FGuid& InPose);
+	void ToggleUsedPose(FGuid Id);
+	void ImportPoseFromAnimation(FGuid Id);
 	void ClearAnimationPreview();
 	void SetFrame(double InFrame);
 	void AdvancePreview(float InDeltaSeconds);
@@ -165,6 +169,7 @@ private:
 	void TogglePlayback();
 	void Validate();
 	void Build();
+	void CleanUpBuildOutputs();
 	void ImportSkeleton();
 	void ImportSequence();
 	UObject* ChooseTransferAsset(UClass& Type, const FText& Title);
@@ -240,6 +245,8 @@ private:
 	FGuid SelectedId;
 	FGuid SelectedPart;
 	FGuid SelectedBone;
+	FGuid UsedPose;
+	TWeakPtr<class SWindow> PoseFramePicker;
 	FGuid SelectedClip;
 	FGuid SelectedPalette;
 	EVoxelAssetTool Tool = EVoxelAssetTool::Select;
@@ -258,7 +265,6 @@ private:
 	FTransform BoneWidgetTransform;
 	FTransform BoneWidgetParent;
 	FVoxelAssetEdit BoneWidgetEdit;
-	TOptional<FVoxelAssetData> BoneWidgetCandidate;
 	TMap<FIntVector, float> StrokeWeightFalloff;
 	int32 PlaneAxis = 2;
 	int32 PlaneCoordinate = 0;
@@ -267,6 +273,7 @@ private:
 	bool bBuilding = false;
 	bool bAnimationPreview = false;
 	bool bRefreshing = false;
+	mutable bool bUndoRedoSocketEdit = false;
 	bool bShowGrid = false;
 	bool bShowSkeleton = false;
 	bool bShowCollision = false;

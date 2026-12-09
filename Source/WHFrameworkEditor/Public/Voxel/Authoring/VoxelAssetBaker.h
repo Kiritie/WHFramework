@@ -20,7 +20,9 @@ public:
 	static FString SourceFingerprint(const FVoxelAssetData& InData,
 		const FVoxelAssetThumbnailFraming& InIconFraming = {});
 	// 只读取正式 manifest 与产物；不要求 Saved 中的恢复记录，不重建或保存资产。
-	static bool ValidateProducts(const FVoxelAssetBuild& InBuild, FString& OutError, const UVoxelAsset* InOwner = nullptr);
+	// Commit can verify old packages for backup even when the new build needs to repair their references.
+	static bool ValidateProducts(const FVoxelAssetBuild& InBuild, FString& OutError, const UVoxelAsset* InOwner = nullptr,
+		bool bValidateSkeletalReferences = true);
 	static FString PackageHash(const FString& InPackageName);
 	static FString FileHash(const FString& InFilename);
 	static FName GetProductSourceName(const FVoxelAssetData& Data, const FVoxelAssetProduct& Product);

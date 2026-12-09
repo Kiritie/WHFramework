@@ -3,6 +3,9 @@
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
+#include "Character/Asset/CharacterAsset.h"
+#include "Character/Asset/CharacterAssetDefinition.h"
+#include "Character/Asset/CharacterTemplate.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "EditorReimportHandler.h"
@@ -24,6 +27,41 @@
 #include "UObject/ObjectRedirector.h"
 #include "UObject/UnrealType.h"
 
+FString UAssetSourceEditorToolset::CreateCharacterSourceFromTemplate(const FString& SourcePath, const FString& FolderPath, const FString& AssetName)
+{
+	if (!GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
+	{
+		return TEXT("Error: create character sources with PIE and simulation stopped.");
+	}
+	const FString PackageName = FolderPath / AssetName;
+	if (!AssetName.StartsWith(TEXT("CA_"), ESearchCase::CaseSensitive) || AssetName.Len() <= 3 ||
+		!FPackageName::IsValidLongPackageName(PackageName) || !FPackageName::IsValidObjectPath(PackageName + TEXT(".") + AssetName))
+	{
+		return TEXT("Error: provide a valid content folder and an asset name beginning with CA_.");
+	}
+	if (FindPackage(nullptr, *PackageName) || FPackageName::DoesPackageExist(PackageName))
+	{
+		return TEXT("Error: an asset package already exists at the requested path.");
+	}
+	UCharacterAsset* Source = Cast<UCharacterAsset>(FSoftObjectPath(SourcePath).TryLoad());
+	if (!Source || Source->Data.Faces.IsEmpty())
+	{
+		return TEXT("Error: select a character source or template containing editable mesh data.");
+	}
+	const UCharacterTemplate* Template = Cast<UCharacterTemplate>(Source);
+	UClass* AssetClass = Template ? Template->TargetType.LoadSynchronous() : Source->GetClass();
+	if (!AssetClass || !AssetClass->IsChildOf(UCharacterAsset::StaticClass()) || AssetClass->IsChildOf(UCharacterTemplate::StaticClass()) ||
+		AssetClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+	{
+		return TEXT("Error: the template must specify a concrete character source class.");
+	}
+	UCharacterAssetFactory* Factory = NewObject<UCharacterAssetFactory>();
+	Factory->SetStarter(*Source, *AssetClass);
+	UCharacterAsset* Created = Cast<UCharacterAsset>(FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get()
+		.CreateAsset(AssetName, FolderPath, AssetClass, Factory));
+	return Created ? TEXT("Created unsaved character source: ") + Created->GetPathName() : TEXT("Error: the character source could not be created.");
+}
+
 FString UAssetSourceEditorToolset::ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath)
 {
 	FAssetCreationRequest Request;
@@ -39,9 +77,11 @@ FString UAssetSourceEditorToolset::ImportPublicationPreset(const FString& Source
 	FString Error;
 	if (!FAssetCreationPlan::ReadSourceRequest(FSoftObjectPath(SourcePath), FName(*TemplateName), Request)) return TEXT("Error: No saved source request.");
 	if (!FAssetCreationPlan::ImportPreset(Request, FilePath, Error)) return TEXT("Error: ") + Error;
+	// A preset changes settings for the current source build, independent of when the draft was saved.
+	Request.Build.Invalidate();
 	FAssetCreationPlan Plan;
 	if (!FAssetCreationPlan::Preview(Request, Plan, Error)) return TEXT("Error: ") + Error;
-	if (bApply && !FAssetCreationPlan::SaveSourceRequests({Request}, Error)) return TEXT("Error: ") + Error;
+	if (bApply && !FAssetCreationPlan::SaveSourceRequests({Plan.Request}, Error)) return TEXT("Error: ") + Error;
 	return bApply ? TEXT("Preset imported after publication preview.") : TEXT("Preset and publication preview succeeded; no request was saved.");
 }
 
@@ -67,6 +107,13 @@ FString UAssetSourceEditorToolset::RefreshPublicationReferences()
 {
 	FString Error;
 	return FAssetCreationPlan::SyncReferences(Error) ? TEXT("Publication references refreshed.") : TEXT("Error: ") + Error;
+}
+
+FString UAssetSourceEditorToolset::CleanUpBuildProducts(UObject* Source)
+{
+	if (!Source) return TEXT("Error: The source asset could not be loaded.");
+	FString Warning;
+	return FAssetCreationPlan::CleanUpSourceBuild(*Source, Warning) ? TEXT("Build product cleanup completed.") : Warning;
 }
 
 namespace
@@ -172,6 +219,35 @@ namespace
 		Result->SetBoolField(TEXT("resolvedSourceExists"), FPaths::FileExists(ImportData->GetFirstFilename()));
 		return FString();
 	}
+}
+
+FString UAssetSourceEditorToolset::RetireOrphanedPublicationSourceSettings(const FString& SourcePath, const TArray<FString>& TemplateNames,
+	const FString& ExpectedPreflightHash, bool bApply)
+{
+	TArray<FName> Templates;
+	for (const FString& Name : TemplateNames) Templates.Add(FName(*Name));
+	TArray<FAssetCreationRequest> Requests;
+	FString PreflightHash;
+	FString Error;
+	const bool bSuccess = FAssetCreationPlan::RetireOrphanedSourceRequests(FSoftObjectPath(SourcePath), Templates, bApply,
+		ExpectedPreflightHash, PreflightHash, Requests, Error);
+
+	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("applied"), bSuccess && bApply);
+	Result->SetStringField(TEXT("source"), SourcePath);
+	if (bSuccess) Result->SetStringField(TEXT("preflightHash"), PreflightHash);
+	TArray<TSharedPtr<FJsonValue>> Entries;
+	for (const FAssetCreationRequest& Request : Requests)
+	{
+		const TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("template"), Request.Template.ToString());
+		Entry->SetStringField(TEXT("name"), Request.Name);
+		Entry->SetStringField(TEXT("target"), Request.Target.ToString());
+		if (Request.Build.IsValid()) Entry->SetStringField(TEXT("build"), Request.Build.ToString());
+		Entries.Add(MakeShared<FJsonValueObject>(Entry));
+	}
+	Result->SetArrayField(TEXT("sourceSettings"), MoveTemp(Entries));
+	return SourceReply(Result, bSuccess ? FString() : Error);
 }
 
 FString UAssetSourceEditorToolset::FixupRedirectorPackages(const TArray<FString>& PackageNames,

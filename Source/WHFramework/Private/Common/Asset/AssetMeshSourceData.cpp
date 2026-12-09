@@ -5,6 +5,7 @@
 #include "Serialization/CustomVersion.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
+#include "UObject/PropertyPortFlags.h"
 #include "UObject/UnrealType.h"
 
 namespace
@@ -125,18 +126,20 @@ namespace
 
 bool FCharacterSourceData::Serialize(FArchive& Archive)
 {
-	if (!Archive.IsPersistent() || Archive.IsTextFormat() || Archive.WantBinaryPropertySerialization() ||
+	// 两端复制归档都使用属性序列化。内存读端报告的当前版本不能代表磁盘包格式。
+	if (Archive.HasAnyPortFlags(PPF_Duplicate) || !Archive.IsPersistent() || Archive.IsTextFormat() ||
+		Archive.WantBinaryPropertySerialization() ||
 		Archive.IsTransacting() || !(Archive.IsLoading() || Archive.IsSaving()))
 	{
 		return false;
 	}
 	if (Archive.IsSaving())
 	{
-		Archive.UsingCustomVersion(CharacterSourceDataVersion);
 		if (!Archive.IsObjectReferenceCollector() && !Archive.GetLinker())
 		{
 			return false;
 		}
+		Archive.UsingCustomVersion(CharacterSourceDataVersion);
 	}
 	else if (Archive.CustomVer(CharacterSourceDataVersion) < CompressedCharacterGeometry)
 	{

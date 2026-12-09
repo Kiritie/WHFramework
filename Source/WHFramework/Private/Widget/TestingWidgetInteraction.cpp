@@ -117,8 +117,14 @@ TSharedRef<FJsonObject> FTestingWidgetInteraction::Activate(APlayerController& P
 				(MultiLine && FTestingWidgetObservation::IsControlAvailable(MultiLine) && !MultiLine->GetIsReadOnly()))
 			{
 				Input->SetText(FText::FromString(Value), true);
-				Input->OnTextCommitted.Broadcast(Input, Input->GetText(), ETextCommit::OnEnter);
-				Result->SetBoolField(TEXT("success"), true);
+				if (FindControl(Player, WidgetPath) == Input)
+				{
+					const FText CommittedText = Input->GetText();
+					Result->SetBoolField(TEXT("committedTextMatchesRequest"), CommittedText.ToString() == Value);
+					Input->OnTextCommitted.Broadcast(Input, CommittedText, ETextCommit::OnEnter);
+					Result->SetBoolField(TEXT("success"), true);
+				}
+				else Result->SetStringField(TEXT("error"), TEXT("输入框在提交前已关闭"));
 			}
 			else Result->SetStringField(TEXT("error"), TEXT("输入框未构建或只读"));
 		}
@@ -128,7 +134,9 @@ TSharedRef<FJsonObject> FTestingWidgetInteraction::Activate(APlayerController& P
 			TextBox->SetText(Text);
 			if (FindControl(Player, WidgetPath) == TextBox)
 			{
-				TextBox->OnTextCommitted.Broadcast(Text, ETextCommit::OnEnter);
+				const FText CommittedText = TextBox->GetText();
+				Result->SetBoolField(TEXT("committedTextMatchesRequest"), CommittedText.ToString() == Value);
+				TextBox->OnTextCommitted.Broadcast(CommittedText, ETextCommit::OnEnter);
 				Result->SetBoolField(TEXT("success"), true);
 			}
 			else Result->SetStringField(TEXT("error"), TEXT("输入框在提交前已关闭"));
@@ -139,7 +147,9 @@ TSharedRef<FJsonObject> FTestingWidgetInteraction::Activate(APlayerController& P
 			MultiLineBox->SetText(Text);
 			if (FindControl(Player, WidgetPath) == MultiLineBox)
 			{
-				MultiLineBox->OnTextCommitted.Broadcast(Text, ETextCommit::OnEnter);
+				const FText CommittedText = MultiLineBox->GetText();
+				Result->SetBoolField(TEXT("committedTextMatchesRequest"), CommittedText.ToString() == Value);
+				MultiLineBox->OnTextCommitted.Broadcast(CommittedText, ETextCommit::OnEnter);
 				Result->SetBoolField(TEXT("success"), true);
 			}
 			else Result->SetStringField(TEXT("error"), TEXT("输入框在提交前已关闭"));

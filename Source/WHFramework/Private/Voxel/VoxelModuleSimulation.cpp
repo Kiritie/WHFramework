@@ -287,8 +287,7 @@ void UVoxelModule::RequestSceneDurableSave()
 
 bool UVoxelModule::HasUnpersistedSceneState() const
 {
-	if (SimulationSaveWaitCount > 0) return true;
-	if (!bPersistenceEnabledForCurrentWorld) return false;
+	if (!bPersistenceEnabledForCurrentWorld) return SimulationSaveWaitCount > 0;
 	for (auto* Region = SceneRegionHead; Region; Region = Region->NextRegion)
 	{
 		uint64 DurableRevision = Region->DurableSceneRevision;
@@ -297,7 +296,9 @@ bool UVoxelModule::HasUnpersistedSceneState() const
 			const auto* Cut = DurableSceneSaveReceipt->Regions.Find(Region->GetRegionKey());
 			if (Cut && Cut->RegionInstanceId == Region->SceneInstanceId) DurableRevision = FMath::Max(DurableRevision, Cut->Revision);
 		}
-		if (Region->bSceneFailed || Region->SceneRevision > DurableRevision) return true;
+		// A completed generation can cover a retained simulation pin before the next simulation tick consumes its receipt.
+		if (Region->bSceneFailed || Region->SceneRevision > DurableRevision ||
+			(Region->SimulationSaveTail && Region->SimulationSaveTail->SimulationSaveRevision > DurableRevision)) return true;
 	}
 	return false;
 }

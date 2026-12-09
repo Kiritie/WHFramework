@@ -15,5 +15,5 @@ public:
 	// Best-effort removal of superseded staging products after Execute returns.
 	// A referenced or modified package is left intact.
 	static bool CleanupStaged(const UVoxelAsset& Source, const FVoxelAssetBuild& Staged, const FVoxelAssetBuild& Committed, FString& OutWarning);
-	static bool CleanupRetired(UVoxelAsset& Source, FString& OutWarning);
+	static bool CleanupBuildOutputs(UVoxelAsset& Source, FString& OutWarning);
 };

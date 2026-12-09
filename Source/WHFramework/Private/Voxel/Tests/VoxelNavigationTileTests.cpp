@@ -467,7 +467,11 @@ bool FVoxelNavigationNativeTileTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("新提交不能把旧节点重新标记为当前"), Data->HasCurrentTileForNode(OriginalNode.NodeRef, OriginalVersion));
 	{
 		const auto BatchGate = MakeShared<FVoxelNativeQueryTestGate, ESPMode::ThreadSafe>();
-		ON_SCOPE_EXIT { BatchGate->bResume.Store(true); };
+		ON_SCOPE_EXIT
+		{
+			BatchGate->bResume.Store(true);
+			Module->CancelWorldStopPreparation(43);
+		};
 		const auto BatchFilter = MakeShared<FNavigationQueryFilter, ESPMode::ThreadSafe>();
 		const FVoxelBlockingNativeQueryFilter BatchImplementation(
 			*static_cast<const FRecastQueryFilter*>(Data->GetDefaultQueryFilter()->GetImplementation()), BatchGate);
@@ -501,16 +505,35 @@ bool FVoxelNavigationNativeTileTest::RunTest(const FString& InParameters)
 		FPathFindingQuery QueuedQuery(Module, *Data, FVector(100., 100., 400.), FVector(300., 300., 400.));
 		const uint32 QueuedId = Navigation->FindPathAsync(QueuedQuery.NavAgentProperties, QueuedQuery, Record(QueuedResult));
 		TestTrue(TEXT("批次运行时新增请求仍取得自己的原Id"), QueuedId != INVALID_NAVQUERYID && QueuedId != BatchId);
-		TestFalse(TEXT("整个真实异步批次未退出时StopWorld拒绝换代"), Module->StopWorld(false, Error));
+		TestFalse(TEXT("整个真实异步批次未退出时StopWorld拒绝换代"), Module->StopWorld(true, Error));
 		TestEqual(TEXT("实际批次等待期间保持原世界代"), Module->GetWorldEpoch(), uint64(43));
+		TestTrue(TEXT("未保存地形仍禁止正常关闭准备"),
+			Module->PrepareWorldStop(43, false, Error) == EVoxelWorldStopPreparation::Rejected);
+		TestTrue(TEXT("关闭准备等待读者，而非同步等待被阻塞的批次"),
+			Module->PrepareWorldStop(43, true, Error) == EVoxelWorldStopPreparation::Waiting);
+		TestFalse(TEXT("准备未就绪时仍拒绝最终卸载"), Module->CanStopWorld(Error, true));
+		TestFalse(TEXT("旧世界代无法取消关闭准备"), Module->CancelWorldStopPreparation(42));
+		const bool bQueryAdmitted = Data->BeginTerrainQuery();
+		if (bQueryAdmitted) Data->FinishTerrainQuery();
+		TestFalse(TEXT("等待读者时关闭新查询准入"), bQueryAdmitted);
 		BatchGate->bResume.Store(true);
 		const double FinishDeadline = FPlatformTime::Seconds() + 3.0;
 		while (Navigation->IsTerrainQueryBatchRunning() && FPlatformTime::Seconds() < FinishDeadline) FPlatformProcess::Sleep(0.001f);
 		if (!TestFalse(TEXT("真实引擎任务已完成，尚未GT派发"), Navigation->IsTerrainQueryBatchRunning())) return false;
-		TestTrue(TEXT("退出准备撤回原世界排队请求和完成但未派发的结果"), Navigation->TryCloseTerrainQueries(*Data));
+		TestTrue(TEXT("不推进World或Navigation Tick也能撤回待派发请求并就绪"),
+			Module->PrepareWorldStop(43, true, Error) == EVoxelWorldStopPreparation::Ready);
+		TestTrue(TEXT("关闭准备撤销已发布路径输入并归还导航读取租约"),
+			Data->PathInputs.IsEmpty() && !Module->NavigationPresenter->HasReaders());
+		TestTrue(TEXT("准备就绪后通过最终卸载的只读门槛"), Module->CanStopWorld(Error, true));
+		TestEqual(TEXT("准备就绪仍保留原世界代"), Module->GetWorldEpoch(), uint64(43));
+		const auto ClosingResult = MakeShared<FVoxelNativeAsyncQueryResult, ESPMode::ThreadSafe>();
+		Navigation->FindPathAsync(QueuedQuery.NavAgentProperties, QueuedQuery, Record(ClosingResult));
 		Navigation->Tick(1.f / 60.f);
 		TestFalse(TEXT("被退出准备撤回的完成请求不在以后派发"), BatchResult->bCalled);
 		TestFalse(TEXT("被退出准备撤回的排队请求不进入下一个批次"), QueuedResult->bCalled);
+		TestFalse(TEXT("关闭准备期间提交的新请求不进入工作批次"),
+			Navigation->IsTerrainQueryBatchRunning() || ClosingResult->bCalled);
+		TestTrue(TEXT("最终卸载前可由原世界代取消准备"), Module->CancelWorldStopPreparation(43));
 		const auto CurrentResult = MakeShared<FVoxelNativeAsyncQueryResult, ESPMode::ThreadSafe>();
 		const uint32 CurrentId = Navigation->FindPathAsync(QueuedQuery.NavAgentProperties, QueuedQuery, Record(CurrentResult));
 		if (!TestTrue(TEXT("同一仍运行世界可接纳后续正常请求"), CurrentId != INVALID_NAVQUERYID && Pump([&]()

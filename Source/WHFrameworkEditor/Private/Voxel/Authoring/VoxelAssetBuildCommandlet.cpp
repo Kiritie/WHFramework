@@ -13,11 +13,12 @@
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Voxel/Authoring/VoxelAsset.h"
+#include "Voxel/Authoring/VoxelTemplate.h"
 #include "Voxel/Authoring/VoxelAssetBaker.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/VoxelEditorAssetIO.h"
 #include "VoxelAssetBuildCommit.h"
-#include "VoxelAssetBuildFileBackup.h"
+#include "Common/Asset/AssetBuildFileBackup.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVoxelAssetBuild, Log, All);
 
@@ -55,15 +56,15 @@ bool UVoxelAssetBuildCommandlet::BuildOne(const TSharedRef<FJsonObject>& InOutEn
 	FGuid BuildId;
 	FGuid::Parse(InOutEntry->GetStringField(TEXT("BuildId")), BuildId);
 	TStrongObjectPtr<UVoxelAsset> Source(Cast<UVoxelAsset>(FSoftObjectPath(SourcePath).TryLoad()));
-	if (!Source.IsValid() || Source->GetOutermost()->IsDirty())
+	if (!Source.IsValid() || Source->IsA<UVoxelTemplate>() || Source->GetOutermost()->IsDirty())
 	{
 		InOutEntry->SetStringField(TEXT("Status"), TEXT("SourceRejected"));
-		InOutEntry->SetStringField(TEXT("Error"), TEXT("Source is missing, is not UVoxelAsset, or already has unsaved changes."));
+		InOutEntry->SetStringField(TEXT("Error"), TEXT("Build requires a saved voxel asset with no pending changes."));
 		return false;
 	}
 	FString PathError;
 	if (!FVoxelAssetEditing::ValidateManagedPaths(*Source, PathError) || !FVoxelAssetEditing::ValidateUniqueIdentity(*Source, PathError) ||
-		!FVoxelAssetBuildFileBackup::CheckNoPending(*Source, PathError))
+		!FAssetBuildFileBackup::CheckNoPending(*Source, PathError))
 	{
 		InOutEntry->SetStringField(TEXT("Status"), TEXT("SourceRejected"));
 		InOutEntry->SetStringField(TEXT("Error"), PathError);
@@ -118,7 +119,7 @@ bool UVoxelAssetBuildCommandlet::BuildOne(const TSharedRef<FJsonObject>& InOutEn
 	{
 		InOutEntry->SetStringField(TEXT("CleanupWarning"), CleanupWarning);
 	}
-	if (!FVoxelAssetBuildCommit::CleanupRetired(*Source, CleanupWarning))
+	if (!FVoxelAssetBuildCommit::CleanupBuildOutputs(*Source, CleanupWarning))
 	{
 		InOutEntry->SetStringField(TEXT("RetiredCleanupWarning"), CleanupWarning);
 	}
@@ -186,7 +187,7 @@ int32 UVoxelAssetBuildCommandlet::Main(const FString& InParameters)
 			return 2;
 		}
 		FVoxelAssetBuild Previous, Staged;
-		FVoxelAssetBuildFileBackup Recovery;
+		FAssetBuildFileBackup Recovery;
 		TMap<FString, FString> Expected;
 		FString RecoveryError;
 		if (!Recovery.Open(*RecoverySource, RecoveryBuildId, Previous, Staged, RecoveryError) ||

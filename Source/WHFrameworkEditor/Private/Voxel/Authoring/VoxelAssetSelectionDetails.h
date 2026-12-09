@@ -149,6 +149,13 @@ struct FVoxelSelectedSocketDetails
 
 	UPROPERTY(EditAnywhere, Category = "Socket")
 	FTransform LocalTransform;
+
+	UPROPERTY(EditAnywhere, Category = "Socket", meta = (DisplayAfter = "LocalTransform",
+		AllowedClasses = "/Script/WHFramework.ObjectAsset,/Script/WHFramework.VoxelAsset", DisplayThumbnail = "false"))
+	TSoftObjectPtr<UAssetBase> PreviewAsset;
+
+	UPROPERTY(EditAnywhere, Category = "Socket", meta = (DisplayName = "AssetSocket", DisplayAfter = "PreviewAsset"))
+	FName PreviewSocket;
 };
 
 USTRUCT()

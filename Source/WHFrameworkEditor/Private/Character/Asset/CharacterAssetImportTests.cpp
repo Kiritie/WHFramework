@@ -4,6 +4,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Character/Asset/CharacterAssetEditorService.h"
+#include "Common/Animation/AssetAnimationReplace.h"
 #include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Engine/StaticMesh.h"
 #include "HAL/FileManager.h"
@@ -13,9 +14,65 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "UObject/Package.h"
+#include "UObject/PropertyPortFlags.h"
 #include "UObject/StrongObjectPtr.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetAnimationReplaceByNameTest, "WHFramework.Asset.Animation.ReplaceByName",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAssetAnimationReplaceByNameTest::RunTest(const FString& Parameters)
+{
+	FAnimationAuthoringClip Original;
+	Original.Id = FGuid::NewGuid();
+	Original.Name = TEXT("LimbCheck");
+	Original.bIncludeInBuild = false;
+	FAnimationAuthoringClip Duplicate = Original;
+	Duplicate.Id = FGuid::NewGuid();
+	FAnimationAuthoringClip Idle;
+	Idle.Id = FGuid::NewGuid();
+	Idle.Name = TEXT("Idle");
+	TArray<FAnimationAuthoringClip> Existing{Original, Duplicate, Idle};
+	TArray<FCharacterAnimationFile> Files{{TEXT("A/Take.fbx"), {Original.Id, Idle.Id}}, {TEXT("B/Take.fbx"), {Duplicate.Id}}};
+	FCharacterAnimationFile IncomingFile{TEXT("C/Take.fbx"), {}};
+	FAnimationAuthoringClip NewTake = Original;
+	NewTake.Id = FGuid::NewGuid();
+	NewTake.NumFrames = 100;
+	NewTake.bIncludeInBuild = true;
+	TArray<FAnimationAuthoringClip> Incoming{NewTake};
+	TSet<FGuid> Replaced;
+	FString Error;
+	TestFalse(TEXT("Replacing local edits needs confirmation"), AssetAnimationReplace::Prepare(Existing, Files, INDEX_NONE,
+		IncomingFile, Incoming, true, Replaced, Error));
+	Replaced.Reset();
+	if (!TestTrue(TEXT("A new path can replace the same clip name"), AssetAnimationReplace::Prepare(Existing, Files, INDEX_NONE,
+		IncomingFile, Incoming, false, Replaced, Error)))
+	{
+		return false;
+	}
+	AssetAnimationReplace::Apply(Existing, Files, MoveTemp(IncomingFile), MoveTemp(Incoming), Replaced);
+	if (!TestEqual(TEXT("The asset retains one clip per name"), Existing.Num(), 2) ||
+		!TestEqual(TEXT("Only sources owning retained clips remain"), Files.Num(), 2))
+	{
+		return false;
+	}
+	TestTrue(TEXT("The unchanged take keeps its file"), Files[0].Clips == TArray<FGuid>{Idle.Id});
+	TestTrue(TEXT("The replacement keeps the original ID"), Files[1].Clips == TArray<FGuid>{Original.Id});
+	TestEqual(TEXT("The replacement imports the new frame count"), Existing[1].NumFrames, 100);
+	TestFalse(TEXT("The replacement keeps the original build exclusion"), Existing[1].bIncludeInBuild);
+	FAnimationAuthoringClip Embedded = Original;
+	Embedded.Name = TEXT("Take_Anim");
+	NewTake.Name = TEXT("Take");
+	TArray<FAnimationAuthoringClip> SameModelTake{NewTake};
+	AssetAnimationReplace::PreserveEmbeddedSourceName(TEXT("A/Take.fbx"), TEXT("B/Take.fbx"), {Embedded}, SameModelTake);
+	TestEqual(TEXT("A different file can use its own take name"), SameModelTake[0].Name, FName(TEXT("Take")));
+	AssetAnimationReplace::PreserveEmbeddedSourceName(TEXT("A/Take.fbx"), TEXT("A/Take.fbx"), {Embedded}, SameModelTake);
+	TestEqual(TEXT("Standalone import of the model takes the embedded name"), SameModelTake[0].Name, Embedded.Name);
+	TestEqual(TEXT("Standalone import of the model takes the embedded ID"), SameModelTake[0].Id, Embedded.Id);
+	return true;
+}
 
 namespace
 {
@@ -91,6 +148,26 @@ namespace
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterSourceDuplicateArchiveTest, "WHFramework.Asset.MeshSource.DuplicateArchive",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCharacterSourceDuplicateArchiveTest::RunTest(const FString& Parameters)
+{
+	FCharacterSourceData Data;
+	TArray<uint8> Bytes;
+	FMemoryWriter Writer(Bytes, true);
+	Writer.SetPortFlags(PPF_Duplicate);
+	TestFalse(TEXT("Duplicate writer defers to reflected properties"), Data.Serialize(Writer));
+	TestEqual(TEXT("Duplicate writer does not emit a compressed payload"), Bytes.Num(), 0);
+
+	FMemoryReader Reader(Bytes, true);
+	Reader.SetPortFlags(PPF_Duplicate);
+	TestFalse(TEXT("Duplicate reader also defers to reflected properties"), Data.Serialize(Reader));
+	TestFalse(TEXT("Duplicate reader does not try to consume package metadata"), Reader.IsError());
+	TestEqual(TEXT("Duplicate reader leaves the property stream untouched"), Reader.Tell(), int64(0));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterPurpleBaseColorImportTest, "WHFramework.Character.Asset.PurpleBaseColorImport",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -148,6 +225,8 @@ bool FCharacterGLBImportTest::RunTest(const FString& Parameters)
 	UPackage* Package = CreatePackage(*PackageName);
 	TStrongObjectPtr<UCharacterAsset> Source(NewObject<UCharacterAsset>(Package, TEXT("CA_Fixture"), RF_Transient | RF_Transactional));
 	Source->Id = Id;
+	const FName RemovedSlot(TEXT("RemovedSurface"));
+	Source->MaterialOverrides.Add(RemovedSlot, TSoftObjectPtr<UMaterialInterface>());
 	ON_SCOPE_EXIT { Package->SetDirtyFlag(false); };
 	FString Error;
 	if (!FCharacterAssetEditorService::Import(*Source, Filename, Error))
@@ -156,6 +235,8 @@ bool FCharacterGLBImportTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	TestEqual(TEXT("One triangle in editable source"), Source->Data.Faces.Num(), 1);
+	TestTrue(TEXT("Import reports the removed slot and keeps its override for review"),
+		Error.Contains(RemovedSlot.ToString()) && Source->MaterialOverrides.Contains(RemovedSlot));
 	TestEqual(TEXT("Triangle vertices in editable source"), Source->Data.Vertices.Num(), 3);
 	TestTrue(TEXT("GLB records a mesh node and its material section"), Source->Data.Parts.Num() == 2 && Source->Data.Faces.Num() == 1 &&
 		Source->Data.Parts[0].Kind == ECharacterSourceMeshPartKind::Mesh && Source->Data.Parts[1].Kind == ECharacterSourceMeshPartKind::Section &&
@@ -179,6 +260,10 @@ bool FCharacterGLBImportTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Preview uses a transient material"), Mesh->GetStaticMaterials().Num() == 1 &&
 		Mesh->GetStaticMaterials()[0].MaterialInterface &&
 		Mesh->GetStaticMaterials()[0].MaterialInterface->GetOutermost() == GetTransientPackage());
+	TestFalse(TEXT("Authoring validation requires the unmatched override to be resolved"),
+		FCharacterAssetEditorService::ValidateAuthoringData(*Source, Error));
+	TestTrue(TEXT("Authoring validation identifies the unmatched slot"), Error.Contains(RemovedSlot.ToString()));
+	Source->MaterialOverrides.Remove(RemovedSlot);
 	TestFalse(TEXT("No character source package persisted by import"), FPackageName::DoesPackageExist(PackageName));
 	TestFalse(TEXT("Unrigged geometry cannot build skeletal products"), FCharacterAssetEditorService::Build(*Source, Error));
 	TestFalse(TEXT("No saved native build"), Source->LastBuild.bSaved);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IO/IoHash.h"
 #include "Widgets/SCompoundWidget.h"
 
 class IDetailsView;
@@ -11,6 +12,27 @@ class FProperty;
 struct FVoxelAssetBuild;
 struct FVoxelAssetProduct;
 struct FPropertyAndParent;
+
+class FAssetBuildReferenceStatus
+{
+public:
+	FAssetBuildReferenceStatus();
+	~FAssetBuildReferenceStatus();
+
+	void RequestRefresh(bool bReuseSavedStatus);
+	bool IsCurrent(const UObject& Source, const FString& BuildFingerprint, TFunctionRef<FString()> ReadFingerprint);
+
+private:
+	void Invalidate(const struct FAssetData&);
+
+	FDelegateHandle UpdatedOnDiskHandle;
+	FDelegateHandle RemovedHandle;
+	TSet<FName> SavedDependencies;
+	FIoHash SavedPackageHash;
+	FString SavedBuildFingerprint;
+	TOptional<bool> SavedStatus;
+	bool bReuseOnRefresh = false;
+};
 
 class SAssetAuthoringDetailsPanel final : public SCompoundWidget
 {
@@ -28,6 +50,7 @@ public:
 	void SetPreviewVisible(bool bVisible);
 	static TSharedRef<IDetailsView> CreateDetailsView();
 	static TSharedRef<IDetailsView> CreateLODSettingsView(UObject& Options);
+	static void AddIconFraming(IDetailLayoutBuilder& Builder, IDetailCategoryBuilder& Icon, const TSharedRef<IPropertyHandle>& Framing);
 	static void AddLODSettings(IDetailLayoutBuilder& Builder, const TSharedRef<IPropertyHandle>& Settings,
 		IDetailCategoryBuilder* Build = nullptr);
 	static bool IsIdentityProperty(const FPropertyAndParent& Entry);

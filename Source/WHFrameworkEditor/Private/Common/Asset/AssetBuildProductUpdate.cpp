@@ -1,12 +1,15 @@
-#include "VoxelAssetBuildProductUpdate.h"
+#include "Common/Asset/AssetBuildProductUpdate.h"
 
 #include "Animation/AnimSequence.h"
+#include "Animation/PoseAsset.h"
 #include "Animation/Skeleton.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Engine.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpression.h"
+#include "Materials/MaterialExpressionComment.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "Rig/IKRigDefinition.h"
 #include "Rig/Solvers/IKRigLimbSolver.h"
@@ -14,23 +17,181 @@
 #include "RigEditor/IKRigController.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
+#include "UObject/UnrealType.h"
+#include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
-#include "VoxelAssetBuildMeshUpdate.h"
+#include "Voxel/Authoring/VoxelAssetBuildMeshUpdate.h"
 
-bool FVoxelAssetBuildProductUpdate::Supports(FName Kind)
+namespace
+{
+	bool IsNativeSurfaceOrPose(FName Kind)
+	{
+		return Kind == TEXT("Texture") || Kind == TEXT("Material") || Kind == TEXT("PoseAsset");
+	}
+
+	void AddNativeMaterialGraphMappings(UMaterial& Source, UMaterial& Target, TMap<UObject*, UObject*>& References)
+	{
+		const auto AddExpression = [&Target, &References](UMaterialExpression* Expression)
+		{
+			if (!Expression || References.Contains(Expression)) return;
+			UMaterialExpression* Copy = DuplicateObject<UMaterialExpression>(
+				Expression, &Target, MakeUniqueObjectName(&Target, Expression->GetClass(), FName(TEXT("BuildExpression"))));
+			Copy->ClearFlags(RF_Transient);
+			Copy->Material = &Target;
+			References.Add(Expression, Copy);
+		};
+		// 材质表达式不是 Instanced 属性，图中的引用必须显式重绑。
+		const FMaterialExpressionCollection& Graph = Source.GetExpressionCollection();
+		for (UMaterialExpression* Expression : Graph.Expressions) AddExpression(Expression);
+		for (UMaterialExpressionComment* Comment : Graph.EditorComments) AddExpression(Comment);
+		AddExpression(Graph.ExpressionExecBegin);
+		AddExpression(Graph.ExpressionExecEnd);
+	}
+
+	bool HasCopiedNativeMaterialGraph(UMaterial& Source, UMaterial& Target, const TMap<UObject*, UObject*>& References)
+	{
+		const FMaterialExpressionCollection& From = Source.GetExpressionCollection();
+		const FMaterialExpressionCollection& To = Target.GetExpressionCollection();
+		if (From.Expressions.Num() != To.Expressions.Num() || From.EditorComments.Num() != To.EditorComments.Num()) return false;
+		const auto Matches = [&Target, &References](UMaterialExpression* Before, UMaterialExpression* After)
+		{
+			return Before ? After && References.FindRef(Before) == After && After->GetOuter() == &Target &&
+				!After->HasAnyFlags(RF_Transient) : !After;
+		};
+		for (int32 Index = 0; Index < From.Expressions.Num(); ++Index)
+		{
+			UMaterialExpression* FromNode = From.Expressions[Index];
+			UMaterialExpression* ToNode = To.Expressions[Index];
+			if (!Matches(FromNode, ToNode)) return false;
+			if (!FromNode) continue;
+			for (FExpressionInputIterator FromInput(FromNode); FromInput; ++FromInput)
+			{
+				const FExpressionInput* ToInput = ToNode->GetInput(FromInput.Index);
+				if (FromInput->Expression &&
+					(!ToInput || FromInput->OutputIndex != ToInput->OutputIndex || !Matches(FromInput->Expression, ToInput->Expression)))
+				{
+					return false;
+				}
+			}
+		}
+		for (int32 Index = 0; Index < From.EditorComments.Num(); ++Index)
+		{
+			if (!Matches(From.EditorComments[Index], To.EditorComments[Index])) return false;
+		}
+		for (int32 Index = 0; Index < MP_MAX; ++Index)
+		{
+			const EMaterialProperty Property = static_cast<EMaterialProperty>(Index);
+			FMaterialInputDescription FromDescription;
+			FMaterialInputDescription ToDescription;
+			if (Source.GetExpressionInputDescription(Property, FromDescription) &&
+				FromDescription.Input && FromDescription.Input->Expression &&
+				(!Target.GetExpressionInputDescription(Property, ToDescription) || !ToDescription.Input ||
+					FromDescription.Input->OutputIndex != ToDescription.Input->OutputIndex ||
+					!Matches(FromDescription.Input->Expression, ToDescription.Input->Expression)))
+			{
+				return false;
+			}
+		}
+		return Matches(From.ExpressionExecBegin, To.ExpressionExecBegin) && Matches(From.ExpressionExecEnd, To.ExpressionExecEnd);
+	}
+
+	void RebindNativeSurfaceOrPose(UObject& Asset, const TMap<UObject*, UObject*>& References)
+	{
+		TArray<UObject*> Objects;
+		GetObjectsWithOuter(&Asset, Objects, EGetObjectsFlags::IncludeNestedObjects);
+		Objects.Add(&Asset);
+		for (UObject* Object : Objects)
+		{
+			FArchiveReplaceObjectRef<UObject> Replace(Object, References,
+				EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
+		}
+		if (UPoseAsset* Pose = Cast<UPoseAsset>(&Asset); Pose && Pose->GetSkeleton())
+		{
+			Pose->SetSkeleton(Pose->GetSkeleton());
+		}
+	}
+
+	bool CopyNativeMaterial(UMaterial& Source, UMaterial& Target, const TMap<UObject*, UObject*>& References, FString& OutError)
+	{
+		UMaterialEditorOnlyData* SourceData = Source.GetEditorOnlyData();
+		UMaterialEditorOnlyData* TargetData = Target.GetEditorOnlyData();
+		if (!SourceData || !TargetData || TargetData == SourceData)
+		{
+			OutError = TEXT("Native build materials require separate editor-only data: ") + Target.GetPathName();
+			return false;
+		}
+
+		Target.Modify();
+		Target.PreEditChange(nullptr);
+		TMap<UObject*, UObject*> PropertyReferences = References;
+		PropertyReferences.Add(SourceData, TargetData);
+		UEngine::FCopyPropertiesForUnrelatedObjectsParams Params;
+		Params.bDoDelta = false;
+		Params.bPerformDuplication = true;
+		Params.bReplaceInternalReferenceUponRead = true;
+		Params.OptionalReplacementMappings = &PropertyReferences;
+		UEngine::CopyPropertiesForUnrelatedObjects(&Source, &Target, Params);
+		TargetData = Target.GetEditorOnlyData();
+		if (!TargetData || TargetData->GetOuter() != &Target)
+		{
+			OutError = TEXT("Native material update lost its editor-only data: ") + Target.GetPathName();
+			return false;
+		}
+
+		// 引擎通用复制会按子对象路径匹配旧节点。单独更新材质图和全部输入，保留新节点之间的连线。
+		TMap<UObject*, UObject*> GraphReferences = References;
+		GraphReferences.Add(&Source, &Target);
+		GraphReferences.Add(SourceData, TargetData);
+		AddNativeMaterialGraphMappings(Source, Target, GraphReferences);
+		for (TFieldIterator<FProperty> Property(UMaterialEditorOnlyData::StaticClass(), EFieldIteratorFlags::ExcludeSuper); Property; ++Property)
+		{
+			Property->CopyCompleteValue_InContainer(TargetData, SourceData);
+		}
+		RebindNativeSurfaceOrPose(Target, GraphReferences);
+		if (!HasCopiedNativeMaterialGraph(Source, Target, GraphReferences))
+		{
+			OutError = TEXT("The updated material graph lost nodes or inputs: ") + Target.GetPathName();
+			return false;
+		}
+		Target.PostEditChange();
+		return true;
+	}
+}
+
+bool FAssetBuildProductUpdate::Supports(FName Kind, bool bNativeModel)
 {
 	return Kind == TEXT("StaticMesh") || Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("PartMesh") ||
 		Kind == TEXT("SkeletalMesh") || Kind == TEXT("Material") || Kind == TEXT("PhysicsAsset") ||
-		Kind == TEXT("Animation") || Kind == TEXT("Icon") || Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") || Kind == TEXT("Retargeter");
+		Kind == TEXT("Animation") || Kind == TEXT("Icon") || Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") ||
+		Kind == TEXT("RetargetWristIKRig") || Kind == TEXT("Retargeter") ||
+		(bNativeModel && IsNativeSurfaceOrPose(Kind));
 }
 
-bool FVoxelAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject& Staged, const TMap<UObject*, UObject*>& References, FString& OutError)
+bool FAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject& Staged, const TMap<UObject*, UObject*>& References, FString& OutError, bool bNativeModel)
 {
 	OutError.Reset();
-	if (!IsInGameThread() || &Existing == &Staged || Existing.GetClass() != Staged.GetClass() || !Supports(Kind))
+	if (!IsInGameThread() || &Existing == &Staged || Existing.GetClass() != Staged.GetClass() || !Supports(Kind, bNativeModel))
 	{
 		OutError = TEXT("The build product type, identity or update thread is invalid.");
 		return false;
+	}
+	if (bNativeModel && IsNativeSurfaceOrPose(Kind))
+	{
+		if (UMaterial* SourceMaterial = Cast<UMaterial>(&Staged))
+		{
+			return CopyNativeMaterial(*SourceMaterial, *CastChecked<UMaterial>(&Existing), References, OutError);
+		}
+		Existing.Modify();
+		Existing.PreEditChange(nullptr);
+		TMap<UObject*, UObject*> CopyReferences = References;
+		UEngine::FCopyPropertiesForUnrelatedObjectsParams Params;
+		Params.bDoDelta = false;
+		Params.bPerformDuplication = true;
+		Params.OptionalReplacementMappings = &CopyReferences;
+		UEngine::CopyPropertiesForUnrelatedObjects(&Staged, &Existing, Params);
+		RebindNativeSurfaceOrPose(Existing, CopyReferences);
+		Existing.PostEditChange();
+		return true;
 	}
 	if (Kind == TEXT("StaticMesh") || Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("PartMesh"))
 	{
@@ -63,7 +224,8 @@ bool FVoxelAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject
 	{
 		if (UTexture2D* Target = Cast<UTexture2D>(&Existing)) return VoxelTextureBuildPrivate::CopyIcon(*Target, *CastChecked<UTexture2D>(&Staged), OutError);
 	}
-	else if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) && Existing.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Existing.IsA<UIKRetargeter>()))
+	else if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") || Kind == TEXT("RetargetWristIKRig")) && Existing.IsA<UIKRigDefinition>()) ||
+		(Kind == TEXT("Retargeter") && Existing.IsA<UIKRetargeter>()))
 	{
 		TMap<FName, FIKRigLimbSolverSettings> LimbSettings;
 		TMap<FName, FIKRigSetTransformSettings> TransformSettings;
@@ -186,7 +348,7 @@ bool FVoxelAssetBuildProductUpdate::Apply(FName Kind, UObject& Existing, UObject
 	return false;
 }
 
-bool FVoxelAssetBuildProductUpdate::ApplySkeletonPose(USkeleton& Existing, USkeleton& Staged, const USkeletalMesh& StagedMesh, FString& OutError)
+bool FAssetBuildProductUpdate::ApplySkeletonPose(USkeleton& Existing, USkeleton& Staged, const USkeletalMesh& StagedMesh, FString& OutError)
 {
 	if (!IsInGameThread() || &Existing == &Staged || StagedMesh.GetSkeleton() != &Staged)
 	{
@@ -210,13 +372,20 @@ bool FVoxelAssetBuildProductUpdate::ApplySkeletonPose(USkeleton& Existing, USkel
 	return VoxelSkeletalPublicationPrivate::CopyReferencePose(Existing, StagedMesh, OutError);
 }
 
-bool FVoxelAssetBuildProductUpdate::RebindNew(FName Kind, UObject& Staged, const TMap<UObject*, UObject*>& References, FString& OutError)
+bool FAssetBuildProductUpdate::RebindNew(FName Kind, UObject& Staged, const TMap<UObject*, UObject*>& References, FString& OutError, bool bNativeModel)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || References.Contains(&Staged))
 	{
 		OutError = TEXT("Only a new staged product can have its dependencies rebound on the game thread.");
 		return false;
+	}
+	if (bNativeModel && IsNativeSurfaceOrPose(Kind))
+	{
+		Staged.Modify();
+		RebindNativeSurfaceOrPose(Staged, References);
+		Staged.PostEditChange();
+		return true;
 	}
 	auto Resolve = [&References, &OutError](UObject* Object, UClass* Expected) -> UObject*
 	{
@@ -231,7 +400,8 @@ bool FVoxelAssetBuildProductUpdate::RebindNew(FName Kind, UObject& Staged, const
 		}
 		return Object;
 	};
-	if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) && Staged.IsA<UIKRigDefinition>()) || (Kind == TEXT("Retargeter") && Staged.IsA<UIKRetargeter>()))
+	if (((Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") || Kind == TEXT("RetargetWristIKRig")) && Staged.IsA<UIKRigDefinition>()) ||
+		(Kind == TEXT("Retargeter") && Staged.IsA<UIKRetargeter>()))
 	{
 		Staged.Modify();
 		TArray<UObject*> Objects;
@@ -312,3 +482,54 @@ bool FVoxelAssetBuildProductUpdate::RebindNew(FName Kind, UObject& Staged, const
 	OutError = TEXT("The new build product kind or class is unsupported.");
 	return false;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "MaterialEditingLibrary.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionTextureSample.h"
+#include "Misc/AutomationTest.h"
+#include "UObject/StrongObjectPtr.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetNativeMaterialGraphUpdateTest, "WHFramework.Asset.NativeBuild.MaterialGraphUpdate",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FAssetNativeMaterialGraphUpdateTest::RunTest(const FString& Parameters)
+{
+	TStrongObjectPtr<UMaterial> Source(NewObject<UMaterial>());
+	TStrongObjectPtr<UMaterial> Target(NewObject<UMaterial>());
+	TStrongObjectPtr<UTexture2D> SourceTexture(NewObject<UTexture2D>());
+	TStrongObjectPtr<UTexture2D> TargetTexture(NewObject<UTexture2D>());
+	auto* Tint = CastChecked<UMaterialExpressionConstant3Vector>(UMaterialEditingLibrary::CreateMaterialExpression(
+		Source.Get(), UMaterialExpressionConstant3Vector::StaticClass()));
+	auto* Sample = CastChecked<UMaterialExpressionTextureSample>(UMaterialEditingLibrary::CreateMaterialExpression(
+		Source.Get(), UMaterialExpressionTextureSample::StaticClass()));
+	auto* Multiply = CastChecked<UMaterialExpressionMultiply>(UMaterialEditingLibrary::CreateMaterialExpression(
+		Source.Get(), UMaterialExpressionMultiply::StaticClass()));
+	auto* PreviousMultiply = CastChecked<UMaterialExpressionMultiply>(UMaterialEditingLibrary::CreateMaterialExpression(
+		Target.Get(), UMaterialExpressionMultiply::StaticClass()));
+	Target->GetEditorOnlyData()->BaseColor.Connect(0, PreviousMultiply);
+	Tint->Constant = FLinearColor::White;
+	Sample->Texture = SourceTexture.Get();
+	Multiply->A.Connect(0, Tint);
+	Multiply->B.Connect(0, Sample);
+	Source->GetEditorOnlyData()->BaseColor.Connect(0, Multiply);
+	const TMap<UObject*, UObject*> References{{SourceTexture.Get(), TargetTexture.Get()}};
+	FString Error;
+	if (!FAssetBuildProductUpdate::Apply(TEXT("Material"), *Target.Get(), *Source.Get(), References, Error, true))
+	{
+		AddError(Error);
+		return false;
+	}
+	const auto* NewMultiply = Cast<UMaterialExpressionMultiply>(Target->GetEditorOnlyData()->BaseColor.Expression);
+	if (!TestNotNull(TEXT("The existing material keeps its base color connection"), NewMultiply)) return false;
+	TestTrue(TEXT("The copied material uses the new graph over the previous graph"), NewMultiply != PreviousMultiply);
+	TestTrue(TEXT("The copied multiply and tint are owned by the saved material"),
+		NewMultiply->GetOuter() == Target.Get() && NewMultiply->A.Expression && NewMultiply->A.Expression->GetOuter() == Target.Get());
+	const auto* NewSample = Cast<UMaterialExpressionTextureSample>(NewMultiply->B.Expression);
+	TestTrue(TEXT("The copied sample is owned by the material and uses the retained texture product"),
+		NewSample && NewSample->GetOuter() == Target.Get() && NewSample->Texture == TargetTexture.Get());
+	TestEqual(TEXT("The source graph still references its own texture"), Sample->Texture.Get(), static_cast<UTexture*>(SourceTexture.Get()));
+	return true;
+}
+#endif

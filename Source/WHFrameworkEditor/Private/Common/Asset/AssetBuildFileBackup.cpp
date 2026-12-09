@@ -1,5 +1,5 @@
-#include "VoxelAssetBuildFileBackup.h"
-#include "VoxelAssetIconSource.h"
+#include "Common/Asset/AssetBuildFileBackup.h"
+#include "Voxel/Authoring/VoxelAssetIconSource.h"
 
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
@@ -16,9 +16,8 @@
 
 namespace
 {
-bool CollectBackupFiles(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, TArray<FString>& OutFiles, FString& OutError)
+bool CollectBackupFiles(const UObject& Owner, const FString& ManagedPackageDirectory, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, TArray<FString>& OutFiles, FString& OutError)
 {
-	const FString ManagedPackageDirectory = Owner.GetManagedRoot() / Owner.Data.Id.ToString(EGuidFormats::Digits);
 	if (!FPackageName::IsValidLongPackageName(ManagedPackageDirectory))
 	{
 		OutError = TEXT("The managed build directory is invalid.");
@@ -27,16 +26,10 @@ bool CollectBackupFiles(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previo
 	TSet<FString> Filenames;
 	auto AddPackage = [&Filenames, &OutError](const FString& PackageName)
 	{
-		FString Filename;
-		if (!FPackageName::TryConvertLongPackageNameToFilename(PackageName, Filename, FPackageName::GetAssetPackageExtension()))
+		if (!FAssetBuildFileBackup::AddPackageFiles(PackageName, Filenames))
 		{
 			OutError = TEXT("Cannot resolve a build package filename: ") + PackageName;
 			return false;
-		}
-		Filenames.Add(FPaths::ConvertRelativePathToFull(Filename));
-		for (const TCHAR* Extension : {TEXT("uexp"), TEXT("ubulk"), TEXT("uptnl"), TEXT("m.ubulk"), TEXT("upayload")})
-		{
-			Filenames.Add(FPaths::ConvertRelativePathToFull(FPaths::ChangeExtension(Filename, Extension)));
 		}
 		return true;
 	};
@@ -85,15 +78,32 @@ bool CollectBackupFiles(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previo
 }
 }
 
-bool FVoxelAssetBuildFileBackup::CheckNoPending(const UVoxelAsset& Owner, FString& OutError)
+bool FAssetBuildFileBackup::AddPackageFiles(const FString& PackageName, TSet<FString>& OutFiles)
+{
+	FString Filename;
+	if (!FPackageName::TryConvertLongPackageNameToFilename(PackageName, Filename, FPackageName::GetAssetPackageExtension())) return false;
+	OutFiles.Add(FPaths::ConvertRelativePathToFull(Filename));
+	for (const TCHAR* Extension : {TEXT("uexp"), TEXT("ubulk"), TEXT("uptnl"), TEXT("m.ubulk"), TEXT("upayload")})
+	{
+		OutFiles.Add(FPaths::ConvertRelativePathToFull(FPaths::ChangeExtension(Filename, Extension)));
+	}
+	return true;
+}
+
+bool FAssetBuildFileBackup::CheckNoPending(const UVoxelAsset& Owner, FString& OutError)
+{
+	return CheckNoPending(Owner.Data.Id, TEXT("Voxels"), OutError);
+}
+
+bool FAssetBuildFileBackup::CheckNoPending(const FGuid& SourceId, const FString& AssetFamily, FString& OutError)
 {
 	OutError.Reset();
-	if (!IsInGameThread() || !Owner.Data.Id.IsValid())
+	if (!IsInGameThread() || !SourceId.IsValid())
 	{
 		OutError = TEXT("A valid source is required to inspect build recovery records.");
 		return false;
 	}
-	const FString Base = FPaths::ProjectSavedDir() / TEXT("Voxels") / Owner.Data.Id.ToString(EGuidFormats::Digits) / TEXT("Transactions");
+	const FString Base = FPaths::ProjectSavedDir() / AssetFamily / SourceId.ToString(EGuidFormats::Digits) / TEXT("Transactions");
 	TArray<FString> Directories;
 	IFileManager::Get().FindFiles(Directories, *(Base / TEXT("*")), false, true);
 	Directories.Sort();
@@ -122,20 +132,26 @@ bool FVoxelAssetBuildFileBackup::CheckNoPending(const UVoxelAsset& Owner, FStrin
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::Capture(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, FString& OutError)
+bool FAssetBuildFileBackup::Capture(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, FString& OutError)
+{
+	return Capture(Owner, Owner.GetManagedRoot() / Owner.Data.Id.ToString(EGuidFormats::Digits), Owner.Data.Id,
+		TEXT("Voxels"), Previous, Staged, OutError);
+}
+
+bool FAssetBuildFileBackup::Capture(const UObject& Owner, const FString& ManagedPackageDirectory, const FGuid& SourceId,
+	const FString& AssetFamily, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, FString& OutError)
 {
 	OutError.Reset();
-	if (!JournalFilename.IsEmpty() || !IsInGameThread() || !Owner.Data.Id.IsValid() || !Staged.Id.IsValid() || !Staged.bSaved ||
+	if (!JournalFilename.IsEmpty() || !IsInGameThread() || !SourceId.IsValid() || !Staged.Id.IsValid() || !Staged.bSaved ||
 		Previous.Products.Num() + Previous.RetiredProducts.Num() > 4096 || Staged.Products.Num() + Staged.RetiredProducts.Num() > 4096 || Previous.SourceFiles.Num() > 128 || Staged.SourceFiles.Num() > 128 ||
-		Staged.SourceId != Owner.Data.Id || (Previous.SourceId.IsValid() && Previous.SourceId != Owner.Data.Id))
+		Staged.SourceId != SourceId || (Previous.SourceId.IsValid() && Previous.SourceId != SourceId))
 	{
 		OutError = TEXT("A build backup requires fresh matching source and build identities on the game thread.");
 		return false;
 	}
 	TArray<FString> Ordered;
-	if (!CollectBackupFiles(Owner, Previous, Staged, Ordered, OutError)) return false;
-	const FString ManagedPackageDirectory = Owner.GetManagedRoot() / Owner.Data.Id.ToString(EGuidFormats::Digits);
-	const FString Directory = FPaths::ProjectSavedDir() / TEXT("Voxels") / Owner.Data.Id.ToString(EGuidFormats::Digits) / TEXT("Transactions") / Staged.Id.ToString(EGuidFormats::Digits);
+	if (!CollectBackupFiles(Owner, ManagedPackageDirectory, Previous, Staged, Ordered, OutError)) return false;
+	const FString Directory = FPaths::ProjectSavedDir() / AssetFamily / SourceId.ToString(EGuidFormats::Digits) / TEXT("Transactions") / Staged.Id.ToString(EGuidFormats::Digits);
 	if (IFileManager::Get().DirectoryExists(*Directory) || !IFileManager::Get().MakeDirectory(*Directory, true))
 	{
 		OutError = TEXT("The build backup directory already exists or cannot be created: ") + Directory;
@@ -169,7 +185,7 @@ bool FVoxelAssetBuildFileBackup::Capture(const UVoxelAsset& Owner, const FVoxelA
 	}
 	TSharedRef<FJsonObject> Journal = MakeShared<FJsonObject>();
 	Journal->SetNumberField(TEXT("Version"), 1);
-	Journal->SetStringField(TEXT("SourceId"), Owner.Data.Id.ToString(EGuidFormats::Digits));
+	Journal->SetStringField(TEXT("SourceId"), SourceId.ToString(EGuidFormats::Digits));
 	Journal->SetStringField(TEXT("BuildId"), Staged.Id.ToString(EGuidFormats::Digits));
 	Journal->SetStringField(TEXT("SourceObject"), Owner.GetPathName());
 	Journal->SetStringField(TEXT("ManagedDirectory"), ManagedPackageDirectory);
@@ -198,7 +214,7 @@ bool FVoxelAssetBuildFileBackup::Capture(const UVoxelAsset& Owner, const FVoxelA
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FGuid& BuildId, FVoxelAssetBuild& OutPrevious, FVoxelAssetBuild& OutStaged, FString& OutError)
+bool FAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FGuid& BuildId, FVoxelAssetBuild& OutPrevious, FVoxelAssetBuild& OutStaged, FString& OutError)
 {
 	OutPrevious = FVoxelAssetBuild();
 	OutStaged = FVoxelAssetBuild();
@@ -232,7 +248,7 @@ bool FVoxelAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FGuid& Bui
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, FString& OutError)
+bool FAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, FString& OutError)
 {
 	OutError.Reset();
 	if (!JournalFilename.IsEmpty() || !IsInGameThread() || !Owner.Data.Id.IsValid() || !Staged.Id.IsValid() || !Staged.bSaved ||
@@ -243,7 +259,7 @@ bool FVoxelAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FVoxelAsse
 		return false;
 	}
 	TArray<FString> ExpectedFiles;
-	if (!CollectBackupFiles(Owner, Previous, Staged, ExpectedFiles, OutError)) return false;
+	if (!CollectBackupFiles(Owner, Owner.GetManagedRoot() / Owner.Data.Id.ToString(EGuidFormats::Digits), Previous, Staged, ExpectedFiles, OutError)) return false;
 	const FString Directory = FPaths::ProjectSavedDir() / TEXT("Voxels") / Owner.Data.Id.ToString(EGuidFormats::Digits) / TEXT("Transactions") / Staged.Id.ToString(EGuidFormats::Digits);
 	const FString Filename = Directory / TEXT("Journal.json");
 	FString Json;
@@ -294,17 +310,29 @@ bool FVoxelAssetBuildFileBackup::Open(const UVoxelAsset& Owner, const FVoxelAsse
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::MarkCommitted(FString& OutError)
+bool FAssetBuildFileBackup::MarkCommitted(FString& OutError)
 {
 	return Finalize(TEXT("Committed"), OutError);
 }
 
-bool FVoxelAssetBuildFileBackup::MarkRolledBack(FString& OutError)
+bool FAssetBuildFileBackup::MarkRolledBack(FString& OutError)
 {
 	return Finalize(TEXT("RolledBack"), OutError);
 }
 
-bool FVoxelAssetBuildFileBackup::Finalize(const FString& FinalState, FString& OutError)
+void FAssetBuildFileBackup::DiscardFinalized()
+{
+	if (!bFinalized) return;
+	IFileManager& Files = IFileManager::Get();
+	for (const FEntry& Entry : Entries)
+	{
+		if (!Entry.BackupFilename.IsEmpty()) Files.Delete(*Entry.BackupFilename, false, false, true);
+	}
+	Files.Delete(*JournalFilename, false, false, true);
+	Files.DeleteDirectory(*FPaths::GetPath(JournalFilename), false, false);
+}
+
+bool FAssetBuildFileBackup::Finalize(const FString& FinalState, FString& OutError)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || JournalFilename.IsEmpty() || Entries.IsEmpty() || bFinalized)
@@ -334,7 +362,7 @@ bool FVoxelAssetBuildFileBackup::Finalize(const FString& FinalState, FString& Ou
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::Checkpoint(const TSet<FString>& TouchedFiles, FString& OutError)
+bool FAssetBuildFileBackup::Checkpoint(const TSet<FString>& TouchedFiles, FString& OutError)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || JournalFilename.IsEmpty() || Entries.IsEmpty() || bFinalized)
@@ -383,7 +411,7 @@ bool FVoxelAssetBuildFileBackup::Checkpoint(const TSet<FString>& TouchedFiles, F
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::ReadCheckpoint(TMap<FString, FString>& OutExpected, FString& OutError) const
+bool FAssetBuildFileBackup::ReadCheckpoint(TMap<FString, FString>& OutExpected, FString& OutError) const
 {
 	OutExpected.Reset();
 	OutError.Reset();
@@ -424,7 +452,7 @@ bool FVoxelAssetBuildFileBackup::ReadCheckpoint(TMap<FString, FString>& OutExpec
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::SnapshotCurrent(TMap<FString, FString>& OutCurrent, FString& OutError) const
+bool FAssetBuildFileBackup::SnapshotCurrent(TMap<FString, FString>& OutCurrent, FString& OutError) const
 {
 	OutCurrent.Reset();
 	OutError.Reset();
@@ -448,7 +476,7 @@ bool FVoxelAssetBuildFileBackup::SnapshotCurrent(TMap<FString, FString>& OutCurr
 	return true;
 }
 
-bool FVoxelAssetBuildFileBackup::Restore(const TMap<FString, FString>& ExpectedCurrent, FString& OutError)
+bool FAssetBuildFileBackup::Restore(const TMap<FString, FString>& ExpectedCurrent, FString& OutError)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || JournalFilename.IsEmpty() || Entries.IsEmpty() || bFinalized)
@@ -529,9 +557,9 @@ bool FVoxelAssetBuildFileBackup::Restore(const TMap<FString, FString>& ExpectedC
 #include "Misc/ScopeExit.h"
 #include "UObject/StrongObjectPtr.h"
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetBuildFileBackupReopenTest, "WHFramework.VoxelAsset.Build.FileBackupReopen", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetBuildFileBackupReopenTest, "WHFramework.VoxelAsset.Build.FileBackupReopen", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelAssetBuildFileBackupReopenTest::RunTest(const FString& Parameters)
+bool FAssetBuildFileBackupReopenTest::RunTest(const FString& Parameters)
 {
 	const FGuid Id = FGuid::NewGuid();
 	const FString Name = TEXT("BackupTest_") + Id.ToString(EGuidFormats::Digits);
@@ -544,23 +572,23 @@ bool FVoxelAssetBuildFileBackupReopenTest::RunTest(const FString& Parameters)
 	Staged.Id = FGuid::NewGuid();
 	Staged.bSaved = true;
 	FString Error;
-	TestTrue(TEXT("A new source has no pending build journal"), FVoxelAssetBuildFileBackup::CheckNoPending(*Owner, Error));
+	TestTrue(TEXT("A new source has no pending build journal"), FAssetBuildFileBackup::CheckNoPending(*Owner, Error));
 	FVoxelAssetBuild Invalid = Staged;
 	Invalid.SourceFiles.Add(Owner->GetManagedRoot() / Id.ToString(EGuidFormats::Digits) / TEXT("NotAGuid.png"));
-	FVoxelAssetBuildFileBackup InvalidBackup;
+	FAssetBuildFileBackup InvalidBackup;
 	TestFalse(TEXT("Recovery cannot include a non-GUID managed file"), InvalidBackup.Capture(*Owner, Previous, Invalid, Error));
-	FVoxelAssetBuildFileBackup Backup;
+	FAssetBuildFileBackup Backup;
 	if (!TestTrue(TEXT("A backup can be captured"), Backup.Capture(*Owner, Previous, Staged, Error)))
 	{
 		AddError(Error);
 		return false;
 	}
-	TestFalse(TEXT("An unfinished journal blocks another build"), FVoxelAssetBuildFileBackup::CheckNoPending(*Owner, Error));
-	FVoxelAssetBuildFileBackup Reopened;
+	TestFalse(TEXT("An unfinished journal blocks another build"), FAssetBuildFileBackup::CheckNoPending(*Owner, Error));
+	FAssetBuildFileBackup Reopened;
 	TestTrue(TEXT("The prepared journal can be reopened"), Reopened.Open(*Owner, Previous, Staged, Error));
 	FVoxelAssetBuild RecoveredPrevious;
 	FVoxelAssetBuild RecoveredStaged;
-	FVoxelAssetBuildFileBackup Restarted;
+	FAssetBuildFileBackup Restarted;
 	if (TestTrue(TEXT("The journal can recover its manifests after restart"), Restarted.Open(*Owner, Staged.Id, RecoveredPrevious, RecoveredStaged, Error)))
 	{
 		TestEqual(TEXT("The recovered build identity matches"), RecoveredStaged.Id, Staged.Id);
@@ -599,14 +627,14 @@ bool FVoxelAssetBuildFileBackupReopenTest::RunTest(const FString& Parameters)
 		Json.ReplaceInline(*Owner->GetPathName(), TEXT("/Game/Unrelated.Unrelated"));
 		if (TestTrue(TEXT("The modified journal can be written"), FFileHelper::SaveStringToFile(Json, *JournalFilename)))
 		{
-			FVoxelAssetBuildFileBackup Tampered;
+			FAssetBuildFileBackup Tampered;
 			TestFalse(TEXT("A journal for a different source is rejected"), Tampered.Open(*Owner, Previous, Staged, Error));
 		}
 		if (TestTrue(TEXT("The journal can be restored for finalization"), FFileHelper::SaveStringToFile(OriginalJson, *JournalFilename)))
 		{
 			TestTrue(TEXT("The journal can be marked committed"), Backup.MarkCommitted(Error));
-			TestTrue(TEXT("A committed journal no longer blocks building"), FVoxelAssetBuildFileBackup::CheckNoPending(*Owner, Error));
-			FVoxelAssetBuildFileBackup Finished;
+			TestTrue(TEXT("A committed journal no longer blocks building"), FAssetBuildFileBackup::CheckNoPending(*Owner, Error));
+			FAssetBuildFileBackup Finished;
 			TestFalse(TEXT("A committed journal cannot be reopened as prepared"), Finished.Open(*Owner, Previous, Staged, Error));
 			TestFalse(TEXT("A previously opened handle cannot restore a committed journal"), Reopened.Restore(Current, Error));
 		}
@@ -616,9 +644,9 @@ bool FVoxelAssetBuildFileBackupReopenTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_COMPLEX_AUTOMATION_TEST(FVoxelAssetBuildFileBackupRecoveryTest, "WHFramework.VoxelAsset.Build.FileBackupRecovery", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_COMPLEX_AUTOMATION_TEST(FAssetBuildFileBackupRecoveryTest, "WHFramework.VoxelAsset.Build.FileBackupRecovery", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-void FVoxelAssetBuildFileBackupRecoveryTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
+void FAssetBuildFileBackupRecoveryTest::GetTests(TArray<FString>& OutBeautifiedNames, TArray<FString>& OutTestCommands) const
 {
 	FString SourcePath;
 	if (FParse::Value(FCommandLine::Get(), TEXT("VoxelBuildRecoverySource="), SourcePath))
@@ -628,7 +656,7 @@ void FVoxelAssetBuildFileBackupRecoveryTest::GetTests(TArray<FString>& OutBeauti
 	}
 }
 
-bool FVoxelAssetBuildFileBackupRecoveryTest::RunTest(const FString& Parameters)
+bool FAssetBuildFileBackupRecoveryTest::RunTest(const FString& Parameters)
 {
 	UVoxelAsset* Template = LoadObject<UVoxelAsset>(nullptr, *Parameters);
 	if (!TestNotNull(TEXT("The recovery fixture source is available"), Template)) return false;
@@ -658,7 +686,7 @@ bool FVoxelAssetBuildFileBackupRecoveryTest::RunTest(const FString& Parameters)
 	Staged.SourceId = Source->Data.Id;
 	Staged.Id = FGuid::NewGuid();
 	Staged.bSaved = true;
-	FVoxelAssetBuildFileBackup Backup;
+	FAssetBuildFileBackup Backup;
 	TSet<FString> Touched = {Filename};
 	if (!Backup.Capture(*Source, Previous, Staged, Error) || !Backup.Checkpoint(Touched, Error))
 	{
@@ -672,7 +700,7 @@ bool FVoxelAssetBuildFileBackupRecoveryTest::RunTest(const FString& Parameters)
 		AddError(TEXT("Write recovery checkpoint: ") + Error);
 		return false;
 	}
-	FVoxelAssetBuildFileBackup Reopened;
+	FAssetBuildFileBackup Reopened;
 	FVoxelAssetBuild RecoveredPrevious, RecoveredStaged;
 	TMap<FString, FString> Expected;
 	if (!Reopened.Open(*Source, Staged.Id, RecoveredPrevious, RecoveredStaged, Error) ||
@@ -683,7 +711,7 @@ bool FVoxelAssetBuildFileBackupRecoveryTest::RunTest(const FString& Parameters)
 	}
 	bRestored = FVoxelAssetBaker::FileHash(Filename) == OriginalHash;
 	TestTrue(TEXT("The original source package bytes were restored"), bRestored);
-	TestTrue(TEXT("A completed recovery no longer blocks builds"), FVoxelAssetBuildFileBackup::CheckNoPending(*Source, Error));
+	TestTrue(TEXT("A completed recovery no longer blocks builds"), FAssetBuildFileBackup::CheckNoPending(*Source, Error));
 	AddInfo(TEXT("Recovery fixture: ") + Source->GetPathName());
 	return bRestored;
 }

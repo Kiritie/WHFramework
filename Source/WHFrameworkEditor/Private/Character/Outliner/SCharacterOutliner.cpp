@@ -1,6 +1,7 @@
 #include "Character/Outliner/SCharacterOutliner.h"
 
 #include "Common/Asset/SAssetAuthoringOutliner.h"
+#include "Common/Asset/AssetSocketModelPreview.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Character/Outliner/CharacterOutlinerReferenceDrag.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -105,6 +106,8 @@ void SCharacterOutliner::Construct(const FArguments& InArgs)
 	RenameItem = InArgs._RenameItem;
 	SelectAttachment = InArgs._SelectAttachment;
 	AddAttachment = InArgs._AddAttachment;
+	IsPoseUsed = InArgs._IsPoseUsed;
+	PoseMenu = InArgs._PoseMenu;
 	RemoveAttachment = InArgs._RemoveAttachment;
 
 	const TSharedRef<SAssetAuthoringOutlinerTree<FItemPtr>> Hierarchy = SNew(SAssetAuthoringOutlinerTree<FItemPtr>)
@@ -446,7 +449,14 @@ TSharedRef<ITableRow> SCharacterOutliner::MakeRow(FItemPtr Item, const TSharedRe
 				]
 			];
 	}
-	if ((Item->Type == EItem::Material || Item->Type == EItem::Texture) && Item->SearchId.IsValid())
+	if (Source && Item->Type == EItem::Bone && Item->BoneId.IsValid())
+	{
+		Actions = SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[MakeAssetBoneDragHandle(*Source, Item->BoneId, Item->Label)]
+			+ SHorizontalBox::Slot().AutoWidth()[Actions];
+	}
+	else if ((Item->Type == EItem::Material || Item->Type == EItem::Texture) && Item->SearchId.IsValid())
 	{
 		Actions = SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
@@ -461,7 +471,20 @@ TSharedRef<ITableRow> SCharacterOutliner::MakeRow(FItemPtr Item, const TSharedRe
 	}
 	return SNew(SAssetAuthoringOutlinerRow<FItemPtr>, Owner, bGroup)
 	[
-		SAssetAuthoringOutliner::MakeRowContent(Brush, Item->Label, bGroup, Item->Tooltip, Actions, EditableLabel)
+		SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1)
+		[
+			SAssetAuthoringOutliner::MakeRowContent(Brush, Item->Label, bGroup, Item->Tooltip, Actions, EditableLabel)
+		]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4, 0)
+		[
+			SNew(STextBlock).Text(LOCTEXT("PoseInUse", "In Use"))
+			.Visibility_Lambda([this, Item]
+			{
+				return Item->Attachment == ECharacterOutlinerAttachment::Pose && Item->AttachmentId.IsValid() &&
+					IsPoseUsed && IsPoseUsed(Item->AttachmentId) ? EVisibility::Visible : EVisibility::Collapsed;
+			})
+		]
 	];
 }
 
@@ -520,7 +543,9 @@ void SCharacterOutliner::HandleSelection(FItemPtr Item, ESelectInfo::Type Select
 		return;
 	}
 	const bool bAnimation = Item && Item->Type == EItem::Animation;
-	if (!bAnimation && SelectAnimation)
+	const bool bWasPoseSelected = bPoseSelected;
+	bPoseSelected = Item && Item->Attachment == ECharacterOutlinerAttachment::Pose;
+	if (!bAnimation && !bPoseSelected && !(bWasPoseSelected && !Item) && SelectAnimation)
 	{
 		SelectAnimation(FGuid());
 	}
@@ -573,6 +598,10 @@ TSharedPtr<SWidget> SCharacterOutliner::MakeContextMenu(FItemPtr Item)
 			Menu.AddMenuEntry(Label, FText::GetEmpty(), FSlateIcon(),
 				FUIAction(FExecuteAction::CreateSPLambda(this, [this, Type = Item->Attachment] { AddAttachment(Type); })));
 			return Menu.MakeWidget();
+		}
+		if (Item->Attachment == ECharacterOutlinerAttachment::Pose && PoseMenu)
+		{
+			PoseMenu(Menu, Item->AttachmentId);
 		}
 		const FUIAction Delete = MakeDeleteAction(Item);
 		if (Delete.ExecuteAction.IsBound())

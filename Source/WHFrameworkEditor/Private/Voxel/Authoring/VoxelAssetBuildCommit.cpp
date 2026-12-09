@@ -14,23 +14,9 @@
 #include "Voxel/Authoring/VoxelAssetBaker.h"
 #include "Voxel/Authoring/VoxelAssetEditing.h"
 #include "Voxel/VoxelEditorAssetIO.h"
-#include "VoxelAssetBuildFileBackup.h"
-#include "VoxelAssetBuildProductBatch.h"
+#include "Common/Asset/AssetBuildFileBackup.h"
+#include "Common/Asset/AssetBuildProductBatch.h"
 #include "VoxelAssetBuildProductPlan.h"
-
-namespace
-{
-void AddPackageFiles(const FString& PackageName, TSet<FString>& OutFiles)
-{
-	FString Filename;
-	if (!FPackageName::TryConvertLongPackageNameToFilename(PackageName, Filename, FPackageName::GetAssetPackageExtension())) return;
-	OutFiles.Add(FPaths::ConvertRelativePathToFull(Filename));
-	for (const TCHAR* Extension : {TEXT("uexp"), TEXT("ubulk"), TEXT("uptnl"), TEXT("m.ubulk"), TEXT("upayload")})
-	{
-		OutFiles.Add(FPaths::ConvertRelativePathToFull(FPaths::ChangeExtension(Filename, Extension)));
-	}
-}
-}
 
 bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild& Staged, TFunctionRef<bool()> IsCancelled, FVoxelAssetBuild& OutBuild, FString& OutError)
 {
@@ -42,21 +28,21 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		OutError = TEXT("A clean saved source and completed build are required for build commit.");
 		return false;
 	}
-	if (!FVoxelAssetBuildFileBackup::CheckNoPending(Source, OutError)) return false;
+	if (!FAssetBuildFileBackup::CheckNoPending(Source, OutError)) return false;
 	if (!RecoverRetired(Source, OutError)) return false;
 	const FVoxelAssetBuild Previous = Source.LastBuild;
-	if ((!Previous.Products.IsEmpty() && (!Previous.bSaved || !FVoxelAssetBaker::ValidateProducts(Previous, OutError, &Source))) ||
+	if ((!Previous.Products.IsEmpty() && (!Previous.bSaved || !FVoxelAssetBaker::ValidateProducts(Previous, OutError, &Source, false))) ||
 		!FVoxelAssetBaker::ValidateProducts(Staged, OutError, &Source))
 	{
 		if (OutError.IsEmpty()) OutError = TEXT("The previous or staged build is not safely saved.");
 		return false;
 	}
 	FVoxelAssetBuildProductPlan Plan;
-	FVoxelAssetBuildProductBatch Batch;
-	FVoxelAssetBuildFileBackup Backup;
+	FAssetBuildProductBatch Batch;
+	FAssetBuildFileBackup Backup;
 	if (!FVoxelAssetBuildProductPlan::Create(Previous, Staged, Plan, OutError)) return false;
 	FVoxelAssetBuild ProductsToValidate = Previous;
-	for (const FVoxelAssetProductReplacement& Replacement : Plan.Replacements)
+	for (const FAssetBuildProductReplacement& Replacement : Plan.Replacements)
 	{
 		const FVoxelAssetProduct* Retired = Previous.RetiredProducts.FindByPredicate([&Replacement](const FVoxelAssetProduct& Product)
 		{
@@ -69,7 +55,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		});
 		ProductsToValidate.Products.Add(*Retired);
 	}
-	if ((!Previous.Products.IsEmpty() && !FVoxelAssetBaker::ValidateProducts(ProductsToValidate, OutError, &Source)) || !Batch.Capture(Plan, OutError) ||
+	if ((!Previous.Products.IsEmpty() && !FVoxelAssetBaker::ValidateProducts(ProductsToValidate, OutError, &Source, false)) || !Batch.Capture(Plan, OutError) ||
 		!Backup.Capture(Source, Previous, Staged, OutError)) return false;
 	TSet<FString> TouchedFiles;
 	bool bSourceChanged = false;
@@ -113,7 +99,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		Rollback();
 		return false;
 	}
-	const bool bReplacedIcon = Plan.Replacements.ContainsByPredicate([](const FVoxelAssetProductReplacement& Item) { return Item.Kind == TEXT("Icon"); });
+	const bool bReplacedIcon = Plan.Replacements.ContainsByPredicate([](const FAssetBuildProductReplacement& Item) { return Item.Kind == TEXT("Icon"); });
 	if (bReplacedIcon)
 	{
 		FString OldFile, NewFile;
@@ -134,7 +120,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 			Rollback();
 			return false;
 		}
-		const FVoxelAssetProductReplacement* IconReplacement = Plan.Replacements.FindByPredicate([](const FVoxelAssetProductReplacement& Item) { return Item.Kind == TEXT("Icon"); });
+		const FAssetBuildProductReplacement* IconReplacement = Plan.Replacements.FindByPredicate([](const FAssetBuildProductReplacement& Item) { return Item.Kind == TEXT("Icon"); });
 		ReboundIcon = IconReplacement ? Cast<UTexture2D>(IconReplacement->Existing.TryLoad()) : nullptr;
 		if (!ReboundIcon || !ReboundIcon->AssetImportData)
 		{
@@ -155,7 +141,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 	}
 	if (!Batch.Save([&TouchedFiles, &Backup](UObject& Product, FString& Error)
 	{
-		AddPackageFiles(Product.GetOutermost()->GetName(), TouchedFiles);
+		FAssetBuildFileBackup::AddPackageFiles(Product.GetOutermost()->GetName(), TouchedFiles);
 		return Backup.Checkpoint(TouchedFiles, Error) && FVoxelEditorAssetIO::Save(&Product, Error) && Backup.Checkpoint(TouchedFiles, Error);
 	}, IsCancelled, OutError))
 	{
@@ -170,7 +156,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 		return false;
 	}
 	bSourceChanged = true;
-	AddPackageFiles(Source.GetOutermost()->GetName(), TouchedFiles);
+	FAssetBuildFileBackup::AddPackageFiles(Source.GetOutermost()->GetName(), TouchedFiles);
 	if (!Backup.Checkpoint(TouchedFiles, OutError) || !FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Committed, OutError) ||
 		!Backup.Checkpoint(TouchedFiles, OutError) || !Backup.MarkCommitted(OutError))
 	{

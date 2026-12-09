@@ -57,6 +57,7 @@ protected:
 
 private:
 	void RefreshIcon();
+	void RefreshDistance();
 
 	UPROPERTY(Transient)
 	TObjectPtr<USizeBox> IconSizeBox;

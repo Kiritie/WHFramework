@@ -25,7 +25,7 @@ void FAssetCreator::RegisterBuildSources()
 			return Part.Id == Product.Source;
 		});
 	};
-	Voxel.Cleanup = [](UObject& Source, FString& Error) { return FVoxelAssetBuildCommit::CleanupRetired(*CastChecked<UVoxelAsset>(&Source), Error); };
+	Voxel.CleanupBuildOutputs = [](UObject& Source, FString& Error) { return FVoxelAssetBuildCommit::CleanupBuildOutputs(*CastChecked<UVoxelAsset>(&Source), Error); };
 	FAssetCreationPlan::RegisterSource(UVoxelAsset::StaticClass(), MoveTemp(Voxel));
 
 	FAssetCreationSource Character;
@@ -33,7 +33,7 @@ void FAssetCreator::RegisterBuildSources()
 	Character.GetBuild = [](const UObject& Source) -> const FVoxelAssetBuild& { return CastChecked<UCharacterAsset>(&Source)->LastBuild; };
 	Character.Validate = &FCharacterAssetEditorService::ValidateSource;
 	Character.ResolveRoot = [](const UObject& Source, const FString& Root) { return CastChecked<UCharacterAsset>(&Source)->ResolvePublicationRoot(Root); };
-	Character.Cleanup = [](UObject& Source, FString& Error) { return FCharacterAssetEditorService::CleanupRetired(*CastChecked<UCharacterAsset>(&Source), Error); };
+	Character.CleanupBuildOutputs = [](UObject& Source, FString& Error) { return FCharacterAssetEditorService::CleanupBuildOutputs(*CastChecked<UCharacterAsset>(&Source), Error); };
 	FAssetCreationPlan::RegisterSource(UCharacterAsset::StaticClass(), MoveTemp(Character));
 
 	FAssetCreationSource Object;
@@ -41,7 +41,7 @@ void FAssetCreator::RegisterBuildSources()
 	Object.GetBuild = [](const UObject& Source) -> const FVoxelAssetBuild& { return CastChecked<UObjectAsset>(&Source)->LastBuild; };
 	Object.Validate = &FObjectAssetEditorService::ValidateSource;
 	Object.ResolveRoot = [](const UObject& Source, const FString& Root) { return CastChecked<UObjectAsset>(&Source)->ResolvePublicationRoot(Root); };
-	Object.Cleanup = [](UObject& Source, FString& Error) { return FObjectAssetEditorService::CleanupRetired(*CastChecked<UObjectAsset>(&Source), Error); };
+	Object.CleanupBuildOutputs = [](UObject& Source, FString& Error) { return FObjectAssetEditorService::CleanupBuildOutputs(*CastChecked<UObjectAsset>(&Source), Error); };
 	FAssetCreationPlan::RegisterSource(UObjectAsset::StaticClass(), MoveTemp(Object));
 
 	FObjectAssetEditorService::RegisterPublicationTemplate();

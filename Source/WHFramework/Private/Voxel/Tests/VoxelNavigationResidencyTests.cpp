@@ -404,6 +404,10 @@ bool FVoxelNavigationResidencyTest::RunTest(const FString& InParameters)
 	TestFalse(TEXT("等待最后读取者退役时关闭新读取接纳"), FindSurface(Distant)->AcquireSurfaceRead(LateReader));
 	TestFalse(TEXT("主动停止不能先销毁仍被实际读取者使用的输入"), Module->StopWorld(true, Error));
 	TestTrue(TEXT("停止等待不提前更换世界代或破坏原读取"), Module->Epoch == 11 && Reader.IsCurrent());
+	TestTrue(TEXT("关闭准备等待仍持有独立表面租约的读取者"),
+		Module->PrepareWorldStop(11, true, Error) == EVoxelWorldStopPreparation::Waiting);
+	TestTrue(TEXT("关闭准备保留在途表面读取的有效性"), Reader.IsCurrent());
+	TestTrue(TEXT("取消关闭准备后继续原世界"), Module->CancelWorldStopPreparation(11));
 	FVoxelCellEdit DistantEdit;
 	DistantEdit.Position = Distant * 16 + FIntVector(5, 4, 0);
 	DistantEdit.Value = FVoxelBlockState(SupportType, 0);
@@ -626,6 +630,8 @@ bool FVoxelNavigationResidencyTest::RunTest(const FString& InParameters)
 			!TestTrue(FString::Printf(TEXT("重试实际提交新的保存代: code=%d message=%s"),
 				int32(FinalResult.Code), *FinalResult.Message.ToString()), bool(FinalResult))) return false;
 		Module->OnAfterSaveData(bool(FinalResult));
+		TestTrue(TEXT("保存回执已覆盖仍待归还的模拟 pin，允许准备正常退出"),
+			Module->Runtime->FindSection(Distant)->bSimulationPinned && Module->CanPrepareWorldStop(false, Error));
 		if (!TestTrue(TEXT("匹配的真实保存回执经局部链完成pin与区域释放"), Pump([&]()
 		{
 			return !Module->Runtime->FindSection(Distant)->bSimulationPinned && !Module->GetSceneRegion(Distant, false);

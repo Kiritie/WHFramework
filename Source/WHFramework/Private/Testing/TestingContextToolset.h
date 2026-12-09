@@ -16,7 +16,7 @@ public:
 	UFUNCTION(meta = (AIRuntimeCallable, AIAccessMode = "Read"))
 	static FString GetObjectsInSphere(FVector Center, float Radius, bool bUsePlayerCenter = false, const FString& PlayerContext = TEXT(""));
 
-	/** 开始记录当前玩家为指定目标执行的游玩过程。 */
+	/** 开始记录当前玩家为指定目标执行的游玩过程。切换世界或受控角色后，通过 ListPlayerContexts 重新选取玩家，再开启新记录。 */
 	UFUNCTION(meta = (AIRuntimeCallable, AIAccessMode = "Write"))
 	static FString BeginPlayerTestingSession(const FString& Goal, const FString& PlayerContext = TEXT(""));
 

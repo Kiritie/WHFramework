@@ -36,6 +36,7 @@ class UCharacterAssetFactory : public UAssetFactoryBase
 
 public:
 	UCharacterAssetFactory(const FObjectInitializer& ObjectInitializer);
+	void SetStarter(UCharacterAsset& Source, UClass& AssetClass);
 	virtual bool ConfigureProperties() override;
 	virtual FString GetDefaultNewAssetName() const override;
 	virtual UObject* FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn) override;
@@ -52,7 +53,6 @@ class UCharacterTemplateFactory : public UFactory
 
 public:
 	UCharacterTemplateFactory();
-	virtual bool ConfigureProperties() override;
 	virtual FString GetDefaultNewAssetName() const override;
 	virtual UObject* FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn) override;
 	bool ConfigureFromSource(UCharacterAsset& Source);

@@ -4,18 +4,23 @@
 #include "RetargetEditor/IKRetargeterController.h"
 #include "Retargeter/IKRetargetProcessor.h"
 #include "Retargeter/RetargetOps/FKChainsOp.h"
+#include "Retargeter/RetargetOps/FloorConstraintOp.h"
 #include "Retargeter/RetargetOps/RunIKRigOp.h"
+#include "Rig/Solvers/IKRigLimbSolver.h"
 #include "Asset/Creator/AssetBuildFiles.h"
+#include "Common/Asset/AssetRetargetLegBendOp.h"
 #include "Animation/Skeleton.h"
 #include "AnimationRuntime.h"
 #include "Engine/SkeletalMesh.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "TwoBoneIK.h"
 
 namespace AssetAuthoringRetarget
 {
 	inline FString FingerprintSourceRig(const FSoftObjectPath& SourceRigPath)
 	{
 		if (SourceRigPath.IsNull()) return FString();
-		FString Result = TEXT("|SourceIKRig3|") + SourceRigPath.ToString() + FAssetBuildFiles::PackageHash(SourceRigPath.GetLongPackageName());
+		FString Result = TEXT("|SourceIKRig10|") + SourceRigPath.ToString() + FAssetBuildFiles::PackageHash(SourceRigPath.GetLongPackageName());
 		const UIKRigDefinition* Rig = Cast<UIKRigDefinition>(SourceRigPath.TryLoad());
 		const USkeletalMesh* Mesh = Rig ? Rig->GetPreviewMesh() : nullptr;
 		const USkeleton* Skeleton = Mesh ? Mesh->GetSkeleton() : nullptr;
@@ -130,6 +135,202 @@ namespace AssetAuthoringRetarget
 		return BestPlaneCount >= 3 ? PlaneAlignment : Alignment;
 	}
 
+	inline FVector Horizontal(const FVector& Direction)
+	{
+		return FVector(Direction.X, Direction.Y, 0.0);
+	}
+
+	inline FVector AlignArmSegment(const FVector& Segment, const FVector& SourceSegment,
+		const FVector& Side, const FVector& SourceSide)
+	{
+		return SourceSegment.IsNearlyZero() ? Segment :
+			FQuat::FindBetweenNormals(SourceSide, Side).RotateVector(SourceSegment.GetSafeNormal()) * Segment.Size();
+	}
+
+	inline int32 FindClavicle(const UIKRigController* Rig, const FReferenceSkeleton& Skeleton, const FName ArmChain)
+	{
+		const FBoneChain* Arm = Rig ? Rig->GetRetargetChainByName(ArmChain) : nullptr;
+		const int32 Shoulder = Arm ? Skeleton.FindBoneIndex(Arm->StartBone.BoneName) : INDEX_NONE;
+		return Shoulder > 0 ? Skeleton.GetParentIndex(Shoulder) : INDEX_NONE;
+	}
+
+	inline void WriteLimbRotation(UIKRetargeterController& Controller, const FReferenceSkeleton& Skeleton,
+		const TArray<FTransform>& Pose, const int32 Index)
+	{
+		const FQuat Local = Pose[Skeleton.GetParentIndex(Index)].GetRotation().Inverse() * Pose[Index].GetRotation();
+		const FQuat Offset = Skeleton.GetRefBonePose()[Index].GetRotation().Inverse() * Local;
+		Controller.SetRotationOffsetForRetargetPoseBone(Skeleton.GetBoneName(Index), Offset.GetNormalized(), ERetargetSourceOrTarget::Target);
+	}
+
+	inline void AlignLegStance(UIKRetargeterController& Controller, const FReferenceSkeleton& Skeleton,
+		const TArray<FTransform>& Reference, const TArray<FTransform>& SourcePose, const TArray<int32>& SourceIndices,
+		TArray<FTransform>& Pose, const FName Pelvis)
+	{
+		constexpr ERetargetSourceOrTarget Target = ERetargetSourceOrTarget::Target;
+		const UIKRigController* Rig = UIKRigController::GetController(Controller.GetIKRig(Target));
+		const int32 Center = Skeleton.FindBoneIndex(Pelvis);
+		if (!Rig || Center <= 0) return;
+
+		struct FLeg
+		{
+			int32 Hip = INDEX_NONE;
+			int32 Knee = INDEX_NONE;
+			int32 Ankle = INDEX_NONE;
+			int32 Ball = INDEX_NONE;
+			FVector Contact;
+			FVector Pole;
+			FQuat FootRotation;
+			double PelvisDrop = 0.0;
+		};
+		FLeg Legs[2];
+		for (int32 I = 0; I < 2; ++I)
+		{
+			FLeg& Leg = Legs[I];
+			const FBoneChain* Chain = Rig->GetRetargetChainByName(I == 0 ? TEXT("LeftLeg") : TEXT("RightLeg"));
+			const FBoneChain* Foot = Rig->GetRetargetChainByName(I == 0 ? TEXT("LeftFoot") : TEXT("RightFoot"));
+			if (!Chain || !Foot) return;
+			Leg.Hip = Skeleton.FindBoneIndex(Chain->StartBone.BoneName);
+			Leg.Ankle = Skeleton.FindBoneIndex(Chain->EndBone.BoneName);
+			Leg.Ball = Skeleton.FindBoneIndex(Foot->StartBone.BoneName);
+			if (Leg.Hip <= 0 || Leg.Ankle <= 0 || Leg.Ball <= 0 || Skeleton.GetParentIndex(Leg.Ball) != Leg.Ankle) return;
+			Leg.Knee = Skeleton.GetParentIndex(Leg.Ankle);
+			if (Leg.Knee <= 0 || Skeleton.GetParentIndex(Leg.Knee) != Leg.Hip || !Skeleton.BoneIsChildOf(Leg.Hip, Center) ||
+				SourceIndices[Leg.Hip] == INDEX_NONE || SourceIndices[Leg.Knee] == INDEX_NONE ||
+				SourceIndices[Leg.Ankle] == INDEX_NONE || SourceIndices[Leg.Ball] == INDEX_NONE) return;
+		}
+
+		const FQuat RootAlignment = Pose[0].GetRotation() * Reference[0].GetRotation().Inverse();
+		const FVector Side = Horizontal(RootAlignment.RotateVector(Reference[Legs[0].Hip].GetLocation() -
+			Reference[Legs[1].Hip].GetLocation())).GetSafeNormal();
+		const FVector SourceHips = Horizontal(SourcePose[SourceIndices[Legs[0].Hip]].GetLocation() -
+			SourcePose[SourceIndices[Legs[1].Hip]].GetLocation());
+		const FVector SourceSide = SourceHips.GetSafeNormal();
+		if (Side.IsNearlyZero() || SourceSide.IsNearlyZero()) return;
+		const FQuat Facing = FQuat::FindBetweenNormals(SourceSide, Side);
+		const FVector Forward = FVector::CrossProduct(FVector::UpVector, Side);
+		const double HipScale = FMath::Abs(FVector::DotProduct(Pose[Legs[0].Hip].GetLocation() - Pose[Legs[1].Hip].GetLocation(), Side)) /
+			SourceHips.Size();
+		for (FLeg& Leg : Legs)
+		{
+			const FVector SourceHip = SourcePose[SourceIndices[Leg.Hip]].GetLocation();
+			const FVector SourceKnee = SourcePose[SourceIndices[Leg.Knee]].GetLocation();
+			const FVector SourceAnkle = SourcePose[SourceIndices[Leg.Ankle]].GetLocation();
+			const FVector SourceLeg = SourceAnkle - SourceHip;
+			const double SourceReach = FVector::Dist(SourceHip, SourceKnee) + FVector::Dist(SourceKnee, SourceAnkle);
+			const FVector Hip = Pose[Leg.Hip].GetLocation();
+			const FVector Knee = Pose[Leg.Knee].GetLocation();
+			const FVector Ankle = Pose[Leg.Ankle].GetLocation();
+			const double Reach = FVector::Dist(Hip, Knee) + FVector::Dist(Knee, Ankle);
+			if (SourceReach <= UE_SMALL_NUMBER || Reach <= UE_SMALL_NUMBER) return;
+
+			const FTransform ReferenceFoot = Reference[Leg.Ankle].GetRelativeTransform(Reference[0]) * Pose[0];
+			const FVector SourceDirection = Facing.RotateVector(SourceLeg);
+			const FVector Desired = Hip + Side * (FVector::DotProduct(SourceDirection, Side) * HipScale) +
+				Forward * (FVector::DotProduct(SourceDirection, Forward) * Reach / SourceReach);
+			Leg.Contact = FVector(Desired.X, Desired.Y, ReferenceFoot.GetLocation().Z);
+
+			// Reserve the reference knee bend before testing whether the foot can reach the floor.
+			const double BentReach = Reach * FMath::Min(1.0, SourceLeg.Size() / SourceReach);
+			const double VerticalReach = FMath::Sqrt(FMath::Max(0.0, FMath::Square(BentReach) - Horizontal(Leg.Contact - Hip).SizeSquared()));
+			Leg.PelvisDrop = FMath::Max(0.0, Hip.Z - Leg.Contact.Z - VerticalReach);
+			const FVector SourceBend = FVector::VectorPlaneProject(SourceKnee - SourceHip, SourceLeg.GetSafeNormal());
+			Leg.Pole = Hip + (Leg.Contact - Hip) * 0.5 + Facing.RotateVector(SourceBend) * Reach / SourceReach;
+
+			const FVector TargetToe = Horizontal(RootAlignment.RotateVector(Reference[Leg.Ball].GetLocation() - Reference[Leg.Ankle].GetLocation()));
+			const FVector SourceToe = Horizontal(Facing.RotateVector(SourcePose[SourceIndices[Leg.Ball]].GetLocation() - SourceAnkle));
+			Leg.FootRotation = ReferenceFoot.GetRotation();
+			if (!TargetToe.IsNearlyZero() && !SourceToe.IsNearlyZero())
+			{
+				const double Yaw = FMath::Atan2(FVector::CrossProduct(TargetToe, SourceToe).Z, FVector::DotProduct(TargetToe, SourceToe));
+				Leg.FootRotation = (FQuat(FVector::UpVector, Yaw) * Leg.FootRotation).GetNormalized();
+			}
+		}
+
+		// Both legs share one pelvis height. Keep the root and the shoe contact heights fixed.
+		const double Drop = FMath::Max(Legs[0].PelvisDrop, Legs[1].PelvisDrop);
+		const FVector Offset(0.0, 0.0, -Drop);
+		Controller.SetRootOffsetInRetargetPose(Offset, Target);
+		for (int32 Index = Center; Index < Pose.Num(); ++Index)
+		{
+			if (Index == Center || Skeleton.BoneIsChildOf(Index, Center)) Pose[Index].AddToTranslation(Offset);
+		}
+		for (const FLeg& Leg : Legs)
+		{
+			AnimationCore::SolveTwoBoneIK(Pose[Leg.Hip], Pose[Leg.Knee], Pose[Leg.Ankle], Leg.Pole + Offset, Leg.Contact, false, 1.0, 1.0);
+			Pose[Leg.Ankle].SetRotation(Leg.FootRotation);
+			for (const int32 Index : {Leg.Hip, Leg.Knee, Leg.Ankle}) WriteLimbRotation(Controller, Skeleton, Pose, Index);
+			Controller.SetRotationOffsetForRetargetPoseBone(Skeleton.GetBoneName(Leg.Ball), FQuat::Identity, Target);
+		}
+	}
+
+	inline void AlignRetargetArms(UIKRetargeterController& Controller, const FReferenceSkeleton& Skeleton,
+		const FReferenceSkeleton& SourceSkeleton,
+		const TArray<FTransform>& Reference, const TArray<FTransform>& SourcePose, const TArray<int32>& SourceIndices,
+		TArray<FTransform>& Pose)
+	{
+		constexpr ERetargetSourceOrTarget Target = ERetargetSourceOrTarget::Target;
+		const UIKRigController* Rig = UIKRigController::GetController(Controller.GetIKRig(Target));
+		if (!Rig) return;
+		const FBoneChain* Left = Rig->GetRetargetChainByName(TEXT("LeftArm"));
+		const FBoneChain* Right = Rig->GetRetargetChainByName(TEXT("RightArm"));
+		if (!Left || !Right) return;
+		const int32 LeftEnd = Skeleton.FindBoneIndex(Left->EndBone.BoneName);
+		const int32 RightEnd = Skeleton.FindBoneIndex(Right->EndBone.BoneName);
+
+		if (LeftEnd == INDEX_NONE || RightEnd == INDEX_NONE ||
+			SourceIndices[LeftEnd] == INDEX_NONE || SourceIndices[RightEnd] == INDEX_NONE) return;
+
+		const FVector TargetSide = Horizontal(Reference[LeftEnd].GetLocation() - Reference[RightEnd].GetLocation()).GetSafeNormal();
+		const FVector SourceWidth = Horizontal(SourcePose[SourceIndices[LeftEnd]].GetLocation() - SourcePose[SourceIndices[RightEnd]].GetLocation());
+		if (TargetSide.IsNearlyZero() || SourceWidth.IsNearlyZero()) return;
+		const FQuat RootAlignment = Pose[0].GetRotation() * Reference[0].GetRotation().Inverse();
+		const FVector Side = Horizontal(RootAlignment.RotateVector(TargetSide)).GetSafeNormal();
+		if (Side.IsNearlyZero()) return;
+		const FVector SourceSide = SourceWidth.GetSafeNormal();
+		const int32 LeftClavicle = FindClavicle(Rig, Skeleton, TEXT("LeftArm"));
+		const int32 RightClavicle = FindClavicle(Rig, Skeleton, TEXT("RightArm"));
+		const bool bPairedClavicles = LeftClavicle > 0 && RightClavicle > 0 && LeftClavicle != RightClavicle &&
+			Skeleton.GetParentIndex(LeftClavicle) == Skeleton.GetParentIndex(RightClavicle);
+
+		for (const FBoneChain* Chain : {Left, Right})
+		{
+			const int32 Start = Skeleton.FindBoneIndex(Chain->StartBone.BoneName);
+			const int32 End = Chain == Left ? LeftEnd : RightEnd;
+			const int32 Joint = Skeleton.GetParentIndex(End);
+			if (Start <= 0 || Joint <= 0 || Skeleton.GetParentIndex(Joint) != Start ||
+				SourceIndices[Start] == INDEX_NONE || SourceIndices[Joint] == INDEX_NONE) continue;
+			const FVector Root = Pose[Start].GetLocation();
+			// Match all three components of each reference direction at the target bone's length.
+			const int32 Clavicle = Chain == Left ? LeftClavicle : RightClavicle;
+			const int32 SourceStart = SourceIndices[Start];
+			const FVector SourceRoot = SourcePose[SourceStart].GetLocation();
+			const int32 SourceClavicle = SourceSkeleton.GetParentIndex(SourceStart);
+			FVector Shoulder = Root;
+			if (bPairedClavicles && SourceClavicle != INDEX_NONE)
+			{
+				const FVector ClavicleOrigin = Pose[Clavicle].GetLocation();
+				const FVector Segment = Root - ClavicleOrigin;
+				const FVector Aligned = AlignArmSegment(Segment, SourceRoot - SourcePose[SourceClavicle].GetLocation(), Side, SourceSide);
+				Pose[Clavicle].SetRotation((FQuat::FindBetweenVectors(Segment, Aligned) * Pose[Clavicle].GetRotation()).GetNormalized());
+				Shoulder = ClavicleOrigin + Aligned;
+
+				WriteLimbRotation(Controller, Skeleton, Pose, Clavicle);
+			}
+			const FVector Upper = Pose[Joint].GetLocation() - Root;
+			const FVector Forearm = Pose[End].GetLocation() - Pose[Joint].GetLocation();
+			const FVector SourceJoint = SourcePose[SourceIndices[Joint]].GetLocation();
+			const FVector AlignedUpper = AlignArmSegment(Upper, SourceJoint - SourceRoot, Side, SourceSide);
+			const FVector AlignedForearm = AlignArmSegment(Forearm, SourcePose[SourceIndices[End]].GetLocation() - SourceJoint,
+				Side, SourceSide);
+			Pose[Start].SetRotation((FQuat::FindBetweenVectors(Upper, AlignedUpper) * Pose[Start].GetRotation()).GetNormalized());
+			Pose[Joint].SetRotation((FQuat::FindBetweenVectors(Forearm, AlignedForearm) * Pose[Joint].GetRotation()).GetNormalized());
+			Pose[Start].SetLocation(Shoulder);
+			Pose[Joint].SetLocation(Shoulder + AlignedUpper);
+			Pose[End].SetLocation(Pose[Joint].GetLocation() + AlignedForearm);
+			for (const int32 Index : {Start, Joint, End}) WriteLimbRotation(Controller, Skeleton, Pose, Index);
+		}
+	}
+
 	inline bool AlignRetargetPose(UIKRetargeter& Retargeter, UIKRetargeterController& Controller,
 		const USkeletalMesh& SourceMesh, const USkeletalMesh& TargetMesh)
 	{
@@ -195,6 +396,12 @@ namespace AssetAuthoringRetarget
 		}
 
 		const FName Pelvis = Processor.GetPelvisBone(Target, ERetargetOpsToSearch::AssetOps);
+		const UIKRigController* Rig = UIKRigController::GetController(Controller.GetIKRig(Target));
+		const int32 LeftClavicle = FindClavicle(Rig, TargetSkeleton, TEXT("LeftArm"));
+		const int32 RightClavicle = FindClavicle(Rig, TargetSkeleton, TEXT("RightArm"));
+		const int32 Chest = LeftClavicle > 0 && RightClavicle > 0 && LeftClavicle != RightClavicle &&
+			TargetSkeleton.GetParentIndex(LeftClavicle) == TargetSkeleton.GetParentIndex(RightClavicle) ?
+			TargetSkeleton.GetParentIndex(LeftClavicle) : INDEX_NONE;
 		TArray<FTransform> TargetPose;
 		TargetPose.SetNum(TargetSkeleton.GetNum());
 		for (int32 Index = 0; Index < TargetSkeleton.GetNum(); ++Index)
@@ -250,8 +457,132 @@ namespace AssetAuthoringRetarget
 			{
 				Global.SetRotation((AlignBoneDirections(Directions) * Global.GetRotation()).GetNormalized());
 			}
+			if (Index == Chest)
+			{
+				// Keep the authored clavicle span from rolling when the spine and arm chains are aligned together.
+				const FVector Span = TargetReference[LeftClavicle].GetLocation() - TargetReference[RightClavicle].GetLocation();
+				const FVector LocalSpan = TargetReference[Index].InverseTransformVectorNoScale(Span);
+				const FQuat RootAlignment = TargetPose[0].GetRotation() * TargetReference[0].GetRotation().Inverse();
+				const FQuat Swing = FQuat::FindBetweenVectors(Global.TransformVectorNoScale(LocalSpan), RootAlignment.RotateVector(Span));
+				Global.SetRotation((Swing * Global.GetRotation()).GetNormalized());
+			}
 			const FQuat CalibratedLocal = ParentPose.GetRotation().Inverse() * Global.GetRotation();
 			Controller.SetRotationOffsetForRetargetPoseBone(Bone, (TargetLocal[Index].GetRotation().Inverse() * CalibratedLocal).GetNormalized(), Target);
+		}
+		AlignLegStance(Controller, TargetSkeleton, TargetReference, SourcePose, SourceIndices, TargetPose, Pelvis);
+		AlignRetargetArms(Controller, TargetSkeleton, SourceSkeleton, TargetReference, SourcePose, SourceIndices, TargetPose);
+		return true;
+	}
+
+	inline bool MeasureFootprint(const USkeletalMesh& Mesh, const FVector& Ankle, const FVector& Ball, FFloorConstraintFootDefinition& Foot)
+	{
+		// UE's floor operation projects its footprint along +Y and splits medial/lateral along X.
+		const FSkeletalMeshRenderData* RenderData = Mesh.GetResourceForRendering();
+		if (!RenderData || RenderData->LODRenderData.IsEmpty() || Ball.Y <= Ankle.Y || FMath::IsNearlyZero(Ankle.X)) return false;
+
+		const FPositionVertexBuffer& Vertices = RenderData->LODRenderData[0].StaticVertexBuffers.PositionVertexBuffer;
+		const double Radius = 2.0 * FVector::Dist2D(Ankle, Ball);
+		FBox FootBounds(ForceInit);
+		for (uint32 Index = 0; Index < Vertices.GetNumVertices(); ++Index)
+		{
+			const FVector Position(Vertices.VertexPosition(Index));
+			if (Position.X * Ankle.X > 0.0 && Position.Z < Ankle.Z && FVector::DistSquared2D(Position, Ankle) <= FMath::Square(Radius))
+			{
+				FootBounds += Position;
+			}
+		}
+		if (!FootBounds.IsValid) return false;
+
+		// Track the sole and toe box without including the full width of the upper boot.
+		const double SoleBand = FMath::Lerp(FootBounds.Min.Z, Ankle.Z, 0.5);
+		FBox SoleBounds(ForceInit);
+		for (uint32 Index = 0; Index < Vertices.GetNumVertices(); ++Index)
+		{
+			const FVector Position(Vertices.VertexPosition(Index));
+			if (Position.Z <= SoleBand && Position.X * Ankle.X > 0.0 && FVector::DistSquared2D(Position, Ankle) <= FMath::Square(Radius))
+			{
+				SoleBounds += Position;
+			}
+		}
+		if (!SoleBounds.IsValid) return false;
+
+		const double NegativeX = FMath::Max(0.0, Ankle.X - SoleBounds.Min.X);
+		const double PositiveX = FMath::Max(0.0, SoleBounds.Max.X - Ankle.X);
+		Foot.MedialOffset = Ankle.X > 0.0 ? NegativeX : PositiveX;
+		Foot.LateralOffset = Ankle.X > 0.0 ? PositiveX : NegativeX;
+		Foot.HeelOffset = FMath::Max(0.0, Ankle.Y - SoleBounds.Min.Y);
+		Foot.ToeOffset = FMath::Max(0.0, SoleBounds.Max.Y - Ankle.Y);
+		Foot.VerticalOffset = SoleBounds.Min.Z;
+		return true;
+	}
+
+	inline bool ConfigureLegIK(UIKRetargeterController& Controller, UIKRigDefinition& TargetRig,
+		const UIKRigDefinition& SourceRig, const USkeletalMesh& Mesh, FString& Error)
+	{
+		FIKRetargetRunIKRigOp* RunIK = Controller.GetFirstRetargetOpOfType<FIKRetargetRunIKRigOp>();
+		if (!RunIK) return true;
+		UIKRigController* Rig = UIKRigController::GetController(&TargetRig);
+		const UIKRigController* Source = UIKRigController::GetController(&SourceRig);
+		if (!Rig || !Source) return true;
+
+		const FReferenceSkeleton& Skeleton = Mesh.GetRefSkeleton();
+		TArray<FTransform> Reference;
+		FAnimationRuntime::FillUpComponentSpaceTransforms(Skeleton, Skeleton.GetRefBonePose(), Reference);
+		TArray<FFloorConstraintChainSettings, TInlineAllocator<2>> Floors;
+		for (const FName Name : {FName(TEXT("LeftLeg")), FName(TEXT("RightLeg"))})
+		{
+			const FBoneChain* Leg = Rig->GetRetargetChainByName(Name);
+			const FName FootName = Name == TEXT("LeftLeg") ? FName(TEXT("LeftFoot")) : FName(TEXT("RightFoot"));
+			const FBoneChain* Foot = Rig->GetRetargetChainByName(FootName);
+			if (!Leg || !Foot || !Rig->GetGoal(Leg->IKGoalName) || !Source->GetRetargetChainByName(Name)) return true;
+			const int32 Hip = Skeleton.FindBoneIndex(Leg->StartBone.BoneName);
+			const int32 Ankle = Skeleton.FindBoneIndex(Leg->EndBone.BoneName);
+			const int32 Ball = Skeleton.FindBoneIndex(Foot->StartBone.BoneName);
+			if (Hip == INDEX_NONE || Ankle <= 0 || Ball <= 0 || Skeleton.GetParentIndex(Ball) != Ankle) return true;
+			const int32 Knee = Skeleton.GetParentIndex(Ankle);
+			if (Knee <= 0 || Skeleton.GetParentIndex(Knee) != Hip) return true;
+			const FIKRetargetRunIKRigChainSettings* RunSettings = RunIK->Settings.Chains.FindByPredicate([Name](const FIKRetargetRunIKRigChainSettings& Settings)
+			{
+				return Settings.TargetChainName == Name;
+			});
+			if (!RunSettings) return true;
+			FFloorConstraintChainSettings& Floor = Floors.Emplace_GetRef(Name);
+			if (!MeasureFootprint(Mesh, Reference[Ankle].GetLocation(), Reference[Ball].GetLocation(), Floor.Foot)) return true;
+			Floor.EnableFloorConstraint = true;
+			Floor.MaintainHeightOffset = 1.0;
+			Floor.bUseFoot = true;
+		}
+
+		for (FIKRetargetRunIKRigChainSettings& Settings : RunIK->Settings.Chains)
+		{
+			const FBoneChain* Leg = Rig->GetRetargetChainByName(Settings.TargetChainName);
+			Settings.bEnableIK = Floors.ContainsByPredicate([&Settings](const FFloorConstraintChainSettings& Floor)
+			{
+				return Floor.TargetChainName == Settings.TargetChainName;
+			});
+			if (!Settings.bEnableIK || !Leg) continue;
+			const int32 Solver = Rig->AddSolver(FIKRigLimbSolver::StaticStruct());
+			if (Solver == INDEX_NONE || !Rig->SetStartBone(Leg->StartBone.BoneName, Solver) || !Rig->ConnectGoalToSolver(Leg->IKGoalName, Solver))
+			{
+				Error = FString::Printf(TEXT("Cannot configure the retarget solver for '%s'."), *Settings.TargetChainName.ToString());
+				return false;
+			}
+			Settings.ChainRotationAlpha = 0.0;
+		}
+		RunIK->SetEnabled(true);
+		const int32 Index = Controller.AddRetargetOp(FIKRetargetFloorConstraintOp::StaticStruct());
+		FIKRetargetFloorConstraintOp* FloorOp = Index == INDEX_NONE ? nullptr : Controller.GetFirstRetargetOpOfType<FIKRetargetFloorConstraintOp>();
+		if (!FloorOp)
+		{
+			Error = TEXT("Cannot configure retarget foot contact.");
+			return false;
+		}
+		FloorOp->Settings.ChainsToAffect.Reset(Floors.Num());
+		for (const FFloorConstraintChainSettings& Floor : Floors) FloorOp->Settings.ChainsToAffect.Add(Floor);
+		if (Controller.AddRetargetOp(FAssetRetargetLegBendOp::StaticStruct()) == INDEX_NONE)
+		{
+			Error = TEXT("Cannot configure retarget leg bend transfer.");
+			return false;
 		}
 		return true;
 	}
@@ -304,6 +635,6 @@ namespace AssetAuthoringRetarget
 			Error = TEXT("Cannot initialize the mapped skeletons for retarget pose alignment.");
 			return false;
 		}
-		return true;
+		return ConfigureLegIK(*Controller, TargetRig, *SourceRig, *TargetMesh, Error);
 	}
 }

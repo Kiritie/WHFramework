@@ -25,6 +25,7 @@
 #include "VoxelAssetIconSource.h"
 #include "Voxel/Authoring/SVoxelAssetAI.h"
 #include "Voxel/Authoring/VoxelTemplateCreation.h"
+#include "Voxel/Authoring/VoxelTemplate.h"
 #include "ContentBrowserMenuContexts.h"
 #include "Misc/MessageDialog.h"
 
@@ -81,7 +82,7 @@ namespace VoxelAssetEditorRegistration
 
 	FString GetOwnedDirectory(const UObject* InSource)
 	{
-		if (const UVoxelAsset* Source = Cast<UVoxelAsset>(InSource))
+		if (const UVoxelAsset* Source = Cast<UVoxelAsset>(InSource); Source && !Source->IsA<UVoxelTemplate>())
 		{
 			FString Error;
 			if (Source->Data.Id.IsValid() && FVoxelAssetEditing::ValidateUniqueIdentity(*Source, Error) &&
@@ -170,7 +171,7 @@ namespace VoxelAssetEditorRegistration
 		for (const UObject* Object : InObjects)
 		{
 			const UVoxelAsset* Source = Cast<UVoxelAsset>(Object);
-			if (!Source) continue;
+			if (!Source || Source->IsA<UVoxelTemplate>()) continue;
 			if (!Source->Data.Id.IsValid())
 			{
 				OutResult.Set(false);
@@ -333,6 +334,7 @@ void RegisterVoxelAssetEditor()
 				const auto* Selection = UContentBrowserAssetContextMenuContext::FindContextWithAssets(Assets);
 				if (!Selection || Selection->SelectedAssets.Num() != 1) return;
 				const FAssetData Source = Selection->SelectedAssets[0];
+				if (Source.AssetClassPath == UVoxelTemplate::StaticClass()->GetClassPathName()) return;
 				Assets.AddMenuEntry(TEXT("CreateVoxelTemplate"), LOCTEXT("Template", "Create Template…"),
 					LOCTEXT("TemplateHelp", "Use this saved voxel source as the model for a reusable template."),
 					FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([Source]

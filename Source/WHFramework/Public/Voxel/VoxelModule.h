@@ -94,6 +94,14 @@ enum class EVoxelRetirementStatus : uint8
 	ExplicitlyDiscarded,
 };
 
+enum class EVoxelWorldStopPreparation : uint8
+{
+	None,
+	Waiting,
+	Ready,
+	Rejected,
+};
+
 
 struct FVoxelSceneObjectDataRuntime;
 class FVoxelSceneObjectRegistry;
@@ -150,6 +158,11 @@ public:
 	bool StartWorld(const FVoxelWorldManifest& InManifest, bool bInRemote, FString& OutError);
 	bool StopWorld(bool bDiscardDirty, FString& OutError);
 	bool CanStopWorld(FString& OutError, bool bDiscardDirty = false) const;
+	// 游戏线程在保存冻结释放后以原世界代推进；Waiting 不依赖 World Tick，Ready 后可进入最终卸载。
+	// Rejected 提供原因；若放弃已开始的准备，由原请求显式取消。
+	EVoxelWorldStopPreparation PrepareWorldStop(uint64 InWorldEpoch, bool bDiscardDirty, FString& OutError);
+	// 最终卸载开始前可恢复准入；已撤销的路径须由各自调用者重新请求。
+	bool CancelWorldStopPreparation(uint64 InWorldEpoch);
 	virtual bool CanDiscardOnHostTermination() const;
 	EVoxelRetirementStatus GetRetirementStatus() const { return RetirementStatus; }
 	const FString& GetRetirementError() const { return RetirementError; }
@@ -397,6 +410,7 @@ protected:
 	virtual TSoftObjectPtr<UVoxelMaterialSet> ResolveMaterialSetAsset() const;
 	virtual uint64 GetSceneProjectCaptureRevision() const;
 	virtual bool CanRetireWorld(FString& OutError) const;
+	bool CanPrepareWorldStop(const bool bDiscardDirty, FString& OutError) const;
 	bool StopWorldInternal(bool bDiscardDirty, FString& OutError);
 	bool RetirePartialWorldStart(FString& OutError);
 	virtual bool OnWorldStopping(FString& OutError);

@@ -38,6 +38,7 @@
 #include "Retargeter/IKRetargeter.h"
 #include "RetargetEditor/IKRetargeterController.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "JsonObjectConverter.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -330,7 +331,8 @@ FString FVoxelAssetBaker::PackageHash(const FString& InPackageName)
 	return FAssetBuildFiles::PackageHash(InPackageName);
 }
 
-bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString& OutError, const UVoxelAsset* InOwner)
+bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString& OutError, const UVoxelAsset* InOwner,
+	bool bValidateSkeletalReferences)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || !InBuild.IsSavedFor(InBuild.SourceId) || InBuild.Products.Num() > 4096 || InBuild.SourceFiles.IsEmpty() || InBuild.SourceFiles.Num() > 128 || InBuild.SourceHashes.Num() != InBuild.SourceFiles.Num())
@@ -410,6 +412,43 @@ bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString
 			return false;
 		}
 		Loaded.Emplace(Asset);
+	}
+	if (bValidateSkeletalReferences)
+	{
+		const auto Resolve = [&InBuild](FName Kind) -> UObject*
+		{
+			const FVoxelAssetProduct* Product = InBuild.FindProduct(InBuild.SourceId, Kind);
+			return Product ? Product->Asset.ResolveObject() : nullptr;
+		};
+		const USkeletalMesh* Mesh = Cast<USkeletalMesh>(Resolve(TEXT("SkeletalMesh")));
+		const USkeleton* Skeleton = Cast<USkeleton>(Resolve(TEXT("Skeleton")));
+		if (Mesh && (!Skeleton || Mesh->GetSkeleton() != Skeleton))
+		{
+			OutError = TEXT("The built voxel mesh does not use its recorded skeleton. Rebuild this source.");
+			return false;
+		}
+		for (const TStrongObjectPtr<UObject>& Product : Loaded)
+		{
+			if (const UAnimSequence* Sequence = Cast<UAnimSequence>(Product.Get()); Sequence &&
+				(!Mesh || Sequence->GetSkeleton() != Skeleton))
+			{
+				OutError = TEXT("The built voxel animation uses a different skeleton. Rebuild this source: ") + Sequence->GetPathName();
+				return false;
+			}
+			if (const UIKRigDefinition* Rig = Cast<UIKRigDefinition>(Product.Get()); Rig &&
+				(!Mesh || Rig->GetPreviewMesh() != Mesh))
+			{
+				OutError = TEXT("The built voxel IK rig uses a different mesh. Rebuild this source: ") + Rig->GetPathName();
+				return false;
+			}
+		}
+		const UIKRigDefinition* TargetRig = Cast<UIKRigDefinition>(Resolve(TEXT("IKRig")));
+		if (const UIKRetargeter* Retargeter = Cast<UIKRetargeter>(Resolve(TEXT("Retargeter"))); Retargeter &&
+			(!Mesh || !TargetRig || Retargeter->GetIKRig(ERetargetSourceOrTarget::Target) != TargetRig))
+		{
+			OutError = TEXT("The built voxel retargeter uses a different target rig. Rebuild this source: ") + Retargeter->GetPathName();
+			return false;
+		}
 	}
 	TSet<FString> SeenFiles;
 	for (const FString& RelativeFilename : InBuild.SourceFiles)
@@ -1485,7 +1524,12 @@ bool FVoxelAssetBuildJob::BuildRuntimeIKRig()
 	const FString RigPath = AssetPath(Data.Paths.Animations, TEXT("IK_Runtime_"), Data.Name, Data.Id);
 	bool bFound = false;
 	UIKRigDefinition* RuntimeRig = Cast<UIKRigDefinition>(Reuse(*UIKRigDefinition::StaticClass(), RigPath, Data.Id, TEXT("RuntimeIKRig"), bFound));
-	if (bFound) return RuntimeRig != nullptr;
+	if (bFound)
+	{
+		if (!RuntimeRig || RuntimeRig->GetPreviewMesh() == SkeletalMesh) return RuntimeRig != nullptr;
+		Error = TEXT("The saved runtime IK checkpoint uses a different skeletal mesh. Start a new build.");
+		return false;
+	}
 	RuntimeRig = Cast<UIKRigDefinition>(Create(*UIKRigDefinition::StaticClass(), RigPath));
 	UIKRigController* Controller = RuntimeRig ? UIKRigController::GetController(RuntimeRig) : nullptr;
 	if (!Controller || !Controller->SetSkeletalMesh(SkeletalMesh))
@@ -1552,6 +1596,11 @@ bool FVoxelAssetBuildJob::BuildRetargetAssets()
 	bool bFound = false;
 	UIKRigDefinition* IKRig = Cast<UIKRigDefinition>(Reuse(*UIKRigDefinition::StaticClass(), RigPath, Data.Id, TEXT("IKRig"), bFound));
 	if (bFound && !IKRig) return false;
+	if (IKRig && IKRig->GetPreviewMesh() != SkeletalMesh)
+	{
+		Error = TEXT("The saved IK checkpoint uses a different skeletal mesh. Start a new build.");
+		return false;
+	}
 	if (!bFound)
 	{
 		IKRig = Cast<UIKRigDefinition>(Create(*UIKRigDefinition::StaticClass(), RigPath));
@@ -1563,7 +1612,12 @@ bool FVoxelAssetBuildJob::BuildRetargetAssets()
 	if (Data.SourceIKRig.IsNull()) return true;
 	const FString RetargeterPath = AssetPath(Data.Paths.Animations, TEXT("RTG_"), Data.Name, Data.Id);
 	UIKRetargeter* Retargeter = Cast<UIKRetargeter>(Reuse(*UIKRetargeter::StaticClass(), RetargeterPath, Data.Id, TEXT("Retargeter"), bFound));
-	if (bFound) return Retargeter != nullptr;
+	if (bFound)
+	{
+		if (!Retargeter || Retargeter->GetIKRig(ERetargetSourceOrTarget::Target) == IKRig) return Retargeter != nullptr;
+		Error = TEXT("The saved retargeter checkpoint uses a different target rig. Start a new build.");
+		return false;
+	}
 	Retargeter = Cast<UIKRetargeter>(Create(*UIKRetargeter::StaticClass(), RetargeterPath));
 	if (!Retargeter) return false;
 	if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *IKRig, Data.SourceIKRig, Error)) return false;
@@ -1581,7 +1635,9 @@ bool FVoxelAssetBuildJob::BuildAnimation(const FAnimationAuthoringClip& InClip)
 	UAnimSequence* Sequence = Cast<UAnimSequence>(Reuse(*UAnimSequence::StaticClass(), PackageName, InClip.Id, TEXT("Animation"), bFound));
 	if (bFound)
 	{
-		return Sequence != nullptr;
+		if (!Sequence || Sequence->GetSkeleton() == Skeleton) return Sequence != nullptr;
+		Error = TEXT("The saved animation checkpoint uses a different skeleton. Start a new build: ") + PackageName;
+		return false;
 	}
 	bool bHasKeys = false;
 	bool bHasStepSegments = false;
@@ -2067,6 +2123,7 @@ bool FVoxelAssetBuildJob::Run()
 	}
 	else
 	{
+		const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 		if (!BuildSkeletalMesh(Mesh))
 		{
 			return false;

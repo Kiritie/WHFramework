@@ -79,7 +79,7 @@ bool FVoxelAssetBuildProductPlan::Create(const FVoxelAssetBuild& Previous, const
 		const FVoxelAssetProduct* Old = FindGeneratedProduct(Previous, Product.Source, Product.Kind);
 		if (Old && !Old->PackageHash.IsEmpty() && !Product.PackageHash.IsEmpty())
 		{
-			FVoxelAssetProductReplacement& Replacement = Plan.Replacements.AddDefaulted_GetRef();
+			FAssetBuildProductReplacement& Replacement = Plan.Replacements.AddDefaulted_GetRef();
 			Replacement.Source = Product.Source;
 			Replacement.Kind = Product.Kind;
 			Replacement.Staged = Product.Asset;
@@ -102,40 +102,6 @@ bool FVoxelAssetBuildProductPlan::Create(const FVoxelAssetBuild& Previous, const
 	return true;
 }
 
-bool FVoxelAssetBuildProductPlan::ResolveReferences(TMap<UObject*, UObject*>& OutReferences, TArray<TStrongObjectPtr<UObject>>& OutKeepAlive, FString& OutError) const
-{
-	OutReferences.Reset();
-	OutKeepAlive.Reset();
-	OutError.Reset();
-	if (!IsInGameThread())
-	{
-		OutError = TEXT("Build products must be resolved on the editor game thread.");
-		return false;
-	}
-	TMap<UObject*, UObject*> References;
-	TSet<UObject*> Destinations;
-	TArray<TStrongObjectPtr<UObject>> KeepAlive;
-	for (const FVoxelAssetProductReplacement& Replacement : Replacements)
-	{
-		UObject* Staged = Replacement.Staged.TryLoad();
-		UObject* Existing = Replacement.Existing.TryLoad();
-		if (!Staged || !Existing || Staged == Existing || Staged->GetClass() != Existing->GetClass() ||
-			Staged->GetOutermost()->IsDirty() || Existing->GetOutermost()->IsDirty() || References.Contains(Staged) ||
-			Destinations.Contains(Existing) || Destinations.Contains(Staged) || References.Contains(Existing))
-		{
-			OutError = TEXT("A staged or existing build product is missing, dirty, ambiguous or has a different class: ") + Replacement.Staged.ToString();
-			return false;
-		}
-		References.Add(Staged, Existing);
-		Destinations.Add(Existing);
-		KeepAlive.Emplace(Staged);
-		KeepAlive.Emplace(Existing);
-	}
-	OutReferences = MoveTemp(References);
-	OutKeepAlive = MoveTemp(KeepAlive);
-	return true;
-}
-
 bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild& Previous, const FVoxelAssetBuild& Staged, const UVoxelAsset& Owner, FVoxelAssetBuild& OutBuild, FString& OutError) const
 {
 	OutBuild = FVoxelAssetBuild();
@@ -153,9 +119,9 @@ bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild&
 		OutError = TEXT("The replacement plan is incomplete or changed.");
 		return false;
 	}
-	for (const FVoxelAssetProductReplacement& Expected : Canonical.Replacements)
+	for (const FAssetBuildProductReplacement& Expected : Canonical.Replacements)
 	{
-		if (!Replacements.ContainsByPredicate([&Expected](const FVoxelAssetProductReplacement& Actual)
+		if (!Replacements.ContainsByPredicate([&Expected](const FAssetBuildProductReplacement& Actual)
 			{ return Actual.Source == Expected.Source && Actual.Kind == Expected.Kind && Actual.Staged == Expected.Staged && Actual.Existing == Expected.Existing; }))
 		{
 			OutError = TEXT("The replacement plan no longer matches the completed build.");
@@ -164,7 +130,7 @@ bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild&
 	}
 	FVoxelAssetBuild Candidate = Staged;
 	bool bReplacedIcon = false;
-	for (const FVoxelAssetProductReplacement& Replacement : Replacements)
+	for (const FAssetBuildProductReplacement& Replacement : Replacements)
 	{
 		FVoxelAssetProduct* Product = Candidate.FindProduct(Replacement.Source, Replacement.Kind);
 		const FVoxelAssetProduct* Old = FindGeneratedProduct(Previous, Replacement.Source, Replacement.Kind);
@@ -178,7 +144,7 @@ bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild&
 		bReplacedIcon |= Replacement.Kind == TEXT("Icon");
 	}
 	Candidate.RetiredProducts = Previous.RetiredProducts;
-	for (const FVoxelAssetProductReplacement& Replacement : Replacements)
+	for (const FAssetBuildProductReplacement& Replacement : Replacements)
 	{
 		Candidate.RetiredProducts.RemoveAll([&Replacement](const FVoxelAssetProduct& Product)
 		{
@@ -264,7 +230,7 @@ bool FVoxelAssetBuildProductPlanTest::RunTest(const FString& Parameters)
 	Previous.Products.RemoveAt(1);
 	Add(Staged, Removed, TEXT("Animation"), TEXT("/Game/Restored.Restored"), true);
 	if (!TestTrue(TEXT("A retired identity can be reused"), FVoxelAssetBuildProductPlan::Create(Previous, Staged, Plan, Error))) return false;
-	TestTrue(TEXT("The restored product targets its original asset"), Plan.Replacements.ContainsByPredicate([&Previous, Removed](const FVoxelAssetProductReplacement& Pair)
+	TestTrue(TEXT("The restored product targets its original asset"), Plan.Replacements.ContainsByPredicate([&Previous, Removed](const FAssetBuildProductReplacement& Pair)
 	{
 		return Pair.Source == Removed && Pair.Existing == Previous.RetiredProducts[0].Asset;
 	}));
@@ -295,7 +261,7 @@ bool FVoxelAssetBuildProductPlanTest::RunTest(const FString& Parameters)
 	OldPackage->SetDirtyFlag(false);
 	NewPackage->SetDirtyFlag(false);
 	FVoxelAssetBuildProductPlan LoadedPlan;
-	FVoxelAssetProductReplacement& LoadedPair = LoadedPlan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductReplacement& LoadedPair = LoadedPlan.Replacements.AddDefaulted_GetRef();
 	LoadedPair.Staged = FSoftObjectPath(NewObjectValue.Get());
 	LoadedPair.Existing = FSoftObjectPath(OldObject.Get());
 	TMap<UObject*, UObject*> References;
@@ -305,7 +271,7 @@ bool FVoxelAssetBuildProductPlanTest::RunTest(const FString& Parameters)
 	UPackage* AnotherPackage = CreatePackage(*(TEXT("/Game/VoxelAssetPlan/Other_") + Suffix));
 	TStrongObjectPtr<UTexture2D> AnotherObject(NewObject<UTexture2D>(AnotherPackage, TEXT("Asset"), RF_Public | RF_Standalone));
 	AnotherPackage->SetDirtyFlag(false);
-	FVoxelAssetProductReplacement& DuplicateDestination = LoadedPlan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductReplacement& DuplicateDestination = LoadedPlan.Replacements.AddDefaulted_GetRef();
 	DuplicateDestination.Staged = FSoftObjectPath(AnotherObject.Get());
 	DuplicateDestination.Existing = FSoftObjectPath(OldObject.Get());
 	TestFalse(TEXT("Two staged assets cannot share a replacement destination"), LoadedPlan.ResolveReferences(References, KeepAlive, Error));

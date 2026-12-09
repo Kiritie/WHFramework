@@ -48,6 +48,9 @@ struct WHFRAMEWORK_API FSceneMarker
 	FText DisplayName;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	bool bApproximateDistance = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
 	FText Symbol;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite)

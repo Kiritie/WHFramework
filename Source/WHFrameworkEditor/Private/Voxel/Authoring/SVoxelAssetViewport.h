@@ -10,6 +10,7 @@
 #include "Voxel/Authoring/VoxelAssetMesh.h"
 
 class FAdvancedPreviewScene;
+class FAssetSocketModelPreview;
 class SAssetMeshLODViewport;
 class FVoxelAssetToolkit;
 class FVoxelAssetViewportClient;
@@ -17,6 +18,7 @@ class UProceduralMeshComponent;
 class UMaterialInterface;
 class UTextureCube;
 struct FVoxelAssetPreviewTask;
+struct FAssetViewportTransform;
 
 class SVoxelAssetViewport final : public SEditorViewport
 {
@@ -30,8 +32,10 @@ public:
 	void Construct(const FArguments& InArgs);
 	TSharedRef<SWidget> BuildCaptureMenu();
 	TSharedRef<SWidget> MakeWorldSettings();
+	FAssetSocketModelPreview& GetSocketModels() const { return *SocketModels; }
 	void SetData(const FVoxelAssetData& InData);
 	void SetPose(const FGuid& InClip, double InFrame);
+	void SyncAuthoringPreview(const FVoxelAssetData& InData, bool bAnimation, bool bReferences, bool bCollision, bool bMaterials);
 	void PreviewClip(const FAnimationAuthoringClip& InClip, double InFrame);
 	void FocusContent();
 	void LinkLODComparisonCamera(const TSharedRef<SAssetMeshLODViewport>& Other);
@@ -50,6 +54,8 @@ public:
 	bool Raycast(const FVector& InOrigin, const FVector& InDirection, FGuid& OutPart, FIntVector& OutCell, FIntVector& OutNormal) const;
 	FGuid PickBone(const FVector& InOrigin, const FVector& InDirection) const;
 	bool GetPartTransform(const FGuid& InPart, FTransform& OutTransform) const;
+	TOptional<FAssetViewportTransform> ReadSelectionTransform() const;
+	FTransform ReadTransformParent() const;
 
 protected:
 	virtual TSharedRef<FEditorViewportClient> MakeEditorViewportClient() override;
@@ -60,14 +66,19 @@ protected:
 private:
 	friend class FVoxelAssetViewportClient;
 	void ApplyMesh(FVoxelAssetMeshResult&& InMesh);
+	void UpdateSectionMaterials();
 	void UpdateReferences();
 	void UpdateSkin(bool bForceUpload = false);
 	void DrawOverlay(const FSceneView* InView, FPrimitiveDrawInterface* InPDI) const;
+	FTransform GetAttachmentTransform(const FGuid& Bone, const FGuid& Part, const FTransform& Local) const;
+	void UpdateSocketModels();
+	void CommitSelectionTransform(FGuid Id, const FTransform& Local);
 	void PollMesh();
 
 private:
 	TWeakPtr<FVoxelAssetToolkit> Toolkit;
 	TSharedPtr<FAdvancedPreviewScene> PreviewScene;
+	TSharedPtr<FAssetSocketModelPreview> SocketModels;
 	TSharedPtr<FVoxelAssetViewportClient> Client;
 	TSharedPtr<FVoxelAssetPreviewTask, ESPMode::ThreadSafe> MeshTask;
 	TArray<TSharedPtr<FVoxelAssetPreviewTask, ESPMode::ThreadSafe>> RetiredTasks;
@@ -76,6 +87,7 @@ private:
 	TArray<TArray<FLinearColor>> WeightColors;
 	TObjectPtr<UProceduralMeshComponent> MeshComponent = nullptr;
 	TArray<TObjectPtr<UProceduralMeshComponent>> ReferenceComponents;
+	TMap<FGuid, int32> ReferenceComponentIndices;
 	TMap<FGuid, FVoxelAssetPalette> MaterialSources;
 	TMap<FGuid, TWeakObjectPtr<UMaterialInterface>> Materials;
 	TArray<FVoxelAssetReference> AppliedReferences;

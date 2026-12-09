@@ -18,6 +18,8 @@
 
 namespace
 {
+	constexpr int32 SectionsPerBoundsAxis = 2;
+
 	struct FVoxelNavigationTaskPayload : FVoxelTaskCustomPayload
 	{
 		TSharedPtr<const FVoxelNavigationSurface, ESPMode::ThreadSafe> Surface;
@@ -283,8 +285,9 @@ bool FVoxelNavigationPresenter::ReserveStorage(const int32 InSectionCount, const
 
 FIntVector FVoxelNavigationPresenter::BoundsGroup(const FIntVector& InSection)
 {
-	return FIntVector(VoxelGeneration::FloorDivide(InSection.X, 2),
-		VoxelGeneration::FloorDivide(InSection.Y, 2), VoxelGeneration::FloorDivide(InSection.Z, 2));
+	return FIntVector(VoxelGeneration::FloorDivide(InSection.X, SectionsPerBoundsAxis),
+		VoxelGeneration::FloorDivide(InSection.Y, SectionsPerBoundsAxis),
+		VoxelGeneration::FloorDivide(InSection.Z, SectionsPerBoundsAxis));
 }
 
 bool FVoxelNavigationPresenter::CreateBounds(const FIntVector& InGroup, TWeakObjectPtr<AVoxelNavigationBounds>& OutBounds)
@@ -295,8 +298,8 @@ bool FVoxelNavigationPresenter::CreateBounds(const FIntVector& InGroup, TWeakObj
 	Parameters.ObjectFlags |= RF_Transient;
 	auto* Bounds = Module.GetWorld()->SpawnActor<AVoxelNavigationBounds>(Parameters);
 	if (!Bounds) return false;
-	// 每个固定块最多归组 2^3 个 Section；只扩展固定 halo，不累积移动轨迹的大 AABB。
-	const double Side = 32.0 * Module.BlockSize();
+	// 分组坐标与导航几何使用相同的 Section 边长。
+	const double Side = SectionsPerBoundsAxis * VoxelBlock::Size * Module.BlockSize();
 	const FVector Minimum = FVector(InGroup) * Side;
 	const FBox Box(Minimum - FVector(Module.BlockSize()),
 		Minimum + FVector(Side) + FVector(Module.BlockSize(), Module.BlockSize(), Module.NavigationClearanceCentimeters));
@@ -348,6 +351,7 @@ bool FVoxelNavigationPresenter::ActivateSection(const FIntVector& InSection)
 		ActivationAdmission = EVoxelTerrainResourceAdmission::InvalidRequest;
 		return false;
 	}
+	if (bWorldStopPreparing) return false;
 	if (Wanted.Contains(InSection))
 	{
 		InputLeases.FindChecked(InSection).Consumers->SetAdmissionOpen(true);
@@ -503,7 +507,7 @@ void FVoxelNavigationPresenter::InvalidateSection(const FIntVector& InSection)
 
 void FVoxelNavigationPresenter::Tick()
 {
-	if (bStopped) return;
+	if (bStopped || bWorldStopPreparing) return;
 	if (const auto* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Module.GetWorld()))
 	{
 		if (auto* Data = Cast<AVoxelNavigationData>(Navigation->GetDefaultNavDataInstance()))
@@ -832,6 +836,7 @@ void FVoxelNavigationPresenter::Apply(FVoxelTaskResult&& InResult)
 
 bool FVoxelNavigationPresenter::ApplyPrepared(const FIntVector& InSection)
 {
+	if (bWorldStopPreparing) return false;
 	const auto* PreparedPayload = Prepared.Find(InSection);
 	if (!PreparedPayload) return false;
 	const auto Payload = StaticCastSharedPtr<const FVoxelNavigationTaskPayload>(*PreparedPayload);
@@ -917,20 +922,43 @@ bool FVoxelNavigationPresenter::HasReaders() const
 	return false;
 }
 
-bool FVoxelNavigationPresenter::TryCloseForWorldStop()
+bool FVoxelNavigationPresenter::AdvanceWorldStopPreparation()
 {
 	check(IsInGameThread());
-	// 先阻止每个 Section 新的有效读取，再检查现存读取者，避免检查后才取得引用。
-	for (const auto& Pair : InputLeases) Pair.Value.Consumers->SetAdmissionOpen(false);
+	if (!bWorldStopPreparing)
+	{
+		bWorldStopPreparing = true;
+		for (const auto& Pair : InputLeases) Pair.Value.Consumers->SetAdmissionOpen(false);
+	}
 	const auto* System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Module.GetWorld());
 	auto* Data = System ? Cast<AVoxelNavigationData>(System->GetDefaultNavDataInstance()) : nullptr;
 	const bool bNativeClosed = !Data || Data->TryCloseQueriesForWorldStop();
-	if (bNativeClosed && !HasReaders()) return true;
-	if (Data && bNativeClosed) Data->ResumeQueriesAfterWorldStopWait();
+	bWorldStopReady = bNativeClosed && !HasReaders();
+	return bWorldStopReady;
+}
+
+void FVoxelNavigationPresenter::CancelWorldStopPreparation()
+{
+	check(IsInGameThread());
+	if (!bWorldStopPreparing) return;
+	bWorldStopPreparing = false;
+	bWorldStopReady = false;
+	const auto* System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(Module.GetWorld());
+	if (auto* Data = System ? Cast<AVoxelNavigationData>(System->GetDefaultNavDataInstance()) : nullptr)
+	{
+		Data->ResumeQueriesAfterWorldStopWait();
+	}
 	for (const auto& Pair : InputLeases)
 	{
 		if (!PendingRetirement.Contains(Pair.Key)) Pair.Value.Consumers->SetAdmissionOpen(true);
 	}
+}
+
+bool FVoxelNavigationPresenter::TryCloseForWorldStop()
+{
+	if (bWorldStopPreparing) return AdvanceWorldStopPreparation();
+	if (AdvanceWorldStopPreparation()) return true;
+	CancelWorldStopPreparation();
 	return false;
 }
 

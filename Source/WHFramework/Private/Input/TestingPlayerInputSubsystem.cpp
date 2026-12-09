@@ -3,6 +3,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "EnhancedInputSubsystems.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformTime.h"
 #include "InputAction.h"
@@ -21,6 +22,10 @@ FString UTestingPlayerInputSubsystem::BeginPlayerInput(const UInputAction* Actio
 		if (OutError) *OutError = Error;
 		return FString();
 	};
+	if (!FMath::IsFinite(TimeoutSeconds) || TimeoutSeconds <= 0.f || TimeoutSeconds > 2.f)
+	{
+		return Reject(TEXT("The input timeout must be greater than zero and at most two seconds."));
+	}
 	APlayerController* Controller = GetLocalPlayer()->GetPlayerController(GetWorld());
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
 	UEnhancedInputLocalPlayerSubsystem* Input = GetLocalPlayer()->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>();
@@ -28,10 +33,6 @@ FString UTestingPlayerInputSubsystem::BeginPlayerInput(const UInputAction* Actio
 	if (!Action || Value.ContainsNaN() || Value.IsNearlyZero())
 	{
 		return Reject(TEXT("A valid action and finite, nonzero input value are required."));
-	}
-	if (!FMath::IsFinite(TimeoutSeconds) || TimeoutSeconds <= 0.f || TimeoutSeconds > 2.f)
-	{
-		return Reject(TEXT("The input timeout must be greater than zero and at most two seconds."));
 	}
 	if (!HeldInputs.IsEmpty() && !IsInputContextCurrent())
 	{

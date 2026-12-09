@@ -133,6 +133,9 @@ TSharedPtr<SWidget> AssetAuthoringPreviewScene::BuildViewportToolbar(FName Viewp
 		{
 			if (AddShowOptions) AddShowOptions(ShowMenu);
 		})));
+		FToolMenuSection& Transform = Menu->AddSection(TEXT("Transform"));
+		Transform.AddEntry(UE::UnrealEd::CreateTransformsSubmenu());
+		Transform.AddEntry(UE::UnrealEd::CreateSnappingSubmenu());
 	}
 	FToolMenuContext Context;
 	Context.AppendCommandList(Viewport->GetCommandList());

@@ -53,7 +53,7 @@ TSharedRef<FJsonObject> UTestingSessionSubsystem::Begin(APlayerController& Contr
 
 TSharedRef<FJsonObject> UTestingSessionSubsystem::Append(APlayerController& Controller, const FGuid& Id, const FString& Kind, const FString& Operation, const FString& DetailsJson)
 {
-	if (!Matches(Controller, Id)) return MakeResult(false, TEXT("The testing session is no longer current."));
+	if (!Matches(Controller, Id)) return MakeExpiredSessionResult();
 	if (Kind != TEXT("observation") && Kind != TEXT("action") && Kind != TEXT("result") && Kind != TEXT("error"))
 	{
 		return MakeResult(false, TEXT("Kind must be observation, action, result or error."));
@@ -70,7 +70,7 @@ TSharedRef<FJsonObject> UTestingSessionSubsystem::Append(APlayerController& Cont
 
 TSharedRef<FJsonObject> UTestingSessionSubsystem::CaptureFrame(APlayerController& Controller, const FGuid& Id, const FString& Reason, bool bIncludeSlateOverlay)
 {
-	if (!Matches(Controller, Id)) return MakeResult(false, TEXT("The testing session is no longer current."));
+	if (!Matches(Controller, Id)) return MakeExpiredSessionResult();
 	if (Reason.TrimStartAndEnd().IsEmpty()) return MakeResult(false, TEXT("Provide a reason for capturing the viewport."));
 	UGameViewportClient* Client = Controller.GetWorld()->GetGameViewport();
 	FViewport* Viewport = Client ? Client->GetGameViewport() : nullptr;
@@ -128,7 +128,7 @@ TSharedRef<FJsonObject> UTestingSessionSubsystem::CaptureFrame(APlayerController
 
 TSharedRef<FJsonObject> UTestingSessionSubsystem::End(APlayerController& Controller, const FGuid& Id, const FString& Outcome)
 {
-	if (!Matches(Controller, Id)) return MakeResult(false, TEXT("The testing session is no longer current."));
+	if (!Matches(Controller, Id)) return MakeExpiredSessionResult();
 	if (Outcome.TrimStartAndEnd().IsEmpty()) return MakeResult(false, TEXT("Provide the outcome of the play session."));
 	const TSharedRef<FJsonObject> Result = MakeResult(true);
 	if (!Close(Outcome))
@@ -149,6 +149,16 @@ TSharedRef<FJsonObject> UTestingSessionSubsystem::MakeResult(bool bSuccess, cons
 		Result->SetStringField(TEXT("sessionId"), SessionId.ToString());
 		Result->SetStringField(TEXT("recordPath"), FPaths::Combine(Directory, TEXT("events.jsonl")));
 	}
+	return Result;
+}
+
+TSharedRef<FJsonObject> UTestingSessionSubsystem::MakeExpiredSessionResult() const
+{
+	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("success"), false);
+	Result->SetStringField(TEXT("error"), TEXT("The testing session is no longer current."));
+	Result->SetStringField(TEXT("errorCode"), TEXT("testing_session_not_current"));
+	Result->SetStringField(TEXT("recovery"), TEXT("Discard the old session ID. After travel or a pawn change, call ListPlayerContexts, select the intended player with a possessed pawn, and call BeginPlayerTestingSession to record the new segment."));
 	return Result;
 }
 

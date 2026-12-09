@@ -2,7 +2,9 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Editor.h"
+#include "Misc/PackageName.h"
 #include "Modules/ModuleManager.h"
+#include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboBox.h"
@@ -13,6 +15,36 @@
 #include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "AssetTemplateDialog"
+
+void FAssetTemplateDialog::GetSavedTemplates(UClass* TemplateClass, TArray<FAssetTemplate>& Out,
+	TFunctionRef<bool(const UObject&, FText&, FText&)> ReadTemplate)
+{
+	TArray<FAssetData> Assets;
+	FAssetRegistryModule::GetRegistry().GetAssetsByClass(TemplateClass->GetClassPathName(), Assets, true);
+	Assets.Sort([](const FAssetData& A, const FAssetData& B) { return A.PackageName.LexicalLess(B.PackageName); });
+	for (const FAssetData& Asset : Assets)
+	{
+		const UObject* Object = Asset.GetAsset();
+		FText Label;
+		FText Description;
+		if (Object && !Object->GetOutermost()->IsDirty() && ReadTemplate(*Object, Label, Description))
+		{
+			if (Label.IsEmpty())
+			{
+				Label = FText::FromName(Asset.AssetName);
+			}
+			const FSoftObjectPath Path = Asset.GetSoftObjectPath();
+			Out.Add({FName(*Path.ToString()), MoveTemp(Label), MoveTemp(Description), Path});
+		}
+	}
+	Out.StableSort([](const FAssetTemplate& A, const FAssetTemplate& B) { return A.Label.CompareTo(B.Label) < 0; });
+}
+
+FString FAssetTemplateDialog::GetTemplateFolder(const UObject& Source, const TCHAR* Category)
+{
+	const FString Mount = FPackageName::GetPackageMountPoint(Source.GetOutermost()->GetName()).ToString();
+	return FString(TEXT("/")) + Mount / TEXT("DataAssets/Template") / Category;
+}
 
 void FAssetTemplateDialog::GetSourceTypes(UClass* Base, TArray<FAssetTemplateType>& Out)
 {

@@ -33,6 +33,7 @@ public class WHFramework : ModuleRules
 				"ProceduralMeshComponent",
 				"PhysicsCore",
 				"StructUtils",
+				"ToolsetRegistry",
 				"WHFrameworkCore",
 				"WHFrameworkSlate"
 			});
@@ -48,7 +49,6 @@ public class WHFramework : ModuleRules
 				"Slate",
 				"Projects",
 				"ToolsetCore",
-				"ToolsetRegistry",
 				"Paper2D",
 				"Sockets",
 				"Media",

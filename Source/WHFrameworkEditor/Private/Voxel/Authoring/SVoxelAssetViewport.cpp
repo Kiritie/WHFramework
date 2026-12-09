@@ -1,4 +1,11 @@
 #include "Voxel/Authoring/SVoxelAssetViewport.h"
+#include "Voxel/Authoring/VoxelAsset.h"
+#include "UObject/UnrealType.h"
+#include "UObject/StructOnScope.h"
+#include "Common/Asset/AssetSocketModelPreview.h"
+#include "Common/Asset/AssetTransformViewportClient.h"
+#include "Math/QuatRotationTranslationMatrix.h"
+#include "Common/Asset/AssetPoseImport.h"
 
 #include "Common/Asset/SAssetMeshLODViewport.h"
 
@@ -61,11 +68,11 @@ struct FVoxelAssetPreviewTask
 	bool bSuccess = false;
 };
 
-class FVoxelAssetViewportClient final : public FEditorViewportClient
+class FVoxelAssetViewportClient final : public FAssetTransformViewportClient
 {
 public:
 	FVoxelAssetViewportClient(const TSharedRef<SVoxelAssetViewport>& InOwner, FAdvancedPreviewScene& InScene)
-		: FEditorViewportClient(nullptr, &InScene, InOwner), Owner(InOwner)
+		: FAssetTransformViewportClient(InScene, InOwner), Owner(InOwner)
 	{
 		SetViewLocation(EditorViewportDefs::DefaultPerspectiveViewLocation);
 		SetViewRotation(EditorViewportDefs::DefaultPerspectiveViewRotation);
@@ -73,6 +80,18 @@ public:
 		SetRealtime(true);
 		EngineShowFlags.SetSelectionOutline(true);
 		EngineShowFlags.SetModeWidgets(true);
+		ReadTransform = [Weak = Owner]() -> TOptional<FAssetViewportTransform>
+		{
+			const TSharedPtr<SVoxelAssetViewport> View = Weak.Pin();
+			return View ? View->ReadSelectionTransform() : TOptional<FAssetViewportTransform>();
+		};
+		CommitTransform = [Weak = Owner](FGuid Id, const FTransform& Local)
+		{
+			if (const TSharedPtr<SVoxelAssetViewport> View = Weak.Pin())
+			{
+				View->CommitSelectionTransform(Id, Local);
+			}
+		};
 	}
 
 	virtual ~FVoxelAssetViewportClient() override
@@ -104,6 +123,7 @@ public:
 			{
 				Toolkit->AdvancePreview(InDeltaSeconds);
 			}
+			ViewportWidget->UpdateSocketModels();
 		}
 	}
 
@@ -118,6 +138,10 @@ public:
 
 	virtual FVector GetWidgetLocation() const override
 	{
+		if (const TOptional<FTransform> Transform = GetSelectedWorldTransform())
+		{
+			return Transform->GetLocation();
+		}
 		const TSharedPtr<SVoxelAssetViewport> ViewportWidget = Owner.Pin();
 		const TSharedPtr<FVoxelAssetToolkit> Toolkit = ViewportWidget ? ViewportWidget->Toolkit.Pin() : nullptr;
 		FTransform Transform;
@@ -126,29 +150,34 @@ public:
 
 	virtual UE::Widget::EWidgetMode GetWidgetMode() const override
 	{
-		return UsesTransformWidget() ? WidgetMode : UE::Widget::WM_None;
-	}
-
-	virtual void SetWidgetMode(UE::Widget::EWidgetMode InMode) override
-	{
-		WidgetMode = InMode;
-		Invalidate();
+		return UsesTransformWidget() ? TransformWidgetMode : UE::Widget::WM_None;
 	}
 
 	bool UsesTransformWidget() const
 	{
 		const TSharedPtr<SVoxelAssetViewport> ViewportWidget = Owner.Pin();
 		const TSharedPtr<FVoxelAssetToolkit> Toolkit = ViewportWidget ? ViewportWidget->Toolkit.Pin() : nullptr;
-		return Toolkit && Toolkit->CanTransformBone();
+		return GetSelectedWorldTransform().IsSet() || (Toolkit && Toolkit->CanTransformBone());
 	}
 
-	virtual FMatrix GetWidgetCoordSystem() const override
+	virtual FMatrix GetLocalCoordinateSystem() const override
 	{
-		return FMatrix::Identity;
+		if (GetSelectedWorldTransform())
+		{
+			return FAssetTransformViewportClient::GetLocalCoordinateSystem();
+		}
+		const TSharedPtr<SVoxelAssetViewport> View = Owner.Pin();
+		const auto Toolkit = View ? View->Toolkit.Pin() : nullptr;
+		FTransform Bone;
+		return Toolkit && Toolkit->GetBoneWidgetTransform(Bone) ? FQuatRotationMatrix(Bone.GetRotation()) : FMatrix::Identity;
 	}
 
 	virtual bool InputWidgetDelta(FViewport* InViewport, EAxisList::Type InAxis, FVector& InDrag, FRotator& InRotation, FVector& InScale) override
 	{
+		if (FAssetTransformViewportClient::InputWidgetDelta(InViewport, InAxis, InDrag, InRotation, InScale))
+		{
+			return true;
+		}
 		const TSharedPtr<SVoxelAssetViewport> ViewportWidget = Owner.Pin();
 		const TSharedPtr<FVoxelAssetToolkit> Toolkit = ViewportWidget ? ViewportWidget->Toolkit.Pin() : nullptr;
 		if (Toolkit && InAxis != EAxisList::None && Toolkit->CanTransformBone())
@@ -167,7 +196,7 @@ public:
 				Toolkit->EndBoneWidget(false);
 			}
 		}
-		FEditorViewportClient::TrackingStopped();
+		FAssetTransformViewportClient::TrackingStopped();
 	}
 
 	virtual bool InputKey(const FInputKeyEventArgs& InArgs) override
@@ -180,6 +209,7 @@ public:
 		}
 		if (InArgs.Key == EKeys::Escape && InArgs.Event == IE_Pressed)
 		{
+			FinishTransform(true);
 			Toolkit->EndBoneWidget(true);
 			Toolkit->CancelEdits();
 			Toolkit->EndStroke(true);
@@ -194,7 +224,7 @@ public:
 				return true;
 			}
 		}
-		if (InArgs.Key == EKeys::LeftMouseButton && (GetCurrentWidgetAxis() != EAxisList::None || Toolkit->bBoneWidget))
+		if (IsTransformWidgetInput(InArgs) || (InArgs.Key == EKeys::LeftMouseButton && Toolkit->bBoneWidget))
 		{
 			return FEditorViewportClient::InputKey(InArgs);
 		}
@@ -277,7 +307,6 @@ private:
 
 private:
 	TWeakPtr<SVoxelAssetViewport> Owner;
-	UE::Widget::EWidgetMode WidgetMode = UE::Widget::WM_Translate;
 };
 
 SVoxelAssetViewport::SVoxelAssetViewport()
@@ -316,6 +345,7 @@ void SVoxelAssetViewport::Construct(const FArguments& InArgs)
 {
 	Toolkit = InArgs._Toolkit;
 	PreviewScene = MakeShared<FAdvancedPreviewScene>(FPreviewScene::ConstructionValues());
+	SocketModels = MakeShared<FAssetSocketModelPreview>(*PreviewScene);
 	bSkyCapturePending = AssetAuthoringPreviewScene::ConfigureLighting(*PreviewScene, NeutralSky);
 	MeshComponent = NewObject<UProceduralMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 	MeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -430,6 +460,17 @@ void SVoxelAssetViewport::PollMesh()
 		return;
 	}
 	Data = MoveTemp(Completed->Data);
+	// Geometry is computed from a frozen snapshot. Presentation-only edits may have
+	// committed while it was running.
+	if (const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin())
+	{
+		const FVoxelAssetData& Current = Owner->GetDisplayedData();
+		Data.Clips = Current.Clips;
+		Data.Poses = Current.Poses;
+		Data.References = Current.References;
+		Data.Collision = Current.Collision;
+		Data.Palette = Current.Palette;
+	}
 	SpatialIndex = MoveTemp(Completed->Index);
 	FString Error;
 	TArray<FTransform> Local;
@@ -465,6 +506,28 @@ void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh)
 	{
 		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
 		MeshComponent->CreateMeshSection_LinearColor(SectionIndex, Section.Positions, Section.Indices, Section.Normals, Section.UVs, Section.Colors, TArray<FProcMeshTangent>(), false, false);
+	}
+	UpdateSectionMaterials();
+	const FVector Size = Mesh.Bounds.IsValid ? Mesh.Bounds.GetSize() : FVector::ZeroVector;
+	FNumberFormattingOptions Dimensions;
+	Dimensions.MaximumFractionalDigits = 2;
+	int64 TriangleCount = 0;
+	for (const FVoxelAssetMeshSection& Section : Mesh.Sections)
+	{
+		TriangleCount += Section.Indices.Num() / 3;
+	}
+	const FText Statistics = FText::Format(LOCTEXT("PreviewStatistics", "{0} triangles · {1} vertices · {2} material sections · {3} bones · Bounds {4} × {5} × {6} cm"),
+		FText::AsNumber(TriangleCount), FText::AsNumber(Mesh.VertexCount), FText::AsNumber(Mesh.Sections.Num()), FText::AsNumber(Rig.Bones.Num()),
+		FText::AsNumber(Size.X, &Dimensions), FText::AsNumber(Size.Y, &Dimensions), FText::AsNumber(Size.Z, &Dimensions));
+	Status = FText::Format(LOCTEXT("PixelPreviewStatistics", "{0} voxel faces · {1}"), FText::AsNumber(Mesh.ExposedFaces), Statistics).ToString();
+	RequestRedraw();
+}
+
+void SVoxelAssetViewport::UpdateSectionMaterials()
+{
+	for (int32 SectionIndex = 0; SectionIndex < Mesh.Sections.Num(); ++SectionIndex)
+	{
+		const FVoxelAssetMeshSection& Section = Mesh.Sections[SectionIndex];
 		if (const FVoxelAssetPalette* Palette = Data.Palette.FindByPredicate([&Section](const FVoxelAssetPalette& InPalette) { return InPalette.Id == Section.Palette; }))
 		{
 			FString Error;
@@ -490,7 +553,10 @@ void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh)
 			}
 			if (Material)
 			{
-				MeshComponent->SetMaterial(SectionIndex, Material);
+				if (MeshComponent->GetMaterial(SectionIndex) != Material)
+				{
+					MeshComponent->SetMaterial(SectionIndex, Material);
+				}
 			}
 			else if (const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin())
 			{
@@ -509,25 +575,21 @@ void SVoxelAssetViewport::ApplyMesh(FVoxelAssetMeshResult&& InMesh)
 			Iterator.RemoveCurrent();
 		}
 	}
-	const FVector Size = Mesh.Bounds.IsValid ? Mesh.Bounds.GetSize() : FVector::ZeroVector;
-	FNumberFormattingOptions Dimensions;
-	Dimensions.MaximumFractionalDigits = 2;
-	int64 TriangleCount = 0;
-	for (const FVoxelAssetMeshSection& Section : Mesh.Sections)
-	{
-		TriangleCount += Section.Indices.Num() / 3;
-	}
-	const FText Statistics = FText::Format(LOCTEXT("PreviewStatistics", "{0} triangles · {1} vertices · {2} material sections · {3} bones · Bounds {4} × {5} × {6} cm"),
-		FText::AsNumber(TriangleCount), FText::AsNumber(Mesh.VertexCount), FText::AsNumber(Mesh.Sections.Num()), FText::AsNumber(Rig.Bones.Num()),
-		FText::AsNumber(Size.X, &Dimensions), FText::AsNumber(Size.Y, &Dimensions), FText::AsNumber(Size.Z, &Dimensions));
-	Status = FText::Format(LOCTEXT("PixelPreviewStatistics", "{0} voxel faces · {1}"), FText::AsNumber(Mesh.ExposedFaces), Statistics).ToString();
-	RequestRedraw();
 }
 
 void SVoxelAssetViewport::SetPose(const FGuid& InClip, double InFrame)
 {
 	Clip = InClip;
 	Frame = InFrame;
+	if (const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin(); Owner && Owner->UsedPose.IsValid())
+	{
+		const FVoxelAssetPose* Active = Data.Poses.FindByPredicate([&Owner](const FVoxelAssetPose& Pose) { return Pose.Id == Owner->UsedPose; });
+		if (Active)
+		{
+			PreviewClip(AssetPoseImport::MakePreviewClip(*Active), 0.0);
+			return;
+		}
+	}
 	const FAnimationAuthoringClip* Animation = Data.Clips.FindByPredicate([this](const FAnimationAuthoringClip& InAnimation) { return InAnimation.Id == Clip; });
 	TArray<FTransform> Local;
 	FString Error;
@@ -539,6 +601,36 @@ void SVoxelAssetViewport::SetPose(const FGuid& InClip, double InFrame)
 	else
 	{
 		Status = Error;
+	}
+}
+
+void SVoxelAssetViewport::SyncAuthoringPreview(const FVoxelAssetData& InData, bool bAnimation, bool bReferences, bool bCollision, bool bMaterials)
+{
+	if (bAnimation)
+	{
+		Data.Clips = InData.Clips;
+		Data.Poses = InData.Poses;
+		const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+		SetPose(Owner && Owner->bAnimationPreview ? Owner->SelectedClip : FGuid(),
+			Owner && Owner->bAnimationPreview ? Owner->CurrentFrame : 0.0);
+	}
+	if (bReferences)
+	{
+		Data.References = InData.References;
+		UpdateReferences();
+	}
+	if (bCollision)
+	{
+		Data.Collision = InData.Collision;
+	}
+	if (bMaterials)
+	{
+		Data.Palette = InData.Palette;
+		UpdateSectionMaterials();
+	}
+	if (bReferences || bCollision || bMaterials)
+	{
+		RequestRedraw();
 	}
 }
 
@@ -692,12 +784,24 @@ void SVoxelAssetViewport::UpdateReferences()
 	{
 		const FVoxelAssetReference& Previous = AppliedReferences[ReferenceIndex];
 		const FVoxelAssetReference& Current = Data.References[ReferenceIndex];
-		bUnchanged = Previous.Id == Current.Id && Previous.Texture == Current.Texture && Previous.bVisible == Current.bVisible &&
-			Previous.SizeCm == Current.SizeCm && Previous.LocalTransform.Equals(Current.LocalTransform) &&
+		bUnchanged = Previous.Id == Current.Id && Previous.Texture == Current.Texture &&
+			Previous.SizeCm == Current.SizeCm &&
 			FAssetSourceTexture::StaticStruct()->CompareScriptStruct(&Previous.EmbeddedTexture, &Current.EmbeddedTexture, 0);
 	}
 	if (bUnchanged)
 	{
+		for (const FVoxelAssetReference& Reference : Data.References)
+		{
+			if (const int32* Index = ReferenceComponentIndices.Find(Reference.Id))
+			{
+				UProceduralMeshComponent* Component = ReferenceComponents[*Index];
+				Component->SetVisibility(Reference.bVisible);
+				if (!Component->GetComponentTransform().Equals(Reference.LocalTransform))
+				{
+					Component->SetWorldTransform(Reference.LocalTransform);
+				}
+			}
+		}
 		return;
 	}
 	for (UProceduralMeshComponent* Component : ReferenceComponents)
@@ -705,12 +809,9 @@ void SVoxelAssetViewport::UpdateReferences()
 		PreviewScene->RemoveComponent(Component);
 	}
 	ReferenceComponents.Reset();
+	ReferenceComponentIndices.Reset();
 	for (const FVoxelAssetReference& Reference : Data.References)
 	{
-		if (!Reference.bVisible)
-		{
-			continue;
-		}
 		FString Error;
 		UTexture2D* Texture = Reference.EmbeddedTexture.HasPixels() ?
 			AssetSourceTextureEditor::CreatePreview(Reference.EmbeddedTexture, Error) : Reference.Texture.LoadSynchronous();
@@ -742,7 +843,8 @@ void SVoxelAssetViewport::UpdateReferences()
 		Component->CreateMeshSection_LinearColor(0, Positions, Indices, Normals, UVs, Colors, TArray<FProcMeshTangent>(), false, false);
 		Component->SetMaterial(0, Material);
 		PreviewScene->AddComponent(Component, Reference.LocalTransform);
-		ReferenceComponents.Add(Component);
+		Component->SetVisibility(Reference.bVisible);
+		ReferenceComponentIndices.Add(Reference.Id, ReferenceComponents.Add(Component));
 	}
 	AppliedReferences = Data.References;
 }
@@ -777,33 +879,20 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 			}
 		}
 	}
-	auto AttachmentTransform = [this](const FGuid& InBone, const FGuid& InPart, const FTransform& InLocal)
-	{
-		if (const int32* BoneIndex = Rig.Indices.Find(InBone))
-		{
-			if (ComponentPose.IsValidIndex(*BoneIndex))
-			{
-				return InLocal * ComponentPose[*BoneIndex];
-			}
-		}
-		if (const FTransform* Transform = PartTransforms.Find(InPart))
-		{
-			return InLocal * *Transform;
-		}
-		return InLocal;
-	};
 	if (Owner->bShowCollision)
 	{
 		for (const FVoxelAssetCollision& Collision : Data.Collision)
 		{
 			if (Owner->bSoloSelectedPart && Collision.Part != Owner->SelectedPart) continue;
-			const FTransform Transform = AttachmentTransform(Collision.Bone, Collision.Part, Collision.LocalTransform);
+			const FTransform Local = Client->GetPendingLocalTransform(Collision.Id).Get(Collision.LocalTransform);
+			const FTransform Transform = GetAttachmentTransform(Collision.Bone, Collision.Part, Local);
 			AssetAuthoringPreviewScene::DrawCollisionBox(*InPDI, Transform, Collision.ExtentCm);
 		}
 		for (const FVoxelAssetSocket& Socket : Data.Sockets)
 		{
 			if (Owner->bSoloSelectedPart && Socket.Part != Owner->SelectedPart) continue;
-			const FTransform Transform = AttachmentTransform(Socket.Bone, Socket.Part, Socket.LocalTransform);
+			const FTransform Local = Client->GetPendingLocalTransform(Socket.Id).Get(Socket.LocalTransform);
+			const FTransform Transform = GetAttachmentTransform(Socket.Bone, Socket.Part, Local);
 			AssetAuthoringPreviewScene::DrawSocket(*InPDI, Transform);
 		}
 	}
@@ -811,11 +900,6 @@ void SVoxelAssetViewport::DrawOverlay(const FSceneView* InView, FPrimitiveDrawIn
 	const FTransform* Transform = PartTransforms.Find(Owner->SelectedPart);
 	if (Part && Transform)
 	{
-		const FVector Pivot = Part->PivotCm;
-		InPDI->DrawPoint(Pivot, FLinearColor(1.f, 0.55f, 0.f), 9.0f, SDPG_Foreground);
-		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisX() * 10.0, FLinearColor::Red, SDPG_Foreground);
-		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisY() * 10.0, FLinearColor::Green, SDPG_Foreground);
-		InPDI->DrawLine(Pivot, Pivot + Transform->GetRotation().GetAxisZ() * 10.0, FLinearColor::Blue, SDPG_Foreground);
 		if (Owner->bShowGrid && !Owner->bAnimationPreview)
 		{
 			const int32 FirstAxis = (Owner->PlaneAxis + 1) % 3;
@@ -967,8 +1051,11 @@ bool SVoxelAssetViewport::CaptureSubject(int32 Scale, const FString& Angle, cons
 	TGuardValue<bool> SkeletonGuard(Owner->bShowSkeleton, false);
 	TGuardValue<bool> CollisionGuard(Owner->bShowCollision, false);
 	TGuardValue<bool> CaptureGuard(bCapturingSubject, true);
-	return AssetAuthoringPreviewScene::CaptureSubject(*Client, *PreviewScene, *MeshComponent, Mesh.Bounds, NeutralSky,
-		Scale, Angle, Background, FPaths::ProjectSavedDir() / TEXT("Automation/VoxelPreview"), OutPath, OutError);
+	return SocketModels->WithModelsHidden([&]
+	{
+		return AssetAuthoringPreviewScene::CaptureSubject(*Client, *PreviewScene, *MeshComponent, Mesh.Bounds, NeutralSky,
+			Scale, Angle, Background, FPaths::ProjectSavedDir() / TEXT("Automation/VoxelPreview"), OutPath, OutError);
+	});
 }
 
 bool SVoxelAssetViewport::Capture(int32 Width, int32 Height, FString& OutPath, FString& OutError)
@@ -1060,6 +1147,133 @@ FGuid SVoxelAssetViewport::PickBone(const FVector& InOrigin, const FVector& InDi
 		}
 	}
 	return Result;
+}
+
+FTransform SVoxelAssetViewport::GetAttachmentTransform(const FGuid& Bone, const FGuid& Part, const FTransform& Local) const
+{
+	if (const int32* Index = Rig.Indices.Find(Bone); Index && ComponentPose.IsValidIndex(*Index))
+	{
+		return Local * ComponentPose[*Index];
+	}
+	if (const FTransform* Transform = PartTransforms.Find(Part))
+	{
+		return Local * *Transform;
+	}
+	return Local;
+}
+
+void SVoxelAssetViewport::UpdateSocketModels()
+{
+	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+	if (Owner)
+	{
+		for (const FVoxelAssetReference& Reference : Owner->GetDisplayedData().References)
+		{
+			if (const int32* Index = ReferenceComponentIndices.Find(Reference.Id))
+			{
+				UProceduralMeshComponent* Component = ReferenceComponents[*Index];
+				const FTransform Transform = Client->GetPendingLocalTransform(Reference.Id).Get(Reference.LocalTransform);
+				if (!Component->GetComponentTransform().Equals(Transform))
+				{
+					Component->SetWorldTransform(Transform);
+				}
+			}
+		}
+	}
+	SocketModels->Update([&](FGuid Id) -> TOptional<FTransform>
+	{
+		if (Owner)
+		{
+			const FVoxelAssetSocket* Socket = Owner->GetDisplayedData().Sockets.FindByPredicate([Id](const FVoxelAssetSocket& Value)
+			{
+				return Value.Id == Id;
+			});
+			if (Socket && (!Owner->bSoloSelectedPart || Socket->Part == Owner->SelectedPart))
+			{
+				const FTransform Local = Client->GetPendingLocalTransform(Id).Get(Socket->LocalTransform);
+				return GetAttachmentTransform(Socket->Bone, Socket->Part, Local);
+			}
+		}
+		return {};
+	});
+}
+
+TOptional<FAssetViewportTransform> SVoxelAssetViewport::ReadSelectionTransform() const
+{
+	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+	if (!Owner || !Owner->CanEditSelectionDetails() || Owner->Tool != EVoxelAssetTool::Select || !GEditor || GEditor->PlayWorld ||
+		GEditor->bIsSimulatingInEditor)
+	{
+		return {};
+	}
+	const FVoxelAssetData& Source = Owner->Asset->Data;
+	const auto Match = [Id = Owner->SelectedId](const auto& Entry) { return Entry.Id == Id; };
+	switch (Owner->SelectedKind)
+	{
+	case EVoxelAssetTreeKind::Socket:
+		if (const FVoxelAssetSocket* Socket = Source.Sockets.FindByPredicate(Match))
+		{
+			return FAssetViewportTransform{Socket->Id, Socket->LocalTransform,
+				GetAttachmentTransform(Socket->Bone, Socket->Part, FTransform::Identity)};
+		}
+		break;
+	case EVoxelAssetTreeKind::Collision:
+		if (const FVoxelAssetCollision* Shape = Source.Collision.FindByPredicate(Match))
+		{
+			return FAssetViewportTransform{Shape->Id, Shape->LocalTransform,
+				GetAttachmentTransform(Shape->Bone, Shape->Part, FTransform::Identity)};
+		}
+		break;
+	case EVoxelAssetTreeKind::Reference:
+		if (const FVoxelAssetReference* Reference = Source.References.FindByPredicate(Match))
+		{
+			return FAssetViewportTransform{Reference->Id, Reference->LocalTransform, FTransform::Identity};
+		}
+		break;
+	case EVoxelAssetTreeKind::Part:
+		if (const FVoxelAssetPart* Part = Source.Parts.FindByPredicate(Match))
+		{
+			const FTransform* Parent = PartTransforms.Find(Part->Parent);
+			return FAssetViewportTransform{Part->Id, Part->LocalTransform, Parent ? *Parent : FTransform::Identity};
+		}
+		break;
+	default: break;
+	}
+	return {};
+}
+
+void SVoxelAssetViewport::CommitSelectionTransform(FGuid Id, const FTransform& Local)
+{
+	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+	if (!Owner || !Owner->CanEditSelectionDetails() || Owner->SelectedId != Id)
+	{
+		return;
+	}
+	if (FStructProperty* Property = FindFProperty<FStructProperty>(Owner->SelectionProjection->GetStruct(), TEXT("LocalTransform")))
+	{
+		*Property->ContainerPtrToValuePtr<FTransform>(Owner->SelectionProjection->GetStructMemory()) = Local;
+		FPropertyChangedEvent Event(Property, EPropertyChangeType::ValueSet);
+		Event.SetActiveMemberProperty(Property);
+		Owner->CommitSelectionDetails(Event);
+	}
+}
+
+FTransform SVoxelAssetViewport::ReadTransformParent() const
+{
+	if (const TOptional<FAssetViewportTransform> Target = ReadSelectionTransform())
+	{
+		return Target->Parent;
+	}
+	const TSharedPtr<FVoxelAssetToolkit> Owner = Toolkit.Pin();
+	if (const int32* Index = Owner ? Rig.Indices.Find(Owner->SelectedBone) : nullptr)
+	{
+		const int32 Parent = Rig.Parents[*Index];
+		if (ComponentPose.IsValidIndex(Parent))
+		{
+			return ComponentPose[Parent];
+		}
+	}
+	return FTransform::Identity;
 }
 
 bool SVoxelAssetViewport::GetPartTransform(const FGuid& InPart, FTransform& OutTransform) const

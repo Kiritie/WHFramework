@@ -1,6 +1,7 @@
 #include "Voxel/Authoring/VoxelAssetSelectionDetails.h"
 
 #include "Common/Asset/SAssetAuthoringDetailsPanel.h"
+#include "Common/Asset/AssetSocketModelPreview.h"
 #include "Async/Async.h"
 #include "DetailWidgetRow.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -10,6 +11,7 @@
 #include "Misc/ScopeExit.h"
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
+#include "UObject/Package.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "Voxel/Authoring/VoxelAsset.h"
@@ -109,8 +111,7 @@ namespace
 			const TSharedPtr<IPropertyHandle> Value = Handle->GetChildHandle(bAttachment ?
 				GET_MEMBER_NAME_CHECKED(FVoxelSelectedAttachment, Target) : GET_MEMBER_NAME_CHECKED(FVoxelSelectedBoneReference, Bone));
 			if (!Value) return;
-			Row.NameContent()[Handle->CreatePropertyNameWidget()].ValueContent().MinDesiredWidth(180)
-			[
+			const TSharedRef<SWidget> Selector =
 				SNew(SComboButton)
 				.ButtonContent()[SNew(STextBlock).Text_Lambda([Value, Owner = Asset, bAttachment]
 				{
@@ -153,7 +154,19 @@ namespace
 						Menu.EndSection();
 					}
 					return Menu.MakeWidget();
-				})
+				});
+			Row.NameContent()[Handle->CreatePropertyNameWidget()].ValueContent().MinDesiredWidth(180)
+			[
+				MakeAssetBoneDropTarget(TWeakObjectPtr<const UObject>(Asset.Get()), Selector,
+					[Owner = Asset, Value](FGuid Id)
+					{
+						return Owner.IsValid() && Value->IsValidHandle() && !Value->IsEditConst() &&
+							Owner->Data.Bones.ContainsByPredicate([Id](const FAnimationAuthoringBone& Bone) { return Bone.Id == Id; });
+					},
+					[Value](FGuid Id)
+					{
+						return Value->SetValueFromFormattedString(Id.ToString(EGuidFormats::Digits)) == FPropertyAccess::Success;
+					})
 			];
 		}
 	private:
@@ -363,10 +376,64 @@ void FVoxelAssetToolkit::CommitSelectionDetails(const FPropertyChangedEvent& Eve
 	{
 		Edit.Reference.EmbeddedTexture = FAssetSourceTexture();
 	}
+	if (SelectedKind == EVoxelAssetTreeKind::Socket)
+	{
+		const FGuid PreviousRevision = Asset->Revision;
+		const bool bWasDirty = Asset->GetOutermost()->IsDirty();
+		const TGuardValue<bool> Guard(bRefreshing, true);
+		FString Error;
+		if (!FVoxelAssetEditing::CommitSocketDetails(*Asset, Edit.Socket, LOCTEXT("EditSocket", "Edit Voxel Socket"), Error))
+		{
+			Report(Error);
+			SelectionDetailsRevision.Invalidate();
+			bSelectionDetailsRefreshPending = true;
+			return;
+		}
+		if (Asset->Revision != PreviousRevision)
+		{
+			SelectionDetailsRevision = Asset->Revision;
+			if (OperationRevision == PreviousRevision)
+			{
+				OperationRevision = Asset->Revision;
+				if (Operation->Edit.Socket.Id == Edit.Socket.Id)
+				{
+					Operation->Edit.Socket = Edit.Socket;
+				}
+			}
+			if (!bWasDirty && AssetDetails)
+			{
+				AssetDetails->RequestForceRefresh();
+			}
+			SaveRecovery();
+		}
+		return;
+	}
 	TOptional<FVoxelAssetPresentationEdit> Presentation;
 	if (const FProperty* Field = Binding.DomainType->FindPropertyByName(FieldName); Field && FVoxelAssetEditing::IsPresentationProperty(Edit.Type, *Field))
 		Presentation.Emplace(FVoxelAssetPresentationEdit{Edit.Type, SelectedId, FieldName});
-	if (!ApplyEdits({MoveTemp(Edit)}, LOCTEXT("Commit", "Edit Voxel Asset Property"), false, {}, Presentation))
+	// Scalar preview edits do not change the outliner or the shape of the selected Details structure.
+	const bool bReuseDetails = FieldName == TEXT("LocalTransform") || FieldName == TEXT("Roughness") ||
+		FieldName == TEXT("Metallic") || FieldName == TEXT("Emissive") || FieldName == TEXT("Color") ||
+		FieldName == TEXT("ExtentCm") || FieldName == TEXT("SizeCm") || FieldName == TEXT("Solver") ||
+		FieldName == TEXT("bIncludeInBuild");
+	TFunction<void()> SyncSelectedField;
+	if (bReuseDetails)
+	{
+		SyncSelectedField = [this, Kind = SelectedKind, Id = SelectedId, FieldName]
+		{
+			if (SelectedKind != Kind || SelectedId != Id || !SelectionProjection) return;
+			const auto Current = Resolve(Asset->Data, Kind, Id);
+			const FProperty* DomainField = Current.DomainType ? Current.DomainType->FindPropertyByName(FieldName) : nullptr;
+			const FProperty* ViewField = SelectionProjection->GetStruct()->FindPropertyByName(FieldName);
+			if (Current.Source && DomainField && ViewField && ViewField->SameType(DomainField))
+			{
+				ViewField->CopyCompleteValue(ViewField->ContainerPtrToValuePtr<void>(SelectionProjection->GetStructMemory()),
+					DomainField->ContainerPtrToValuePtr<void>(Current.Source));
+				SelectionDetailsRevision = Asset->Revision;
+			}
+		};
+	}
+	if (!ApplyEdits({MoveTemp(Edit)}, LOCTEXT("Commit", "Edit Voxel Asset Property"), false, MoveTemp(SyncSelectedField), Presentation, !bReuseDetails))
 	{
 		SelectionDetailsRevision.Invalidate();
 		RefreshSelectionDetails();

@@ -1,10 +1,16 @@
 #include "Scene/Object/ObjectEditor.h"
+#include "Common/Asset/AssetRigAttachments.h"
+#include "Misc/ITransaction.h"
 #include "Scene/Object/ObjectEditorSelectionDetails.h"
 
 #include "AdvancedPreviewScene.h"
 #include "Common/Animation/AnimationAuthoring.h"
 #include "Async/Async.h"
 #include "Common/Asset/AssetAuthoringPreviewScene.h"
+#include "Common/Asset/AssetSocketModelPreview.h"
+#include "Common/Asset/AssetTransformViewportClient.h"
+#include "Common/Asset/AssetTransformDetails.h"
+#include "Common/Asset/AssetPoseImport.h"
 #include "Common/Asset/AssetAuthoringToolbar.h"
 #include "Common/Asset/AssetAuthoringWorkspace.h"
 #include "Common/Asset/AssetSourceTextureEditor.h"
@@ -18,6 +24,7 @@
 #include "Scene/Object/ObjectGeometryTools.h"
 #include "Scene/Object/Asset/ObjectAssetEditorService.h"
 #include "Common/Asset/AssetMeshSourceGeometry.h"
+#include "Common/Asset/AssetMeshSourceMaterials.h"
 #include "Common/Asset/AssetSkinWeightStroke.h"
 #include "Scene/Object/Generation/SObjectGenerationPanel.h"
 #include "Scene/Object/Outliner/SObjectOutliner.h"
@@ -129,6 +136,11 @@ namespace
 		}
 
 	public:
+		explicit FObjectAssetDetailsCustomization(TSharedRef<FAssetBuildReferenceStatus> InStatus)
+			: BuildStatus(MoveTemp(InStatus))
+		{
+		}
+
 		virtual void CustomizeDetails(IDetailLayoutBuilder& Builder) override
 		{
 			TArray<TWeakObjectPtr<UObject>> Objects;
@@ -154,15 +166,18 @@ namespace
 			IDetailCategoryBuilder& Settings = Builder.EditCategory(TEXT("Asset"), LOCTEXT("AssetSettings", "Asset"), ECategoryPriority::Important);
 			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, Id)));
 			Settings.AddProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UAssetBase, DisplayName), UAssetBase::StaticClass()));
-			Builder.EditCategory(TEXT("Icon"), LOCTEXT("AssetIcon", "Icon"), ECategoryPriority::Important);
+			IDetailCategoryBuilder& Icon = Builder.EditCategory(TEXT("Icon"), LOCTEXT("AssetIcon", "Icon"), ECategoryPriority::Important);
+			SAssetAuthoringDetailsPanel::AddIconFraming(Builder, Icon, Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, ThumbnailFraming)));
 			IDetailCategoryBuilder& Build = Builder.EditCategory(TEXT("Build"), LOCTEXT("AssetBuild", "Build"), ECategoryPriority::Important);
 			SAssetAuthoringDetailsPanel::AddLODSettings(Builder, Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, LOD)), &Build);
 			TMap<FSoftObjectPath, FName> LegacySurfaceNames;
 			SAssetAuthoringDetailsPanel::AddBuildReferences(Build, Asset->LastBuild, Asset->Id,
-				[Asset, &LegacySurfaceNames]
+				[this, Asset, &LegacySurfaceNames]
 				{
-					const bool bCurrent = !Asset->GetOutermost()->IsDirty() &&
-						Asset->LastBuild.SourceHash == FObjectAssetEditorService::Fingerprint(*Asset);
+					const bool bCurrent = BuildStatus->IsCurrent(*Asset, Asset->LastBuild.SourceHash, [Asset]
+					{
+						return FObjectAssetEditorService::Fingerprint(*Asset);
+					});
 					if (bCurrent && !Asset->Data.Vertices.IsEmpty() && Asset->LastBuild.Products.ContainsByPredicate([](const FVoxelAssetProduct& Product)
 					{
 						return Product.SourceName.IsNone() && (Product.Kind == TEXT("Texture") || Product.Kind == TEXT("Material"));
@@ -190,6 +205,9 @@ namespace
 					return FText::GetEmpty();
 				});
 		}
+
+	private:
+		TSharedRef<FAssetBuildReferenceStatus> BuildStatus;
 	};
 
 	FText ObjectModeLabel(EObjectAuthoringMode Mode)
@@ -209,6 +227,9 @@ namespace
 		TFunction<void(const FVector&, const FVector&)> Continue;
 		TFunction<void(bool)> End;
 		TFunction<void(float)> AdvanceAnimation;
+		TFunction<void()> UpdateSocketModels;
+		TFunction<TOptional<FAssetViewportTransform>()> ReadTransform;
+		TFunction<void(FGuid, const FTransform&)> CommitTransform;
 		TFunction<void(FPrimitiveDrawInterface&)> Draw;
 		TFunction<void()> RefreshWeights;
 		TFunction<void()> ToggleSoloPart;
@@ -217,12 +238,12 @@ namespace
 	};
 }
 
-class FObjectPreviewClient : public FEditorViewportClient
+class FObjectPreviewClient : public FAssetTransformViewportClient
 {
 public:
 	FObjectPreviewClient(FAdvancedPreviewScene& Scene, const TSharedRef<SEditorViewport>& View, bool bInSkyCapturePending,
 		const FObjectViewportInteraction& InInteraction)
-		: FEditorViewportClient(nullptr, &Scene, View)
+		: FAssetTransformViewportClient(Scene, View)
 		, Interaction(InInteraction)
 		, bSkyCapturePending(bInSkyCapturePending)
 	{
@@ -233,6 +254,8 @@ public:
 		DrawHelper.bDrawGrid = false;
 		EngineShowFlags.SetSelectionOutline(true);
 		EngineShowFlags.SetModeWidgets(true);
+		ReadTransform = Interaction.ReadTransform;
+		CommitTransform = Interaction.CommitTransform;
 	}
 
 	virtual void Tick(float DeltaSeconds) override
@@ -245,10 +268,27 @@ public:
 		}
 		Interaction.AdvanceAnimation(DeltaSeconds);
 		GetPreviewScene()->GetWorld()->Tick(LEVELTICK_All, DeltaSeconds);
+		Interaction.UpdateSocketModels();
 	}
 
 	virtual bool InputKey(const FInputKeyEventArgs& Args) override
 	{
+		if (Args.Key == EKeys::Escape && Args.Event == IE_Pressed && IsTransformDragging())
+		{
+			FinishTransform(true);
+			return FEditorViewportClient::InputKey(Args);
+		}
+		if (Args.Event == IE_Pressed && GetSelectedWorldTransform() && !IsFlightCameraActive() &&
+			(Args.Key == EKeys::W || Args.Key == EKeys::E || Args.Key == EKeys::R))
+		{
+			SetWidgetMode(Args.Key == EKeys::W ? UE::Widget::WM_Translate :
+				(Args.Key == EKeys::E ? UE::Widget::WM_Rotate : UE::Widget::WM_Scale));
+			return true;
+		}
+		if (!bDragging && IsTransformWidgetInput(Args))
+		{
+			return FEditorViewportClient::InputKey(Args);
+		}
 		if (bDragging && Args.Key == EKeys::Escape && Args.Event == IE_Pressed)
 		{
 			EndInteraction(*Args.Viewport, true);
@@ -352,6 +392,7 @@ public:
 	{
 		Interaction = InArgs._Interaction;
 		Scene = MakeShared<FAdvancedPreviewScene>(FPreviewScene::ConstructionValues());
+		SocketModels = MakeShared<FAssetSocketModelPreview>(*Scene);
 		bSkyCapturePending = AssetAuthoringPreviewScene::ConfigureLighting(*Scene, NeutralSky);
 		Mesh = NewObject<UPoseableMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 		StaticMesh = NewObject<UStaticMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
@@ -369,6 +410,7 @@ public:
 		const bool bRigged = !Source.Data.Bones.IsEmpty() && !Source.Data.Faces.IsEmpty() &&
 			!Source.Data.Vertices.ContainsByPredicate([](const FCharacterSourceVertex& Vertex) { return Vertex.Weights.IsEmpty(); });
 		PartByMaterial.Reset();
+		SourceMaterialBySlot.Reset();
 		const int32 SoloIndex = ResolveSoloPart(Source.Data, SoloPart);
 		const bool bShowMesh = bRigged || Source.Data.Faces.IsEmpty() || Source.Data.Faces.ContainsByPredicate([&Source, SoloIndex](const FCharacterSourceFace& Face)
 		{
@@ -389,7 +431,7 @@ public:
 			}
 			else
 			{
-				SkeletalAsset = FObjectAssetEditorService::CreatePreviewMesh(Source, OutError, false, &PartByMaterial);
+				SkeletalAsset = FObjectAssetEditorService::CreatePreviewMesh(Source, OutError, false, &PartByMaterial, &SourceMaterialBySlot);
 			}
 		}
 		else if (Source.GetSourceMesh())
@@ -421,6 +463,48 @@ public:
 			FocusContent();
 			bInitialContentFocused = true;
 		}
+		return true;
+	}
+
+	bool RefreshMaterials(const UObjectAsset& Source, const TSet<int32>& Slots, FString& Error)
+	{
+		if (Slots.IsEmpty()) return true;
+		const USkeletalMesh* Skeletal = GetMesh();
+		UStaticMesh* Static = StaticMesh->GetStaticMesh();
+		if ((!Skeletal || SourceMaterialBySlot.IsEmpty()) && !Static) return true;
+		TArray<UMaterialInterface*> Materials;
+		TArray<UObject*> Created;
+		if (!AssetMeshSourceMaterials::Write(Source.Data, Source.MaterialOverrides, FString(), Materials, Created, Error, nullptr, &Slots))
+		{
+			return false;
+		}
+		if (Skeletal)
+		{
+			const TArray<FSkeletalMaterial>& Existing = Skeletal->GetMaterials();
+			for (int32 Slot = 0; Slot < Existing.Num(); ++Slot)
+			{
+				const int32* Index = SourceMaterialBySlot.Find(Existing[Slot].ImportedMaterialSlotName);
+				if (Index && Materials.IsValidIndex(*Index) && Materials[*Index]) Mesh->SetMaterial(Slot, Materials[*Index]);
+			}
+		}
+		if (Static)
+		{
+			TArray<FStaticMaterial>& Existing = Static->GetStaticMaterials();
+			for (int32 Slot = 0; Slot < Existing.Num(); ++Slot)
+			{
+				const int32 Index = Source.Data.Materials.IndexOfByPredicate([&Existing, Slot](const FCharacterSourceMaterial& Surface)
+				{
+					return Surface.Name == Existing[Slot].MaterialSlotName;
+				});
+				if (Materials.IsValidIndex(Index) && Materials[Index])
+				{
+					// Retain the material if the transient static preview is rebuilt for part visibility.
+					Existing[Slot].MaterialInterface = Materials[Index];
+					StaticMesh->SetMaterial(Slot, Materials[Index]);
+				}
+			}
+		}
+		Invalidate();
 		return true;
 	}
 
@@ -535,9 +619,12 @@ public:
 			}
 			FString Path, Error;
 			TGuardValue<bool> Guard(View->PreviewClient->bCapturingSubject, true);
-			const bool bCaptured = AssetAuthoringPreviewScene::CaptureSubject(*View->PreviewClient, *View->Scene, *Subject,
-				Subject->Bounds.GetBox(), View->NeutralSky, Settings.Scale, Settings.Angle, Settings.Background,
-				FPaths::ProjectSavedDir() / TEXT("Automation/ObjectPreview"), Path, Error);
+			const bool bCaptured = View->SocketModels->WithModelsHidden([&]
+			{
+				return AssetAuthoringPreviewScene::CaptureSubject(*View->PreviewClient, *View->Scene, *Subject,
+					Subject->Bounds.GetBox(), View->NeutralSky, Settings.Scale, Settings.Angle, Settings.Background,
+					FPaths::ProjectSavedDir() / TEXT("Automation/ObjectPreview"), Path, Error);
+			});
 			Report(FText::FromString(bCaptured ? Path : Error));
 		});
 	}
@@ -621,6 +708,9 @@ public:
 		PreviewClient->Invalidate();
 	}
 
+	FAssetSocketModelPreview& GetSocketModels() const { return *SocketModels; }
+	FAssetTransformViewportClient& GetTransformClient() const { return *PreviewClient; }
+
 	FTransform GetPreviewBoneTransform(FName Name, const FTransform& Reference) const
 	{
 		const int32 Index = Mesh->GetBoneIndex(Name);
@@ -629,7 +719,9 @@ public:
 
 private:
 	TSharedPtr<FAdvancedPreviewScene> Scene;
+	TSharedPtr<FAssetSocketModelPreview> SocketModels;
 	TMap<FName, int32> PartByMaterial;
+	TMap<FName, int32> SourceMaterialBySlot;
 	TSharedPtr<FObjectPreviewClient> PreviewClient;
 	TSharedRef<FAssetPreviewCaptureOptions> CaptureOptions = MakeShared<FAssetPreviewCaptureOptions>();
 	FObjectViewportInteraction Interaction;
@@ -648,6 +740,7 @@ FObjectEditor::FObjectEditor() = default;
 
 FObjectEditor::~FObjectEditor()
 {
+	AssetPoseImport::CloseFramePicker(PoseFramePicker);
 	UPackage::PackageDirtyStateChangedEvent.Remove(SourcePackageDirtyHandle);
 	if (GEditor) GEditor->UnregisterForUndo(this);
 }
@@ -721,6 +814,18 @@ void FObjectEditor::Open(UObjectAsset& InSource, EToolkitMode::Type Mode, const 
 	{
 		if (const TSharedPtr<FObjectEditor> Owner = Editor.Pin()) Owner->AdvanceAnimation(DeltaSeconds);
 	};
+	Interaction.UpdateSocketModels = [Editor]
+	{
+		if (const TSharedPtr<FObjectEditor> Owner = Editor.Pin(); Owner && Owner->Source)
+		{
+			const auto& Sockets = Owner->Source->Data.Sockets;
+			Owner->Viewport->GetSocketModels().Update([&](FGuid Id) -> TOptional<FTransform>
+			{
+				const FVoxelAssetSocket* Socket = Sockets.FindByPredicate([Id](const FVoxelAssetSocket& Value) { return Value.Id == Id; });
+				return Socket ? Owner->GetViewportSocketTransform(*Socket) : TOptional<FTransform>();
+			});
+		}
+	};
 	Interaction.Draw = [Editor](FPrimitiveDrawInterface& Draw)
 	{
 		if (const TSharedPtr<FObjectEditor> Owner = Editor.Pin())
@@ -754,7 +859,20 @@ void FObjectEditor::Open(UObjectAsset& InSource, EToolkitMode::Type Mode, const 
 		const TSharedPtr<FObjectEditor> Owner = Editor.Pin();
 		return Owner && (Owner->bSoloSelectedPart || (Owner->SelectedMeshPart.IsValid() && !Owner->GetActiveAnimation()));
 	};
+	Interaction.ReadTransform = [Editor]() -> TOptional<FAssetViewportTransform>
+	{
+		const TSharedPtr<FObjectEditor> Owner = Editor.Pin();
+		return Owner ? Owner->ReadViewportTransform() : TOptional<FAssetViewportTransform>();
+	};
+	Interaction.CommitTransform = [Editor](FGuid Id, const FTransform& Local)
+	{
+		if (const TSharedPtr<FObjectEditor> Owner = Editor.Pin())
+		{
+			Owner->CommitViewportTransform(Id, Local);
+		}
+	};
 	SAssignNew(Viewport, SObjectViewport).Interaction(Interaction);
+	Viewport->GetSocketModels().BindSockets(*Source, Source->Data.Sockets);
 	GetToolkitCommands()->MapAction(FEditorViewportCommands::Get().FocusViewportToSelection,
 		FExecuteAction::CreateSP(Viewport.ToSharedRef(), &SObjectViewport::FocusContent));
 	const auto Layout = MakeAssetAuthoringWorkspace(TEXT("WHObjectEditor_Workspace_v4"), ObjectTabs, true, true);
@@ -796,11 +914,23 @@ bool FObjectEditor::Refresh(FString* OutPreviewError)
 	RefreshImagePreview();
 	RefreshViewportWeights();
 	AnimationRevision = FGuid::NewGuid();
-	if (bPreviewReady && GetActiveAnimation())
+	if (bPreviewReady && (UsedPose.IsValid() || GetActiveAnimation()))
 	{
 		LoadAnimationPreview(Frame, bPlaying);
 	}
 	return bPreviewReady;
+}
+
+void FObjectEditor::RefreshMaterialPreview(const TSet<int32>& Slots)
+{
+	if (Viewport && !(GeneratedPreviewMesh.IsValid() && CanGenerateModel()))
+	{
+		FString Error;
+		if (!Viewport->RefreshMaterials(*Source, Slots, Error))
+		{
+			Status = FText::FromString(Error);
+		}
+	}
 }
 
 void FObjectEditor::RefreshPartVisibility()
@@ -836,7 +966,7 @@ void FObjectEditor::RefreshSourcePanels()
 	RefreshSelectionDetails();
 }
 
-void FObjectEditor::RefreshBuildReferences()
+void FObjectEditor::RefreshBuildReferences(bool bReuseSavedStatus)
 {
 	if (bInitializing)
 	{
@@ -844,6 +974,7 @@ void FObjectEditor::RefreshBuildReferences()
 	}
 	if (const TSharedPtr<IDetailsView> Details = AssetDetails.Pin())
 	{
+		BuildReferenceStatus->RequestRefresh(bReuseSavedStatus);
 		Details->RequestForceRefresh();
 	}
 }
@@ -894,14 +1025,32 @@ void FObjectEditor::RemoveReferenceImage(int32 Index)
 	RefreshSourcePanels();
 }
 
+bool FObjectEditor::MatchesContext(const FTransactionContext& InContext,
+	const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const
+{
+	return AssetRigAttachments::MatchUndoContext(Source, InContext, TransactionObjects, bUndoRedoSocketEdit);
+}
+
 void FObjectEditor::PostUndo(bool bSuccess)
 {
+	const bool bSocketEdit = bUndoRedoSocketEdit;
+	bUndoRedoSocketEdit = false;
+	if (!bSuccess)
+	{
+		return;
+	}
+	if (bSocketEdit)
+	{
+		RefreshBuildReferences(true);
+		RefreshSelectionDetails();
+		return;
+	}
 	Refresh();
 }
 
 void FObjectEditor::PostRedo(bool bSuccess)
 {
-	Refresh();
+	PostUndo(bSuccess);
 }
 
 void FObjectEditor::OpenSourceImport(bool bAnimation)
@@ -918,6 +1067,18 @@ void FObjectEditor::OpenSourceImport(bool bAnimation)
 	}
 	if (bAnimation) ImportAnimation(Filename);
 	else Import(Filename);
+}
+
+bool FObjectEditor::RefreshAfterModelImport(const FString& Report)
+{
+	ActiveAnimation.Invalidate();
+	AnimationLayer.Invalidate();
+	UsedPose.Invalidate();
+	PreviewFrame = 0.0;
+	bPlayingAnimation = false;
+	bEditingAnimationKey = false;
+	Status = Report.IsEmpty() ? LOCTEXT("Imported", "Object model imported.") : FText::FromString(Report);
+	return Refresh();
 }
 
 void FObjectEditor::Import(const FString& Filename)
@@ -942,8 +1103,7 @@ void FObjectEditor::Import(const FString& Filename)
 	}
 	if (bSuccess)
 	{
-		Status = Report.IsEmpty() ? LOCTEXT("Imported", "Object model imported.") : FText::FromString(Report);
-		if (Refresh() && Report.IsEmpty())
+		if (RefreshAfterModelImport(Report) && Report.IsEmpty())
 		{
 			return;
 		}
@@ -1076,6 +1236,14 @@ void FObjectEditor::Build()
 	GetTabManager()->TryInvokeTab(FTabId(ObjectTabs.Log));
 }
 
+void FObjectEditor::CleanUpBuildOutputs()
+{
+	FString Warning;
+	const bool bSuccess = FObjectAssetEditorService::CleanupBuildOutputs(*Source, Warning);
+	Status = AssetAuthoringToolbar::CleanupResult(bSuccess, Warning);
+	GetTabManager()->TryInvokeTab(FTabId(ObjectTabs.Log));
+}
+
 void FObjectEditor::ImportAnimation(FString Filename)
 {
 	FString Error;
@@ -1091,16 +1259,25 @@ void FObjectEditor::ImportAnimation(FString Filename)
 		GetTabManager()->TryInvokeTab(FTabId(ObjectTabs.Log));
 		return;
 	}
-	Status = Error.IsEmpty() ? LOCTEXT("AnimationImported", "Animation imported.") : FText::FromString(Error);
+	RefreshAfterAnimationImport(Filename, Error, true);
+}
+
+void FObjectEditor::RefreshAfterAnimationImport(const FString& Filename, const FString& Report, bool bSelectImportedClip)
+{
+	Status = Report.IsEmpty() ? LOCTEXT("AnimationImported", "Animation imported.") : FText::FromString(Report);
 	const bool bHasPreview = Viewport && Viewport->GetMesh();
 	if (bHasPreview)
 	{
 		RefreshSourcePanels();
 	}
 	const bool bPreviewReady = bHasPreview || Refresh();
-	if (!bPreviewReady || !Error.IsEmpty())
+	if (bSelectImportedClip && (!bPreviewReady || !Report.IsEmpty()))
 	{
 		GetTabManager()->TryInvokeTab(FTabId(ObjectTabs.Log));
+	}
+	if (bHasPreview && ActiveAnimation.IsValid() && !GetActiveAnimation())
+	{
+		SelectAnimation(FGuid());
 	}
 	const FString Absolute = FPaths::ConvertRelativePathToFull(Filename);
 	const FObjectAnimationFile* Imported = Source->AnimationFiles.FindByPredicate([&Absolute](const FObjectAnimationFile& File)
@@ -1109,6 +1286,15 @@ void FObjectEditor::ImportAnimation(FString Filename)
 	});
 	if (Imported && !Imported->Clips.IsEmpty())
 	{
+		if (!bSelectImportedClip)
+		{
+			if (bHasPreview && Imported->Clips.Contains(ActiveAnimation))
+			{
+				AnimationRevision = FGuid::NewGuid();
+				LoadAnimationPreview(PreviewFrame, bPlayingAnimation);
+			}
+			return;
+		}
 		const FGuid Clip = Imported->Clips.Contains(ActiveAnimation) ? ActiveAnimation : Imported->Clips[0];
 		const bool bReplacedActiveClip = bHasPreview && ActiveAnimation == Clip;
 		SelectAnimationInOutliner(Clip);
@@ -1175,7 +1361,7 @@ FText FObjectEditor::GetAuthoringModeLabel() const
 
 void FObjectEditor::SetAuthoringMode(EObjectAuthoringMode InMode)
 {
-	if (InMode == AuthoringMode || GetActiveAnimation())
+	if (InMode == AuthoringMode || GetActiveAnimation() || UsedPose.IsValid())
 	{
 		return;
 	}
@@ -1279,7 +1465,7 @@ void FObjectEditor::SelectMeshUnderCursor(const FVector& Origin, const FVector& 
 	if (!Data.Parts.IsEmpty())
 	{
 		TArray<FVector> PreviewPositions;
-		if ((GetActiveAnimation() || SelectedAttachmentKind == EObjectOutlinerAttachment::Pose) &&
+		if ((GetActiveAnimation() || UsedPose.IsValid()) &&
 			Viewport->GetMesh() && ReferencePose.Num() == Data.Bones.Num())
 		{
 			TArray<FMatrix> SkinMatrices;
@@ -1352,6 +1538,103 @@ void FObjectEditor::EndViewportInteraction(bool bCancel)
 	}
 }
 
+TOptional<FTransform> FObjectEditor::GetViewportSocketTransform(const FVoxelAssetSocket& Socket) const
+{
+	const FTransform Local = Viewport->GetTransformClient().GetPendingLocalTransform(Socket.Id).Get(Socket.LocalTransform);
+	if (!Socket.Bone.IsValid())
+	{
+		return Local;
+	}
+	const int32 Bone = Source->Data.Bones.IndexOfByPredicate([&Socket](const FCharacterSourceBone& Value) { return Value.Id == Socket.Bone; });
+	if (!ReferencePose.IsValidIndex(Bone))
+	{
+		return {};
+	}
+	return Local * Viewport->GetPreviewBoneTransform(Source->Data.Bones[Bone].Name, ReferencePose[Bone]);
+}
+
+TOptional<FAssetViewportTransform> FObjectEditor::ReadViewportTransform() const
+{
+	if (!Source || !Viewport || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
+	{
+		return {};
+	}
+	const auto GetBoneWorld = [this](int32 Index)
+	{
+		return ReferencePose.IsValidIndex(Index)
+			? Viewport->GetPreviewBoneTransform(Source->Data.Bones[Index].Name, ReferencePose[Index])
+			: FTransform::Identity;
+	};
+	const auto Attachment = [this, &GetBoneWorld](const auto& Entries) -> TOptional<FAssetViewportTransform>
+	{
+		const auto* Entry = Entries.FindByPredicate([this](const auto& Candidate) { return Candidate.Id == SelectedAttachment; });
+		if (!Entry || Entry->bLocked)
+		{
+			return {};
+		}
+		const int32 Bone = Source->Data.Bones.IndexOfByPredicate([Entry](const FCharacterSourceBone& Candidate)
+		{
+			return Candidate.Id == Entry->Bone;
+		});
+		return FAssetViewportTransform{Entry->Id, Entry->LocalTransform, GetBoneWorld(Bone)};
+	};
+	switch (SelectedAttachmentKind)
+	{
+	case EObjectOutlinerAttachment::Socket: return Attachment(Source->Data.Sockets);
+	case EObjectOutlinerAttachment::Collision: return Attachment(Source->Data.Collision);
+	default: break;
+	}
+	if (const FCharacterSourceBone* Bone = GetSelectedBone(); Bone && !Bone->bLocked && !UsedPose.IsValid())
+	{
+		if (const FAnimationAuthoringClip* Clip = GetActiveAnimation())
+		{
+			// Only write an uncomposed local key. A composed layer or contact pose
+			// need not match the position of any individual source key.
+			if (!Clip->bLocked && Clip->Layers.IsEmpty() && Clip->Contacts.IsEmpty() && bEditingAnimationKey &&
+				AnimationDetailsData && AnimationDetailsData->GetStruct() == FAnimationAuthoringKey::StaticStruct())
+			{
+				const auto& Key = *reinterpret_cast<const FAnimationAuthoringKey*>(AnimationDetailsData->GetStructMemory());
+				if (FMath::IsNearlyEqual(GetAnimationFrame(), double(Key.Frame)))
+				{
+					return FAssetViewportTransform{Bone->Id, Key.LocalTransform, GetBoneWorld(Bone->Parent)};
+				}
+			}
+		}
+		else if (ObjectDetailsData && ObjectDetailsData->GetStruct() == FObjectBoneDetails::StaticStruct())
+		{
+			return FAssetViewportTransform{Bone->Id, Bone->LocalTransform, GetBoneWorld(Bone->Parent)};
+		}
+	}
+	return {};
+}
+
+void FObjectEditor::CommitViewportTransform(FGuid Id, const FTransform& Local)
+{
+	const TOptional<FAssetViewportTransform> Target = ReadViewportTransform();
+	if (!Target || Target->Id != Id)
+	{
+		return;
+	}
+	if (RigAttachmentDetailsData && SelectedAttachment == Id)
+	{
+		if (const FStructProperty* Property = FindFProperty<FStructProperty>(RigAttachmentDetailsData->GetStruct(), TEXT("LocalTransform")))
+		{
+			*Property->ContainerPtrToValuePtr<FTransform>(RigAttachmentDetailsData->GetStructMemory()) = Local;
+			ApplyRigAttachmentDetails();
+		}
+	}
+	else if (bEditingAnimationKey && AnimationDetailsData && AnimationDetailsData->GetStruct() == FAnimationAuthoringKey::StaticStruct())
+	{
+		reinterpret_cast<FAnimationAuthoringKey*>(AnimationDetailsData->GetStructMemory())->LocalTransform = Local;
+		OnAnimationDetailsEdited();
+	}
+	else if (ObjectDetailsData && ObjectDetailsData->GetStruct() == FObjectBoneDetails::StaticStruct())
+	{
+		reinterpret_cast<FObjectBoneDetails*>(ObjectDetailsData->GetStructMemory())->LocalTransform = Local;
+		ApplyObjectDetails();
+	}
+}
+
 void FObjectEditor::DrawViewportOverlay(FPrimitiveDrawInterface& Draw) const
 {
 	const bool bAnimationSelected = GetActiveAnimation() != nullptr;
@@ -1393,15 +1676,15 @@ void FObjectEditor::DrawViewportOverlay(FPrimitiveDrawInterface& Draw) const
 			const int32 Bone = FindBone(Shape.Bone);
 			if (ReferencePose.IsValidIndex(Bone))
 			{
-				AssetAuthoringPreviewScene::DrawCollisionBox(Draw, Shape.LocalTransform * BoneTransform(Bone), Shape.ExtentCm);
+				const FTransform Local = Viewport->GetTransformClient().GetPendingLocalTransform(Shape.Id).Get(Shape.LocalTransform);
+				AssetAuthoringPreviewScene::DrawCollisionBox(Draw, Local * BoneTransform(Bone), Shape.ExtentCm);
 			}
 		}
 		for (const FVoxelAssetSocket& Socket : Source->Data.Sockets)
 		{
-			const int32 Bone = FindBone(Socket.Bone);
-			if (ReferencePose.IsValidIndex(Bone))
+			if (const TOptional<FTransform> Transform = GetViewportSocketTransform(Socket))
 			{
-				AssetAuthoringPreviewScene::DrawSocket(Draw, Socket.LocalTransform * BoneTransform(Bone));
+				AssetAuthoringPreviewScene::DrawSocket(Draw, Transform.GetValue());
 			}
 		}
 		for (const FVoxelAssetIKChain& Chain : Source->Data.RuntimeIKChains)
@@ -1790,6 +2073,7 @@ void FObjectEditor::AdvanceAnimation(float DeltaSeconds)
 
 void FObjectEditor::ScrubAnimation(double Frame)
 {
+	if (UsedPose.IsValid()) return;
 	bPlayingAnimation = false;
 	const FAnimationAuthoringClip* Clip = GetActiveAnimation();
 	PreviewFrame = Clip ? FMath::Clamp(Frame, 0.0, static_cast<double>(Clip->NumFrames)) : 0.0;
@@ -1801,6 +2085,11 @@ void FObjectEditor::ScrubAnimation(double Frame)
 
 void FObjectEditor::LoadAnimationPreview(double Frame, bool bPlay)
 {
+	if (UsedPose.IsValid())
+	{
+		RefreshUsedPose();
+		if (UsedPose.IsValid()) return;
+	}
 	const FAnimationAuthoringClip* Clip = GetActiveAnimation();
 	bPlayingAnimation = false;
 	PreviewFrame = Clip ? FMath::Clamp(Frame, 0.0, static_cast<double>(Clip->NumFrames)) : 0.0;
@@ -1856,6 +2145,18 @@ bool FObjectEditor::CommitAnimation(const FAnimationAuthoringClip& Clip, const F
 		Status = FText::FromString(Error);
 		return false;
 	}
+	// These fields affect publication, markers or subsequent playback, not the currently sampled frame.
+	FAnimationAuthoringClip PreviousMotion = *Current;
+	PreviousMotion.bLoop = Clip.bLoop;
+	PreviousMotion.bRootMotion = Clip.bRootMotion;
+	PreviousMotion.bIncludeInBuild = Clip.bIncludeInBuild;
+	PreviousMotion.bLocked = Clip.bLocked;
+	PreviousMotion.bUsePlaybackRange = Clip.bUsePlaybackRange;
+	PreviousMotion.PlaybackStartFrame = Clip.PlaybackStartFrame;
+	PreviousMotion.PlaybackEndFrame = Clip.PlaybackEndFrame;
+	PreviousMotion.Markers = Clip.Markers;
+	const bool bPoseChanged = !FAnimationAuthoringClip::StaticStruct()->CompareScriptStruct(&PreviousMotion, &Clip, 0);
+	const bool bNameChanged = Current->Name != Clip.Name;
 	const double Frame = GetAnimationFrame();
 	const auto WriteClip = [](const FAnimationAuthoringClip& Value)
 	{
@@ -1870,8 +2171,9 @@ bool FObjectEditor::CommitAnimation(const FAnimationAuthoringClip& Clip, const F
 	};
 	CommitObjectEdit(Description, WriteClip(Clip), WriteClip(*Current));
 	AnimationRevision = FGuid::NewGuid();
-	LoadAnimationPreview(Frame, false);
-	if (Outliner) Outliner->Refresh(*Source);
+	if (bPoseChanged) LoadAnimationPreview(Frame, false);
+	if (bNameChanged && Outliner) Outliner->Refresh(*Source);
+	if (TimelinePanel) TimelinePanel->RefreshTracks();
 	RefreshBuildReferences();
 	if (!bApplyingAnimationDetails) RefreshSelectionDetails();
 	return true;
@@ -1978,8 +2280,10 @@ TSharedRef<SWidget> FObjectEditor::MakeTimelinePanel()
 TSharedRef<SWidget> FObjectEditor::MakeDetails()
 {
 	auto Details = SAssetAuthoringDetailsPanel::CreateDetailsView();
+	const TSharedRef<FAssetBuildReferenceStatus> BuildStatus = MakeShared<FAssetBuildReferenceStatus>();
+	BuildReferenceStatus = BuildStatus;
 	Details->RegisterInstancedCustomPropertyLayout(UObjectAsset::StaticClass(),
-		FOnGetDetailCustomizationInstance::CreateLambda([] { return MakeShared<FObjectAssetDetailsCustomization>(); }));
+		FOnGetDetailCustomizationInstance::CreateLambda([BuildStatus] { return MakeShared<FObjectAssetDetailsCustomization>(BuildStatus); }));
 	AssetDetails = Details;
 	Details->SetObject(Source);
 	Details->OnFinishedChangingProperties().AddSPLambda(this, [this](const FPropertyChangedEvent&) { RefreshBuildReferences(); });
@@ -2043,7 +2347,32 @@ TSharedRef<SWidget> FObjectEditor::MakeSelectionDetails()
 	SelectionDetails = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor")
 		.CreateStructureDetailView(Options, StructureOptions, TSharedPtr<FStructOnScope>());
 	SAssetAuthoringDetailsPanel::RegisterIdentityType(*SelectionDetails->GetDetailsView());
+	AssetTransformDetails::Register(*SelectionDetails->GetDetailsView(), [this]
+	{
+		if (const TOptional<FAssetViewportTransform> Target = ReadViewportTransform())
+		{
+			return Target->Parent;
+		}
+		if (const FCharacterSourceBone* Bone = GetSelectedBone(); Viewport && Bone && ReferencePose.IsValidIndex(Bone->Parent))
+		{
+			return Viewport->GetPreviewBoneTransform(Source->Data.Bones[Bone->Parent].Name, ReferencePose[Bone->Parent]);
+		}
+		return FTransform::Identity;
+	});
 	RegisterObjectReferencePicker(*SelectionDetails->GetDetailsView());
+	Viewport->GetSocketModels().RegisterDetails(*SelectionDetails->GetDetailsView(), FVoxelAssetSocket::StaticStruct(),
+		TAttribute<FGuid>::CreateLambda([this]
+	{
+		return SelectedAttachmentKind == EObjectOutlinerAttachment::Socket && RigAttachmentDetailsData.IsValid() ? SelectedAttachment : FGuid();
+	}), TAttribute<bool>::CreateLambda([this]
+	{
+		return GEditor && !GEditor->PlayWorld && !GEditor->bIsSimulatingInEditor &&
+			SelectedAttachmentKind == EObjectOutlinerAttachment::Socket && RigAttachmentDetailsData.IsValid() &&
+			!IsRigAttachmentLocked(SelectedAttachmentKind, SelectedAttachment);
+	}), [this]() -> TConstArrayView<FCharacterSourceBone>
+	{
+		return Source->Data.Bones;
+	});
 	SelectionDetails->GetDetailsView()->SetIsPropertyReadOnlyDelegate(FIsPropertyReadOnly::CreateSPLambda(this, [this](const FPropertyAndParent& Entry)
 	{
 		if (SAssetAuthoringDetailsPanel::IsGuidProperty(Entry.Property))
@@ -2105,7 +2434,10 @@ TSharedRef<SWidget> FObjectEditor::MakeSelectionDetails()
 		{
 			return (ObjectDetailsData.IsValid() || RigAttachmentDetailsData.IsValid() || AnimationDetailsData.IsValid())
 				? EVisibility::Visible : EVisibility::Collapsed;
-		})[SelectionDetails->GetWidget().ToSharedRef()]);
+		})
+		[
+			SelectionDetails->GetWidget().ToSharedRef()
+		]);
 	SelectionDetailsPanel = Panel;
 	RefreshImagePreview();
 	return Panel;
@@ -2144,6 +2476,7 @@ void FObjectEditor::OnAnimationDetailsEdited()
 
 void FObjectEditor::RefreshSelectionDetails()
 {
+	if (Viewport) Viewport->GetTransformClient().Invalidate();
 	if (!SelectionDetails) return;
 	const bool bHadStructure = AnimationDetailsData.IsValid() || RigAttachmentDetailsData.IsValid() || ObjectDetailsData.IsValid();
 	ObjectDetailsData.Reset();
@@ -2258,7 +2591,6 @@ void FObjectEditor::SelectRigAttachment(EObjectOutlinerAttachment Kind, FGuid Id
 	{
 		return;
 	}
-	const bool bWasPreviewingPose = SelectedAttachmentKind == EObjectOutlinerAttachment::Pose;
 	if (Id.IsValid())
 	{
 		SelectMeshPart(FGuid());
@@ -2271,39 +2603,99 @@ void FObjectEditor::SelectRigAttachment(EObjectOutlinerAttachment Kind, FGuid Id
 	{
 		GetTabManager()->TryInvokeTab(FTabId(ObjectTabs.Details));
 	}
-	if (bWasPreviewingPose && Kind != EObjectOutlinerAttachment::Pose)
-	{
-		LoadAnimationPreview(PreviewFrame, false);
-	}
-	PreviewSelectedPose();
 }
 
-void FObjectEditor::PreviewSelectedPose()
+void FObjectEditor::RefreshUsedPose()
 {
-	if (!Viewport || SelectedAttachmentKind != EObjectOutlinerAttachment::Pose || !SelectedAttachment.IsValid())
+	if (!Viewport || !UsedPose.IsValid())
 	{
 		return;
 	}
-	USkeletalMesh* Mesh = Viewport->GetMesh();
-	const FVoxelAssetPose* Pose = Source->Data.Poses.FindByPredicate([this](const FVoxelAssetPose& Entry) { return Entry.Id == SelectedAttachment; });
-	if (!Mesh || !Pose)
+	const FVoxelAssetPose* Pose = Source->Data.Poses.FindByPredicate([this](const FVoxelAssetPose& Entry) { return Entry.Id == UsedPose; });
+	if (!Pose)
 	{
+		UsedPose.Invalidate();
+		Viewport->ShowReferencePose();
 		return;
 	}
-	FAnimationAuthoringClip Snapshot;
-	Snapshot.Id = Pose->Id;
-	Snapshot.Name = Pose->Name;
-	Snapshot.NumFrames = 1;
-	Snapshot.Tracks = Pose->Tracks;
 	bPlayingAnimation = false;
-	ApplyPreviewPose(Snapshot, 0.0);
+	ApplyPreviewPose(AssetPoseImport::MakePreviewClip(*Pose), 0.0);
+}
+
+void FObjectEditor::ToggleUsedPose(FGuid Id)
+{
+	if (UsedPose == Id)
+	{
+		UsedPose.Invalidate();
+		ActiveAnimation.Invalidate();
+		PreviewFrame = 0.0;
+		bPlayingAnimation = false;
+		Viewport->ShowReferencePose();
+	}
+	else
+	{
+		UsedPose = Id;
+		RefreshUsedPose();
+	}
+}
+
+void FObjectEditor::ImportPoseFromAnimation(FGuid Id)
+{
+	const FVoxelAssetPose* Existing = Source->Data.Poses.FindByPredicate([Id](const FVoxelAssetPose& Pose) { return Pose.Id == Id; });
+	if (!Existing)
+	{
+		return;
+	}
+	TArray<FAnimationAuthoringBone> Bones;
+	FObjectAssetEditorService::GetAuthoringBones(*Source, Bones);
+	const TWeakPtr<FObjectEditor> Weak = SharedThis(this);
+	const double PreviousFrame = PreviewFrame;
+	const bool bWasPlaying = bPlayingAnimation;
+	const FGuid BuildId = Source->LastBuild.Id;
+	AssetPoseImport::OpenFramePicker(PoseFramePicker, *Source, Source->LastBuild, Source->Id, MoveTemp(Bones), *Existing,
+		[Weak](const FVoxelAssetPose& Sample)
+		{
+			if (const TSharedPtr<FObjectEditor> Editor = Weak.Pin())
+			{
+				Editor->bPlayingAnimation = false;
+				Editor->ApplyPreviewPose(AssetPoseImport::MakePreviewClip(Sample), 0.0);
+			}
+		},
+		[Weak, PreviousFrame, bWasPlaying]
+		{
+			if (const TSharedPtr<FObjectEditor> Editor = Weak.Pin())
+			{
+				Editor->LoadAnimationPreview(PreviousFrame, bWasPlaying);
+			}
+		},
+		[Weak, Id, BuildId, Original = *Existing](FVoxelAssetPose Sample)
+		{
+			const TSharedPtr<FObjectEditor> Editor = Weak.Pin();
+			if (!Editor || Editor->Source->LastBuild.Id != BuildId)
+			{
+				return false;
+			}
+			FVoxelAssetPose* Target = Editor->Source->Data.Poses.FindByPredicate([Id](const FVoxelAssetPose& Pose) { return Pose.Id == Id; });
+			if (!Target || !FVoxelAssetPose::StaticStruct()->CompareScriptStruct(Target, &Original, 0))
+			{
+				return false;
+			}
+			const FScopedTransaction Transaction(LOCTEXT("ImportPose", "Import Pose from UE Animation"));
+			Editor->Source->Modify();
+			Target->Tracks = MoveTemp(Sample.Tracks);
+			Editor->Source->MarkPackageDirty();
+			Editor->RefreshSourcePanels();
+			Editor->RefreshUsedPose();
+			return true;
+		});
 }
 
 FText FObjectEditor::GetViewportSummary() const
 {
 	return FText::Format(LOCTEXT("ViewportSummary", "{0} selected | {1} | Source\n{2} triangles · {3} vertices · {4} material sections · {5} bones"),
 		FText::AsNumber(SelectedMeshPart.IsValid() || !SelectedBone.IsNone() ? 1 : 0),
-		GetActiveAnimation() ? LOCTEXT("PreviewAnimation", "Animation Preview") : LOCTEXT("PreviewReference", "Reference Pose"),
+		UsedPose.IsValid() ? LOCTEXT("PreviewPose", "Pose Preview") :
+			GetActiveAnimation() ? LOCTEXT("PreviewAnimation", "Animation Preview") : LOCTEXT("PreviewReference", "Reference Pose"),
 		FText::AsNumber(Source->Data.Faces.Num()), FText::AsNumber(Source->Data.Vertices.Num()),
 		FText::AsNumber(Source->Data.Materials.Num()), FText::AsNumber(Source->Data.Bones.Num()));
 }
@@ -2411,6 +2803,7 @@ void FObjectEditor::ExtendToolbar(FToolBarBuilder& Builder)
 			{
 				SectionBuilder.AddToolBarButton(Action(&FObjectEditor::Build), NAME_None, LOCTEXT("BuildAsset", "Build"),
 					LOCTEXT("BuildTip", "Build a static mesh from unrigged geometry or skeletal assets from a weighted rig."), Icon(TEXT("VoxelAsset.Build")));
+				AddCleanupButton(SectionBuilder, Action(&FObjectEditor::CleanUpBuildOutputs));
 			}
 			break;
 		}
@@ -2574,6 +2967,13 @@ TSharedRef<SDockTab> FObjectEditor::SpawnTab(FName Tab)
 		.SetItemVisibility([this](const FObjectOutlinerItemKey& Item, bool bVisible) { SetOutlinerItemVisibility(Item, bVisible); })
 		.SelectAttachment([this](EObjectOutlinerAttachment Kind, FGuid Id) { SelectRigAttachment(Kind, Id); })
 		.AddAttachment([this](EObjectOutlinerAttachment Kind) { AddRigAttachment(Kind); })
+		.IsPoseUsed([this](FGuid Id) { return UsedPose == Id; })
+		.PoseMenu([this](FMenuBuilder& Menu, FGuid Id)
+		{
+			AssetPoseImport::AddMenuEntries(Menu, UsedPose == Id, !IsRigAttachmentLocked(EObjectOutlinerAttachment::Pose, Id),
+				FSimpleDelegate::CreateSP(this, &FObjectEditor::ToggleUsedPose, Id),
+				FSimpleDelegate::CreateSP(this, &FObjectEditor::ImportPoseFromAnimation, Id));
+		})
 		.RemoveAttachment([this](EObjectOutlinerAttachment Kind, FGuid Id) { RemoveRigAttachment(Kind, Id); });
 	RefreshSourcePanels();
 	if (ActiveAnimation.IsValid())

@@ -82,6 +82,7 @@ public class WHFrameworkEditor : ModuleRules
 				"AdvancedPreviewScene",
 				"ProceduralMeshComponent",
 				"AnimationCore",
+				"AnimationWidgets",
 				"ControlRig",
 				"IKRig",
 				"IKRigEditor",

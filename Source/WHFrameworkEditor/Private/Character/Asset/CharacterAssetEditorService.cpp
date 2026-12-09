@@ -1,5 +1,6 @@
 #include "Character/Asset/CharacterAssetEditorService.h"
 
+#include "Character/Asset/CharacterRetargetCalibration.h"
 #include "Animation/AnimSequence.h"
 #include "Common/Animation/AnimationAuthoring.h"
 #include "Common/Animation/AnimationAuthoringImport.h"
@@ -7,6 +8,7 @@
 #include "Animation/Skeleton.h"
 #include "Animation/AnimCurveMetadata.h"
 #include "Common/Asset/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetNativeBuildCommit.h"
 #include "Common/Asset/AssetAuthoringPreviewScene.h"
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "AssetToolsModule.h"
@@ -14,6 +16,7 @@
 #include "IAssetTools.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Common/Asset/AssetAnimationImportPipeline.h"
+#include "Common/Animation/AssetAnimationReplace.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Character/Asset/CharacterTemplate.h"
 #include "Common/Asset/AssetRigAttachments.h"
@@ -32,6 +35,7 @@
 #include "Rig/IKRigDefinition.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "InterchangeAssetImportData.h"
 #include "InterchangeManager.h"
 #include "InterchangeGenericAssetsPipeline.h"
@@ -43,6 +47,9 @@
 #include "InterchangeResult.h"
 #include "InterchangeSourceData.h"
 #include "InterchangeglTFPipeline.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpression.h"
+#include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Misc/App.h"
@@ -67,8 +74,9 @@
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "String/ParseLines.h"
 #include "UObject/Package.h"
+#include "Voxel/Authoring/VoxelAssetAutoBinding.h"
 #include "Asset/Creator/AssetBuildFiles.h"
-#include "Asset/Creator/AssetBuildCleanup.h"
+#include "Common/Asset/AssetBuildCleanup.h"
 
 namespace CharacterAssetEditing
 {
@@ -341,6 +349,37 @@ namespace CharacterAssetEditing
 			Error = TEXT("The built mesh, skeleton, physics asset and retarget products do not reference each other correctly.");
 			return false;
 		}
+		for (const FCharacterSourceMaterial& Surface : Source.Data.Materials)
+		{
+			if (!Surface.SharedMaterial.IsNull() || Source.MaterialOverrides.Contains(Surface.Name)) continue;
+			const FSkeletalMaterial* Slot = Mesh->GetMaterials().FindByPredicate([&Surface](const FSkeletalMaterial& Candidate)
+			{
+				return Candidate.MaterialSlotName == Surface.Name;
+			});
+			UMaterial* Material = Slot ? Cast<UMaterial>(Slot->MaterialInterface.Get()) : nullptr;
+			const auto HasGeneratedInput = [Material](EMaterialProperty Property)
+			{
+				const FExpressionInput* Input = Material ? Material->GetExpressionInputForProperty(Property) : nullptr;
+				return Input && Input->Expression && Input->Expression->GetOuter() == Material;
+			};
+			if (!HasGeneratedInput(MP_BaseColor) || !HasGeneratedInput(MP_Roughness) || !HasGeneratedInput(MP_Metallic) ||
+				(Source.Data.Textures.IsValidIndex(Surface.NormalTexture) && !HasGeneratedInput(MP_Normal)))
+			{
+				Error = TEXT("Rebuild the character to restore its generated material graph for slot: ") + Surface.Name.ToString();
+				return false;
+			}
+		}
+		if (const FVoxelAssetProduct* WristProduct = Build.FindProduct(Source.Id, TEXT("RetargetWristIKRig")))
+		{
+			const UIKRigDefinition* WristRig = Cast<UIKRigDefinition>(WristProduct->Asset.TryLoad());
+			const UIKRetargeterController* RetargetController = UIKRetargeterController::GetController(Retargeter);
+			if (!WristRig || !RetargetController || WristRig->GetPreviewMesh() != Mesh ||
+				RetargetController->GetTargetIKRigForOp(TEXT("Preserve Wrist Positions")) != WristRig)
+			{
+				Error = TEXT("The built retargeter must use its generated wrist rig.");
+				return false;
+			}
+		}
 		if (const FVoxelAssetProduct* Runtime = Build.FindProduct(Source.Id, TEXT("RuntimeIKRig")))
 		{
 			const UIKRigDefinition* RuntimeRig = Cast<UIKRigDefinition>(Runtime->Asset.TryLoad());
@@ -455,6 +494,8 @@ namespace CharacterAssetEditing
 					(Owner == FCharacterSourceBone::StaticStruct() && Name == TEXT("bLocked")) ||
 					(Owner == FAssetSourceTexture::StaticStruct() && (Name == TEXT("bVisible") || Name == TEXT("Id"))) ||
 					(Owner == FCharacterSourceMaterial::StaticStruct() && Name == TEXT("Id")) ||
+				(Owner == FVoxelAssetSocket::StaticStruct() && (Name == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewAsset) ||
+					Name == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewSocket))) ||
 					FObjectAndNameAsStringProxyArchive::ShouldSkipProperty(Property);
 			}
 		};
@@ -478,6 +519,139 @@ namespace CharacterAssetEditing
 			Entry.Id = Previous ? Previous->Id : FGuid::NewGuid();
 			ReusedIds.Add(Entry.Id);
 		}
+	}
+
+	bool ApplyBlenderFBXMaterials(const TMap<FName, FCharacterBlenderFBXMaterial>& Declarations,
+		const TArray<UMaterialInterface*>& ImportedMaterials, int32 ImportedTextureCount, FCharacterSourceData& Data, FString& Error)
+	{
+		if (Declarations.IsEmpty()) return true;
+		check(ImportedMaterials.Num() == Data.Materials.Num());
+
+		TSet<int32> NativeTextureIndices;
+		for (const FCharacterSourceMaterial& Surface : Data.Materials)
+		{
+			for (const int32 Index : {Surface.BaseColorTexture, Surface.NormalTexture, Surface.MetallicRoughnessTexture,
+				Surface.RoughnessTexture, Surface.MetallicTexture})
+			{
+				NativeTextureIndices.Add(Index);
+			}
+		}
+
+		TMap<int32, int32> LinearTextureIndices;
+		const auto BindMap = [&](FName Slot, FName TextureName, FName PropertyName, FName FactorName, EMaterialProperty Property,
+			UMaterialInterface& Material, int32& TextureIndex, float& Factor)
+		{
+			if (TextureName.IsNone() || TextureIndex != INDEX_NONE)
+			{
+				return true;
+			}
+			const UMaterial* Graph = Cast<UMaterial>(&Material);
+			if (const UMaterialEditorOnlyData* EditorData = Graph ? Graph->GetEditorOnlyData() : nullptr)
+			{
+				const FScalarMaterialInput& Input = Property == MP_Roughness ? EditorData->Roughness : EditorData->Metallic;
+				if (Input.UseConstant)
+				{
+					Factor = Input.Constant;
+					return true;
+				}
+				if (Input.Expression)
+				{
+					if (const UMaterialExpressionConstant* Constant = Cast<UMaterialExpressionConstant>(Input.Expression))
+					{
+						Factor = Constant->R;
+					}
+					return true;
+				}
+			}
+			float NativeFactor = 0.f;
+			if (Material.GetScalarParameterValue(FMaterialParameterInfo(FactorName), NativeFactor, true) ||
+				Material.GetScalarParameterValue(FMaterialParameterInfo(PropertyName), NativeFactor, true))
+			{
+				Factor = NativeFactor;
+				return true;
+			}
+
+			int32 ImportedIndex = INDEX_NONE;
+			for (int32 Index = 0; Index < ImportedTextureCount; ++Index)
+			{
+				if (Data.Textures[Index].Name != TextureName) continue;
+				if (ImportedIndex != INDEX_NONE)
+				{
+					Error = FString::Printf(TEXT("FBX material slot '%s' has an ambiguous fallback texture name '%s'."),
+						*Slot.ToString(), *TextureName.ToString());
+					return false;
+				}
+				ImportedIndex = Index;
+			}
+			if (ImportedIndex == INDEX_NONE)
+			{
+				Error = FString::Printf(TEXT("FBX material slot '%s' has a missing fallback texture '%s'. Use the exact imported texture name."),
+					*Slot.ToString(), *TextureName.ToString());
+				return false;
+			}
+
+			if (const int32* LinearIndex = LinearTextureIndices.Find(ImportedIndex))
+			{
+				TextureIndex = *LinearIndex;
+			}
+			else
+			{
+				TextureIndex = ImportedIndex;
+				const FCharacterSourceTexture& Imported = Data.Textures[ImportedIndex];
+				if (NativeTextureIndices.Contains(ImportedIndex) && (Imported.bSRGB || Imported.Compression != TC_Masks))
+				{
+					// Keep native material bindings and their texture settings intact.
+					FCharacterSourceTexture Linear = Imported;
+					const FString NameStem = TextureName.ToString() + TEXT("_LinearMask");
+					Linear.Name = FName(*NameStem);
+					for (int32 Suffix = 2; Data.Textures.ContainsByPredicate([&Linear](const FCharacterSourceTexture& Texture)
+						{ return Texture.Name == Linear.Name; }); ++Suffix)
+					{
+						Linear.Name = FName(*FString::Printf(TEXT("%s_%d"), *NameStem, Suffix));
+					}
+					TextureIndex = Data.Textures.Add(MoveTemp(Linear));
+				}
+				Data.Textures[TextureIndex].bSRGB = false;
+				Data.Textures[TextureIndex].Compression = TC_Masks;
+				LinearTextureIndices.Add(ImportedIndex, TextureIndex);
+			}
+			Factor = 1.f;
+			return true;
+		};
+
+		TSet<FName> FoundSlots;
+		for (int32 Index = 0; Index < Data.Materials.Num(); ++Index)
+		{
+			FCharacterSourceMaterial& Surface = Data.Materials[Index];
+			const FCharacterBlenderFBXMaterial* Declaration = Declarations.Find(Surface.Name);
+			if (!Declaration) continue;
+			if (FoundSlots.Contains(Surface.Name) || !ImportedMaterials[Index] || !Surface.SharedMaterial.IsNull() ||
+				(Declaration->ShininessExponentTexture.IsNone() && Declaration->ReflectionFactorTexture.IsNone()))
+			{
+				Error = TEXT("An FBX texture fallback requires one embedded material slot and at least one texture: ") +
+					Surface.Name.ToString();
+				return false;
+			}
+			FoundSlots.Add(Surface.Name);
+			if (Surface.MetallicRoughnessTexture != INDEX_NONE) continue;
+			UMaterialInterface& Material = *ImportedMaterials[Index];
+			if (!BindMap(Surface.Name, Declaration->ShininessExponentTexture, TEXT("Roughness"), TEXT("RoughnessFactor"),
+					MP_Roughness, Material, Surface.RoughnessTexture, Surface.Roughness) ||
+				!BindMap(Surface.Name, Declaration->ReflectionFactorTexture, TEXT("Metallic"), TEXT("MetallicFactor"),
+					MP_Metallic, Material, Surface.MetallicTexture, Surface.Metallic))
+			{
+				return false;
+			}
+		}
+		for (const auto& Declaration : Declarations)
+		{
+			if (!FoundSlots.Contains(Declaration.Key))
+			{
+			Error = TEXT("No imported material slot matches the FBX texture fallback: ") + Declaration.Key.ToString();
+				return false;
+			}
+		}
+		return true;
 	}
 
 	bool ReadGLBJson(const FString& Filename, FString& OutJson)
@@ -686,6 +860,7 @@ namespace CharacterAssetEditing
 			}
 			static const FName PoseCheckName(TEXT("LimbCheck"));
 			Clip.bIncludeInBuild = Old ? Old->bIncludeInBuild : Clip.Name != PoseCheckName;
+			Clip.bLocked = Old && Old->bLocked;
 			Result.Add(MoveTemp(Clip));
 		}
 		Result.Sort([](const FAnimationAuthoringClip& Left, const FAnimationAuthoringClip& Right)
@@ -696,7 +871,7 @@ namespace CharacterAssetEditing
 	}
 
 	bool ReadEmbeddedAnimationFile(const UCharacterAsset& Source, const FCharacterSourceData& Rig, USkeleton& Skeleton,
-		FCharacterAnimationFile& File, TArray<FAnimationAuthoringClip>& Clips, TArray<FString>& Warnings, FString& Error)
+		FCharacterAnimationFile& File, TArray<FAnimationAuthoringClip>& Clips, TArray<FString>& Warnings, FString& Error, bool bOnlyTrackedClips = false)
 	{
 		const FString Absolute = FPaths::ConvertRelativePathToFull(File.Filename);
 		if (!FPaths::GetExtension(Absolute).Equals(TEXT("fbx"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Absolute))
@@ -733,6 +908,11 @@ namespace CharacterAssetEditing
 			Error = TEXT("The FBX yielded no animation takes: ") + Absolute;
 			return false;
 		}
+		AssetAnimationReplace::PreserveEmbeddedSourceName(Source.SourceFile, Absolute, Source.Data.Animations, Clips);
+		if (bOnlyTrackedClips)
+		{
+			Clips.RemoveAll([&File](const FAnimationAuthoringClip& Clip) { return !File.Clips.Contains(Clip.Id); });
+		}
 		File.Clips.Reset(Clips.Num());
 		for (const FAnimationAuthoringClip& Clip : Clips)
 		{
@@ -742,7 +922,8 @@ namespace CharacterAssetEditing
 	}
 
 	template <typename SlotType>
-	bool ReadEmbeddedMaterials(const TArray<SlotType>& Slots, const FCharacterImport& Import, FCharacterSourceData& Data, FString& Error)
+	bool ReadEmbeddedMaterials(const TArray<SlotType>& Slots, const FCharacterImport& Import, FCharacterSourceData& Data,
+		TArray<UMaterialInterface*>& ImportedMaterials, FString& Error)
 	{
 		for (const SlotType& Slot : Slots)
 		{
@@ -750,12 +931,13 @@ namespace CharacterAssetEditing
 			{
 				return false;
 			}
+			ImportedMaterials.Add(Slot.MaterialInterface.Get());
 		}
 		return true;
 	}
 
 	bool ReadStaticEmbeddedMeshes(const TArray<UObject*>& Objects, const FCharacterImport& Import, int32 UVChannels,
-		FCharacterSourceData& Data, FString& Error)
+		FCharacterSourceData& Data, TArray<UMaterialInterface*>& ImportedMaterials, FString& Error)
 	{
 		struct FMeshSource
 		{
@@ -801,6 +983,7 @@ namespace CharacterAssetEditing
 				{
 					return false;
 				}
+				ImportedMaterials.Add(Slot.MaterialInterface.Get());
 				FCharacterSourceMaterial& Material = Data.Materials.Last();
 				const FString Name = Material.Name.ToString();
 				int32 Suffix = 2;
@@ -844,14 +1027,6 @@ namespace CharacterAssetEditing
 		{
 			const FName Name = Source.Data.Materials[Index].Name;
 			Slots.Emplace(Materials[Index], Name, Name);
-		}
-		for (const auto& Override : Source.MaterialOverrides)
-		{
-			if (!Source.Data.Materials.ContainsByPredicate([&Override](const FCharacterSourceMaterial& Material) { return Material.Name == Override.Key; }))
-			{
-				Error = TEXT("No imported material slot matches the override: ") + Override.Key.ToString();
-				return false;
-			}
 		}
 		return true;
 	}
@@ -980,6 +1155,22 @@ namespace CharacterAssetEditing
 		UIKRetargeter* Retargeter = NewCharacterBuildObject<UIKRetargeter>(Directory);
 		Created.Add(Retargeter);
 		if (!AssetAuthoringRetarget::ConfigureRetargeter(*Retargeter, *Rig, Source.SourceIKRig, Error)) return false;
+		UIKRetargeterController& Controller = *UIKRetargeterController::GetController(Retargeter);
+		CharacterRetargetCalibration::FHumanoid Humanoid;
+		if (CharacterRetargetCalibration::Resolve(Controller, Mesh, Humanoid))
+		{
+			UIKRigDefinition* WristRig = NewCharacterBuildObject<UIKRigDefinition>(Directory);
+			Created.Add(WristRig);
+			if (!CharacterRetargetCalibration::Configure(Controller, *Rig, *WristRig, Mesh, Humanoid))
+			{
+				Error = TEXT("Cannot configure humanoid retarget calibration.");
+				return false;
+			}
+			FVoxelAssetProduct& WristProduct = Build.Products.AddDefaulted_GetRef();
+			WristProduct.Source = Source.Id;
+			WristProduct.Kind = TEXT("RetargetWristIKRig");
+			WristProduct.Asset = FSoftObjectPath(WristRig);
+		}
 		FVoxelAssetProduct& RetargetProduct = Build.Products.AddDefaulted_GetRef();
 		RetargetProduct.Source = Source.Id;
 		RetargetProduct.Kind = TEXT("Retargeter");
@@ -1098,6 +1289,7 @@ namespace CharacterAssetEditing
 				ObjectTools::DeleteObjectsUnchecked(Created);
 			}
 		};
+		const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 		TArray<FSkeletalMaterial> Materials;
 		TMap<const UObject*, FName> SourceNames;
 		if (!WriteEmbeddedMaterials(Source, Directory, Materials, Created, Error, &SourceNames))
@@ -1237,7 +1429,11 @@ namespace CharacterAssetEditing
 		}
 		RecordRetiredProducts(Source, Build);
 		Build.bSaved = true;
-		bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+		bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
+			[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+			{
+				return ValidatePackages(Candidate.Products, OutValidationError) && ValidateEmbeddedProducts(Source, Candidate, OutValidationError);
+			}, Error);
 		return bComplete;
 	}
 
@@ -1245,7 +1441,7 @@ namespace CharacterAssetEditing
 
 FString FCharacterAssetEditorService::Fingerprint(const UCharacterAsset& Source)
 {
-	FString Content = TEXT("CharacterNativeGraph16") + Source.Id.ToString() + Source.FileHash + CharacterAssetEditing::BuildAssetStem(Source);
+	FString Content = TEXT("CharacterNativeGraph17") + Source.Id.ToString() + Source.FileHash + CharacterAssetEditing::BuildAssetStem(Source);
 	Content += AssetAuthoringRetarget::FingerprintSourceRig(Source.SourceIKRig);
 	const FVoxelAssetThumbnailFraming& Framing = Source.ThumbnailFraming;
 	Content += FString::Printf(TEXT("|%d|%s|%s|%.17g|%.17g|%.17g|"), Framing.bUseCustomBounds,
@@ -1398,6 +1594,7 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 		return false;
 	}
 	FCharacterSourceData Data;
+	TArray<UMaterialInterface*> ImportedMaterials;
 	TArray<FCharacterAnimationFile> Files = Source.AnimationFiles;
 	TArray<UObject*> Textures = Import.Objects.FilterByPredicate([](const UObject* Object) { return Object->IsA<UTexture>(); });
 	Textures.Sort([](const UObject& Left, const UObject& Right) { return Left.GetPathName() < Right.GetPathName(); });
@@ -1408,6 +1605,7 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 			return false;
 		}
 	}
+	const int32 ImportedTextureCount = Data.Textures.Num();
 	const TArray<UObject*> RiggedMeshes = Import.Objects.FilterByPredicate([](UObject* Object) { return Object->IsA<USkeletalMesh>(); });
 	const TArray<UObject*> StaticMeshes = Import.Objects.FilterByPredicate([](UObject* Object) { return Object->IsA<UStaticMesh>(); });
 	if (RiggedMeshes.IsEmpty())
@@ -1417,7 +1615,7 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 			Error = TEXT("The model did not contain any unrigged mesh geometry or a skinned FBX mesh.");
 			return false;
 		}
-		if (!ReadStaticEmbeddedMeshes(StaticMeshes, Import, ImportedUVChannels, Data, Error))
+		if (!ReadStaticEmbeddedMeshes(StaticMeshes, Import, ImportedUVChannels, Data, ImportedMaterials, Error))
 		{
 			return false;
 		}
@@ -1450,7 +1648,8 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 			Error = TEXT("The FBX skeletal mesh has no skeleton.");
 			return false;
 		}
-		if (!AssetMeshSourceGeometry::ReadMesh(*Mesh, Data, Error) || !ReadEmbeddedMaterials(Mesh->GetMaterials(), Import, Data, Error))
+		if (!AssetMeshSourceGeometry::ReadMesh(*Mesh, Data, Error) ||
+			!ReadEmbeddedMaterials(Mesh->GetMaterials(), Import, Data, ImportedMaterials, Error))
 		{
 			return false;
 		}
@@ -1486,12 +1685,13 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 		for (FCharacterAnimationFile& File : Files)
 		{
 			TArray<FAnimationAuthoringClip> FileClips;
-			if (!ReadEmbeddedAnimationFile(Source, Data, *Skeleton, File, FileClips, Warnings, Error))
+			if (!ReadEmbeddedAnimationFile(Source, Data, *Skeleton, File, FileClips, Warnings, Error, true))
 			{
 				return false;
 			}
-			Data.Animations.Append(MoveTemp(FileClips));
+			AssetAnimationReplace::AppendTracked(Data.Animations, MoveTemp(FileClips));
 		}
+		AssetAnimationReplace::PruneUntrackedFiles(Files, Data.Animations);
 	}
 	for (FCharacterSourceMeshPart& Part : Data.Parts)
 	{
@@ -1504,14 +1704,40 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 			Part.bLocked = Previous->bLocked;
 		}
 	}
+	if (bFBX && !ApplyBlenderFBXMaterials(Source.BlenderFBXMaterials, ImportedMaterials, ImportedTextureCount, Data, Error))
+	{
+		return false;
+	}
 	PreserveCharacterSurfaceIds(Data.Textures, Source.Data.Textures);
 	PreserveCharacterSurfaceIds(Data.Materials, Source.Data.Materials);
+	for (const FName Slot : FindUnmatchedMaterialOverrides(Source, Data))
+	{
+		Warnings.Add(FString::Printf(TEXT("Material override '%s' has no matching imported slot. Resolve it in Asset Details before building."),
+			*Slot.ToString()));
+	}
 	Prepared.Data = MoveTemp(Data);
 	Prepared.AnimationFiles = MoveTemp(Files);
 	Prepared.File = IFileManager::Get().ConvertToRelativePath(*Absolute);
 	Prepared.Hash = Hash;
 	Prepared.Warnings = FString::Join(Warnings, TEXT("\n"));
 	return true;
+}
+
+TArray<FName> FCharacterAssetEditorService::FindUnmatchedMaterialOverrides(const UCharacterAsset& Source, const FCharacterSourceData& ImportedData)
+{
+	TArray<FName> UnmatchedSlots;
+	for (const auto& Override : Source.MaterialOverrides)
+	{
+		if (!ImportedData.Materials.ContainsByPredicate([&Override](const FCharacterSourceMaterial& Material)
+		{
+			return Material.Name == Override.Key;
+		}))
+		{
+			UnmatchedSlots.Add(Override.Key);
+		}
+	}
+	UnmatchedSlots.Sort(FNameLexicalLess());
+	return UnmatchedSlots;
 }
 
 bool FCharacterAssetEditorService::ApplyImport(UCharacterAsset& Source, FCharacterPreparedImport&& Prepared, FString& Error)
@@ -1563,7 +1789,6 @@ bool FCharacterAssetEditorService::ImportAnimation(UCharacterAsset& Source, cons
 	{
 		File = Source.AnimationFiles[PreviousIndex];
 	}
-	const TArray<FGuid> Replaced = File.Clips;
 	File.Filename = IFileManager::Get().ConvertToRelativePath(*Absolute);
 	TArray<FAnimationAuthoringClip> Clips;
 	TArray<FString> Warnings;
@@ -1571,18 +1796,15 @@ bool FCharacterAssetEditorService::ImportAnimation(UCharacterAsset& Source, cons
 	{
 		return false;
 	}
+	TSet<FGuid> Replaced;
+	if (!AssetAnimationReplace::Prepare(Source.Data.Animations, Source.AnimationFiles, PreviousIndex,
+		File, Clips, bEdited && !bReplaceEditedInputs, Replaced, Error))
+	{
+		return false;
+	}
 	const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "ImportAnimation", "Import Character Animation"));
 	Source.Modify();
-	Source.Data.Animations.RemoveAll([&Replaced](const FAnimationAuthoringClip& Clip) { return Replaced.Contains(Clip.Id); });
-	Source.Data.Animations.Append(MoveTemp(Clips));
-	if (PreviousIndex == INDEX_NONE)
-	{
-		Source.AnimationFiles.Add(MoveTemp(File));
-	}
-	else
-	{
-		Source.AnimationFiles[PreviousIndex] = MoveTemp(File);
-	}
+	AssetAnimationReplace::Apply(Source.Data.Animations, Source.AnimationFiles, MoveTemp(File), MoveTemp(Clips), Replaced);
 	if (!bEdited)
 	{
 		Source.ImportedDataHash = EmbeddedDataHash(Source.Data);
@@ -1593,13 +1815,14 @@ bool FCharacterAssetEditorService::ImportAnimation(UCharacterAsset& Source, cons
 }
 
 USkeletalMesh* FCharacterAssetEditorService::CreatePreviewMesh(UCharacterAsset& Source, FString& Error, bool bVisiblePartsOnly,
-	TMap<FName, int32>* OutPreviewPartsBySlot)
+	TMap<FName, int32>* OutPreviewPartsBySlot, TMap<FName, int32>* OutPreviewMaterialsBySlot)
 {
 	Error.Reset();
 	if (OutPreviewPartsBySlot)
 	{
 		OutPreviewPartsBySlot->Reset();
 	}
+	if (OutPreviewMaterialsBySlot) OutPreviewMaterialsBySlot->Reset();
 	if (Source.Data.Vertices.IsEmpty())
 	{
 		USkeletalMesh* Legacy = Source.GetSourceMesh();
@@ -1636,6 +1859,7 @@ USkeletalMesh* FCharacterAssetEditorService::CreatePreviewMesh(UCharacterAsset& 
 				PreviewMaterials[SlotIndex].ImportedMaterialSlotName = SlotName;
 				PreviewSlots.Add(Key, SlotIndex);
 				OutPreviewPartsBySlot->Add(SlotName, Face.Part);
+				if (OutPreviewMaterialsBySlot) OutPreviewMaterialsBySlot->Add(SlotName, Face.Material);
 			}
 		}
 		Materials = MoveTemp(PreviewMaterials);
@@ -1670,6 +1894,38 @@ UStaticMesh* FCharacterAssetEditorService::CreatePreviewStaticMesh(UCharacterAss
 void FCharacterAssetEditorService::GetAuthoringBones(const UCharacterAsset& Source, TArray<FAnimationAuthoringBone>& Bones)
 {
 	AssetMeshSourceGeometry::GetAuthoringBones(Source.Data, Bones);
+}
+
+bool FCharacterAssetEditorService::BindUnweightedVertices(FCharacterSourceData& Data, int32& OutCount, FString& Error,
+	const TArray<FGuid>& InfluenceBones)
+{
+	OutCount = 0;
+	TArray<FAnimationAuthoringBone> Bones;
+	AssetMeshSourceGeometry::GetAuthoringBones(Data, Bones);
+	FVoxelAssetAutoBinding Binding;
+	if (!Binding.Initialize(Bones, InfluenceBones, 4, Error))
+	{
+		return false;
+	}
+	TMap<FGuid, int32> Indices;
+	for (int32 Index = 0; Index < Bones.Num(); ++Index)
+	{
+		Indices.Add(Bones[Index].Id, Index);
+	}
+	TArray<FVoxelAssetWeight> Weights;
+	for (FCharacterSourceVertex& Vertex : Data.Vertices)
+	{
+		if (!Vertex.Weights.IsEmpty()) continue;
+		Binding.BindPoint(FVector(Vertex.Position), Weights);
+		for (const FVoxelAssetWeight& Weight : Weights)
+		{
+			FCharacterSourceWeight& Entry = Vertex.Weights.AddDefaulted_GetRef();
+			Entry.Bone = Indices.FindChecked(Weight.Bone);
+			Entry.Weight = Weight.Weight;
+		}
+		++OutCount;
+	}
+	return true;
 }
 
 bool FCharacterAssetEditorService::HasLocalEdits(const UCharacterAsset& Source)
@@ -1722,7 +1978,7 @@ bool FCharacterAssetEditorService::ValidateAuthoringData(UCharacterAsset& Source
 	return ValidateSlots(*Mesh, Source, Error);
 }
 
-bool FCharacterAssetEditorService::CleanupRetired(UCharacterAsset& Source, FString& OutWarning)
+bool FCharacterAssetEditorService::CleanupBuildOutputs(UCharacterAsset& Source, FString& OutWarning)
 {
 	return FAssetBuildCleanup::Cleanup(Source, Source.LastBuild, Source.GetManagedDirectory(), Source.Id,
 		CharacterAssetEditing::LegacyBuildDirectory(Source), OutWarning);
@@ -1744,7 +2000,7 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 	{
 		if (!bSavedBuild) return;
 		FString Warning;
-		if (!CleanupRetired(Source, Warning))
+		if (!CleanupBuildOutputs(Source, Warning))
 		{
 			UE_LOG(LogTemp, Warning, TEXT("Build cleanup for %s: %s"), *Source.GetPathName(), *Warning);
 		}
@@ -1993,7 +2249,11 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 	if (!ValidatePackages(Build.Products, Error)) return false;
 	RecordRetiredProducts(Source, Build);
 	Build.bSaved = true;
-	bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+	bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
+		[](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+		{
+			return ValidatePackages(Candidate.Products, OutValidationError);
+		}, Error);
 	bSavedBuild = bComplete;
 	return bComplete;
 }
@@ -2023,3 +2283,99 @@ bool FCharacterAssetEditorService::ValidateSource(UObject& Object, FAssetCreatio
 	State.Hash = Source->LastBuild.SourceHash;
 	return true;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionTextureSample.h"
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterBlenderFBXMaterialsTest, "WHFramework.Character.Asset.BlenderFBXPBRMaterialSlots",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCharacterBlenderFBXMaterialsTest::RunTest(const FString& Parameters)
+{
+	UMaterial* LegacyMaterial = NewObject<UMaterial>();
+	UMaterial* NativeMaterial = NewObject<UMaterial>();
+	NativeMaterial->GetEditorOnlyData()->Roughness.UseConstant = true;
+	NativeMaterial->GetEditorOnlyData()->Roughness.Constant = 0.25f;
+	const TArray<UMaterialInterface*> ImportedMaterials{LegacyMaterial, LegacyMaterial, NativeMaterial, LegacyMaterial};
+	FCharacterSourceData Data;
+	for (const FName Name : {FName(TEXT("MaskA")), FName(TEXT("MaskB")), FName(TEXT("Packed"))})
+	{
+		FCharacterSourceTexture& Texture = Data.Textures.AddDefaulted_GetRef();
+		Texture.Name = Name;
+		Texture.Width = Texture.Height = 1;
+		Texture.Format = TSF_BGRA8;
+		Texture.Pixels = {64, 128, 192, 255};
+	}
+	for (const FName Name : {FName(TEXT("Declared")), FName(TEXT("OrdinaryPhong")), FName(TEXT("Native")), FName(TEXT("Packed"))})
+	{
+		Data.Materials.AddDefaulted_GetRef().Name = Name;
+	}
+	Data.Materials[2].MetallicTexture = 1;
+	Data.Materials[3].MetallicRoughnessTexture = 2;
+
+	FString Error;
+	TestTrue(TEXT("An empty declaration leaves the FBX alone"),
+		CharacterAssetEditing::ApplyBlenderFBXMaterials({}, ImportedMaterials, 3, Data, Error));
+	TestEqual(TEXT("No roughness texture from Phong alone"), Data.Materials[0].RoughnessTexture, INDEX_NONE);
+	TestTrue(TEXT("No change to color space without a declaration"), Data.Textures[0].bSRGB);
+
+	const FCharacterBlenderFBXMaterial SplitMaps{TEXT("MaskA"), TEXT("MaskB")};
+	const TMap<FName, FCharacterBlenderFBXMaterial> Declarations{
+		{TEXT("Declared"), SplitMaps}, {TEXT("Native"), SplitMaps}, {TEXT("Packed"), SplitMaps}};
+	if (!TestTrue(TEXT("Bind only the declared FBX slot"),
+		CharacterAssetEditing::ApplyBlenderFBXMaterials(Declarations, ImportedMaterials, 3, Data, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	TestEqual(TEXT("Use the explicitly declared roughness texture"), Data.Materials[0].RoughnessTexture, 0);
+	TestEqual(TEXT("Preserve native roughness constant"), Data.Materials[2].Roughness, 0.25f);
+	TestEqual(TEXT("Preserve native roughness without a texture"), Data.Materials[2].RoughnessTexture, INDEX_NONE);
+	TestEqual(TEXT("Native metallic map wins"), Data.Materials[2].MetallicTexture, 1);
+	TestEqual(TEXT("Packed PBR map wins"), Data.Materials[3].MetallicRoughnessTexture, 2);
+	TestEqual(TEXT("Mapped roughness is multiplied by one"), Data.Materials[0].Roughness, 1.f);
+	TestEqual(TEXT("Mapped metallic is multiplied by one"), Data.Materials[0].Metallic, 1.f);
+	TestEqual(TEXT("Undeclared Phong metallic stays constant"), Data.Materials[1].MetallicTexture, INDEX_NONE);
+	TestTrue(TEXT("Do not change a texture used by native PBR"), Data.Textures[1].bSRGB);
+	TestFalse(TEXT("Declared roughness is linear"), Data.Textures[0].bSRGB);
+	const int32 MetallicIndex = Data.Materials[0].MetallicTexture;
+	if (!TestTrue(TEXT("Declared metallic gets a linear copy"), MetallicIndex != 1 && Data.Textures.IsValidIndex(MetallicIndex)))
+	{
+		return false;
+	}
+	TestFalse(TEXT("Declared metallic is linear"), Data.Textures[MetallicIndex].bSRGB);
+	TestEqual(TEXT("Declared metallic uses mask compression"), Data.Textures[MetallicIndex].Compression.GetValue(), TC_Masks);
+
+	TArray<UMaterialInterface*> BuiltMaterials;
+	TArray<UObject*> Created;
+	if (!TestTrue(TEXT("Generate the materials through the normal writer"),
+		AssetMeshSourceMaterials::Write(Data, {}, FString(), BuiltMaterials, Created, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	const auto CheckChannel = [this, &BuiltMaterials, &Created](int32 Slot, EMaterialProperty Property, int32 TextureIndex, int32 OutputIndex)
+	{
+		UMaterial* Material = CastChecked<UMaterial>(BuiltMaterials[Slot]);
+		const FExpressionInput* Input = Material->GetExpressionInputForProperty(Property);
+		const UMaterialExpressionMultiply* Multiply = Input ? Cast<UMaterialExpressionMultiply>(Input->Expression) : nullptr;
+		const UMaterialExpressionTextureSample* Sample = Multiply ? Cast<UMaterialExpressionTextureSample>(Multiply->B.Expression) : nullptr;
+		return TestTrue(TEXT("Generated material uses the declared texture channel"),
+			Sample && Sample->Texture.Get() == Created[TextureIndex] && Multiply->B.OutputIndex == OutputIndex);
+	};
+	CheckChannel(0, MP_Roughness, 0, 1);
+	CheckChannel(0, MP_Metallic, MetallicIndex, 1);
+	CheckChannel(3, MP_Roughness, 2, 2);
+	CheckChannel(3, MP_Metallic, 2, 3);
+	const UMaterialExpression* PhongMetallic = CastChecked<UMaterial>(BuiltMaterials[1])->GetExpressionInputForProperty(MP_Metallic)->Expression;
+	TestTrue(TEXT("The undeclared material still builds a metallic constant"), PhongMetallic && PhongMetallic->IsA<UMaterialExpressionConstant>());
+
+	Data.Materials[0].RoughnessTexture = INDEX_NONE;
+	const TMap<FName, FCharacterBlenderFBXMaterial> InvalidDeclaration{{TEXT("Declared"), {TEXT("Unknown"), NAME_None}}};
+	TestFalse(TEXT("An unknown declared name fails instead of falling back to a guess"),
+		CharacterAssetEditing::ApplyBlenderFBXMaterials(InvalidDeclaration, ImportedMaterials, 3, Data, Error));
+	return true;
+}
+#endif

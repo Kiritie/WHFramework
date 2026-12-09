@@ -262,6 +262,7 @@ private:
 	static bool CommitStagedPresentation(UVoxelAsset& InAsset, const FGuid& InExpectedRevision, const FVoxelAssetData& InCandidate,
 		const FVoxelAssetPresentationEdit& InEdit, const FText& InLabel, FString& OutError);
 	static bool SetPartVisibility(UVoxelAsset& Asset, const FGuid& PartId, bool bVisible, const FText& Label);
+	static bool CommitSocketDetails(UVoxelAsset& Asset, const FVoxelAssetSocket& Edited, const FText& Label, FString& Error);
 	static bool RenameMesh(UVoxelAsset& Asset, const FGuid& Id, FName Name, bool bCommit, const FText& Label, FText& Error);
 	static bool Apply(FVoxelAssetData& InOutData, const FVoxelAssetEdit& InEdit, bool bInAllowUnlock, FString& OutError, const TAtomic<bool>* InCancel);
 	static bool EditCells(FVoxelAssetData& InOutData, const FVoxelAssetEdit& InEdit, FString& OutError, const TAtomic<bool>* InCancel);

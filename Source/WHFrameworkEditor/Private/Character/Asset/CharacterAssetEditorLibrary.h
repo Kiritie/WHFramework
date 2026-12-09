@@ -4,6 +4,7 @@
 #include "CharacterAssetEditorLibrary.generated.h"
 
 class UCharacterAsset;
+class UCharacterTemplate;
 
 UENUM(BlueprintType)
 enum class ECharacterMeshEditTool : uint8
@@ -29,6 +30,21 @@ struct FCharacterBonePlacement
 	FTransform LocalTransform = FTransform::Identity;
 };
 
+USTRUCT(BlueprintType)
+struct FCharacterSourceSocketInfo
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category="Character Editor")
+	FName Name;
+
+	UPROPERTY(BlueprintReadOnly, Category="Character Editor")
+	FName Bone;
+
+	UPROPERTY(BlueprintReadOnly, Category="Character Editor")
+	FTransform LocalTransform;
+};
+
 /** Scripting entry points shared with the actions in the character editor. */
 UCLASS()
 class UCharacterAssetEditorLibrary : public UBlueprintFunctionLibrary
@@ -49,13 +65,16 @@ public:
 	static bool PlaceSkeleton(UCharacterAsset* Source, const TArray<FCharacterBonePlacement>& Placements, FString& Report);
 
 	UFUNCTION(BlueprintCallable, Category="Character Editor")
-	static bool SetSourceSocket(UCharacterAsset* Source, FName SocketName, FName BoneName, const FTransform& LocalTransform, FString& Report);
+	static bool SetSourceSocket(UCharacterAsset* Source, FName SocketName, FName BoneName, const FTransform& LocalTransform, FString& Report, FName PreviousSocketName = NAME_None);
+
+	UFUNCTION(BlueprintPure, Category="Character Editor")
+	static void GetSourceSocketLayout(const UCharacterAsset* Source, TArray<FName>& Bones, TArray<FCharacterSourceSocketInfo>& Sockets);
 
 	UFUNCTION(BlueprintCallable, Category="Character Editor")
 	static bool CopySourceRuntimeIK(UCharacterAsset* Source, const UCharacterAsset* Template, FString& Report);
 
 	UFUNCTION(BlueprintCallable, Category="Character Editor")
-	static bool CopyMissingSourceSockets(UCharacterAsset* Source, const UCharacterAsset* Template, FString& Report);
+	static bool SynchronizeTemplateSockets(UCharacterTemplate* Destination, const UCharacterAsset* Source, FString& Report);
 
 	UFUNCTION(BlueprintCallable, Category="Character Editor")
 	static bool BuildCharacter(UCharacterAsset* Source, FString& Report);

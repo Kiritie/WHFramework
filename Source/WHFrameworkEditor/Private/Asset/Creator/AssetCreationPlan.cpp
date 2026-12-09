@@ -1,8 +1,10 @@
 #include "Asset/Creator/AssetCreationPlan.h"
+#include "Algo/AnyOf.h"
 #include "AssetRegistry/ARFilter.h"
 #include "UObject/CoreRedirects.h"
 
 #include "Asset/Creator/AssetCreator.h"
+#include "Asset/Creator/AssetBuildFiles.h"
 #include "Common/Asset/AssetBuild.h"
 #include "Asset/Creator/AssetCreationField.h"
 #include "Asset/Creator/AssetPublicationRecord.h"
@@ -17,6 +19,9 @@
 #include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
 #include "Misc/NamePermissionList.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 #include "Misc/PackageName.h"
 #include "Misc/PackagePath.h"
 #include "Misc/SecureHash.h"
@@ -425,11 +430,102 @@ namespace AssetCreation
 		return SavePublicationRecord(Record, Records, OutError) && SavePublicationCatalog(Records, OutError);
 	}
 
+	bool RetireMigratedSourceRequests(const FAssetCreationTemplate& Template, const FAssetCreationRequest& Request, FString& OutError)
+	{
+		UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+		if (!Catalog || !Template.CanMigrateSource) return true;
+
+		TArray<FAssetCreationRequest> Remaining = Catalog->SourceRequests;
+		if (Remaining.RemoveAll([&](const FAssetCreationRequest& Draft)
+		{
+			return Draft.Source != Request.Source && Draft.Template == Request.Template && Draft.Target == Request.Target &&
+				(!Draft.PublicationId.IsValid() || Draft.PublicationId == Request.PublicationId) &&
+				Template.CanMigrateSource(Draft, Request);
+		}) == 0)
+		{
+			return true;
+		}
+
+		const bool bWasDirty = Catalog->GetOutermost()->IsDirty();
+		Swap(Catalog->SourceRequests, Remaining);
+		if (FVoxelEditorAssetIO::Save(Catalog, OutError)) return true;
+		Swap(Catalog->SourceRequests, Remaining);
+		Catalog->GetOutermost()->SetDirtyFlag(bWasDirty);
+		return false;
+	}
 
 	bool Fail(FString& OutError, const FString& Message)
 	{
 		OutError = Message;
 		return false;
+	}
+
+	bool HasPublicationAsset(const FSoftObjectPath& Path)
+	{
+		return !Path.IsNull() && (Path.ResolveObject() || FPackageName::DoesPackageExist(Path.GetLongPackageName()) ||
+			PublicationRegistry().GetAssetByObjectPath(Path).IsValid());
+	}
+
+	bool PlanOrphanedSourceRequests(const FSoftObjectPath& Source, TSet<FName> PendingTemplates,
+		const TArray<FAssetCreationRequest>& Requests, const TMap<FGuid, UAssetPublicationRecord*>& Records,
+		TArray<int32>& OutIndices, FString& OutError)
+	{
+		for (const auto& Entry : Records)
+		{
+			const FAssetCreationRequest& Active = Entry.Value->Request;
+			const bool bUsedBySlot = Algo::AnyOf(Active.Slots, [&Source](const TPair<FName, FAssetCreationSlot>& Slot)
+			{
+				return CanonicalReference(Slot.Value.Source) == Source || CanonicalReference(Slot.Value.Product) == Source;
+			});
+			const auto IsSource = [&Source](const TSoftObjectPtr<UObject>& Output)
+			{
+				return CanonicalReference(Output.ToSoftObjectPath()) == Source;
+			};
+			if (CanonicalReference(Active.Source) == Source || CanonicalReference(Active.Target) == Source || bUsedBySlot ||
+				Algo::AnyOf(Entry.Value->Outputs, IsSource) || Algo::AnyOf(Entry.Value->OwnedOutputs, IsSource))
+			{
+				return Fail(OutError, TEXT("The source is still referenced by publication: ") + Entry.Key.ToString());
+			}
+		}
+
+		TSet<FName> SelectedTemplates;
+		for (int32 Index = 0; Index < Requests.Num(); ++Index)
+		{
+			const FAssetCreationRequest& Draft = Requests[Index];
+			if (Draft.Source != Source) continue;
+			if (!PendingTemplates.Remove(Draft.Template))
+			{
+				if (SelectedTemplates.Contains(Draft.Template))
+				{
+					return Fail(OutError, TEXT("Duplicate source configuration for template: ") + Draft.Template.ToString());
+				}
+				continue;
+			}
+			const FSoftObjectPath Target = CanonicalReference(Draft.Target);
+			if (Records.Contains(Draft.PublicationId) || (!Draft.Target.IsNull() &&
+				(!FPackageName::IsValidObjectPath(Draft.Target.ToString()) || HasPublicationAsset(Target))))
+			{
+				return Fail(OutError, TEXT("The source configuration still has a live publication or target: ") + Draft.Template.ToString());
+			}
+			for (const auto& Entry : Records)
+			{
+				const FAssetCreationRequest& Active = Entry.Value->Request;
+				if ((Draft.RequestId.IsValid() && Draft.RequestId == Active.RequestId) ||
+					(!Target.IsNull() && Target == CanonicalReference(Active.Target)))
+				{
+					return Fail(OutError, TEXT("The source configuration still matches publication: ") + Entry.Key.ToString());
+				}
+			}
+			SelectedTemplates.Add(Draft.Template);
+			OutIndices.Add(Index);
+		}
+		if (!PendingTemplates.IsEmpty())
+		{
+			TArray<FName> Missing = PendingTemplates.Array();
+			Missing.Sort(FNameLexicalLess());
+			return Fail(OutError, TEXT("No source configuration for template: ") + Missing[0].ToString());
+		}
+		return true;
 	}
 
 	// Read the package file into a separate linker namespace; cached editor objects cannot satisfy this check.
@@ -666,6 +762,17 @@ bool FAssetCreationPlan::IsBuildSource(const UClass* InClass)
 	return AssetCreation::FindSource(InClass) != nullptr;
 }
 
+bool FAssetCreationPlan::CleanUpSourceBuild(UObject& Source, FString& OutWarning)
+{
+	const FAssetCreationSource* Adapter = AssetCreation::FindSource(Source.GetClass());
+	if (!Adapter || !Adapter->CleanupBuildOutputs)
+	{
+		OutWarning = TEXT("This asset has no build product cleanup handler.");
+		return false;
+	}
+	return Adapter->CleanupBuildOutputs(Source, OutWarning);
+}
+
 bool FAssetCreationPlan::HasSourcePublication(const FSoftObjectPath& InSource)
 {
 	const UAssetPublicationCatalog* Catalog = AssetCreation::GetPublicationCatalog();
@@ -726,6 +833,137 @@ bool FAssetCreationPlan::SaveSourceRequests(const TArray<FAssetCreationRequest>&
 	Catalog->SourceRequests = MoveTemp(Previous);
 	Catalog->GetOutermost()->SetDirtyFlag(bWasDirty);
 	return false;
+}
+
+bool FAssetCreationPlan::RetireOrphanedSourceRequests(const FSoftObjectPath& InSource, const TArray<FName>& InTemplates, bool bExecute,
+	const FString& ExpectedPreflightHash, FString& OutPreflightHash, TArray<FAssetCreationRequest>& OutRequests, FString& OutError)
+{
+	using namespace AssetCreation;
+	OutError.Reset();
+	OutPreflightHash.Reset();
+	OutRequests.Reset();
+	if (!IsInGameThread() || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
+	{
+		return Fail(OutError, TEXT("Retire source configurations from the editor outside PIE."));
+	}
+	if (!FPackageName::IsValidObjectPath(InSource.ToString()) || !InSource.GetSubPathString().IsEmpty())
+	{
+		return Fail(OutError, TEXT("Specify the deleted source's exact top-level object path."));
+	}
+	TSet<FName> TemplatesToRetire;
+	for (const FName Template : InTemplates) TemplatesToRetire.Add(Template);
+	if (TemplatesToRetire.IsEmpty() || TemplatesToRetire.Contains(NAME_None) || TemplatesToRetire.Num() != InTemplates.Num())
+	{
+		return Fail(OutError, TEXT("Specify unique template names explicitly."));
+	}
+
+	IAssetRegistry& Registry = PublicationRegistry();
+	if (Registry.IsLoadingAssets())
+	{
+		return Fail(OutError, TEXT("Wait for the Asset Registry scan to complete before retiring source configurations."));
+	}
+	Registry.ScanPathsSynchronous({PublicationRoot, FPackageName::GetLongPackagePath(InSource.GetLongPackageName())}, true);
+	if (CanonicalReference(InSource) != InSource || HasPublicationAsset(InSource))
+	{
+		return Fail(OutError, TEXT("The source path still resolves to an asset or redirector: ") + InSource.ToString());
+	}
+	UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+	if (!Catalog || Catalog->GetOutermost()->IsDirty())
+	{
+		return Fail(OutError, TEXT("A saved, unmodified publication catalog is required."));
+	}
+	const FString CatalogHash = FAssetBuildFiles::PackageHash(CatalogPackage);
+	if (CatalogHash.IsEmpty())
+	{
+		return Fail(OutError, TEXT("The saved publication catalog could not be fingerprinted."));
+	}
+	const auto CatalogMatchesDisk = [Catalog]()
+	{
+		FPackageReadback Disk({CatalogPackage});
+		const UAssetPublicationCatalog* Saved = Cast<UAssetPublicationCatalog>(Disk.Read(CatalogPackage));
+		if (!Saved || Saved->Records != Catalog->Records || Saved->SourceRequests.Num() != Catalog->SourceRequests.Num()) return false;
+		for (int32 Index = 0; Index < Saved->SourceRequests.Num(); ++Index)
+		{
+			if (!FAssetCreationRequest::StaticStruct()->CompareScriptStruct(&Saved->SourceRequests[Index], &Catalog->SourceRequests[Index], 0))
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!CatalogMatchesDisk())
+	{
+		return Fail(OutError, TEXT("The loaded publication catalog does not match its saved package."));
+	}
+	TMap<FGuid, UAssetPublicationRecord*> Records;
+	// LoadPublicationAssets can create a missing catalog. Preflight must stay read-only.
+	if (!FindPublicationAssets(Records, OutError)) return false;
+	TSet<FSoftObjectPath> IndexedRecords;
+	for (const auto& Entry : Records)
+	{
+		if (Entry.Value->GetOutermost()->IsDirty())
+		{
+			return Fail(OutError, TEXT("An active publication record has unsaved changes: ") + Entry.Value->GetPathName());
+		}
+		IndexedRecords.Add(FSoftObjectPath(Entry.Value));
+	}
+	for (const TSoftObjectPtr<UAssetPublicationRecord>& Reference : Catalog->Records)
+	{
+		const FSoftObjectPath Path = CanonicalReference(Reference.ToSoftObjectPath());
+		if (!IndexedRecords.Contains(Path) && HasPublicationAsset(Path))
+		{
+			return Fail(OutError, TEXT("The catalog references an unverified publication record: ") + Path.ToString());
+		}
+	}
+
+	TArray<int32> Indices;
+	if (!PlanOrphanedSourceRequests(InSource, MoveTemp(TemplatesToRetire), Catalog->SourceRequests, Records, Indices, OutError))
+	{
+		return false;
+	}
+	TSharedRef<FJsonObject> Preflight = MakeShared<FJsonObject>();
+	Preflight->SetStringField(TEXT("catalogHash"), CatalogHash);
+	Preflight->SetStringField(TEXT("source"), InSource.ToString());
+	TArray<TSharedPtr<FJsonValue>> TemplateNames;
+	for (const int32 Index : Indices)
+	{
+		TemplateNames.Add(MakeShared<FJsonValueString>(Catalog->SourceRequests[Index].Template.ToString()));
+	}
+	Preflight->SetArrayField(TEXT("templates"), MoveTemp(TemplateNames));
+	const FTCHARToUTF8 PreflightBytes(*Json(Preflight));
+	OutPreflightHash = FSHA1::HashBuffer(PreflightBytes.Get(), PreflightBytes.Length()).ToString();
+	if (bExecute && (ExpectedPreflightHash != OutPreflightHash || CatalogHash != FAssetBuildFiles::PackageHash(CatalogPackage) ||
+		Catalog->GetOutermost()->IsDirty()))
+	{
+		return Fail(OutError, TEXT("The retirement requires a matching preflight for this catalog, source and template selection."));
+	}
+	for (const int32 Index : Indices) OutRequests.Add(Catalog->SourceRequests[Index]);
+	if (!bExecute) return true;
+
+	const TArray<FAssetCreationRequest> Before = Catalog->SourceRequests;
+	for (int32 Index = Indices.Num() - 1; Index >= 0; --Index)
+	{
+		Catalog->SourceRequests.RemoveAt(Indices[Index], 1, EAllowShrinking::No);
+	}
+	if (!SaveOutput(*Catalog, OutError))
+	{
+		Catalog->SourceRequests = Before;
+		Catalog->GetOutermost()->SetDirtyFlag(false);
+		return false;
+	}
+	if (!CatalogMatchesDisk())
+	{
+		Catalog->SourceRequests = Before;
+		FString RestoreError;
+		if (!SaveOutput(*Catalog, RestoreError) || !CatalogMatchesDisk())
+		{
+			return Fail(OutError, TEXT("The retirement could not be verified and the catalog could not be restored. ") + RestoreError);
+		}
+		return Fail(OutError, TEXT("The retirement could not be verified. The original catalog was restored."));
+	}
+	const FString Filename = FPackageName::LongPackageNameToFilename(CatalogPackage, FPackageName::GetAssetPackageExtension());
+	Registry.ScanModifiedAssetFiles({Filename});
+	return true;
 }
 
 TArray<FVoxelAssetProduct> FAssetCreationPlan::GetSlotProducts(const UObject& Source, const TArray<FName>& Kinds)
@@ -887,8 +1125,11 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 			if (!ExistingId.IsValid() || ExistingId != InRequest.PublicationId)
 				return Fail(OutError, TEXT("The publication GUID does not match the selected target."));
 			if (Stored.Template != InRequest.Template || Stored.Name != InRequest.Name ||
-				Stored.RelativePath != InRequest.RelativePath || Stored.Source != InRequest.Source)
-				return Fail(OutError, TEXT("The template, asset name, relative path and source cannot change when republishing."));
+				Stored.RelativePath != InRequest.RelativePath)
+				return Fail(OutError, TEXT("The template, asset name and relative path cannot change when republishing."));
+			if (Stored.Source != InRequest.Source &&
+				(!Template->CanMigrateSource || !Template->CanMigrateSource(Stored, InRequest)))
+				return Fail(OutError, TEXT("The source cannot change without a verified publication migration."));
 		}
 		OutPlan.Package = Existing->GetOutermost()->GetName();
 		if (!Pending.IsEmpty() && Pending != OutPlan.Request.RequestId.ToString())
@@ -1530,11 +1771,15 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	FAssetCreator::RefreshReferences();
 	OutResult = (bCompleted ? TEXT("Reused ") : TEXT("Saved ")) + Target->GetPathName();
 	if (!OutputCleanupWarning.IsEmpty()) OutResult += TEXT("; ") + OutputCleanupWarning;
+	FString DraftCleanupWarning;
+	if (!RetireMigratedSourceRequests(*Template, Request, DraftCleanupWarning))
+	{
+		OutResult += TEXT("; could not retire the previous source settings: ") + DraftCleanupWarning;
+	}
 	if (UObject* Source = Request.Source.ResolveObject())
 	{
-		const FAssetCreationSource* Adapter = FindSource(Source->GetClass());
 		FString CleanupWarning;
-		if (Adapter && Adapter->Cleanup && !Adapter->Cleanup(*Source, CleanupWarning))
+		if (IsBuildSource(Source->GetClass()) && !CleanUpSourceBuild(*Source, CleanupWarning))
 		{
 			OutResult += TEXT("; ") + CleanupWarning;
 		}
@@ -2163,3 +2408,71 @@ FString FAssetCreationPlan::RunBatch(const FString& InJson, bool bExecute, bool*
 	return FString::Join(Reports, TEXT("\n"));
 }
 
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FOrphanedPublicationSourceSettingsTest, "WHFramework.Asset.Creator.OrphanedSourceSettings",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FOrphanedPublicationSourceSettingsTest::RunTest(const FString& Parameters)
+{
+	const FSoftObjectPath Source(TEXT("/Game/Automation/RetiredSource.Asset"));
+	const FSoftObjectPath OtherSource(TEXT("/Game/Automation/OtherSource.Asset"));
+	const FName Raw(TEXT("Raw"));
+	const FName Character(TEXT("Character"));
+	TArray<FAssetCreationRequest> Drafts;
+	for (const FName Template : {Raw, Character, FName(TEXT("Unselected"))})
+	{
+		FAssetCreationRequest& Draft = Drafts.AddDefaulted_GetRef();
+		Draft.Source = Source;
+		Draft.Template = Template;
+	}
+	FAssetCreationRequest& OtherDraft = Drafts.AddDefaulted_GetRef();
+	OtherDraft.Source = OtherSource;
+	OtherDraft.Template = Raw;
+
+	TMap<FGuid, UAssetPublicationRecord*> Records;
+	TArray<int32> Indices;
+	FString Error;
+	const auto Plan = [&]()
+	{
+		Indices.Reset();
+		Error.Reset();
+		return AssetCreation::PlanOrphanedSourceRequests(Source, {Raw, Character}, Drafts, Records, Indices, Error);
+	};
+	TestTrue(TEXT("Select exactly the two retired source configurations"), Plan());
+	const TArray<int32> Expected{0, 1};
+	TestTrue(TEXT("Keep other templates and the other source's Raw settings"), Indices == Expected);
+
+	UAssetPublicationRecord* Record = NewObject<UAssetPublicationRecord>();
+	Record->Request.PublicationId = FGuid::NewGuid();
+	Record->Request.Source = Source;
+	Records.Add(Record->Request.PublicationId, Record);
+	TestFalse(TEXT("A publication using the source blocks retirement even under another template"), Plan());
+	Record->Request.Source = OtherSource;
+	Record->Request.Slots.FindOrAdd(TEXT("Body")).Source = Source;
+	TestFalse(TEXT("A live publication using the retired source in a slot blocks retirement"), Plan());
+	Record->Request.Slots.Reset();
+	Drafts[0].PublicationId = Record->Request.PublicationId;
+	TestFalse(TEXT("A live publication ID blocks a selected configuration"), Plan());
+	Drafts[0].PublicationId.Invalidate();
+	Record->Outputs.Add(TSoftObjectPtr<UObject>(Source));
+	TestFalse(TEXT("A live publication output still referring to the source blocks retirement"), Plan());
+	Records.Reset();
+
+	const FString TargetPackage = TEXT("/Game/Automation/AssetCreator/") / FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	UPackage* TargetOuter = CreatePackage(*TargetPackage);
+	UObject* LoadedTarget = NewObject<UAssetPublicationCatalog>(TargetOuter, TEXT("ExistingTarget"), RF_Transient);
+	Drafts[0].Target = FSoftObjectPath(LoadedTarget);
+	TestTrue(TEXT("The target is discoverable without a saved package"),
+		FPackageName::IsValidObjectPath(Drafts[0].Target.ToString()) && Drafts[0].Target.ResolveObject() == LoadedTarget);
+	TestFalse(TEXT("A loaded target blocks retirement even without a publication record"), Plan());
+	Drafts[0].Target.Reset();
+
+	const FAssetCreationRequest Duplicate = Drafts[0];
+	Drafts.Add(Duplicate);
+	TestFalse(TEXT("Duplicate matching settings make the selection ambiguous"), Plan());
+	Drafts.Pop(EAllowShrinking::No);
+	Drafts.RemoveAt(1);
+	TestFalse(TEXT("A missing template prevents partial cleanup of the other template"), Plan());
+	return true;
+}
+#endif

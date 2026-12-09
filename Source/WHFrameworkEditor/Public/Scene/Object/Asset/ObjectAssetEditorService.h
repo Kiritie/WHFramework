@@ -29,10 +29,10 @@ public:
 	static bool HasLocalEdits(const UObjectAsset& Source);
 	static bool ImportAnimation(UObjectAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs = false);
 	static bool Build(UObjectAsset& Source, FString& Error);
-	static bool CleanupRetired(UObjectAsset& Source, FString& OutWarning);
+	static bool CleanupBuildOutputs(UObjectAsset& Source, FString& OutWarning);
 	static bool ValidateAuthoringData(UObjectAsset& Source, FString& Error);
 	static USkeletalMesh* CreatePreviewMesh(UObjectAsset& Source, FString& Error, bool bVisiblePartsOnly = false,
-		TMap<FName, int32>* OutPreviewPartsBySlot = nullptr);
+		TMap<FName, int32>* OutPreviewPartsBySlot = nullptr, TMap<FName, int32>* OutPreviewMaterialsBySlot = nullptr);
 	static UStaticMesh* CreatePreviewStaticMesh(UObjectAsset& Source, FString& Error, bool bVisiblePartsOnly = false,
 		int32 SoloPart = INDEX_NONE, const UStaticMesh* MaterialSource = nullptr);
 	static UStaticMesh* CreateDraftStaticMesh(const UObjectAsset& Source, const UStaticMesh& Preview, const FAssetMeshLODSettings& LOD,

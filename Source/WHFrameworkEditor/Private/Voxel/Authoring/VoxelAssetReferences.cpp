@@ -95,7 +95,8 @@ namespace
 				}
 			}
 			Builder.HideCategory(TEXT("Design Images"));
-			Builder.EditCategory(TEXT("Icon"), LOCTEXT("Icon", "Icon"), ECategoryPriority::Important);
+			IDetailCategoryBuilder& Icon = Builder.EditCategory(TEXT("Icon"), LOCTEXT("Icon", "Icon"), ECategoryPriority::Important);
+			SAssetAuthoringDetailsPanel::AddIconFraming(Builder, Icon, Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UVoxelAsset, ThumbnailFraming)));
 			IDetailCategoryBuilder& Build = Builder.EditCategory(TEXT("Build"), LOCTEXT("Build", "Build"), ECategoryPriority::Important);
 			if (!Source->Data.Bones.IsEmpty())
 			{

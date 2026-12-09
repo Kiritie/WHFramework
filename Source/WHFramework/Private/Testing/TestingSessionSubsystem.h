@@ -23,6 +23,7 @@ public:
 
 private:
 	TSharedRef<FJsonObject> MakeResult(bool bSuccess, const FString& Error = FString()) const;
+	TSharedRef<FJsonObject> MakeExpiredSessionResult() const;
 	bool Matches(const APlayerController& Controller, const FGuid& Id) const;
 	bool Write(const FString& Kind, const FString& Operation, const TSharedRef<FJsonObject>& Details) const;
 	bool Close(const FString& Outcome);

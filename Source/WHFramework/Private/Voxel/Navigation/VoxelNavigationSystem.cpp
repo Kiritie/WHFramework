@@ -61,6 +61,11 @@ void UVoxelNavigationSystem::Tick(const float InDeltaSeconds)
 			ENavigationQueryResult::Type Result = Query.Result.Result;
 			if (auto* Data = const_cast<AVoxelNavigationData*>(Cast<AVoxelNavigationData>(Query.NavData.Get())))
 			{
+				if (Data->bWorldCloseRequested)
+				{
+					Data->ReleaseAsyncQuery(Query);
+					continue;
+				}
 				Result = Data->ValidateAsyncResult(Query);
 				Data->ReleaseAsyncQuery(Query);
 			}
@@ -68,6 +73,14 @@ void UVoxelNavigationSystem::Tick(const float InDeltaSeconds)
 		}
 	}
 	if (bCleanupRequested) return;
+	// 基类 FindPathAsync 非虚；在正式派发点撤回关闭中的地形请求。
+	AsyncPathFindingQueries.RemoveAll([](const FAsyncPathFindingQuery& Query)
+	{
+		auto* Data = const_cast<AVoxelNavigationData*>(Cast<AVoxelNavigationData>(Query.NavData.Get()));
+		if (!Data || !Data->bWorldCloseRequested) return false;
+		Data->ReleaseAsyncQuery(Query);
+		return true;
+	});
 	bool bPrepared = true;
 	for (FAsyncPathFindingQuery& Query : AsyncPathFindingQueries)
 	{

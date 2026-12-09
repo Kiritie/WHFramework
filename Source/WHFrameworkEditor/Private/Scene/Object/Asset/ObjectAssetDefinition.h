@@ -52,7 +52,6 @@ class UObjectTemplateFactory : public UFactory
 
 public:
 	UObjectTemplateFactory();
-	virtual bool ConfigureProperties() override;
 	virtual FString GetDefaultNewAssetName() const override;
 	virtual UObject* FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn) override;
 	bool ConfigureFromSource(UObjectAsset& Source);

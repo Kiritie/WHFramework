@@ -3,6 +3,7 @@
 #include "Voxel/Authoring/VoxelAssetCuboids.h"
 
 #include "Common/Animation/AnimationAuthoring.h"
+#include "Common/Asset/AssetRigAttachments.h"
 #include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Containers/StringConv.h"
@@ -563,6 +564,9 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetData, bStaticFoliageWind)) ||
 				(!bHasEmbeddedImages && InProperty->GetOwnerStruct() == FVoxelAssetReference::StaticStruct() &&
 					InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetReference, EmbeddedTexture)) ||
+				(InProperty->GetOwnerStruct() == FVoxelAssetSocket::StaticStruct() &&
+					(InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewAsset) ||
+						InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewSocket))) ||
 				FObjectAndNameAsStringProxyArchive::ShouldSkipProperty(InProperty);
 		}
 
@@ -1271,14 +1275,12 @@ bool FVoxelAssetEditing::Stage(const FVoxelAssetData& InData, const TArray<FVoxe
 
 bool FVoxelAssetEditing::BuildTemplateCandidate(const UVoxelAsset& InAsset, const UVoxelTemplate& InTemplate, const TMap<FName, FLinearColor>& InColors, FVoxelAssetData& OutCandidate, FString& OutError, const TMap<FName, FName>* InPartChoices)
 {
-	const UVoxelAsset* Template = InTemplate.TemplateAsset.LoadSynchronous();
-	if (!Template || Template == &InAsset || Template->GetOutermost()->IsDirty())
+	if (&InTemplate == &InAsset || InTemplate.GetOutermost()->IsDirty())
 	{
-		OutError = TEXT("Choose a saved preset with a different, saved voxel source asset.");
+		OutError = TEXT("Choose a different, saved voxel template.");
 		return false;
 	}
-	FVoxelAssetData Candidate = Template->Data;
-	Candidate.SourceIKRig = InTemplate.SourceIKRig;
+	FVoxelAssetData Candidate = InTemplate.Data;
 	Candidate.Id = InAsset.Data.Id;
 	Candidate.Name = InAsset.Data.Name;
 	InAsset.SetManagedPaths(Candidate);
@@ -1583,6 +1585,23 @@ bool FVoxelAssetEditing::SetPartVisibility(UVoxelAsset& Asset, const FGuid& Part
 	if (!Part || Part->bLocked || Part->bVisible == bVisible) return false;
 	const FVoxelAssetPresentationEdit Edit{EVoxelAssetEdit::SetPart, PartId, GET_MEMBER_NAME_CHECKED(FVoxelAssetPart, bVisible)};
 	CommitPresentationChange(Asset, Edit, {NAME_None, Part->bVisible}, {NAME_None, bVisible}, Label);
+	return true;
+}
+
+bool FVoxelAssetEditing::CommitSocketDetails(UVoxelAsset& Asset, const FVoxelAssetSocket& Edited, const FText& Label, FString& Error)
+{
+	using namespace VoxelAssetEditingPrivate;
+	if (!IsTransformValid(Edited.LocalTransform) ||
+		(Edited.Bone.IsValid() && (!Find(Asset.Data.Bones, Edited.Bone) || Edited.Part.IsValid())) ||
+		(Edited.Part.IsValid() && !Find(Asset.Data.Parts, Edited.Part)))
+	{
+		Error = TEXT("Invalid socket transform or attachment.");
+		return false;
+	}
+	if (AssetRigAttachments::CommitSocketEdit(Asset, Edited, Label))
+	{
+		Asset.PostEditChange();
+	}
 	return true;
 }
 

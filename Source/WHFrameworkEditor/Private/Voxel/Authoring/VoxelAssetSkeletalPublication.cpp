@@ -1,6 +1,6 @@
 #include "Asset/Creator/AssetCreator.h"
 #include "VoxelAssetBuildMeshUpdate.h"
-#include "VoxelAssetBuildProductUpdate.h"
+#include "Common/Asset/AssetBuildProductUpdate.h"
 
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimData/IAnimationDataController.h"
@@ -221,7 +221,7 @@ bool FVoxelAnimationBuildReferenceTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Animation uses the existing preview mesh"), Target->GetPreviewMesh(), ExistingMesh.Get());
 	TStrongObjectPtr<UAnimSequence> NewAnimation(DuplicateObject<UAnimSequence>(Source.Get(), GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass())));
 	if (!TestTrue(TEXT("A new animation fixture exists"), NewAnimation.IsValid())) return false;
-	TestTrue(TEXT("A new animation can bind to existing dependencies"), FVoxelAssetBuildProductUpdate::RebindNew(TEXT("Animation"), *NewAnimation.Get(), References, Error));
+	TestTrue(TEXT("A new animation can bind to existing dependencies"), FAssetBuildProductUpdate::RebindNew(TEXT("Animation"), *NewAnimation.Get(), References, Error));
 	TestEqual(TEXT("The new animation keeps the existing skeleton"), NewAnimation->GetSkeleton(), ExistingSkeleton.Get());
 
 	return true;

@@ -5,6 +5,7 @@
 #include "Common/Animation/AnimationAuthoringTypes.h"
 #include "AssetAuthoringTypes.generated.h"
 
+class UAssetBase;
 class UTexture2D;
 
 USTRUCT()
@@ -26,6 +27,15 @@ struct WHFRAMEWORK_API FVoxelAssetSocket
 
 	UPROPERTY(EditAnywhere, Category = "Socket")
 	FTransform LocalTransform = FTransform::Identity;
+
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(EditAnywhere, Category = "Socket", meta = (DisplayAfter = "LocalTransform",
+		AllowedClasses = "/Script/WHFramework.ObjectAsset,/Script/WHFramework.VoxelAsset", DisplayThumbnail = "false", Untracked))
+	TSoftObjectPtr<UAssetBase> PreviewAsset;
+
+	UPROPERTY(EditAnywhere, Category = "Socket", meta = (DisplayName = "AssetSocket", DisplayAfter = "PreviewAsset"))
+	FName PreviewSocket;
+#endif
 
 	UPROPERTY(EditAnywhere)
 	bool bLocked = false;

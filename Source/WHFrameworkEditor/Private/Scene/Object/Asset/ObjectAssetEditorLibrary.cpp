@@ -2,6 +2,7 @@
 
 #include "Scene/Object/Asset/ObjectAsset.h"
 #include "Scene/Object/Asset/ObjectAssetEditorService.h"
+#include "Scene/Object/ObjectEditor.h"
 #include "Editor.h"
 #include "EditorModeManager.h"
 #include "Engine/SkeletalMesh.h"
@@ -17,6 +18,13 @@ DEFINE_LOG_CATEGORY_STATIC(LogObjectAssetEditor, Log, All);
 
 namespace
 {
+	FObjectEditor* FindOpenObjectEditor(UObjectAsset* Source)
+	{
+		UAssetEditorSubsystem* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
+		IAssetEditorInstance* Instance = Editors ? Editors->FindEditorForAsset(Source, false) : nullptr;
+		return Instance && Instance->GetEditorName() == TEXT("ObjectEditor") ? static_cast<FObjectEditor*>(Instance) : nullptr;
+	}
+
 	bool ObjectReportFailure(bool bSuccess, const FString& Report)
 	{
 		if (!bSuccess) UE_LOG(LogObjectAssetEditor, Warning, TEXT("%s"), *Report);
@@ -77,16 +85,38 @@ bool UObjectAssetEditorLibrary::OpenMeshTool(UObjectAsset* Source, EObjectMeshEd
 
 bool UObjectAssetEditorLibrary::ImportObjectFBX(UObjectAsset* Source, const FString& Filename, FString& Report, bool bReplaceEditedInputs)
 {
-	if (Source) return ObjectReportFailure(FObjectAssetEditorService::Import(*Source, Filename, Report, bReplaceEditedInputs), Report);
-	Report = TEXT("Select an Object Asset.");
-	return false;
+	if (!Source)
+	{
+		Report = TEXT("Select an Object Asset.");
+		return false;
+	}
+	if (!ObjectReportFailure(FObjectAssetEditorService::Import(*Source, Filename, Report, bReplaceEditedInputs), Report))
+	{
+		return false;
+	}
+	if (FObjectEditor* Editor = FindOpenObjectEditor(Source))
+	{
+		Editor->RefreshAfterModelImport(Report);
+	}
+	return true;
 }
 
 bool UObjectAssetEditorLibrary::ImportAnimationFBX(UObjectAsset* Source, const FString& Filename, FString& Report, bool bReplaceEditedInputs)
 {
-	if (Source) return ObjectReportFailure(FObjectAssetEditorService::ImportAnimation(*Source, Filename, Report, bReplaceEditedInputs), Report);
-	Report = TEXT("Select an Object Asset.");
-	return false;
+	if (!Source)
+	{
+		Report = TEXT("Select an Object Asset.");
+		return false;
+	}
+	if (!ObjectReportFailure(FObjectAssetEditorService::ImportAnimation(*Source, Filename, Report, bReplaceEditedInputs), Report))
+	{
+		return false;
+	}
+	if (FObjectEditor* Editor = FindOpenObjectEditor(Source))
+	{
+		Editor->RefreshAfterAnimationImport(Filename, Report, false);
+	}
+	return true;
 }
 
 bool UObjectAssetEditorLibrary::BuildObject(UObjectAsset* Source, FString& Report)

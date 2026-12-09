@@ -7,6 +7,7 @@
 #include "Animation/Skeleton.h"
 #include "Animation/AnimCurveMetadata.h"
 #include "Common/Asset/AssetAuthoringMeshLOD.h"
+#include "Common/Asset/AssetNativeBuildCommit.h"
 #include "Common/Asset/AssetAuthoringPreviewScene.h"
 #include "Asset/Creator/AssetCreationPlan.h"
 #include "AssetToolsModule.h"
@@ -14,6 +15,7 @@
 #include "IAssetTools.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Common/Asset/AssetAnimationImportPipeline.h"
+#include "Common/Animation/AssetAnimationReplace.h"
 #include "Scene/Object/Asset/ObjectAsset.h"
 #include "Scene/Object/Asset/ObjectTemplate.h"
 #include "Common/Asset/AssetRigAttachments.h"
@@ -35,6 +37,7 @@
 #include "Rig/IKRigDefinition.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "InterchangeAssetImportData.h"
 #include "InterchangeManager.h"
 #include "InterchangeGenericAssetsPipeline.h"
@@ -71,7 +74,7 @@
 #include "String/ParseLines.h"
 #include "UObject/Package.h"
 #include "Asset/Creator/AssetBuildFiles.h"
-#include "Asset/Creator/AssetBuildCleanup.h"
+#include "Common/Asset/AssetBuildCleanup.h"
 
 namespace ObjectAssetEditing
 {
@@ -324,6 +327,34 @@ namespace ObjectAssetEditing
 		return true;
 	}
 
+	bool ValidateImportedProducts(const UObjectAsset& Source, const FVoxelAssetBuild& Build, FString& Error)
+	{
+		const FVoxelAssetProduct* MeshProduct = Build.FindProduct(Source.Id, TEXT("SkeletalMesh"));
+		const USkeletalMesh* Mesh = MeshProduct ? Cast<USkeletalMesh>(MeshProduct->Asset.ResolveObject()) : nullptr;
+		const USkeleton* Skeleton = Mesh ? Mesh->GetSkeleton() : nullptr;
+		const FVoxelAssetProduct* SkeletonProduct = Build.FindProduct(Source.Id, TEXT("Skeleton"));
+		if (!Skeleton || (SkeletonProduct && SkeletonProduct->Asset.ResolveObject() != Skeleton))
+		{
+			Error = TEXT("The built object mesh does not use the expected imported skeleton.");
+			return false;
+		}
+		const FString ManagedPrefix = Source.GetManagedDirectory() + TEXT("/");
+		for (const FVoxelAssetProduct& Product : Build.Products)
+		{
+			if (Product.Kind != TEXT("Animation") || !Product.Asset.GetLongPackageName().StartsWith(ManagedPrefix))
+			{
+				continue;
+			}
+			const UAnimSequence* Sequence = Cast<UAnimSequence>(Product.Asset.ResolveObject());
+			if (!Sequence || Sequence->GetSkeleton() != Skeleton)
+			{
+				Error = TEXT("The built object animation uses a different skeleton: ") + Product.Asset.ToString();
+				return false;
+			}
+		}
+		return true;
+	}
+
 	bool ValidateEmbeddedProducts(const UObjectAsset& Source, const FVoxelAssetBuild& Build, FString& Error)
 	{
 		const auto LoadProduct = [&Build](const FGuid& Id, FName Kind) -> UObject*
@@ -468,6 +499,8 @@ namespace ObjectAssetEditing
 					(Owner == FCharacterSourceBone::StaticStruct() && Name == TEXT("bLocked")) ||
 					(Owner == FAssetSourceTexture::StaticStruct() && (Name == TEXT("bVisible") || Name == TEXT("Id"))) ||
 					(Owner == FCharacterSourceMaterial::StaticStruct() && Name == TEXT("Id")) ||
+				(Owner == FVoxelAssetSocket::StaticStruct() && (Name == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewAsset) ||
+					Name == GET_MEMBER_NAME_CHECKED(FVoxelAssetSocket, PreviewSocket))) ||
 					FObjectAndNameAsStringProxyArchive::ShouldSkipProperty(Property);
 			}
 		};
@@ -699,6 +732,7 @@ namespace ObjectAssetEditing
 			}
 			static const FName PoseCheckName(TEXT("LimbCheck"));
 			Clip.bIncludeInBuild = Old ? Old->bIncludeInBuild : Clip.Name != PoseCheckName;
+			Clip.bLocked = Old && Old->bLocked;
 			Result.Add(MoveTemp(Clip));
 		}
 		Result.Sort([](const FAnimationAuthoringClip& Left, const FAnimationAuthoringClip& Right)
@@ -709,7 +743,7 @@ namespace ObjectAssetEditing
 	}
 
 	bool ReadEmbeddedAnimationFile(const UObjectAsset& Source, const FCharacterSourceData& Rig, USkeleton& Skeleton,
-		FObjectAnimationFile& File, TArray<FAnimationAuthoringClip>& Clips, TArray<FString>& Warnings, FString& Error)
+		FObjectAnimationFile& File, TArray<FAnimationAuthoringClip>& Clips, TArray<FString>& Warnings, FString& Error, bool bOnlyTrackedClips = false)
 	{
 		const FString Absolute = FPaths::ConvertRelativePathToFull(File.Filename);
 		if (!FPaths::GetExtension(Absolute).Equals(TEXT("fbx"), ESearchCase::IgnoreCase) || !FPaths::FileExists(Absolute))
@@ -745,6 +779,11 @@ namespace ObjectAssetEditing
 		{
 			Error = TEXT("The FBX yielded no animation takes: ") + Absolute;
 			return false;
+		}
+		AssetAnimationReplace::PreserveEmbeddedSourceName(Source.SourceFile, Absolute, Source.Data.Animations, Clips);
+		if (bOnlyTrackedClips)
+		{
+			Clips.RemoveAll([&File](const FAnimationAuthoringClip& Clip) { return !File.Clips.Contains(Clip.Id); });
 		}
 		File.Clips.Reset(Clips.Num());
 		for (const FAnimationAuthoringClip& Clip : Clips)
@@ -1185,7 +1224,11 @@ namespace ObjectAssetEditing
 		}
 		RecordRetiredProducts(Source, Build);
 		Build.bSaved = true;
-		bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+		bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
+			[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+			{
+				return ValidatePackages(Candidate.Products, OutValidationError) && ValidateEmbeddedProducts(Source, Candidate, OutValidationError);
+			}, Error);
 		return bComplete;
 	}
 
@@ -1222,6 +1265,7 @@ namespace ObjectAssetEditing
 				ObjectTools::DeleteObjectsUnchecked(Created);
 			}
 		};
+		const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 		TArray<FSkeletalMaterial> Materials;
 		TMap<const UObject*, FName> SourceNames;
 		if (!WriteEmbeddedMaterials(Source, Directory, Materials, Created, Error, &SourceNames))
@@ -1361,7 +1405,11 @@ namespace ObjectAssetEditing
 		}
 		RecordRetiredProducts(Source, Build);
 		Build.bSaved = true;
-		bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+		bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
+			[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+			{
+				return ValidatePackages(Candidate.Products, OutValidationError) && ValidateEmbeddedProducts(Source, Candidate, OutValidationError);
+			}, Error);
 		return bComplete;
 	}
 
@@ -1610,12 +1658,13 @@ bool FObjectAssetEditorService::PrepareImport(const UObjectAsset& Source, const 
 		for (FObjectAnimationFile& File : Files)
 		{
 			TArray<FAnimationAuthoringClip> FileClips;
-			if (!ReadEmbeddedAnimationFile(Source, Data, *Skeleton, File, FileClips, Warnings, Error))
+			if (!ReadEmbeddedAnimationFile(Source, Data, *Skeleton, File, FileClips, Warnings, Error, true))
 			{
 				return false;
 			}
-			Data.Animations.Append(MoveTemp(FileClips));
+			AssetAnimationReplace::AppendTracked(Data.Animations, MoveTemp(FileClips));
 		}
+		AssetAnimationReplace::PruneUntrackedFiles(Files, Data.Animations);
 	}
 	for (FCharacterSourceMeshPart& Part : Data.Parts)
 	{
@@ -1687,7 +1736,6 @@ bool FObjectAssetEditorService::ImportAnimation(UObjectAsset& Source, const FStr
 	{
 		File = Source.AnimationFiles[PreviousIndex];
 	}
-	const TArray<FGuid> Replaced = File.Clips;
 	File.Filename = IFileManager::Get().ConvertToRelativePath(*Absolute);
 	TArray<FAnimationAuthoringClip> Clips;
 	TArray<FString> Warnings;
@@ -1695,18 +1743,15 @@ bool FObjectAssetEditorService::ImportAnimation(UObjectAsset& Source, const FStr
 	{
 		return false;
 	}
+	TSet<FGuid> Replaced;
+	if (!AssetAnimationReplace::Prepare(Source.Data.Animations, Source.AnimationFiles, PreviousIndex,
+		File, Clips, bEdited && !bReplaceEditedInputs, Replaced, Error))
+	{
+		return false;
+	}
 	const FScopedTransaction Transaction(NSLOCTEXT("ObjectEditor", "ImportAnimation", "Import Object Animation"));
 	Source.Modify();
-	Source.Data.Animations.RemoveAll([&Replaced](const FAnimationAuthoringClip& Clip) { return Replaced.Contains(Clip.Id); });
-	Source.Data.Animations.Append(MoveTemp(Clips));
-	if (PreviousIndex == INDEX_NONE)
-	{
-		Source.AnimationFiles.Add(MoveTemp(File));
-	}
-	else
-	{
-		Source.AnimationFiles[PreviousIndex] = MoveTemp(File);
-	}
+	AssetAnimationReplace::Apply(Source.Data.Animations, Source.AnimationFiles, MoveTemp(File), MoveTemp(Clips), Replaced);
 	if (!bEdited)
 	{
 		Source.ImportedDataHash = EmbeddedDataHash(Source.Data);
@@ -1717,13 +1762,14 @@ bool FObjectAssetEditorService::ImportAnimation(UObjectAsset& Source, const FStr
 }
 
 USkeletalMesh* FObjectAssetEditorService::CreatePreviewMesh(UObjectAsset& Source, FString& Error, bool bVisiblePartsOnly,
-	TMap<FName, int32>* OutPreviewPartsBySlot)
+	TMap<FName, int32>* OutPreviewPartsBySlot, TMap<FName, int32>* OutPreviewMaterialsBySlot)
 {
 	Error.Reset();
 	if (OutPreviewPartsBySlot)
 	{
 		OutPreviewPartsBySlot->Reset();
 	}
+	if (OutPreviewMaterialsBySlot) OutPreviewMaterialsBySlot->Reset();
 	if (Source.Data.Vertices.IsEmpty())
 	{
 		USkeletalMesh* Legacy = Source.GetSourceMesh();
@@ -1760,6 +1806,7 @@ USkeletalMesh* FObjectAssetEditorService::CreatePreviewMesh(UObjectAsset& Source
 				PreviewMaterials[SlotIndex].ImportedMaterialSlotName = SlotName;
 				PreviewSlots.Add(Key, SlotIndex);
 				OutPreviewPartsBySlot->Add(SlotName, Face.Part);
+				if (OutPreviewMaterialsBySlot) OutPreviewMaterialsBySlot->Add(SlotName, Face.Material);
 			}
 		}
 		Materials = MoveTemp(PreviewMaterials);
@@ -1853,7 +1900,7 @@ bool FObjectAssetEditorService::ValidateAuthoringData(UObjectAsset& Source, FStr
 	return ValidateSlots(*Mesh, Source, Error);
 }
 
-bool FObjectAssetEditorService::CleanupRetired(UObjectAsset& Source, FString& OutWarning)
+bool FObjectAssetEditorService::CleanupBuildOutputs(UObjectAsset& Source, FString& OutWarning)
 {
 	return FAssetBuildCleanup::Cleanup(Source, Source.LastBuild, Source.GetManagedDirectory(), Source.Id,
 		ObjectAssetEditing::LegacyBuildDirectory(Source), OutWarning);
@@ -1875,7 +1922,7 @@ bool FObjectAssetEditorService::Build(UObjectAsset& Source, FString& Error)
 	{
 		if (!bSavedBuild) return;
 		FString Warning;
-		if (!CleanupRetired(Source, Warning))
+		if (!CleanupBuildOutputs(Source, Warning))
 		{
 			UE_LOG(LogTemp, Warning, TEXT("Build cleanup for %s: %s"), *Source.GetPathName(), *Warning);
 		}
@@ -1912,11 +1959,13 @@ bool FObjectAssetEditorService::Build(UObjectAsset& Source, FString& Error)
 	}
 	if (!ValidateSlots(*Mesh, Source, Error)) return false;
 	const FString Hash = Fingerprint(Source);
-	if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error))
+	if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error) &&
+		ValidateImportedProducts(Source, Source.LastBuild, Error))
 	{
 		bSavedBuild = !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
 		return bSavedBuild;
 	}
+	Error.Reset();
 	FVoxelAssetBuild Build;
 	Build.Id = FGuid::NewGuid();
 	Build.SourceId = Source.Id;
@@ -2121,10 +2170,14 @@ bool FObjectAssetEditorService::Build(UObjectAsset& Source, FString& Error)
 			return false;
 		}
 	}
-	if (!ValidatePackages(Build.Products, Error)) return false;
+	if (!ValidatePackages(Build.Products, Error) || !ValidateImportedProducts(Source, Build, Error)) return false;
 	RecordRetiredProducts(Source, Build);
 	Build.bSaved = true;
-	bComplete = FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, Build, Error);
+	bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
+		[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+		{
+			return ValidatePackages(Candidate.Products, OutValidationError) && ValidateImportedProducts(Source, Candidate, OutValidationError);
+		}, Error);
 	bSavedBuild = bComplete;
 	return bComplete;
 }
@@ -2148,7 +2201,10 @@ bool FObjectAssetEditorService::ValidateSource(UObject& Object, FAssetCreationSo
 		return false;
 	}
 	if (!ObjectAssetEditing::ValidatePackages(Source->LastBuild.Products, Error)) return false;
-	if (!Source->Data.Vertices.IsEmpty() && !ObjectAssetEditing::ValidateEmbeddedProducts(*Source, Source->LastBuild, Error)) return false;
+	const bool bProductsMatch = Source->Data.Vertices.IsEmpty()
+		? ObjectAssetEditing::ValidateImportedProducts(*Source, Source->LastBuild, Error)
+		: ObjectAssetEditing::ValidateEmbeddedProducts(*Source, Source->LastBuild, Error);
+	if (!bProductsMatch) return false;
 	State.Build = Source->LastBuild.Id;
 	State.Revision = Source->LastBuild.Id;
 	State.Hash = Source->LastBuild.SourceHash;

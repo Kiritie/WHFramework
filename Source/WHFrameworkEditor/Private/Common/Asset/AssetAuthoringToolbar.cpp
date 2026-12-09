@@ -57,4 +57,16 @@ void AssetAuthoringToolbar::AddCaptureMenu(FToolBarBuilder& Builder, FOnGetConte
 		LOCTEXT("ScreenshotTip", "Choose screenshot settings and capture the preview."), Icon(TEXT("VoxelAsset.Screenshot")));
 }
 
+void AssetAuthoringToolbar::AddCleanupButton(FToolBarBuilder& Builder, const FUIAction& Action)
+{
+	Builder.AddToolBarButton(Action, TEXT("CleanUpBuildOutputs"), LOCTEXT("CleanUp", "Clean Up"),
+		LOCTEXT("CleanUpTip", "Remove unreferenced build products owned by this asset."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Delete"));
+}
+
+FText AssetAuthoringToolbar::CleanupResult(bool bSuccess, const FString& Warning)
+{
+	return bSuccess ? LOCTEXT("CleanUpComplete", "Build product cleanup completed.") : FText::FromString(Warning);
+}
+
 #undef LOCTEXT_NAMESPACE

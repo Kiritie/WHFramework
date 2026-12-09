@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Engine/TextureCube.h"
 #include "SEditorViewport.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -8,7 +9,6 @@ class USkeletalMesh;
 class USkeletalMeshComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
-class UTextureCube;
 template <typename OptionType> class SComboBox;
 
 /** A read-only preview of one actual render LOD. LODIndex is zero-based for both mesh types. */

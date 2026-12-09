@@ -10,6 +10,10 @@ class UAssetSourceEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** Create an unsaved character source from an existing editable source or template using the normal character factory. */
+	UFUNCTION(meta = (AICallable))
+	static FString CreateCharacterSourceFromTemplate(const FString& SourcePath, const FString& FolderPath, const FString& AssetName);
+
 	/** Export the stored publication request as a reusable preset. */
 	UFUNCTION(meta = (AICallable))
 	static FString ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath);
@@ -26,6 +30,10 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString RefreshPublicationReferences();
 
+	/** Run the source asset's Clean Up action for its unreferenced build products. */
+	UFUNCTION(BlueprintCallable, Category = "Asset Source", meta = (AICallable))
+	static FString CleanUpBuildProducts(UObject* Source);
+
 	/** 预检或删除指定发布记录及其独占产物。 */
 	UFUNCTION(meta = (AICallable))
 	static FString DeletePublication(const FString& PublicationId, bool bApply);
@@ -33,6 +41,11 @@ public:
 	/** 源资产退役时，预检或删除指定发布及其同模板源配置。 */
 	UFUNCTION(meta = (AICallable))
 	static FString DeletePublicationWithSourceSettings(const FString& PublicationId, bool bApply);
+
+	/** 预检已删除源资产的指定模板配置。仅在传入本次预检回执后保存目录配置。 */
+	UFUNCTION(meta = (AICallable))
+	static FString RetireOrphanedPublicationSourceSettings(const FString& SourcePath, const TArray<FString>& TemplateNames,
+		const FString& ExpectedPreflightHash, bool bApply);
 
 	/** 检查或修复指定重定向器，拒绝白名单以外的引用包。 */
 	UFUNCTION(meta = (AICallable))

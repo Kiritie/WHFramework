@@ -3,14 +3,20 @@
 #include "CoreMinimal.h"
 
 struct FCharacterSourceData;
+struct FTransactionContext;
+class FTransactionObjectEvent;
 struct FAnimationAuthoringClip;
 struct FVoxelAssetPose;
+struct FVoxelAssetSocket;
 class UPhysicsAsset;
 class USkeletalMesh;
 class UIKRigDefinition;
 
 namespace AssetRigAttachments
 {
+	bool CommitSocketEdit(UObject& Source, const FVoxelAssetSocket& Edited, const FText& Label);
+	bool MatchUndoContext(const UObject* Source, const FTransactionContext& Context,
+		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects, bool& bOutSocketEdit);
 	bool Validate(const FCharacterSourceData& Data, FString& Error);
 	void PreserveForReimport(const FCharacterSourceData& Previous, FCharacterSourceData& Data, TArray<FString>& Warnings);
 	void ReadMeshSockets(const USkeletalMesh& Mesh, FCharacterSourceData& Data);

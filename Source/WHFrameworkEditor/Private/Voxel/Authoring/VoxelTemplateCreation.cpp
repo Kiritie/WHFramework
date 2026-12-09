@@ -1,8 +1,9 @@
 #include "Voxel/Authoring/VoxelTemplateCreation.h"
 
 #include "AssetToolsModule.h"
+#include "Common/Asset/AssetTemplateDialog.h"
 #include "Editor.h"
-#include "Factories/DataAssetFactory.h"
+#include "Voxel/Authoring/VoxelAssetFactory.h"
 #include "IAssetTools.h"
 #include "Misc/PackageName.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -20,10 +21,9 @@ UVoxelTemplate* FVoxelTemplateCreation::CreateWithDialog(UVoxelAsset& InSource, 
 	}
 	FString BaseName = InSource.GetName();
 	BaseName.RemoveFromStart(TEXT("VA_"));
-	TStrongObjectPtr<UDataAssetFactory> Factory(NewObject<UDataAssetFactory>());
-	Factory->DataAssetClass = UVoxelTemplate::StaticClass();
+	TStrongObjectPtr<UVoxelTemplateFactory> Factory(NewObject<UVoxelTemplateFactory>());
 	UObject* Created = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().CreateAssetWithDialog(
-		TEXT("VT_") + BaseName, InSource.GetContentMount() / TEXT("DataAssets/Voxel/Template"),
+		TEXT("VT_") + BaseName, FAssetTemplateDialog::GetTemplateFolder(InSource, TEXT("Voxel")),
 		UVoxelTemplate::StaticClass(), Factory.Get(), NAME_None, false);
 	UVoxelTemplate* Template = Cast<UVoxelTemplate>(Created);
 	if (!Template)
@@ -32,8 +32,11 @@ UVoxelTemplate* FVoxelTemplateCreation::CreateWithDialog(UVoxelAsset& InSource, 
 		return nullptr;
 	}
 	Template->Modify();
-	Template->TemplateAsset = &InSource;
-	Template->SourceIKRig = InSource.Data.SourceIKRig;
+	const FGuid TemplateId = Template->Data.Id;
+	Template->Data = InSource.Data;
+	Template->Data.Id = TemplateId;
+	Template->Data.Name = Template->GetFName();
+	Template->SetManagedPaths(Template->Data);
 	Template->DisplayName = FText::FromString(BaseName);
 	Template->MarkPackageDirty();
 	Template->PostEditChange();

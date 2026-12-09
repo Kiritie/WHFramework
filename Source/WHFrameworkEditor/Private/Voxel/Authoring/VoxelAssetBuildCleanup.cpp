@@ -1,6 +1,6 @@
 #include "VoxelAssetBuildCommit.h"
 #include "VoxelAssetIconSource.h"
-#include "Asset/Creator/AssetBuildCleanup.h"
+#include "Common/Asset/AssetBuildCleanup.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetDeleteModel.h"
@@ -36,7 +36,7 @@ bool FVoxelAssetBuildCommit::RecoverRetired(UVoxelAsset& Source, FString& OutErr
 		Source.GetManagedRoot() / Source.Data.Id.ToString(EGuidFormats::Digits), Source.Data.Id, OutError);
 }
 
-bool FVoxelAssetBuildCommit::CleanupRetired(UVoxelAsset& Source, FString& OutWarning)
+bool FVoxelAssetBuildCommit::CleanupBuildOutputs(UVoxelAsset& Source, FString& OutWarning)
 {
 	return FAssetBuildCleanup::Cleanup(Source, Source.LastBuild,
 		Source.GetManagedRoot() / Source.Data.Id.ToString(EGuidFormats::Digits), Source.Data.Id, FString(), OutWarning);

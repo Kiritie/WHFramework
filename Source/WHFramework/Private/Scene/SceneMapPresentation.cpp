@@ -351,7 +351,8 @@ void USceneModule::RefreshWorldMarkerWidgets()
 	{
 		APlayerController* Controller = LocalPlayer ? LocalPlayer->GetPlayerController(World) : nullptr;
 		if (!Controller || !Controller->PlayerCameraManager || !Widgets->GetWorldWidgetContainer(Controller)) continue;
-		const FVector ViewLocation = Controller->PlayerCameraManager->GetCameraLocation();
+		const APawn* Pawn = Controller->GetPawn();
+		const FVector ViewLocation = Pawn ? Pawn->GetActorLocation() : Controller->PlayerCameraManager->GetCameraLocation();
 		const float ViewYaw = Controller->PlayerCameraManager->GetCameraRotation().Yaw;
 		const FGuid PlayerId = GetPlayerMarkerOwnerId(Controller);
 		for (const FGuid& MarkerId : MarkerIds)

@@ -1,11 +1,14 @@
 #include "Character/CharacterEditor.h"
 
+#include <type_traits>
+
 #include "Async/Async.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Common/Asset/AssetRigAttachments.h"
 #include "Character/Outliner/SCharacterOutliner.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
+#include "UObject/Package.h"
 #include "UObject/StructOnScope.h"
 
 #define LOCTEXT_NAMESPACE "CharacterEditorAttachments"
@@ -30,19 +33,6 @@ namespace
 		const TSharedRef<FStructOnScope> Details = MakeShared<FStructOnScope>(Type);
 		Type->CopyScriptStruct(Details->GetStructMemory(), Entry);
 		return Details;
-	}
-
-	template <typename EntryType>
-	bool UpdateAttachment(TArray<EntryType>& Entries, FGuid Id, const FStructOnScope& Details)
-	{
-		const int32 Index = Entries.IndexOfByPredicate([Id](const EntryType& Entry) { return Entry.Id == Id; });
-		if (Index == INDEX_NONE || Details.GetStruct() != EntryType::StaticStruct())
-		{
-			return false;
-		}
-		EntryType::StaticStruct()->CopyScriptStruct(&Entries[Index], Details.GetStructMemory());
-		Entries[Index].Id = Id;
-		return true;
 	}
 
 	template <typename EntryType>
@@ -103,11 +93,19 @@ void FCharacterEditor::AddRigAttachment(ECharacterOutlinerAttachment Kind)
 	FVoxelAssetPose Pose;
 	if (Kind == ECharacterOutlinerAttachment::Pose)
 	{
-		FString Error;
-		if (!AssetRigAttachments::CapturePose(Data, GetActiveAnimation(), GetAnimationFrame(), Pose, Error))
+		const FVoxelAssetPose* Current = Data.Poses.FindByPredicate([this](const FVoxelAssetPose& Entry) { return Entry.Id == UsedPose; });
+		if (Current)
 		{
-			Status = FText::FromString(Error);
-			return;
+			Pose.Tracks = Current->Tracks;
+		}
+		else
+		{
+			FString Error;
+			if (!AssetRigAttachments::CapturePose(Data, nullptr, 0.0, Pose, Error))
+			{
+				Status = FText::FromString(Error);
+				return;
+			}
 		}
 	}
 	const FScopedTransaction Transaction(LOCTEXT("Add", "Add Character Rig Item"));
@@ -171,12 +169,15 @@ void FCharacterEditor::RemoveRigAttachment(ECharacterOutlinerAttachment Kind, FG
 	FCharacterSourceData& Data = Source->Data;
 	switch (Kind)
 	{
-	case ECharacterOutlinerAttachment::Socket: Data.Sockets.RemoveAll(Match); break;
+	case ECharacterOutlinerAttachment::Socket:
+		Data.Sockets.RemoveAll(Match);
+		break;
 	case ECharacterOutlinerAttachment::IK: Data.RuntimeIKChains.RemoveAll(Match); break;
 	case ECharacterOutlinerAttachment::Collision: Data.Collision.RemoveAll(Match); break;
 	case ECharacterOutlinerAttachment::Pose: Data.Poses.RemoveAll(Match); break;
 	default: return;
 	}
+	if (UsedPose == Id) ToggleUsedPose(Id);
 	if (SelectedAttachment == Id)
 	{
 		SelectRigAttachment(ECharacterOutlinerAttachment::None, FGuid());
@@ -187,31 +188,59 @@ void FCharacterEditor::RemoveRigAttachment(ECharacterOutlinerAttachment Kind, FG
 
 void FCharacterEditor::ApplyRigAttachmentDetails()
 {
-	if (!Source || !RigAttachmentDetailsData || !GEditor || GEditor->PlayWorld ||
+	if (!Source || !RigAttachmentDetailsData || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor ||
 		IsRigAttachmentLocked(SelectedAttachmentKind, SelectedAttachment))
 	{
 		return;
 	}
-	FCharacterSourceData& Data = Source->Data;
-	const FScopedTransaction Transaction(LOCTEXT("Edit", "Edit Character Rig Item"));
-	Source->Modify();
+	if (SelectedAttachmentKind == ECharacterOutlinerAttachment::Socket)
+	{
+		FVoxelAssetSocket Edited = *reinterpret_cast<const FVoxelAssetSocket*>(RigAttachmentDetailsData->GetStructMemory());
+		Edited.Id = SelectedAttachment;
+		const bool bWasDirty = Source->GetOutermost()->IsDirty();
+		if (AssetRigAttachments::CommitSocketEdit(*Source, Edited, LOCTEXT("EditSocket", "Edit Character Socket")) && !bWasDirty)
+		{
+			RefreshBuildReferences();
+		}
+		return;
+	}
+	const bool bWasDirty = Source->GetOutermost()->IsDirty();
+	const auto Commit = [this](auto Member)
+	{
+		auto& Items = Source->Data.*Member;
+		using FItem = typename std::decay_t<decltype(Items)>::ElementType;
+		const FItem* Previous = Items.FindByPredicate([this](const FItem& Value) { return Value.Id == SelectedAttachment; });
+		if (!Previous || RigAttachmentDetailsData->GetStruct() != FItem::StaticStruct()) return false;
+		FItem Edited = *reinterpret_cast<const FItem*>(RigAttachmentDetailsData->GetStructMemory());
+		Edited.Id = SelectedAttachment;
+		if (FItem::StaticStruct()->CompareScriptStruct(Previous, &Edited, 0)) return false;
+		const auto Write = [Member](FItem Value)
+		{
+			return [Member, Value = MoveTemp(Value)](UCharacterAsset& Asset)
+			{
+				if (FItem* Item = (Asset.Data.*Member).FindByPredicate([&Value](const FItem& Entry) { return Entry.Id == Value.Id; }))
+				{
+					*Item = Value;
+				}
+			};
+		};
+		CommitObjectEdit(LOCTEXT("Edit", "Edit Character Rig Item"), Write(Edited), Write(*Previous));
+		return true;
+	};
+	bool bChanged = false;
 	switch (SelectedAttachmentKind)
 	{
-	case ECharacterOutlinerAttachment::Socket: UpdateAttachment(Data.Sockets, SelectedAttachment, *RigAttachmentDetailsData); break;
-	case ECharacterOutlinerAttachment::IK: UpdateAttachment(Data.RuntimeIKChains, SelectedAttachment, *RigAttachmentDetailsData); break;
-	case ECharacterOutlinerAttachment::Collision: UpdateAttachment(Data.Collision, SelectedAttachment, *RigAttachmentDetailsData); break;
-	case ECharacterOutlinerAttachment::Pose: UpdateAttachment(Data.Poses, SelectedAttachment, *RigAttachmentDetailsData); break;
+	case ECharacterOutlinerAttachment::IK: bChanged = Commit(&FCharacterSourceData::RuntimeIKChains); break;
+	case ECharacterOutlinerAttachment::Collision: bChanged = Commit(&FCharacterSourceData::Collision); break;
+	case ECharacterOutlinerAttachment::Pose: bChanged = Commit(&FCharacterSourceData::Poses); break;
 	default: return;
 	}
-	Source->MarkPackageDirty();
-	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this))]
+	if (!bChanged) return;
+	if (SelectedAttachmentKind == ECharacterOutlinerAttachment::Pose && UsedPose == SelectedAttachment)
 	{
-		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin())
-		{
-			Editor->RefreshSourcePanels();
-			Editor->PreviewSelectedPose();
-		}
-	});
+		RefreshUsedPose();
+	}
+	if (!bWasDirty) RefreshBuildReferences();
 }
 
 #undef LOCTEXT_NAMESPACE

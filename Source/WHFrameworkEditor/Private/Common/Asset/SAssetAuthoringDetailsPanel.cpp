@@ -30,6 +30,7 @@
 #include "Styling/CoreStyle.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/Class.h"
+#include "UObject/Package.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "Widgets/Input/SEditableTextBox.h"
@@ -310,6 +311,23 @@ TSharedRef<IDetailsView> SAssetAuthoringDetailsPanel::CreateLODSettingsView(UObj
 	return Details;
 }
 
+void SAssetAuthoringDetailsPanel::AddIconFraming(IDetailLayoutBuilder& Builder, IDetailCategoryBuilder& Icon,
+	const TSharedRef<IPropertyHandle>& Framing)
+{
+	if (!Framing->IsValidHandle()) return;
+	Builder.HideProperty(Framing);
+	IDetailGroup& Group = Icon.AddGroup(NAME_None, Framing->GetPropertyDisplayName(), false, false);
+	uint32 FieldCount = 0;
+	Framing->GetNumChildren(FieldCount);
+	for (uint32 Index = 0; Index < FieldCount; ++Index)
+	{
+		if (const TSharedPtr<IPropertyHandle> Field = Framing->GetChildHandle(Index))
+		{
+			Group.AddPropertyRow(Field.ToSharedRef());
+		}
+	}
+}
+
 void SAssetAuthoringDetailsPanel::AddLODSettings(IDetailLayoutBuilder& Builder, const TSharedRef<IPropertyHandle>& Settings,
 	IDetailCategoryBuilder* Build)
 {
@@ -398,6 +416,76 @@ bool SAssetAuthoringDetailsPanel::IsIdentityProperty(const FPropertyAndParent& E
 		}
 	}
 	return false;
+}
+
+FAssetBuildReferenceStatus::FAssetBuildReferenceStatus()
+{
+	IAssetRegistry& Registry = FAssetRegistryModule::GetRegistry();
+	UpdatedOnDiskHandle = Registry.OnAssetUpdatedOnDisk().AddRaw(this, &FAssetBuildReferenceStatus::Invalidate);
+	RemovedHandle = Registry.OnAssetRemoved().AddRaw(this, &FAssetBuildReferenceStatus::Invalidate);
+}
+
+FAssetBuildReferenceStatus::~FAssetBuildReferenceStatus()
+{
+	if (const FAssetRegistryModule* Module = FModuleManager::GetModulePtr<FAssetRegistryModule>("AssetRegistry"))
+	{
+		if (IAssetRegistry* Registry = Module->TryGet())
+		{
+			Registry->OnAssetUpdatedOnDisk().Remove(UpdatedOnDiskHandle);
+			Registry->OnAssetRemoved().Remove(RemovedHandle);
+		}
+	}
+}
+
+void FAssetBuildReferenceStatus::Invalidate(const FAssetData& Asset)
+{
+	if (SavedDependencies.Contains(Asset.PackageName))
+	{
+		SavedStatus.Reset();
+	}
+}
+
+void FAssetBuildReferenceStatus::RequestRefresh(bool bReuseSavedStatus)
+{
+	bReuseOnRefresh = bReuseSavedStatus;
+}
+
+bool FAssetBuildReferenceStatus::IsCurrent(const UObject& Source, const FString& BuildFingerprint,
+	TFunctionRef<FString()> ReadFingerprint)
+{
+	const bool bReuse = bReuseOnRefresh;
+	bReuseOnRefresh = false;
+	const UPackage* Package = Source.GetOutermost();
+	if (Package->IsDirty())
+	{
+		return false;
+	}
+	const FIoHash PackageHash = Package->GetSavedHash();
+	// 只在插槽事务回到已验证的保存版本时复用 Build 状态。
+	if (bReuse && SavedStatus && !PackageHash.IsZero() && SavedPackageHash == PackageHash &&
+		SavedBuildFingerprint == BuildFingerprint)
+	{
+		return SavedStatus.GetValue();
+	}
+	SavedDependencies.Reset();
+	IAssetRegistry& Registry = FAssetRegistryModule::GetRegistry();
+	TArray<FName> PendingPackages{Package->GetFName()};
+	while (!PendingPackages.IsEmpty())
+	{
+		const FName PackageName = PendingPackages.Pop(EAllowShrinking::No);
+		bool bVisited = false;
+		SavedDependencies.Add(PackageName, &bVisited);
+		if (!bVisited)
+		{
+			TArray<FName> Dependencies;
+			Registry.GetDependencies(PackageName, Dependencies, UE::AssetRegistry::EDependencyCategory::Package);
+			PendingPackages.Append(MoveTemp(Dependencies));
+		}
+	}
+	SavedPackageHash = PackageHash;
+	SavedBuildFingerprint = BuildFingerprint;
+	SavedStatus = BuildFingerprint == ReadFingerprint();
+	return SavedStatus.GetValue();
 }
 
 void SAssetAuthoringDetailsPanel::AddBuildReferences(IDetailCategoryBuilder& Category, const FVoxelAssetBuild& Build,

@@ -891,6 +891,7 @@ bool USceneModule::UpdateMarker(const FSceneMarker& InMarker)
 	FSceneMarker* Existing = InMarker.MarkerID.IsValid() ? Markers.Find(InMarker.MarkerID) : nullptr;
 	if(!Existing) return false;
 	if(Existing->MarkerTag == InMarker.MarkerTag && Existing->DisplayName.EqualTo(InMarker.DisplayName) &&
+		Existing->bApproximateDistance == InMarker.bApproximateDistance &&
 		Existing->Symbol.EqualTo(InMarker.Symbol) && Existing->Badge.EqualTo(InMarker.Badge) && Existing->Description.EqualTo(InMarker.Description) && Existing->Icon == InMarker.Icon &&
 		Existing->Color.Equals(InMarker.Color) && Existing->Location.Equals(InMarker.Location) && Existing->Offset.Equals(InMarker.Offset) &&
 		Existing->ActorID == InMarker.ActorID && Existing->AreaName == InMarker.AreaName && Existing->Channels == InMarker.Channels &&

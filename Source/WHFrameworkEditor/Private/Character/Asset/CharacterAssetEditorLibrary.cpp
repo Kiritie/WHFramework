@@ -1,7 +1,10 @@
 #include "Character/Asset/CharacterAssetEditorLibrary.h"
 
 #include "Character/Asset/CharacterAsset.h"
+#include "Character/Asset/CharacterTemplate.h"
 #include "Character/Asset/CharacterAssetEditorService.h"
+#include "Character/CharacterEditor.h"
+#include "Common/Asset/AssetRigAttachments.h"
 #include "Editor.h"
 #include "EditorModeManager.h"
 #include "Engine/SkeletalMesh.h"
@@ -17,6 +20,13 @@ DEFINE_LOG_CATEGORY_STATIC(LogCharacterAssetEditor, Log, All);
 
 namespace
 {
+	FCharacterEditor* FindOpenCharacterEditor(UCharacterAsset* Source)
+	{
+		UAssetEditorSubsystem* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
+		IAssetEditorInstance* Instance = Editors ? Editors->FindEditorForAsset(Source, false) : nullptr;
+		return Instance && Instance->GetEditorName() == TEXT("CharacterEditor") ? static_cast<FCharacterEditor*>(Instance) : nullptr;
+	}
+
 	bool ReportFailure(bool bSuccess, const FString& Report)
 	{
 		if (!bSuccess) UE_LOG(LogCharacterAssetEditor, Warning, TEXT("%s"), *Report);
@@ -77,16 +87,38 @@ bool UCharacterAssetEditorLibrary::OpenMeshTool(UCharacterAsset* Source, ECharac
 
 bool UCharacterAssetEditorLibrary::ImportCharacterFBX(UCharacterAsset* Source, const FString& Filename, FString& Report, bool bReplaceEditedInputs)
 {
-	if (Source) return ReportFailure(FCharacterAssetEditorService::Import(*Source, Filename, Report, bReplaceEditedInputs), Report);
-	Report = TEXT("Select a Character Asset.");
-	return false;
+	if (!Source)
+	{
+		Report = TEXT("Select a Character Asset.");
+		return false;
+	}
+	if (!ReportFailure(FCharacterAssetEditorService::Import(*Source, Filename, Report, bReplaceEditedInputs), Report))
+	{
+		return false;
+	}
+	if (FCharacterEditor* Editor = FindOpenCharacterEditor(Source))
+	{
+		Editor->RefreshAfterModelImport(Report);
+	}
+	return true;
 }
 
 bool UCharacterAssetEditorLibrary::ImportAnimationFBX(UCharacterAsset* Source, const FString& Filename, FString& Report, bool bReplaceEditedInputs)
 {
-	if (Source) return ReportFailure(FCharacterAssetEditorService::ImportAnimation(*Source, Filename, Report, bReplaceEditedInputs), Report);
-	Report = TEXT("Select a Character Asset.");
-	return false;
+	if (!Source)
+	{
+		Report = TEXT("Select a Character Asset.");
+		return false;
+	}
+	if (!ReportFailure(FCharacterAssetEditorService::ImportAnimation(*Source, Filename, Report, bReplaceEditedInputs), Report))
+	{
+		return false;
+	}
+	if (FCharacterEditor* Editor = FindOpenCharacterEditor(Source))
+	{
+		Editor->RefreshAfterAnimationImport(Filename, Report, false);
+	}
+	return true;
 }
 
 bool UCharacterAssetEditorLibrary::BuildCharacter(UCharacterAsset* Source, FString& Report)
@@ -96,11 +128,11 @@ bool UCharacterAssetEditorLibrary::BuildCharacter(UCharacterAsset* Source, FStri
 	return false;
 }
 
-bool UCharacterAssetEditorLibrary::CopyMissingSourceSockets(UCharacterAsset* Source, const UCharacterAsset* Template, FString& Report)
+bool UCharacterAssetEditorLibrary::SynchronizeTemplateSockets(UCharacterTemplate* Destination, const UCharacterAsset* Source, FString& Report)
 {
-	if (!Source || !Template || Source == Template || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
+	if (!Source || !Destination || Source == Destination || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
 	{
-		Report = TEXT("Select two characters outside PIE.");
+		Report = TEXT("Select a character and a character template outside PIE.");
 		return ReportFailure(false, Report);
 	}
 	auto BoneRotation = [](const TArray<FCharacterSourceBone>& Bones, int32 Index)
@@ -113,32 +145,36 @@ bool UCharacterAssetEditorLibrary::CopyMissingSourceSockets(UCharacterAsset* Sou
 		}
 		return Rotation.GetNormalized();
 	};
-	TArray<FVoxelAssetSocket> Additions;
-	for (const FVoxelAssetSocket& Original : Template->Data.Sockets)
+	const TArray<FCharacterSourceBone>& Bones = Destination->Data.Bones;
+	TArray<FVoxelAssetSocket> Sockets;
+	Sockets.Reserve(Source->Data.Sockets.Num());
+	for (const FVoxelAssetSocket& Original : Source->Data.Sockets)
 	{
-		if (Source->Data.Sockets.ContainsByPredicate([&Original](const FVoxelAssetSocket& Entry) { return Entry.Name == Original.Name; })) continue;
-		const int32 From = Template->Data.Bones.IndexOfByPredicate([&Original](const FCharacterSourceBone& Bone) { return Bone.Id == Original.Bone; });
-		const int32 To = From == INDEX_NONE ? INDEX_NONE : Source->Data.Bones.IndexOfByPredicate([&](const FCharacterSourceBone& Bone) { return Bone.Name == Template->Data.Bones[From].Name; });
+		const int32 From = Source->Data.Bones.IndexOfByPredicate([&Original](const FCharacterSourceBone& Bone) { return Bone.Id == Original.Bone; });
+		const int32 To = From == INDEX_NONE ? INDEX_NONE : Bones.IndexOfByPredicate([&](const FCharacterSourceBone& Bone) { return Bone.Name == Source->Data.Bones[From].Name; });
 		if (To == INDEX_NONE)
 		{
 			Report = TEXT("The destination is missing a bone for socket ") + Original.Name.ToString();
 			return ReportFailure(false, Report);
 		}
 		FVoxelAssetSocket Copy = Original;
-		const FQuat Rotation = BoneRotation(Source->Data.Bones, To).Inverse() * BoneRotation(Template->Data.Bones, From);
+		const FQuat Rotation = BoneRotation(Bones, To).Inverse() * BoneRotation(Source->Data.Bones, From);
 		Copy.LocalTransform.SetTranslation(Rotation.RotateVector(Original.LocalTransform.GetTranslation()));
 		Copy.LocalTransform.SetRotation((Rotation * Original.LocalTransform.GetRotation()).GetNormalized());
-		Copy.Id = FGuid::NewGuid();
-		Copy.Bone = Source->Data.Bones[To].Id;
+		const FVoxelAssetSocket* Existing = Destination->Data.Sockets.FindByPredicate([&Original](const FVoxelAssetSocket& Entry) { return Entry.Name == Original.Name; });
+		Copy.Id = Existing && Existing->Id.IsValid() ? Existing->Id : FGuid::NewGuid();
+		Copy.PreviewAsset = Existing ? Existing->PreviewAsset : TSoftObjectPtr<UAssetBase>();
+		Copy.PreviewSocket = Existing ? Existing->PreviewSocket : NAME_None;
+		Copy.Bone = Bones[To].Id;
 		Copy.Part.Invalidate();
 		Copy.bLocked = false;
-		Additions.Add(Copy);
+		Sockets.Add(Copy);
 	}
-	const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "CopyMissingSourceSockets", "Copy Character Source Sockets"));
-	Source->Modify();
-	Source->Data.Sockets.Append(Additions);
-	Source->MarkPackageDirty();
-	Report = FString::Printf(TEXT("Copied %d missing source sockets by bone name."), Additions.Num());
+	const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "SynchronizeTemplateSockets", "Synchronize Character Template Sockets"));
+	Destination->Modify();
+	Destination->Data.Sockets = MoveTemp(Sockets);
+	Destination->MarkPackageDirty();
+	Report = FString::Printf(TEXT("Synchronized %d source sockets."), Destination->Data.Sockets.Num());
 	return true;
 }
 
@@ -179,7 +215,7 @@ bool UCharacterAssetEditorLibrary::CopySourceRuntimeIK(UCharacterAsset* Source, 
 }
 
 bool UCharacterAssetEditorLibrary::SetSourceSocket(UCharacterAsset* Source, FName SocketName, FName BoneName,
-	const FTransform& LocalTransform, FString& Report)
+	const FTransform& LocalTransform, FString& Report, FName PreviousSocketName)
 {
 	if (!Source || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor || SocketName.IsNone() ||
 		BoneName.IsNone() || !LocalTransform.IsValid() || LocalTransform.GetScale3D().GetAbsMin() <= UE_SMALL_NUMBER)
@@ -196,14 +232,30 @@ bool UCharacterAssetEditorLibrary::SetSourceSocket(UCharacterAsset* Source, FNam
 		Report = TEXT("The selected bone is not present in the character source: ") + BoneName.ToString();
 		return ReportFailure(false, Report);
 	}
-	FVoxelAssetSocket* Existing = Source->Data.Sockets.FindByPredicate([SocketName](const FVoxelAssetSocket& Entry)
+	const FName LookupName = PreviousSocketName.IsNone() ? SocketName : PreviousSocketName;
+	FVoxelAssetSocket* Existing = Source->Data.Sockets.FindByPredicate([LookupName](const FVoxelAssetSocket& Entry)
 	{
-		return Entry.Name == SocketName;
+		return Entry.Name == LookupName;
 	});
+	if (LookupName != SocketName && (!Existing || Source->Data.Sockets.ContainsByPredicate([SocketName](const FVoxelAssetSocket& Entry) { return Entry.Name == SocketName; })))
+	{
+		Report = TEXT("Socket renaming requires an existing socket and an unused new name.");
+		return ReportFailure(false, Report);
+	}
 	if (Existing && Existing->bLocked)
 	{
 		Report = TEXT("The source socket is locked: ") + SocketName.ToString();
 		return ReportFailure(false, Report);
+	}
+	if (Existing && Existing->Id.IsValid() && Existing->Name == SocketName)
+	{
+		FVoxelAssetSocket Edited = *Existing;
+		Edited.Bone = Bone->Id;
+		Edited.Part.Invalidate();
+		Edited.LocalTransform = LocalTransform;
+		AssetRigAttachments::CommitSocketEdit(*Source, Edited, NSLOCTEXT("CharacterEditor", "SetSourceSocket", "Set Character Source Socket"));
+		Report = FString::Printf(TEXT("Configured source socket %s on %s."), *SocketName.ToString(), *BoneName.ToString());
+		return true;
 	}
 	const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "SetSourceSocket", "Set Character Source Socket"));
 	Source->Modify();
@@ -216,6 +268,27 @@ bool UCharacterAssetEditorLibrary::SetSourceSocket(UCharacterAsset* Source, FNam
 	Source->MarkPackageDirty();
 	Report = FString::Printf(TEXT("Configured source socket %s on %s."), *SocketName.ToString(), *BoneName.ToString());
 	return true;
+}
+
+void UCharacterAssetEditorLibrary::GetSourceSocketLayout(const UCharacterAsset* Source, TArray<FName>& Bones,
+	TArray<FCharacterSourceSocketInfo>& Sockets)
+{
+	Bones.Reset();
+	Sockets.Reset();
+	if (!Source) return;
+	TMap<FGuid, FName> BoneNames;
+	for (const FCharacterSourceBone& Bone : Source->Data.Bones)
+	{
+		Bones.Add(Bone.Name);
+		BoneNames.Add(Bone.Id, Bone.Name);
+	}
+	for (const FVoxelAssetSocket& Socket : Source->Data.Sockets)
+	{
+		FCharacterSourceSocketInfo& Info = Sockets.AddDefaulted_GetRef();
+		Info.Name = Socket.Name;
+		Info.Bone = BoneNames.FindRef(Socket.Bone);
+		Info.LocalTransform = Socket.LocalTransform;
+	}
 }
 
 bool UCharacterAssetEditorLibrary::PlaceSkeleton(UCharacterAsset* Source, const TArray<FCharacterBonePlacement>& Placements, FString& Report)

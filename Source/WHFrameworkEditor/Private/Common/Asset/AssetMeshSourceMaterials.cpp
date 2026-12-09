@@ -204,11 +204,31 @@ bool AssetMeshSourceMaterials::Read(FName Slot, UMaterialInterface* Material, co
 
 bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMap<FName, TSoftObjectPtr<UMaterialInterface>>& Overrides,
 	const FString& Directory, TArray<UMaterialInterface*>& Materials,
-	TArray<UObject*>& Created, FString& Error, TMap<const UObject*, FName>* SourceNames)
+	TArray<UObject*>& Created, FString& Error, TMap<const UObject*, FName>* SourceNames, const TSet<int32>* PreviewSlots)
 {
-	TArray<UTexture2D*> Textures;
-	for (const FCharacterSourceTexture& Source : Data.Textures)
+	TSet<int32> PreviewTextures;
+	if (PreviewSlots)
 	{
+		for (int32 Index : *PreviewSlots)
+		{
+			if (Data.Materials.IsValidIndex(Index))
+			{
+				const FCharacterSourceMaterial& Surface = Data.Materials[Index];
+				for (int32 TextureIndex : {Surface.BaseColorTexture, Surface.NormalTexture, Surface.MetallicRoughnessTexture,
+					Surface.RoughnessTexture, Surface.MetallicTexture})
+				{
+					PreviewTextures.Add(TextureIndex);
+				}
+			}
+		}
+	}
+	TArray<UTexture2D*> Textures;
+	Textures.SetNumZeroed(Data.Textures.Num());
+	if (PreviewSlots) Materials.SetNumZeroed(Data.Materials.Num());
+	for (int32 TextureIndex = 0; TextureIndex < Data.Textures.Num(); ++TextureIndex)
+	{
+		if (PreviewSlots && !PreviewTextures.Contains(TextureIndex)) continue;
+		const FCharacterSourceTexture& Source = Data.Textures[TextureIndex];
 		UTexture2D* Texture = NewCharacterSurfaceAsset<UTexture2D>(Directory);
 		Created.Add(Texture);
 		if (SourceNames)
@@ -219,10 +239,17 @@ bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMa
 		{
 			return false;
 		}
-		Textures.Add(Texture);
+		Textures[TextureIndex] = Texture;
 	}
-	for (const FCharacterSourceMaterial& Surface : Data.Materials)
+	for (int32 Index = 0; Index < Data.Materials.Num(); ++Index)
 	{
+		if (PreviewSlots && !PreviewSlots->Contains(Index)) continue;
+		const FCharacterSourceMaterial& Surface = Data.Materials[Index];
+		const auto AddMaterial = [&Materials, PreviewSlots, Index](UMaterialInterface* Material)
+		{
+			if (PreviewSlots) Materials[Index] = Material;
+			else Materials.Add(Material);
+		};
 		if (const TSoftObjectPtr<UMaterialInterface>* Override = Overrides.Find(Surface.Name))
 		{
 			UMaterialInterface* Parent = Override->LoadSynchronous();
@@ -244,11 +271,11 @@ bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMa
 				}
 				Instance->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(TEXT("CharacterSourceBaseColorFactor")), Surface.BaseColor);
 				Instance->PostEditChange();
-				Materials.Add(Instance);
+				AddMaterial(Instance);
 			}
 			else
 			{
-				Materials.Add(Parent);
+				AddMaterial(Parent);
 			}
 			continue;
 		}
@@ -260,7 +287,7 @@ bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMa
 				Error = TEXT("Could not load material for slot: ") + Surface.Name.ToString();
 				return false;
 			}
-			Materials.Add(Shared);
+			AddMaterial(Shared);
 			continue;
 		}
 		UMaterial* Material = NewCharacterSurfaceAsset<UMaterial>(Directory);
@@ -318,7 +345,7 @@ bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMa
 		Metallic->R = Surface.Metallic;
 		ConnectFactor(MP_Metallic, Metallic, Packed ? Packed : SampleTexture(Surface.MetallicTexture, 0), Packed ? 3 : 1);
 		Material->PostEditChange();
-		Materials.Add(Material);
+		AddMaterial(Material);
 	}
 	return true;
 }

@@ -2,6 +2,7 @@
 
 #include "Engine/SkeletalMesh.h"
 #include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsEngine/PhysicsConstraintTemplate.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 
 namespace VoxelPhysicsBuildPrivate
@@ -9,9 +10,9 @@ namespace VoxelPhysicsBuildPrivate
 	bool CopyPhysics(UPhysicsAsset& Target, const UPhysicsAsset& Source, FString& OutError, const TMap<UObject*, UObject*>* References)
 	{
 		OutError.Reset();
-		if (&Target == &Source || !Source.ConstraintSetup.IsEmpty() || !Source.CollisionDisableTable.IsEmpty())
+		if (&Target == &Source)
 		{
-			OutError = TEXT("Physics update requires a separate generated asset without constraints or disabled collision pairs.");
+			OutError = TEXT("Physics update requires a separate generated asset.");
 			return false;
 		}
 		USkeletalMesh* Preview = Source.GetPreviewMesh();
@@ -45,11 +46,36 @@ namespace VoxelPhysicsBuildPrivate
 			BoneNames.Add(Body->BoneName);
 			Bodies.Add(Copy);
 		}
+		TArray<TObjectPtr<UPhysicsConstraintTemplate>> Constraints;
+		Constraints.Reserve(Source.ConstraintSetup.Num());
+		for (UPhysicsConstraintTemplate* Constraint : Source.ConstraintSetup)
+		{
+			if (!Constraint)
+			{
+				OutError = TEXT("The generated physics asset contains an invalid constraint.");
+				return false;
+			}
+			UPhysicsConstraintTemplate* Copy = DuplicateObject<UPhysicsConstraintTemplate>(Constraint, &Target,
+				MakeUniqueObjectName(&Target, UPhysicsConstraintTemplate::StaticClass()));
+			if (!Copy)
+			{
+				OutError = TEXT("Cannot duplicate a generated physics constraint.");
+				return false;
+			}
+			Constraints.Add(Copy);
+		}
 		Target.Modify();
 		Target.PreEditChange(nullptr);
 		Target.SkeletalBodySetups = MoveTemp(Bodies);
-		Target.ConstraintSetup.Reset();
-		Target.CollisionDisableTable.Reset();
+		Target.ConstraintSetup = MoveTemp(Constraints);
+		Target.CollisionDisableTable = Source.CollisionDisableTable;
+		Target.SolverSettings = Source.SolverSettings;
+		Target.SolverIterations = Source.SolverIterations;
+		Target.SolverType = Source.SolverType;
+		Target.bNotForDedicatedServer = Source.bNotForDedicatedServer;
+		Target.PhysicalAnimationProfiles = Source.PhysicalAnimationProfiles;
+		Target.ConstraintProfiles = Source.ConstraintProfiles;
+		Target.EditorBodyFlags = Source.EditorBodyFlags;
 		for (USkeletalBodySetup* Body : Target.SkeletalBodySetups)
 		{
 			Body->InvalidatePhysicsData();

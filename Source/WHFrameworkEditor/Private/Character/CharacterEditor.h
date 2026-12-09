@@ -27,6 +27,8 @@ struct FCharacterPreparedImport;
 struct FAssetSourceTexture;
 struct FCharacterOutlinerItemKey;
 struct FCharacterOutlinerItemState;
+struct FVoxelAssetSocket;
+struct FAssetViewportTransform;
 enum class ECharacterOutlinerAttachment : uint8;
 
 enum class ECharacterAuthoringMode : uint8
@@ -42,6 +44,8 @@ public:
 	FCharacterEditor();
 	virtual ~FCharacterEditor() override;
 	void Open(UCharacterAsset& InSource, EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host);
+	bool RefreshAfterModelImport(const FString& Report);
+	void RefreshAfterAnimationImport(const FString& Filename, const FString& Report, bool bSelectImportedClip);
 
 	virtual FName GetToolkitFName() const override { return TEXT("CharacterEditor"); }
 	virtual FText GetBaseToolkitName() const override;
@@ -51,6 +55,8 @@ public:
 	virtual void UnregisterTabSpawners(const TSharedRef<FTabManager>& Manager) override;
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override;
+	virtual bool MatchesContext(const FTransactionContext& InContext,
+		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const override;
 
 private:
 	TSharedRef<SDockTab> SpawnTab(FName Tab);
@@ -78,12 +84,16 @@ private:
 	TSharedPtr<FStructOnScope> ReadRigAttachmentDetails() const;
 	FName ReadRigAttachmentName() const;
 	void ApplyRigAttachmentDetails();
-	void PreviewSelectedPose();
+	void RefreshUsedPose();
+	void ToggleUsedPose(FGuid Id);
+	void ImportPoseFromAnimation(FGuid Id);
+	FGuid UsedPose;
+	TWeakPtr<class SWindow> PoseFramePicker;
 	FText GetSelectionHeading() const;
 	FText GetViewportSummary() const;
 	TSharedRef<SWidget> MakeTimelinePanel();
 	void RefreshSourcePanels();
-	void RefreshBuildReferences();
+	void RefreshBuildReferences(bool bReuseSavedStatus = false);
 	void AddReferenceImage();
 	void RemoveReferenceImage(int32 Index);
 	void SelectImage(bool bReferenceImage, int32 Index);
@@ -95,6 +105,7 @@ private:
 	void CommitObjectEdit(const FText& Description, TFunction<void(UCharacterAsset&)> Apply, TFunction<void(UCharacterAsset&)> Revert);
 	bool IsRigAttachmentLocked(ECharacterOutlinerAttachment Kind, FGuid Id) const;
 	void RefreshImagePreview();
+	void RefreshMaterialPreview(const TSet<int32>& Slots);
 	void SelectMeshObject(FGuid Id);
 	void SelectMeshPart(FGuid Id);
 	void RefreshPartVisibility();
@@ -112,6 +123,7 @@ private:
 	void ImportAnimation(FString Filename);
 	void OpenAnimationImport();
 	void Build();
+	void CleanUpBuildOutputs();
 	void Validate();
 	void CreateAnimation();
 	void RemoveAnimation(FGuid Id);
@@ -138,12 +150,16 @@ private:
 	bool BeginViewportInteraction(const FVector& Origin, const FVector& Direction, bool bErase);
 	void ContinueViewportInteraction(const FVector& Origin, const FVector& Direction);
 	void EndViewportInteraction(bool bCancel);
+	TOptional<FTransform> GetViewportSocketTransform(const FVoxelAssetSocket& Socket) const;
+	TOptional<FAssetViewportTransform> ReadViewportTransform() const;
+	void CommitViewportTransform(FGuid Id, const FTransform& Local);
 	void DrawViewportOverlay(FPrimitiveDrawInterface& Draw) const;
 	void RefreshViewportWeights();
 	void UpdateReferencePose();
 	void AddBone();
 	bool CanAddBone() const;
 	UCharacterAsset* Source = nullptr;
+	mutable bool bUndoRedoSocketEdit = false;
 	TSharedPtr<SCharacterViewport> Viewport;
 	TSharedPtr<SCharacterGenerationPanel> GenerationPanel;
 	TUniquePtr<FCharacterPreparedImport> GeneratedImport;
@@ -151,6 +167,7 @@ private:
 	TSharedPtr<SCharacterOutliner> Outliner;
 	TSharedPtr<SAssetAnimationTimelinePanel> TimelinePanel;
 	TWeakPtr<IDetailsView> AssetDetails;
+	TSharedPtr<class FAssetBuildReferenceStatus> BuildReferenceStatus;
 	bool bInitializing = false;
 	FDelegateHandle SourcePackageDirtyHandle;
 	TSharedPtr<IStructureDetailsView> SelectionDetails;

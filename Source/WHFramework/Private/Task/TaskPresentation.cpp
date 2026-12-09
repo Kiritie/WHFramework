@@ -16,6 +16,7 @@
 #include "SaveGame/SaveGameModuleStatics.h"
 #include "Scene/Actor/SceneActorInterface.h"
 #include "Scene/SceneModule.h"
+#include "Scene/ScenePlayerIdentityInterface.h"
 #include "Task/TaskModuleNetworkComponent.h"
 #include "Misc/Crc.h"
 #include "Misc/ScopeExit.h"
@@ -62,6 +63,17 @@ void UTaskModule::RefreshTaskMarkers()
 	for(UTaskAsset* Asset : Assets)
 	{
 		if(!Asset) continue;
+		const UTaskBase* GuidanceTask = GetGuidanceTask(Asset->OwnerActorID);
+		FGuid MarkerOwner = Asset->OwnerActorID;
+		if (MarkerOwner.IsValid())
+		{
+			const AActor* Owner = Scene.GetSceneActor(MarkerOwner.ToString(), nullptr, false);
+			if (Owner && Owner->Implements<UScenePlayerIdentityInterface>())
+			{
+				const FGuid PlayerId = IScenePlayerIdentityInterface::Execute_GetSceneMarkerPlayerId(Owner);
+				if (PlayerId.IsValid()) MarkerOwner = PlayerId;
+			}
+		}
 		if (Asset->OwnerActorID.IsValid() && Asset->AgentID.IsValid())
 		{
 			for (UTaskBase* Root : Asset->RootTasks)
@@ -76,7 +88,7 @@ void UTaskModule::RefreshTaskMarkers()
 				AgentMarker.Location = Asset->AgentLocation;
 				AgentMarker.Offset = FVector(0.f, 0.f, 120.f);
 				AgentMarker.ActorID = Asset->AgentID;
-				AgentMarker.OwnerPlayerId = Asset->OwnerActorID;
+				AgentMarker.OwnerPlayerId = MarkerOwner;
 				AgentMarker.Channels = static_cast<int32>(ESceneMarkerChannel::World);
 				AgentMarker.Priority = 200;
 				DesiredIDs.Add(AgentMarker.MarkerID);
@@ -90,18 +102,30 @@ void UTaskModule::RefreshTaskMarkers()
 			if(!Task || !Task->Marker.bVisible) continue;
 			const ETaskStage Stage = Task->GetTaskStage();
 			if(Stage != ETaskStage::Active && Stage != ETaskStage::Deliverable) continue;
+			int32 Channels = Task->Marker.Channels;
+			if (Task->Marker.bOnlyShowNavigationWhenTracked && Task != GuidanceTask)
+			{
+				if (Stage != ETaskStage::Deliverable || !Task->bRequireExplicitTurnIn) continue;
+				Channels &= static_cast<int32>(ESceneMarkerChannel::Map);
+			}
+			if (!Channels) continue;
 			FTaskTarget Target = Task->Target;
 			if(Stage == ETaskStage::Deliverable && Task->bRequireExplicitTurnIn && Asset->AgentID.IsValid())
 			{
 				Target.ActorID = Asset->AgentID;
 				Target.AreaName = NAME_None;
 				Target.Location = Asset->AgentLocation;
+				Target.DisplayName = Task->TaskDisplayName;
+				Target.SubTargetName = FText::GetEmpty();
+				Target.bApproximate = false;
 			}
 			if(!Target.IsValid()) continue;
 			FSceneMarker Marker;
 			Marker.MarkerID = MakeTaskMarkerID(Asset, Pair.Key);
 			Marker.MarkerTag = Stage == ETaskStage::Deliverable ? TaskTags::Marker_Deliverable : TaskTags::Marker_Active;
-			Marker.DisplayName = Task->TaskDisplayName;
+			Marker.DisplayName = !Target.SubTargetName.IsEmpty() ? Target.SubTargetName :
+				(!Target.DisplayName.IsEmpty() ? Target.DisplayName : Task->TaskDisplayName);
+			Marker.bApproximateDistance = Target.bApproximate;
 			Marker.Icon = Task->Marker.Icon;
 			Marker.Color = Task->Marker.Color;
 			Marker.Location = Target.Location;
@@ -109,9 +133,8 @@ void UTaskModule::RefreshTaskMarkers()
 			Marker.ActorID = Target.ActorID;
 			Marker.AreaName = Target.AreaName;
 			Marker.Priority = Task->Marker.Priority;
-			Marker.Channels = Task->Marker.Channels;
-			Marker.OwnerPlayerId = Asset->OwnerActorID;
-			Marker.bNavigationOnlyWhenTracked = Task->Marker.bOnlyShowNavigationWhenTracked;
+			Marker.Channels = Channels;
+			Marker.OwnerPlayerId = MarkerOwner;
 			DesiredIDs.Add(Marker.MarkerID);
 			DesiredMarkers.Add(MoveTemp(Marker));
 		}

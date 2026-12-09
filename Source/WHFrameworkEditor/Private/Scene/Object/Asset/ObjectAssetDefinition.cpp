@@ -5,7 +5,6 @@
 #include "Asset/Creator/AssetCreator.h"
 #include "Common/Animation/AnimationAuthoringImport.h"
 #include "Common/Asset/AssetTemplateDialog.h"
-#include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Scene/Object/Asset/ObjectAsset.h"
 #include "Common/Asset/AssetRigAttachments.h"
@@ -18,7 +17,6 @@
 #include "Engine/SkeletalMesh.h"
 #include "IAssetTools.h"
 #include "Misc/MessageDialog.h"
-#include "Misc/PackageName.h"
 #include "ToolMenus.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -28,22 +26,18 @@ namespace
 {
 	void GetObjectTemplates(const FAssetTemplateType& Type, TArray<FAssetTemplate>& Templates, FName&)
 	{
-		TArray<FAssetData> SavedTemplates;
-		FAssetRegistryModule::GetRegistry().GetAssetsByClass(UObjectTemplate::StaticClass()->GetClassPathName(), SavedTemplates);
-		SavedTemplates.Sort([](const FAssetData& A, const FAssetData& B) { return A.AssetName.LexicalLess(B.AssetName); });
-		for (const FAssetData& Template : SavedTemplates)
+		FAssetTemplateDialog::GetSavedTemplates(UObjectTemplate::StaticClass(), Templates,
+			[&Type](const UObject& Object, FText& Label, FText& Description)
 		{
-			FString TargetClassPath;
-			Template.GetTagValue(GET_MEMBER_NAME_CHECKED(UObjectTemplate, TargetType), TargetClassPath);
-			if (!TargetClassPath.IsEmpty() && TargetClassPath != TEXT("None") &&
-				FPackageName::ExportTextPathToObjectPath(TargetClassPath) != Type.AssetClass->GetPathName())
+			const UObjectTemplate& Template = *CastChecked<UObjectTemplate>(&Object);
+			if (!Template.TargetType.IsNull() && Template.TargetType.LoadSynchronous() != Type.AssetClass)
 			{
-				continue;
+				return false;
 			}
-			const FSoftObjectPath Path = Template.GetSoftObjectPath();
-			Templates.Add({FName(*Path.ToString()), FText::FromName(Template.AssetName),
-				LOCTEXT("SavedTemplateDescription", "Copy the editable source from this template."), Path});
-		}
+			Label = Template.DisplayName;
+			Description = Template.Description;
+			return true;
+		});
 	}
 
 	bool ObjectReadStarterMesh(USkeletalMesh& Mesh, const FString& EmbeddedMaterialsRoot, UObjectAsset& Starter, FString& Error)
@@ -248,7 +242,7 @@ void UObjectAssetDefinition::RegisterTemplateMenu()
 					FString BaseName = Object->GetName();
 					BaseName.RemoveFromStart(TEXT("OA_"));
 					FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().CreateAssetWithDialog(
-						TEXT("OT_") + BaseName, FPackageName::GetLongPackagePath(Source.PackageName.ToString()),
+						TEXT("OT_") + BaseName, FAssetTemplateDialog::GetTemplateFolder(*Object, TEXT("Object")),
 						UObjectTemplate::StaticClass(), Factory.Get(), NAME_None, false);
 				})));
 		}));
@@ -294,19 +288,6 @@ UObjectTemplateFactory::UObjectTemplateFactory()
 	bEditAfterNew = true;
 }
 
-bool UObjectTemplateFactory::ConfigureProperties()
-{
-	FAssetTemplateType Type;
-	FAssetTemplate Template;
-	if (!SelectObjectStarter(LOCTEXT("NewObjectTemplate", "Create Object Template"), Type, Template, Starter))
-	{
-		return false;
-	}
-	TargetType = Type.AssetClass;
-	Origin = Template.Source;
-	return true;
-}
-
 bool UObjectTemplateFactory::ConfigureFromSource(UObjectAsset& Source)
 {
 	TargetType = Source.GetClass();
@@ -332,10 +313,17 @@ FString UObjectTemplateFactory::GetDefaultNewAssetName() const
 
 UObject* UObjectTemplateFactory::FactoryCreateNew(UClass* Class, UObject* Parent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn)
 {
+	FString DisplayName = Name.ToString();
+	if (!DisplayName.RemoveFromStart(TEXT("OT_"), ESearchCase::CaseSensitive))
+	{
+		UE_LOG(LogTemp, Error, TEXT("Object template names must start with OT_: %s"), *Name.ToString());
+		return nullptr;
+	}
 	UObjectTemplate* Asset = NewObject<UObjectTemplate>(Parent, Class, Name, Flags | RF_Transactional);
 	InitializeObjectSource(*Asset, Starter.Get());
 	Asset->TargetType = TargetType.Get();
 	Asset->Origin = Origin;
+	Asset->DisplayName = FText::FromString(MoveTemp(DisplayName));
 	return Asset;
 }
 

@@ -752,6 +752,11 @@ void AVoxelNavigationData::ConditionalConstructGenerator()
 
 void AVoxelNavigationData::TickAsyncBuild(const float InDeltaSeconds)
 {
+	if (bWorldCloseRequested)
+	{
+		if (bTerrainClearPending) ClearTerrainEvidence();
+		return;
+	}
 	if (bNativeGeneratorRebuildPending)
 	{
 		RebuildAll();
@@ -763,14 +768,20 @@ void AVoxelNavigationData::TickAsyncBuild(const float InDeltaSeconds)
 bool AVoxelNavigationData::TryCloseQueriesForWorldStop()
 {
 	check(IsInGameThread());
+	bWorldCloseRequested = true;
+	bQueryAdmissionOpen.Store(false);
 	if (auto* System = FNavigationSystem::GetCurrent<UVoxelNavigationSystem>(GetWorld());
 		System && !System->TryCloseTerrainQueries(*this))
 	{
 		return false;
 	}
 	// 引擎写入回调也不能重入销毁仍在Tick内的generator/所有者。
-	if (NativeWriteDepth != 0 || !TryBeginNativeWrite()) return false;
-	bWorldCloseRequested = true;
+	if (!CanCleanupNativeTerrain() || !TryBeginNativeWrite()) return false;
+	// 批次已实际退出，撤销因 Abort 或旧完成结果留在表中的输入。
+	{
+		FScopeLock Lock(&AsyncTicketsLock);
+		AsyncTickets.Reset();
+	}
 	RevokeAllPathInputs(false);
 	PendingRepaths.Reset();
 	PendingRepathPaths.Reset();
@@ -782,9 +793,11 @@ bool AVoxelNavigationData::TryCloseQueriesForWorldStop()
 void AVoxelNavigationData::ResumeQueriesAfterWorldStopWait()
 {
 	check(IsInGameThread());
+	if (bNativeCleanupPending || bTerrainClearPending) return;
 	bWorldCloseRequested = false;
-	if (!TryBeginNativeWrite()) return;
-	FinishNativeWrite();
+#if WITH_RECAST
+	bQueryAdmissionOpen.Store(NativeWriteDepth == 0 && StorageLease && GetRecastMesh() && !HasDeferredNativeWrite());
+#endif
 }
 
 FPathFindingResult AVoxelNavigationData::FindTerrainPath(const FNavAgentProperties& InAgent, const FPathFindingQuery& InQuery)

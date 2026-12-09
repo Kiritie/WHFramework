@@ -5,6 +5,7 @@
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Views/STreeView.h"
 
+class FMenuBuilder;
 class UCharacterAsset;
 class SAssetAuthoringOutliner;
 struct FAssetSourceTexture;
@@ -70,6 +71,8 @@ public:
 		SLATE_ARGUMENT(TFunction<bool(const FCharacterOutlinerItemKey&, FName, FText&, bool)>, RenameItem)
 		SLATE_ARGUMENT(TFunction<void(ECharacterOutlinerAttachment, FGuid)>, SelectAttachment)
 		SLATE_ARGUMENT(TFunction<void(ECharacterOutlinerAttachment)>, AddAttachment)
+		SLATE_ARGUMENT(TFunction<bool(FGuid)>, IsPoseUsed)
+		SLATE_ARGUMENT(TFunction<void(FMenuBuilder&, FGuid)>, PoseMenu)
 		SLATE_ARGUMENT(TFunction<void(ECharacterOutlinerAttachment, FGuid)>, RemoveAttachment)
 	SLATE_END_ARGS()
 
@@ -151,5 +154,8 @@ private:
 	TFunction<bool(const FCharacterOutlinerItemKey&, FName, FText&, bool)> RenameItem;
 	TFunction<void(ECharacterOutlinerAttachment, FGuid)> SelectAttachment;
 	TFunction<void(ECharacterOutlinerAttachment)> AddAttachment;
+	bool bPoseSelected = false;
+	TFunction<bool(FGuid)> IsPoseUsed;
+	TFunction<void(FMenuBuilder&, FGuid)> PoseMenu;
 	TFunction<void(ECharacterOutlinerAttachment, FGuid)> RemoveAttachment;
 };

@@ -34,6 +34,9 @@ public:
 	bool IsResident(
 		const FIntVector& InSection) const;
 	bool HasReaders() const;
+	bool AdvanceWorldStopPreparation();
+	void CancelWorldStopPreparation();
+	bool IsWaitingForWorldStop() const { return bWorldStopPreparing && !bWorldStopReady; }
 	bool TryCloseForWorldStop();
 	void Reset();
 
@@ -93,6 +96,8 @@ private:
 	double PromotionCostMilliseconds = 0.005;
 	double RetirementCostMilliseconds = 0.005;
 	bool bStopped = false;
+	bool bWorldStopPreparing = false;
+	bool bWorldStopReady = false;
 	EVoxelTerrainResourceAdmission ActivationAdmission = EVoxelTerrainResourceAdmission::None;
 	TSet<FIntVector> Wanted;
 	TMap<FIntVector, FInputLeases> InputLeases;

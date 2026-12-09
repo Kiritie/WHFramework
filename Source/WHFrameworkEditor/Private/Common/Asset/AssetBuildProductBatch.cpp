@@ -1,13 +1,13 @@
-#include "VoxelAssetBuildProductBatch.h"
+#include "Common/Asset/AssetBuildProductBatch.h"
 
-#include "VoxelAssetBuildProductUpdate.h"
-#include "VoxelAssetBuildMeshUpdate.h"
+#include "Common/Asset/AssetBuildProductUpdate.h"
+#include "Voxel/Authoring/VoxelAssetBuildMeshUpdate.h"
 #include "Animation/Skeleton.h"
 #include "Engine/SkeletalMesh.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
 
-bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Plan, FString& OutError)
+bool FAssetBuildProductBatch::Capture(const FAssetBuildProductPlan& Plan, FString& OutError)
 {
 	if (bCaptured || bStarted)
 	{
@@ -15,10 +15,11 @@ bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Pl
 		return false;
 	}
 	if (!Plan.ResolveReferences(References, KeepAlive, OutError)) return false;
+	bNativeModel = Plan.bNativeModel;
 	TArray<TUniquePtr<FEntry>> Captured;
-	for (const FVoxelAssetProductReplacement& Replacement : Plan.Replacements)
+	for (const FAssetBuildProductReplacement& Replacement : Plan.Replacements)
 	{
-		if (Replacement.Kind != TEXT("Skeleton") && !FVoxelAssetBuildProductUpdate::Supports(Replacement.Kind))
+		if (Replacement.Kind != TEXT("Skeleton") && !FAssetBuildProductUpdate::Supports(Replacement.Kind, bNativeModel))
 		{
 			OutError = TEXT("The build requires a product update that this batch cannot yet handle: ") + Replacement.Kind.ToString();
 			References.Reset();
@@ -54,9 +55,10 @@ bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Pl
 	{
 		// Shared external assets are never mutated by the voxel builder. The
 		// remaining kinds have no generated-product dependencies to remap.
-		if (Product.PackageHash.IsEmpty() || Product.Kind == TEXT("Material") || Product.Kind == TEXT("Icon") || Product.Kind == TEXT("Skeleton")) continue;
+		if (Product.PackageHash.IsEmpty() || Product.Kind == TEXT("Icon") || Product.Kind == TEXT("Skeleton") ||
+			(!bNativeModel && Product.Kind == TEXT("Material"))) continue;
 		UObject* Staged = Product.Asset.TryLoad();
-		if (!Staged || !FVoxelAssetBuildProductUpdate::Supports(Product.Kind) || References.Contains(Staged) || Staged->GetOutermost()->IsDirty())
+		if (!Staged || !FAssetBuildProductUpdate::Supports(Product.Kind, bNativeModel) || References.Contains(Staged) || Staged->GetOutermost()->IsDirty())
 		{
 			OutError = TEXT("A new generated product is missing, dirty or cannot be rebound: ") + Product.Asset.ToString();
 			References.Reset();
@@ -113,7 +115,7 @@ bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Pl
 		if (Kind == TEXT("Skeleton")) return 1;
 		if (Kind == TEXT("PhysicsAsset")) return 2;
 		if (Kind == TEXT("StaticMesh") || Kind == TEXT("CombinedStaticMesh") || Kind == TEXT("PartMesh") || Kind == TEXT("SkeletalMesh")) return 3;
-		if (Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig")) return 4;
+		if (Kind == TEXT("IKRig") || Kind == TEXT("RuntimeIKRig") || Kind == TEXT("RetargetWristIKRig")) return 4;
 		if (Kind == TEXT("Retargeter")) return 5;
 		if (Kind == TEXT("Animation")) return 6;
 		return 8;
@@ -128,7 +130,7 @@ bool FVoxelAssetBuildProductBatch::Capture(const FVoxelAssetBuildProductPlan& Pl
 	return true;
 }
 
-bool FVoxelAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FString& OutError)
+bool FAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FString& OutError)
 {
 	if (!IsInGameThread() || !bCaptured || bStarted)
 	{
@@ -148,10 +150,10 @@ bool FVoxelAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FStri
 		// Mark before applying: an update can fail after changing its target.
 		Entry->bNeedsRestore = true;
 		const bool bApplied = Entry->bNew
-			? FVoxelAssetBuildProductUpdate::RebindNew(Entry->Kind, *Entry->Existing.Get(), References, OutError)
+			? FAssetBuildProductUpdate::RebindNew(Entry->Kind, *Entry->Existing.Get(), References, OutError, bNativeModel)
 			: Entry->Kind == TEXT("Skeleton")
-			? FVoxelAssetBuildProductUpdate::ApplySkeletonPose(*CastChecked<USkeleton>(Entry->Existing.Get()), *CastChecked<USkeleton>(Entry->Staged.Get()), *Entry->StagedMesh.Get(), OutError)
-			: FVoxelAssetBuildProductUpdate::Apply(Entry->Kind, *Entry->Existing.Get(), *Entry->Staged.Get(), References, OutError);
+			? FAssetBuildProductUpdate::ApplySkeletonPose(*CastChecked<USkeleton>(Entry->Existing.Get()), *CastChecked<USkeleton>(Entry->Staged.Get()), *Entry->StagedMesh.Get(), OutError)
+			: FAssetBuildProductUpdate::Apply(Entry->Kind, *Entry->Existing.Get(), *Entry->Staged.Get(), References, OutError, bNativeModel);
 		if (!bApplied)
 		{
 			const FString Failure = OutError;
@@ -165,7 +167,7 @@ bool FVoxelAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FStri
 	return true;
 }
 
-bool FVoxelAssetBuildProductBatch::Save(TFunctionRef<bool(UObject&, FString&)> SaveProduct, TFunctionRef<bool()> IsCancelled, FString& OutError)
+bool FAssetBuildProductBatch::Save(TFunctionRef<bool(UObject&, FString&)> SaveProduct, TFunctionRef<bool()> IsCancelled, FString& OutError)
 {
 	OutError.Reset();
 	if (!IsInGameThread() || !bCaptured || !bStarted)
@@ -197,7 +199,7 @@ bool FVoxelAssetBuildProductBatch::Save(TFunctionRef<bool(UObject&, FString&)> S
 	return true;
 }
 
-bool FVoxelAssetBuildProductBatch::Restore(FString& OutError)
+bool FAssetBuildProductBatch::Restore(FString& OutError)
 {
 	OutError.Reset();
 	if (!IsInGameThread())
@@ -214,7 +216,7 @@ bool FVoxelAssetBuildProductBatch::Restore(FString& OutError)
 		FString Error;
 		const bool bEntryRestored = Entry.Kind == TEXT("Skeleton")
 			? Entry.SkeletonSnapshot && Entry.SkeletonSnapshot->Restore(Error)
-			: FVoxelAssetBuildProductUpdate::Apply(Entry.Kind, *Entry.Existing.Get(), *Entry.Backup.Get(), NoReferences, Error);
+			: FAssetBuildProductUpdate::Apply(Entry.Kind, *Entry.Existing.Get(), *Entry.Backup.Get(), NoReferences, Error, bNativeModel);
 		if (!bEntryRestored)
 		{
 			bRestored = false;
@@ -234,9 +236,9 @@ bool FVoxelAssetBuildProductBatch::Restore(FString& OutError)
 #include "ReferenceSkeleton.h"
 #include "UObject/Package.h"
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAssetBuildProductBatchTest, "WHFramework.VoxelAsset.Build.ProductBatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssetBuildProductBatchTest, "WHFramework.VoxelAsset.Build.ProductBatch", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FVoxelAssetBuildProductBatchTest::RunTest(const FString& Parameters)
+bool FAssetBuildProductBatchTest::RunTest(const FString& Parameters)
 {
 	const FString Id = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	UPackage* OldPackage = CreatePackage(*(TEXT("/Game/VoxelBuildBatch/Old_") + Id));
@@ -253,12 +255,12 @@ bool FVoxelAssetBuildProductBatchTest::RunTest(const FString& Parameters)
 	New->PostEditChange();
 	OldPackage->SetDirtyFlag(false);
 	NewPackage->SetDirtyFlag(false);
-	FVoxelAssetBuildProductPlan Plan;
-	FVoxelAssetProductReplacement& Entry = Plan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductPlan Plan;
+	FAssetBuildProductReplacement& Entry = Plan.Replacements.AddDefaulted_GetRef();
 	Entry.Kind = TEXT("Icon");
 	Entry.Staged = FSoftObjectPath(New.Get());
 	Entry.Existing = FSoftObjectPath(Old.Get());
-	FVoxelAssetBuildProductBatch Batch;
+	FAssetBuildProductBatch Batch;
 	FString Error;
 	if (!TestTrue(TEXT("An existing product can be snapshotted"), Batch.Capture(Plan, Error))) return false;
 	if (!TestTrue(TEXT("A staged product can update the existing object"), Batch.Apply([] { return false; }, Error))) return false;
@@ -293,11 +295,11 @@ bool FVoxelAssetBuildProductBatchTest::RunTest(const FString& Parameters)
 	SecondNew->PostEditChange();
 	SecondOldPackage->SetDirtyFlag(false);
 	SecondNewPackage->SetDirtyFlag(false);
-	FVoxelAssetProductReplacement& Second = Plan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductReplacement& Second = Plan.Replacements.AddDefaulted_GetRef();
 	Second.Kind = TEXT("Icon");
 	Second.Staged = FSoftObjectPath(SecondNew.Get());
 	Second.Existing = FSoftObjectPath(SecondOld.Get());
-	FVoxelAssetBuildProductBatch CancelledBatch;
+	FAssetBuildProductBatch CancelledBatch;
 	if (!TestTrue(TEXT("A two-product batch can be snapshotted"), CancelledBatch.Capture(Plan, Error))) return false;
 	int32 CancellationChecks = 0;
 	TestFalse(TEXT("Cancellation between products stops the batch"), CancelledBatch.Apply([&CancellationChecks] { return ++CancellationChecks == 2; }, Error));
@@ -342,19 +344,19 @@ bool FVoxelAssetBuildSkeletonPlanTest::RunTest(const FString& Parameters)
 	OldMesh->SetRefSkeleton(OldReference);
 	for (UPackage* Package : {OldSkeletonPackage, NewSkeletonPackage, OldMeshPackage, NewMeshPackage}) Package->SetDirtyFlag(false);
 	const FGuid SourceId = FGuid::NewGuid();
-	FVoxelAssetBuildProductPlan Plan;
-	FVoxelAssetProductReplacement& Skeleton = Plan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductPlan Plan;
+	FAssetBuildProductReplacement& Skeleton = Plan.Replacements.AddDefaulted_GetRef();
 	Skeleton.Source = SourceId;
 	Skeleton.Kind = TEXT("Skeleton");
 	Skeleton.Existing = FSoftObjectPath(OldSkeleton.Get());
 	Skeleton.Staged = FSoftObjectPath(NewSkeleton.Get());
-	FVoxelAssetProductReplacement& Mesh = Plan.Replacements.AddDefaulted_GetRef();
+	FAssetBuildProductReplacement& Mesh = Plan.Replacements.AddDefaulted_GetRef();
 	Mesh.Source = SourceId;
 	Mesh.Kind = TEXT("SkeletalMesh");
 	Mesh.Existing = FSoftObjectPath(OldMesh.Get());
 	Mesh.Staged = FSoftObjectPath(NewMesh.Get());
 	FString Error;
-	FVoxelAssetBuildProductBatch ExistingMeshBatch;
+	FAssetBuildProductBatch ExistingMeshBatch;
 	TestTrue(TEXT("Different old poses and a changed hierarchy can be captured"), ExistingMeshBatch.Capture(Plan, Error));
 	Plan.Replacements.Pop();
 	FVoxelAssetProduct& AddedMesh = Plan.NewProducts.AddDefaulted_GetRef();
@@ -362,7 +364,7 @@ bool FVoxelAssetBuildSkeletonPlanTest::RunTest(const FString& Parameters)
 	AddedMesh.Kind = TEXT("SkeletalMesh");
 	AddedMesh.Asset = FSoftObjectPath(NewMesh.Get());
 	AddedMesh.PackageHash = TEXT("generated");
-	FVoxelAssetBuildProductBatch NewMeshBatch;
+	FAssetBuildProductBatch NewMeshBatch;
 	TestTrue(TEXT("An existing skeleton can be paired with a new mesh"), NewMeshBatch.Capture(Plan, Error));
 	return true;
 }

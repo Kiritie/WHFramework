@@ -285,20 +285,18 @@ bool FVoxelTemplatePartOptionsTest::RunTest(const FString& Parameters)
 	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	UPackage* TemplatePackage = CreatePackage(*(TEXT("/Game/VoxelTemplateTests/Template_") + Suffix));
 	UPackage* TargetPackage = CreatePackage(*(TEXT("/Game/VoxelTemplateTests/Target_") + Suffix));
-	UVoxelAsset* Template = NewObject<UVoxelAsset>(TemplatePackage, TEXT("Template"));
+	UVoxelTemplate* SavedTemplate = NewObject<UVoxelTemplate>(TemplatePackage, TEXT("Template"));
 	UVoxelAsset* Target = NewObject<UVoxelAsset>(TargetPackage, TEXT("Target"));
-	Template->InitializeNewAsset();
+	SavedTemplate->InitializeNewAsset();
 	Target->InitializeNewAsset();
 	for (const FName Name : {FName(TEXT("HairShort")), FName(TEXT("HairLong"))})
 	{
-		FVoxelAssetPart& Part = Template->Data.Parts.AddDefaulted_GetRef();
+		FVoxelAssetPart& Part = SavedTemplate->Data.Parts.AddDefaulted_GetRef();
 		Part.Id = FGuid::NewGuid();
 		Part.Name = Name;
 		FVoxelAssetCell& Cell = Part.Cells.AddDefaulted_GetRef();
-		Cell.Palette = Template->Data.Palette[0].Id;
+		Cell.Palette = SavedTemplate->Data.Palette[0].Id;
 	}
-	UVoxelTemplate* SavedTemplate = NewObject<UVoxelTemplate>(GetTransientPackage());
-	SavedTemplate->TemplateAsset = Template;
 	FVoxelTemplatePartParameter& Parameter = SavedTemplate->PartParameters.AddDefaulted_GetRef();
 	Parameter.Name = TEXT("Hair");
 	Parameter.DefaultOption = TEXT("Short");
@@ -318,17 +316,17 @@ bool FVoxelTemplatePartOptionsTest::RunTest(const FString& Parameters)
 		AddError(Error);
 		return false;
 	}
-	TestEqual(TEXT("Both alternatives remain editable"), Candidate.Parts.Num(), Template->Data.Parts.Num());
+	TestEqual(TEXT("Both alternatives remain editable"), Candidate.Parts.Num(), SavedTemplate->Data.Parts.Num());
 	const FVoxelAssetPart* ShortPart = Candidate.Parts.FindByPredicate([](const FVoxelAssetPart& Part) { return Part.Name == TEXT("HairShort"); });
 	const FVoxelAssetPart* LongPart = Candidate.Parts.FindByPredicate([](const FVoxelAssetPart& Part) { return Part.Name == TEXT("HairLong"); });
 	if (!TestNotNull(TEXT("Short part remains"), ShortPart) || !TestNotNull(TEXT("Long part remains"), LongPart)) return false;
 	TestFalse(TEXT("Unselected part is hidden"), ShortPart->bVisible);
 	TestTrue(TEXT("Selected part is visible"), LongPart->bVisible);
 	TestEqual(TEXT("Hidden part retains its cells"), ShortPart->Cells.Num(), 1);
-	TestTrue(TEXT("The template remains unchanged"), Template->Data.Parts[1].bVisible && Template->Data.Parts[2].bVisible);
+	TestTrue(TEXT("The template remains unchanged"), SavedTemplate->Data.Parts[1].bVisible && SavedTemplate->Data.Parts[2].bVisible);
 	TestEqual(TEXT("The new asset keeps its identity"), Candidate.Id, Target->Data.Id);
 	TestEqual(TEXT("The new asset uses its own managed directory"), Candidate.Paths.Meshes, Target->Data.Paths.Meshes);
-	Template->Data.Parts[1].Cells.Reset();
+	SavedTemplate->Data.Parts[1].Cells.Reset();
 	TestEqual(TEXT("Editing the template leaves the created source unchanged"), ShortPart->Cells.Num(), 1);
 	Choices[TEXT("Hair")] = TEXT("Missing");
 	TestFalse(TEXT("An unknown option is rejected"), FVoxelAssetEditing::BuildTemplateCandidate(*Target, *SavedTemplate, {}, Candidate, Error, &Choices));

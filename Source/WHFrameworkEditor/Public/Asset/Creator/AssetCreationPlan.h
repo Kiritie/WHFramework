@@ -26,7 +26,7 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationSource
 	TFunction<bool(UObject&, FAssetCreationSourceState&, FString&)> Validate;
 	TFunction<FString(const UObject&, const FString&)> ResolveRoot;
 	TFunction<bool(const UObject&, const FVoxelAssetProduct&)> IsPartProduct;
-	TFunction<bool(UObject&, FString&)> Cleanup;
+	TFunction<bool(UObject&, FString&)> CleanupBuildOutputs;
 };
 
 struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
@@ -59,6 +59,8 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	TFunction<bool(UObject*, const FString&, FString&, bool&, FString&)> ExportPresetParameters;
 	TFunction<bool(UObject*, const FString&, FString&, FString&)> ImportPresetParameters;
 	TFunction<bool(FAssetCreationRequest&, FString&)> NormalizeRequest;
+	// Allows a template to verify a replacement source for an existing publication.
+	TFunction<bool(const FAssetCreationRequest&, const FAssetCreationRequest&)> CanMigrateSource;
 	TFunction<bool(UObject&, FAssetCreationRequest&, FString&)> InitializeSourceFields;
 	TFunction<UObject*(UObject&, FName)> FieldOwner;
 	TFunction<bool(UObject&, const FAssetCreationRequest&, TArray<FString>&, FString&)> InspectSource;
@@ -165,9 +167,12 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	static bool RegisterSource(UClass* InClass, FAssetCreationSource InSource);
 	static void UnregisterSource(UClass* InClass);
 	static bool IsBuildSource(const UClass* InClass);
+	static bool CleanUpSourceBuild(UObject& Source, FString& OutWarning);
 	static bool HasSourcePublication(const FSoftObjectPath& InSource);
 	static bool ReadSourceRequest(const FSoftObjectPath& InSource, FName InTemplate, FAssetCreationRequest& OutRequest);
 	static bool SaveSourceRequests(const TArray<FAssetCreationRequest>& InRequests, FString& OutError);
+	static bool RetireOrphanedSourceRequests(const FSoftObjectPath& InSource, const TArray<FName>& InTemplates, bool bExecute,
+		const FString& ExpectedPreflightHash, FString& OutPreflightHash, TArray<FAssetCreationRequest>& OutRequests, FString& OutError);
 	static bool ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError);
 	static bool ImportPreset(FAssetCreationRequest& InOutRequest, const FString& InPath, FString& OutError);
 	static TArray<FName> GetTemplates();

@@ -1,10 +1,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Engine/DataAsset.h"
+#include "Voxel/Authoring/VoxelAsset.h"
 #include "VoxelTemplate.generated.h"
-
-class UVoxelAsset;
 
 USTRUCT(BlueprintType)
 struct WHFRAMEWORK_API FVoxelTemplateColorParameter
@@ -50,28 +48,15 @@ struct WHFRAMEWORK_API FVoxelTemplatePartParameter
 	TArray<FVoxelTemplatePartOption> Options;
 };
 
-/** An editable project asset that selects an authored voxel source as its template. */
+/** An editable voxel source used to initialize new voxel assets. */
 UCLASS(BlueprintType, meta = (DisplayName = "Voxel Template"))
-class WHFRAMEWORK_API UVoxelTemplate : public UDataAsset
+class WHFRAMEWORK_API UVoxelTemplate : public UVoxelAsset
 {
 	GENERATED_BODY()
 
 public:
-	UPROPERTY(EditAnywhere, Category = "Template")
-	FText DisplayName;
-
 	UPROPERTY(EditAnywhere, Category = "Template", meta = (MultiLine = "true"))
 	FText Description;
-
-	/** Optional category from Project Settings > Asset > Voxel Templates. */
-	UPROPERTY(EditAnywhere, Category = "Template")
-	FName TemplateCategory;
-
-	UPROPERTY(EditAnywhere, Category = "Template")
-	TSoftObjectPtr<UVoxelAsset> TemplateAsset;
-
-	UPROPERTY(EditAnywhere, Category = "Animation", meta = (AllowedClasses = "/Script/IKRig.IKRigDefinition", DisplayName = "SourceIKRig"))
-	FSoftObjectPath SourceIKRig;
 
 	/** Only the parameters declared here are exposed when this preset is selected. */
 	UPROPERTY(EditAnywhere, Category = "Template", meta = (TitleProperty = "Name"))

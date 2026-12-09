@@ -20,4 +20,6 @@ namespace AssetAuthoringToolbar
 		TAttribute<FText> Label, TAttribute<FSlateIcon> CurrentIcon);
 	void AddToolSettingsMenu(FToolBarBuilder& Builder, FCanExecuteAction HasSettings, FOnGetContent Content);
 	void AddCaptureMenu(FToolBarBuilder& Builder, FOnGetContent Capture);
+	void AddCleanupButton(FToolBarBuilder& Builder, const FUIAction& Action);
+	FText CleanupResult(bool bSuccess, const FString& Warning);
 }

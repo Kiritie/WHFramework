@@ -116,8 +116,19 @@ void UWidgetSceneMarkerItem::SetMarkerView(const FSceneMarkerView& InMarkerView,
 	}
 	if(TxtDistance)
 	{
-		TxtDistance->SetText(FText::Format(NSLOCTEXT("SceneMarker", "DistanceMeters", "{0}m"), FText::AsNumber(FMath::RoundToInt(MarkerView.Distance / 100.f))));
 		TxtDistance->SetVisibility(bInShowDistance ? ESlateVisibility::SelfHitTestInvisible : ESlateVisibility::Collapsed);
+	}
+	RefreshDistance();
+}
+
+void UWidgetSceneMarkerItem::RefreshDistance()
+{
+	if (TxtDistance && bShowDistance)
+	{
+		const FText Format = MarkerView.Marker.bApproximateDistance ?
+			NSLOCTEXT("SceneMarker", "ApproximateDistanceMeters", "约 {0} 米") :
+			NSLOCTEXT("SceneMarker", "DistanceMeters", "{0} 米");
+		TxtDistance->SetText(FText::Format(Format, FText::AsNumber(FMath::RoundToInt(MarkerView.Distance / 100.f))));
 	}
 }
 
@@ -179,10 +190,7 @@ void UWidgetSceneMarkerItem::UpdateMarkerState(const FSceneMarkerView& InMarkerV
 	MarkerView.Bearing = InMarkerView.Bearing;
 	MarkerView.bTargetLoaded = InMarkerView.bTargetLoaded;
 	MarkerView.bTracked = InMarkerView.bTracked;
-	if(TxtDistance)
-	{
-		TxtDistance->SetText(FText::Format(NSLOCTEXT("SceneMarker", "DistanceMeters", "{0}m"), FText::AsNumber(FMath::RoundToInt(MarkerView.Distance / 100.f))));
-	}
+	RefreshDistance();
 }
 
 void UWidgetSceneMarkerItem::SetPlayerRotation(float InAngle)
