@@ -2,21 +2,15 @@
 
 #include "Async/Async.h"
 #include "Scene/Object/Asset/ObjectAsset.h"
+#include "Common/Asset/AssetMeshLocalReferencePicker.h"
 #include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Scene/Object/ObjectEditor.h"
 #include "Scene/Object/Outliner/ObjectOutlinerReferenceDrag.h"
-#include "DetailWidgetRow.h"
 #include "Editor.h"
-#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "IDetailsView.h"
-#include "IPropertyTypeCustomization.h"
 #include "Materials/MaterialInterface.h"
-#include "PropertyHandle.h"
-#include "SDropTarget.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
-#include "Widgets/Input/SComboButton.h"
-#include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "ObjectEditorSelectionDetails"
 
@@ -71,118 +65,8 @@ namespace
 		return Data.Materials.IsValidIndex(Slot) ? Slot : Data.Parts[Root].Material;
 	}
 
-	class FObjectLocalReferencePicker final : public IPropertyTypeCustomization
-	{
-	public:
-		using FCanEdit = TFunction<bool(FName, FGuid)>;
-		using FSetReference = TFunction<bool(FName, FGuid, FGuid)>;
-
-		FObjectLocalReferencePicker(TWeakObjectPtr<UObjectAsset> InSource, FCanEdit InCanEdit, FSetReference InSetReference)
-			: Source(InSource), CanEdit(MoveTemp(InCanEdit)), SetReference(MoveTemp(InSetReference))
-		{
-		}
-
-		void CustomizeChildren(TSharedRef<IPropertyHandle>, IDetailChildrenBuilder&, IPropertyTypeCustomizationUtils&) override {}
-
-		void CustomizeHeader(TSharedRef<IPropertyHandle> Handle, FDetailWidgetRow& Row, IPropertyTypeCustomizationUtils&) override
-		{
-			TArray<void*> Values;
-			Handle->AccessRawData(Values);
-			if (Values.Num() != 1 || !Values[0]) return;
-
-			const FObjectLocalReference Reference = *static_cast<const FObjectLocalReference*>(Values[0]);
-			const FName Property = Handle->GetProperty()->GetFName();
-			const bool bMaterial = Property == GET_MEMBER_NAME_CHECKED(FObjectMeshPartDetails, Material);
-			const FCanEdit CanUpdate = CanEdit;
-			const auto Set = [SetReference = SetReference, Property, Owner = Reference.Owner](FGuid Id)
-			{
-				return SetReference(Property, Owner, Id);
-			};
-			const auto Accepts = [Asset = Source, CanUpdate, Property, Owner = Reference.Owner, bMaterial](const FObjectOutlinerReferenceDrag& Drag)
-			{
-				if (!Asset.IsValid() || Drag.Source.Get() != Asset.Get() || !CanUpdate(Property, Owner) || !Drag.Entry.IsValid()) return false;
-				const auto HasId = [Id = Drag.Entry](const auto& Entry) { return Entry.Id == Id; };
-				return bMaterial
-					? Drag.Kind == EObjectLocalReferenceKind::Material && Asset->Data.Materials.ContainsByPredicate(HasId)
-					: Drag.Kind == EObjectLocalReferenceKind::ModelTexture && Asset->Data.Textures.ContainsByPredicate(HasId);
-			};
-			FText Label = bMaterial ? LOCTEXT("MixedMaterials", "Multiple Materials") : LOCTEXT("NoImage", "None");
-			if (Source.IsValid() && Reference.Entry.IsValid())
-			{
-				const auto HasId = [Id = Reference.Entry](const auto& Entry) { return Entry.Id == Id; };
-				const FName* Name = nullptr;
-				if (bMaterial)
-				{
-					if (const auto* Entry = Source->Data.Materials.FindByPredicate(HasId)) Name = &Entry->Name;
-				}
-				else if (const auto* Entry = Source->Data.Textures.FindByPredicate(HasId))
-				{
-					Name = &Entry->Name;
-				}
-				if (Name) Label = FText::FromName(*Name);
-			}
-			Row.NameContent()[Handle->CreatePropertyNameWidget()].ValueContent().MinDesiredWidth(160.0f)
-			[
-				SNew(SDropTarget)
-				.OnIsRecognized_Lambda([](TSharedPtr<FDragDropOperation> Operation)
-				{
-					return Operation && Operation->IsOfType<FObjectOutlinerReferenceDrag>();
-				})
-				.OnAllowDrop_Lambda([Accepts](TSharedPtr<FDragDropOperation> Operation)
-				{
-					return Operation && Operation->IsOfType<FObjectOutlinerReferenceDrag>() &&
-						Accepts(*StaticCastSharedPtr<FObjectOutlinerReferenceDrag>(Operation));
-				})
-				.OnDropped_Lambda([Accepts, Set](const FGeometry&, const FDragDropEvent& Event)
-				{
-					const TSharedPtr<FObjectOutlinerReferenceDrag> Drag = Event.GetOperationAs<FObjectOutlinerReferenceDrag>();
-					return Drag && Accepts(*Drag) && Set(Drag->Entry) ? FReply::Handled() : FReply::Unhandled();
-				})
-				[
-					SNew(SComboButton)
-					.IsEnabled_Lambda([CanUpdate, Property, Owner = Reference.Owner] { return CanUpdate(Property, Owner); })
-					.ButtonContent()[SNew(STextBlock).Text(Label)]
-					.OnGetMenuContent_Lambda([Asset = Source, bMaterial, Set]
-					{
-						FMenuBuilder Menu(true, nullptr);
-						const auto Add = [&Menu, &Set](const FText& Name, FGuid Id)
-						{
-							Menu.AddMenuEntry(Name, FText::GetEmpty(), FSlateIcon(),
-								FUIAction(FExecuteAction::CreateLambda([Set, Id] { Set(Id); })));
-						};
-						if (Asset.IsValid())
-						{
-							const auto AddEntries = [&Add](const auto& Entries)
-							{
-								TMap<FName, int32> Counts;
-								for (const auto& Entry : Entries) ++Counts.FindOrAdd(Entry.Name);
-								for (int32 Index = 0; Index < Entries.Num(); ++Index)
-								{
-									const auto& Entry = Entries[Index];
-									if (!Entry.Id.IsValid()) continue;
-									const FText Name = FText::FromName(Entry.Name);
-									Add(Counts.FindChecked(Entry.Name) > 1
-										? FText::Format(LOCTEXT("ReferenceWithIndex", "{0} [{1}]"), Name, FText::AsNumber(Index)) : Name, Entry.Id);
-								}
-							};
-							if (bMaterial) AddEntries(Asset->Data.Materials);
-							else
-							{
-								Add(LOCTEXT("ClearImage", "None"), FGuid());
-								AddEntries(Asset->Data.Textures);
-							}
-						}
-						return Menu.MakeWidget();
-					})
-				]
-			];
-		}
-
-	private:
-		TWeakObjectPtr<UObjectAsset> Source;
-		FCanEdit CanEdit;
-		FSetReference SetReference;
-	};
+	using FObjectLocalReferencePicker = FAssetMeshLocalReferencePicker<UObjectAsset, FObjectLocalReference,
+		FObjectOutlinerReferenceDrag, EObjectLocalReferenceKind>;
 }
 
 TSharedPtr<FStructOnScope> FObjectEditor::ReadClipDetails() const
@@ -463,13 +347,16 @@ bool FObjectEditor::SetObjectReference(FName Property, FGuid Owner, FGuid Refere
 	}
 	const bool bMeshAssignment = Property == GET_MEMBER_NAME_CHECKED(FObjectMeshPartDetails, Material);
 	const int32 MaterialIndex = SelectedMaterialIndex;
-	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FObjectEditor>(SharedThis(this)), bMeshAssignment, MaterialIndex]
+	const bool bBaseColorChanged = Property == GET_MEMBER_NAME_CHECKED(FObjectMaterialDetails, BaseColorImage);
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FObjectEditor>(SharedThis(this)), bMeshAssignment, MaterialIndex, bBaseColorChanged]
 	{
 		if (const TSharedPtr<FObjectEditor> Editor = Weak.Pin())
 		{
 			if (bMeshAssignment) Editor->Refresh();
-			else {
+			else
+			{
 				Editor->RefreshMaterialPreview(TSet<int32>{MaterialIndex});
+				if (bBaseColorChanged) Editor->RefreshImagePreview();
 				Editor->RefreshBuildReferences();
 			}
 		}
