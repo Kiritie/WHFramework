@@ -29,6 +29,7 @@ public:
 	static bool HasLocalEdits(const UCharacterAsset& Source);
 	static bool BindUnweightedVertices(FCharacterSourceData& Data, int32& OutCount, FString& Error,
 		const TArray<FGuid>& InfluenceBones = {});
+	static bool RelinkAnimationFiles(UCharacterAsset& Source, const TArray<FString>& NewFiles, bool bApply, FString& Report);
 	static bool ImportAnimation(UCharacterAsset& Source, const FString& Filename, FString& Error, bool bReplaceEditedInputs = false);
 	static bool Build(UCharacterAsset& Source, FString& Error);
 	static bool CleanupBuildOutputs(UCharacterAsset& Source, FString& OutWarning);

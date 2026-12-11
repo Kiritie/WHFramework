@@ -37,6 +37,8 @@
 #include "Rig/IKRigDefinition.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/AssetMontageSlots.h"
+#include "Common/Asset/ScopedExternalAssetVisibility.h"
 #include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "InterchangeAssetImportData.h"
 #include "InterchangeManager.h"
@@ -338,6 +340,7 @@ namespace ObjectAssetEditing
 			Error = TEXT("The built object mesh does not use the expected imported skeleton.");
 			return false;
 		}
+		if (!AssetMontageSlots::Validate(Skeleton, Source.MontageSlotGroups, Error)) return false;
 		const FString ManagedPrefix = Source.GetManagedDirectory() + TEXT("/");
 		for (const FVoxelAssetProduct& Product : Build.Products)
 		{
@@ -374,6 +377,7 @@ namespace ObjectAssetEditing
 		}
 		USkeletalMesh* Mesh = Cast<USkeletalMesh>(LoadProduct(Source.Id, TEXT("SkeletalMesh")));
 		const USkeleton* Skeleton = Cast<USkeleton>(LoadProduct(Source.Id, TEXT("Skeleton")));
+		if (!AssetMontageSlots::Validate(Skeleton, Source.MontageSlotGroups, Error)) return false;
 		const UPhysicsAsset* Physics = Cast<UPhysicsAsset>(LoadProduct(Source.Id, TEXT("PhysicsAsset")));
 		const UIKRigDefinition* Rig = Cast<UIKRigDefinition>(LoadProduct(Source.Id, TEXT("IKRig")));
 		const UIKRetargeter* Retargeter = Cast<UIKRetargeter>(LoadProduct(Source.Id, TEXT("Retargeter")));
@@ -732,6 +736,7 @@ namespace ObjectAssetEditing
 			}
 			static const FName PoseCheckName(TEXT("LimbCheck"));
 			Clip.bIncludeInBuild = Old ? Old->bIncludeInBuild : Clip.Name != PoseCheckName;
+			if (Old) Clip.bLoop = Old->bLoop;
 			Clip.bLocked = Old && Old->bLocked;
 			Result.Add(MoveTemp(Clip));
 		}
@@ -780,6 +785,7 @@ namespace ObjectAssetEditing
 			Error = TEXT("The FBX yielded no animation takes: ") + Absolute;
 			return false;
 		}
+		if (!AssetAnimationReplace::ApplyLoopManifest(Absolute, Source.Data.Animations, Clips, Error)) return false;
 		AssetAnimationReplace::PreserveEmbeddedSourceName(Source.SourceFile, Absolute, Source.Data.Animations, Clips);
 		if (bOnlyTrackedClips)
 		{
@@ -1018,6 +1024,7 @@ namespace ObjectAssetEditing
 	bool CreateRetargetProducts(const UObjectAsset& Source, USkeletalMesh& Mesh, const FString& Directory,
 		FVoxelAssetBuild& Build, TArray<UObject*>& Created, FString& Error)
 	{
+		const FScopedExternalAssetVisibility Visibility(Directory);
 		UIKRigDefinition* Rig = NewObjectBuildObject<UIKRigDefinition>(Directory);
 		Created.Add(Rig);
 		if (!AssetAuthoringRetarget::ConfigureRig(*Rig, Mesh, Error))
@@ -1042,6 +1049,7 @@ namespace ObjectAssetEditing
 	bool AddBuildRigProducts(const UObjectAsset& Source, USkeletalMesh& Mesh, const FString& Directory,
 		TArray<UObject*>& Created, FString& Error)
 	{
+		const FScopedExternalAssetVisibility Visibility(Directory);
 		if (!Source.Data.RuntimeIKChains.IsEmpty())
 		{
 			UIKRigDefinition* Rig = NewObjectBuildObject<UIKRigDefinition>(Directory);
@@ -1163,6 +1171,7 @@ namespace ObjectAssetEditing
 			}
 		};
 
+		const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 		TArray<FStaticMaterial> Materials;
 		TMap<const UObject*, FName> SourceNames;
 		if (!WriteEmbeddedMaterials(Source, Directory, Materials, Created, Error, &SourceNames))
@@ -1409,7 +1418,7 @@ namespace ObjectAssetEditing
 			[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
 			{
 				return ValidatePackages(Candidate.Products, OutValidationError) && ValidateEmbeddedProducts(Source, Candidate, OutValidationError);
-			}, Error);
+			}, Error, Source.MontageSlotGroups);
 		return bComplete;
 	}
 
@@ -1677,6 +1686,7 @@ bool FObjectAssetEditorService::PrepareImport(const UObjectAsset& Source, const 
 			Part.bLocked = Previous->bLocked;
 		}
 	}
+	AssetMeshSourceMaterials::ResolveTextureRoles(Absolute, Data, Warnings);
 	PreserveObjectSurfaceIds(Data.Textures, Source.Data.Textures);
 	PreserveObjectSurfaceIds(Data.Materials, Source.Data.Materials);
 	Prepared.Data = MoveTemp(Data);
@@ -2000,6 +2010,7 @@ bool FObjectAssetEditorService::Build(UObjectAsset& Source, FString& Error)
 			ObjectTools::DeleteObjectsUnchecked(Created);
 		}
 	};
+	const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 	// Advanced Copy consolidates packages and closes every open asset editor.
 	// Duplicate just this source's native assets and fix references inside those copies.
 	TMap<UObject*, UObject*> Replacements;
@@ -2177,7 +2188,7 @@ bool FObjectAssetEditorService::Build(UObjectAsset& Source, FString& Error)
 		[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
 		{
 			return ValidatePackages(Candidate.Products, OutValidationError) && ValidateImportedProducts(Source, Candidate, OutValidationError);
-		}, Error);
+		}, Error, Source.MontageSlotGroups);
 	bSavedBuild = bComplete;
 	return bComplete;
 }

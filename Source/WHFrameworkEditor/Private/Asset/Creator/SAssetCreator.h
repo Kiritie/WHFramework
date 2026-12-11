@@ -34,7 +34,7 @@ private:
 	void ShowPreview(const FAssetCreationPlan& Candidate);
 	FReply Preview();
 	FReply Execute();
-	FReply ExportPreset();
+	FReply ExportPreset(bool bCrossSource);
 	FReply ImportPreset();
 
 	FAssetCreationRequest Request;

@@ -12,6 +12,7 @@
 #include "Widget/Style/CommonBrushStyle.h"
 #include "Widget/Style/CommonButtonStyleN.h"
 #include "AssetToolsModule.h"
+#include "Common/Asset/ScopedExternalAssetVisibility.h"
 #include "IAssetTools.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Engine/Blueprint.h"
@@ -826,8 +827,28 @@ bool FThemeFolderTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Theme asset folder visible"), Visibility->PassesStartsWithFilter(TEXT("/Game/DataAssets/Theme")));
 	TestTrue(TEXT("Imported UI resources visible"), Visibility->PassesStartsWithFilter(TEXT("/Game/UI")));
 	TestTrue(TEXT("Similar sibling folder remains visible"), Visibility->PassesStartsWithFilter(TEXT("/Game/__ExternalAsset__Other")));
+	const FString Directory = TEXT("/Game/__ExternalAsset__/Characters/Test");
+	{
+		const FScopedExternalAssetVisibility Outer(Directory);
+		{
+			const FScopedExternalAssetVisibility Inner(Directory);
+			TestTrue(TEXT("Build can bind managed meshes"), Visibility->PassesStartsWithFilter(Directory));
+		}
+		TestTrue(TEXT("Outer scope remains active"), Visibility->PassesStartsWithFilter(Directory));
+		TestTrue(TEXT("Build leaves user preference intact"), Settings->bHideExternalAssetFolders);
+	}
+	TestFalse(TEXT("Managed folder hidden again after build"), Visibility->PassesStartsWithFilter(Directory));
+	const FName OtherOwner(TEXT("WHFolderTest"));
+	Visibility->AddDenyListItem(OtherOwner, TEXT("/Game/__ExternalAsset__"));
+	{
+		const FScopedExternalAssetVisibility Scoped(Directory);
+		TestFalse(TEXT("Other owners still restrict access"), Visibility->PassesStartsWithFilter(Directory));
+	}
+	Visibility->UnregisterOwner(OtherOwner);
+	TestFalse(TEXT("Original filter restored independently"), Visibility->PassesStartsWithFilter(Directory));
 	Settings->bHideExternalAssetFolders = false;
 	UWidgetThemeEditorPreferences::ApplyFolderVisibility();
+	{ const FScopedExternalAssetVisibility Scoped(Directory); }
 	TestTrue(TEXT("Explicit show restores the external root"), Visibility->PassesStartsWithFilter(TEXT("/Game/__ExternalAsset__")));
 	return true;
 }

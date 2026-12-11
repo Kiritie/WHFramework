@@ -556,6 +556,8 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 			// 空的多边形字段不改变既有像素源及快照的指纹。
 			return (InProperty->GetOwnerStruct() == FVoxelAssetLOD::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetLOD, Levels)) ||
+				(InProperty->GetOwnerStruct() == FVoxelAssetData::StaticStruct() &&
+				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetData, MontageSlotGroups)) ||
 				(!bHasRetargetSource && InProperty->GetOwnerStruct() == FVoxelAssetData::StaticStruct() &&
 				InProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FVoxelAssetData, SourceIKRig)) ||
 				(!bHasPolygonData && InProperty->GetOwnerStruct() == FVoxelAssetPart::StaticStruct() &&
@@ -586,6 +588,12 @@ FString FVoxelAssetEditing::Fingerprint(const FVoxelAssetData& InData, bool bInc
 	});
 	FSourceFingerprintArchive Archive(Writer, bHasPolygonData, bIncludeStaticFoliageWind && Normalized.bStaticFoliageWind, bHasEmbeddedImages, !Normalized.SourceIKRig.IsNull());
 	FVoxelAssetData::StaticStruct()->SerializeItem(Archive, &Normalized, nullptr);
+	// Keep legacy fingerprints for empty maps and ignore insertion order.
+	if (!Normalized.MontageSlotGroups.IsEmpty())
+	{
+		Normalized.MontageSlotGroups.KeySort(FNameLexicalLess());
+		Archive << Normalized.MontageSlotGroups;
+	}
 	FMD5 Digest;
 	Digest.Update(Bytes.GetData(), Bytes.Num());
 	uint8 Result[16];

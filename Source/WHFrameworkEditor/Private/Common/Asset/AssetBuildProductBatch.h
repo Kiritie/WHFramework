@@ -12,7 +12,7 @@ class FAssetBuildProductBatch
 {
 public:
 	bool Capture(const FAssetBuildProductPlan& Plan, FString& OutError);
-	bool Apply(TFunctionRef<bool()> IsCancelled, FString& OutError);
+	bool Apply(TFunctionRef<bool()> IsCancelled, FString& OutError, const TMap<FName, FName>& MontageSlotGroups = {});
 	// Caller prepares durable backups before saving and handles rollback if a
 	// save fails. Products are visited in the same dependency order as Apply.
 	bool Save(TFunctionRef<bool(UObject&, FString&)> SaveProduct, TFunctionRef<bool()> IsCancelled, FString& OutError);
@@ -28,6 +28,7 @@ private:
 		TStrongObjectPtr<UObject> Backup;
 		TStrongObjectPtr<USkeletalMesh> StagedMesh;
 		TUniquePtr<FVoxelAssetSkeletonSnapshot> SkeletonSnapshot;
+		TMap<FName, FName> PreviousSlotGroups;
 		bool bNew = false;
 		bool bNeedsRestore = false;
 	};

@@ -19,8 +19,11 @@
 #include "Engine/Texture2D.h"
 #include "HAL/FileManager.h"
 #include "Misc/NamePermissionList.h"
+#include "Misc/FileHelper.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Templates/UnrealTemplate.h"
+#include "Voxel/Rendering/VoxelMaterialSet.h"
 #endif
 #include "Misc/PackageName.h"
 #include "Misc/PackagePath.h"
@@ -28,6 +31,8 @@
 #include "Misc/ScopeExit.h"
 #include "ObjectTools.h"
 #include "ScopedTransaction.h"
+#include "Serialization/ObjectReader.h"
+#include "Serialization/ObjectWriter.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/Linker.h"
 #include "UObject/LinkerInstancingContext.h"
@@ -59,6 +64,7 @@ namespace AssetCreation
 
 	const FName RecordKey(TEXT("AssetCreatorRecord"));
 	const FName PreparedKey(TEXT("AssetCreatorPrepared"));
+	const FName ReservationKey(TEXT("AssetCreatorReservation"));
 	const FName OutputsKey(TEXT("AssetCreatorOutputPackages"));
 	const FName OwnedOutputsKey(TEXT("AssetCreatorOwnedOutputPackages"));
 	const FName OwnershipKey(TEXT("AssetCreatorOutputOwnership"));
@@ -208,9 +214,26 @@ namespace AssetCreation
 	}
 
 
-	const FString PublicationRoot(TEXT("/Game/__ExternalAsset__/Publications"));
 	const FString CatalogId(TEXT("C3930E8E65334E6C807EC59229099BF0"));
-	const FString CatalogPackage = PublicationRoot / CatalogId;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	FString TestPublicationRoot;
+#endif
+
+	const FString& PublicationRoot()
+	{
+#if WITH_DEV_AUTOMATION_TESTS
+		if (!TestPublicationRoot.IsEmpty()) return TestPublicationRoot;
+#endif
+		static const FString Root(TEXT("/Game/__ExternalAsset__/Publications"));
+		return Root;
+	}
+
+	FString CatalogPackage()
+	{
+		return PublicationRoot() / CatalogId;
+	}
+
 	const FName PublicationFolderPermissionOwner(TEXT("AssetCreatorPublications"));
 
 	IAssetRegistry& PublicationRegistry()
@@ -225,8 +248,8 @@ namespace AssetCreation
 
 	UAssetPublicationCatalog* GetPublicationCatalog()
 	{
-		const FString ObjectPath = CatalogPackage + TEXT(".") + CatalogId;
-		if (!FPackageName::DoesPackageExist(CatalogPackage)) return nullptr;
+		const FString ObjectPath = CatalogPackage() + TEXT(".") + CatalogId;
+		if (!FPackageName::DoesPackageExist(CatalogPackage())) return nullptr;
 		return LoadObject<UAssetPublicationCatalog>(nullptr, *ObjectPath);
 	}
 
@@ -234,7 +257,7 @@ namespace AssetCreation
 	{
 		TArray<FAssetData> Assets;
 		FARFilter Filter;
-		Filter.PackagePaths.Add(FName(*PublicationRoot));
+		Filter.PackagePaths.Add(FName(*PublicationRoot()));
 		const FTopLevelAssetPath RecordClass = UAssetPublicationRecord::StaticClass()->GetClassPathName();
 		Filter.ClassPaths.Add(RecordClass);
 		TArray<FCoreRedirectObjectName> PreviousNames;
@@ -308,7 +331,7 @@ namespace AssetCreation
 		UAssetPublicationRecord* Asset = Records.FindRef(Request.PublicationId);
 		if (!Asset)
 		{
-			const FString Package = PublicationRoot / Request.PublicationId.ToString(EGuidFormats::Digits);
+			const FString Package = PublicationRoot() / Request.PublicationId.ToString(EGuidFormats::Digits);
 			Asset = Cast<UAssetPublicationRecord>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationRecord::StaticClass(), Package, OutError));
 			if (!Asset) return false;
 		}
@@ -365,7 +388,7 @@ namespace AssetCreation
 		UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
 		if (!Catalog)
 		{
-			Catalog = Cast<UAssetPublicationCatalog>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationCatalog::StaticClass(), CatalogPackage, OutError));
+			Catalog = Cast<UAssetPublicationCatalog>(FVoxelEditorAssetIO::LoadOrCreate(UAssetPublicationCatalog::StaticClass(), CatalogPackage(), OutError));
 			if (!Catalog) return false;
 		}
 		TArray<TSoftObjectPtr<UAssetPublicationRecord>> References;
@@ -374,7 +397,7 @@ namespace AssetCreation
 		{
 			return Left.ToString() < Right.ToString();
 		});
-		if (References == Catalog->Records && FPackageName::DoesPackageExist(CatalogPackage)) return true;
+		if (References == Catalog->Records && FPackageName::DoesPackageExist(CatalogPackage())) return true;
 		TArray<TSoftObjectPtr<UAssetPublicationRecord>> Previous = MoveTemp(Catalog->Records);
 		const bool bWasDirty = Catalog->GetOutermost()->IsDirty();
 		Catalog->Records = MoveTemp(References);
@@ -702,7 +725,7 @@ void FAssetCreationPlan::SetPublicationFolderHidden(bool bHidden)
 	if (bHidden)
 	{
 		FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().GetFolderPermissionList()
-			->AddDenyListItem(AssetCreation::PublicationFolderPermissionOwner, *AssetCreation::PublicationRoot);
+			->AddDenyListItem(AssetCreation::PublicationFolderPermissionOwner, *AssetCreation::PublicationRoot());
 	}
 	else if (FModuleManager::Get().IsModuleLoaded(TEXT("AssetTools")))
 	{
@@ -862,7 +885,7 @@ bool FAssetCreationPlan::RetireOrphanedSourceRequests(const FSoftObjectPath& InS
 	{
 		return Fail(OutError, TEXT("Wait for the Asset Registry scan to complete before retiring source configurations."));
 	}
-	Registry.ScanPathsSynchronous({PublicationRoot, FPackageName::GetLongPackagePath(InSource.GetLongPackageName())}, true);
+	Registry.ScanPathsSynchronous({PublicationRoot(), FPackageName::GetLongPackagePath(InSource.GetLongPackageName())}, true);
 	if (CanonicalReference(InSource) != InSource || HasPublicationAsset(InSource))
 	{
 		return Fail(OutError, TEXT("The source path still resolves to an asset or redirector: ") + InSource.ToString());
@@ -872,15 +895,15 @@ bool FAssetCreationPlan::RetireOrphanedSourceRequests(const FSoftObjectPath& InS
 	{
 		return Fail(OutError, TEXT("A saved, unmodified publication catalog is required."));
 	}
-	const FString CatalogHash = FAssetBuildFiles::PackageHash(CatalogPackage);
+	const FString CatalogHash = FAssetBuildFiles::PackageHash(CatalogPackage());
 	if (CatalogHash.IsEmpty())
 	{
 		return Fail(OutError, TEXT("The saved publication catalog could not be fingerprinted."));
 	}
 	const auto CatalogMatchesDisk = [Catalog]()
 	{
-		FPackageReadback Disk({CatalogPackage});
-		const UAssetPublicationCatalog* Saved = Cast<UAssetPublicationCatalog>(Disk.Read(CatalogPackage));
+		FPackageReadback Disk({CatalogPackage()});
+		const UAssetPublicationCatalog* Saved = Cast<UAssetPublicationCatalog>(Disk.Read(CatalogPackage()));
 		if (!Saved || Saved->Records != Catalog->Records || Saved->SourceRequests.Num() != Catalog->SourceRequests.Num()) return false;
 		for (int32 Index = 0; Index < Saved->SourceRequests.Num(); ++Index)
 		{
@@ -932,7 +955,7 @@ bool FAssetCreationPlan::RetireOrphanedSourceRequests(const FSoftObjectPath& InS
 	Preflight->SetArrayField(TEXT("templates"), MoveTemp(TemplateNames));
 	const FTCHARToUTF8 PreflightBytes(*Json(Preflight));
 	OutPreflightHash = FSHA1::HashBuffer(PreflightBytes.Get(), PreflightBytes.Length()).ToString();
-	if (bExecute && (ExpectedPreflightHash != OutPreflightHash || CatalogHash != FAssetBuildFiles::PackageHash(CatalogPackage) ||
+	if (bExecute && (ExpectedPreflightHash != OutPreflightHash || CatalogHash != FAssetBuildFiles::PackageHash(CatalogPackage()) ||
 		Catalog->GetOutermost()->IsDirty()))
 	{
 		return Fail(OutError, TEXT("The retirement requires a matching preflight for this catalog, source and template selection."));
@@ -961,7 +984,7 @@ bool FAssetCreationPlan::RetireOrphanedSourceRequests(const FSoftObjectPath& InS
 		}
 		return Fail(OutError, TEXT("The retirement could not be verified. The original catalog was restored."));
 	}
-	const FString Filename = FPackageName::LongPackageNameToFilename(CatalogPackage, FPackageName::GetAssetPackageExtension());
+	const FString Filename = FPackageName::LongPackageNameToFilename(CatalogPackage(), FPackageName::GetAssetPackageExtension());
 	Registry.ScanModifiedAssetFiles({Filename});
 	return true;
 }
@@ -993,7 +1016,206 @@ FString FAssetCreationPlan::ResolveTargetRoot(const FAssetCreationTemplate& InTe
 	return Adapter && Adapter->ResolveRoot ? Adapter->ResolveRoot(*Source, InTemplate.Root) : InTemplate.Root;
 }
 
+namespace AssetCreation
+{
+	bool NormalizeCreationRequest(const FAssetCreationTemplate& Template, bool bInitial, FAssetCreationRequest& Request, FString& OutError)
+	{
+		if (bInitial && Request.SourceParameters.IsEmpty())
+		{
+			FAssetCreationRequest Stored;
+			Request.SourceParameters = FAssetCreationPlan::ReadSourceRequest(Request.Source, Request.Template, Stored)
+				? Stored.SourceParameters : Template.DefaultSourceParameters;
+		}
+		if (Template.NormalizeRequest && !Template.NormalizeRequest(Request, OutError)) return false;
+		if (bInitial)
+		{
+			for (const auto& Default : Template.Defaults)
+			{
+				if (!Request.Fields.Contains(Default.Key)) Request.Fields.Add(Default.Key, Default.Value);
+			}
+		}
+		return true;
+	}
+
+	bool ResolveCreationPackage(const FAssetCreationTemplate& Template, const FAssetCreationRequest& Request,
+		FString& OutPackage, FString& OutError)
+	{
+		const FString& Name = Request.Name;
+		const FString& Relative = Request.RelativePath;
+		if (Name.IsEmpty() || Name.Contains(TEXT("/")) || Name.Contains(TEXT("\\")) || Relative.StartsWith(TEXT("/")) ||
+			Relative.Contains(TEXT("\\")) || Relative.Contains(TEXT("..")))
+		{
+			return Fail(OutError, TEXT("Invalid asset name or relative path."));
+		}
+		OutPackage = FAssetCreationPlan::ResolveTargetRoot(Template, Request.Source) / Relative / (TEXT("DA_") + Name);
+		return FPackageName::IsValidLongPackageName(OutPackage) || Fail(OutError, TEXT("Invalid target package: ") + OutPackage);
+	}
+
+	bool MatchFailedCreation(const FAssetCreationTemplate& Template, const FAssetCreationRequest& Failed,
+		const FAssetCreationRequest& Replacement, const FString& Pending, FGuid& OutId,
+		FAssetCreationRequest& OutVerified, FString& OutError)
+	{
+		if (!Failed.Target.IsNull() || Failed.RequestId.IsValid() || Failed.Template != Replacement.Template ||
+			Failed.Source.IsNull() || Failed.Source != Replacement.Source || Failed.Name != Replacement.Name ||
+			Failed.RelativePath != Replacement.RelativePath)
+		{
+			return Fail(OutError, TEXT("Provide the original create request and keep its template, source, name and relative path."));
+		}
+		OutVerified = Failed;
+		if (!CreateStableRequestId(OutVerified, OutId) || Pending != OutId.ToString())
+		{
+			if (!NormalizeCreationRequest(Template, true, OutVerified, OutError)) return false;
+			if (!CreateStableRequestId(OutVerified, OutId)) return Fail(OutError, TEXT("Could not derive the original request ID."));
+		}
+		if (Pending != OutId.ToString() || (Replacement.RequestId.IsValid() && Replacement.RequestId != OutId) ||
+			(Replacement.PublicationId.IsValid() && Replacement.PublicationId != (Failed.PublicationId.IsValid() ? Failed.PublicationId : OutId)))
+		{
+			return Fail(OutError, TEXT("The original create request does not match the reserved request or publication ID."));
+		}
+		return true;
+	}
+
+	bool CanRecoverReservation(UObject& Target, const FAssetCreationRequest& Request, FString& OutError)
+	{
+		const FSoftObjectPath Path(&Target);
+		IAssetRegistry& Registry = PublicationRegistry();
+		if (Registry.IsLoadingAssets()) return Fail(OutError, TEXT("Wait for the Asset Registry scan before recovering a publication."));
+		Registry.ScanPathsSynchronous({PublicationRoot(), FPackageName::GetLongPackagePath(Path.GetLongPackageName())}, true);
+		const UAssetPublicationCatalog* Catalog = GetPublicationCatalog();
+		if (!Catalog || Catalog->GetOutermost()->IsDirty()) return Fail(OutError, TEXT("Recovery requires a saved publication catalog."));
+		TArray<FName> Referencers;
+		Registry.GetReferencers(Target.GetOutermost()->GetFName(), Referencers);
+		if (!Referencers.IsEmpty()) return Fail(OutError, TEXT("The reserved target is referenced by ") + Referencers[0].ToString());
+		TMap<FGuid, UAssetPublicationRecord*> Records;
+		if (!FindPublicationAssets(Records, OutError)) return false;
+		for (const auto& Entry : Records)
+		{
+			const UAssetPublicationRecord& Record = *Entry.Value;
+			const auto MatchesTarget = [&Path](const TSoftObjectPtr<UObject>& Output)
+			{
+				return CanonicalReference(Output.ToSoftObjectPath()) == Path;
+			};
+			if (Entry.Key == Request.PublicationId || Record.Request.RequestId == Request.RequestId ||
+				Record.Identity == Target.GetPrimaryAssetId().ToString() || CanonicalReference(Record.Request.Target) == Path ||
+				CanonicalReference(Record.Request.Source) == Path || Algo::AnyOf(Record.Outputs, MatchesTarget) ||
+				Algo::AnyOf(Record.OwnedOutputs, MatchesTarget) || Algo::AnyOf(Record.Request.Slots, [&Path](const auto& Slot)
+				{
+					return CanonicalReference(Slot.Value.Source) == Path || CanonicalReference(Slot.Value.Product) == Path;
+				}))
+			{
+				return Fail(OutError, TEXT("The reserved target or publication identity is already registered: ") + Record.GetPathName());
+			}
+		}
+		return !HasPublicationAsset(FSoftObjectPath(PublicationRoot() / Request.PublicationId.ToString(EGuidFormats::Digits) +
+			TEXT(".") + Request.PublicationId.ToString(EGuidFormats::Digits))) ||
+			Fail(OutError, TEXT("The publication record path is already occupied."));
+	}
+}
+
 bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetCreationPlan& OutPlan, FString& OutError)
+{
+	return PreviewInternal(InRequest, nullptr, OutPlan, OutError);
+}
+
+bool FAssetCreationPlan::PreviewReservationRecovery(const FAssetCreationRequest& InFailedCreation,
+	const FAssetCreationRequest& InReplacement, FAssetCreationPlan& OutPlan, FString& OutError)
+{
+	return PreviewInternal(InReplacement, &InFailedCreation, OutPlan, OutError);
+}
+
+namespace AssetCreation
+{
+	void CollectPublicationOutputs(const FAssetCreationTemplate& InTemplate, UObject& InTarget, TArray<FString>& OutPackages);
+
+	TSharedRef<FJsonObject> CompletionRecord(const FAssetCreationPlan& Plan)
+	{
+		TSharedRef<FJsonObject> Record = RequestJson(Plan.Request);
+		Record->SetNumberField(TEXT("version"), Plan.Version);
+		if (!Plan.Request.Source.IsNull()) Record->SetStringField(TEXT("sourceHash"), Plan.SourceHash);
+		if (!Plan.InputHash.IsEmpty()) Record->SetStringField(TEXT("inputHash"), Plan.InputHash);
+		Record->SetStringField(TEXT("identity"), Plan.Identity.ToString());
+		Record->SetStringField(TEXT("target"), Plan.Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Plan.Package));
+		TSharedRef<FJsonObject> ManagedFields = MakeShared<FJsonObject>();
+		for (const auto& Entry : Plan.Managed) ManagedFields->SetStringField(Entry.Key.ToString(), Entry.Value);
+		Record->SetObjectField(TEXT("managed"), ManagedFields);
+		return Record;
+	}
+
+	// UE moves fix native soft references, but not the newline-delimited package names in target metadata.
+	bool PlanHistoricalOutputs(FAssetCreationPlan& Plan, const FAssetCreationTemplate& Template, UObject& Target,
+		const UAssetPublicationRecord* Previous, FString& Error)
+	{
+		FMetaData& Metadata = Target.GetOutermost()->GetMetaData();
+		const auto Record = CompletionRecord(Plan);
+		const bool bReuse = (!Plan.bFieldsChanged && MatchesRecord(Plan.PreviousRecord, Record) &&
+			Metadata.GetValue(&Target, PendingKey).IsEmpty()) || MatchesRecord(Metadata.GetValue(&Target, PreparedKey), Record);
+		Metadata.GetValue(&Target, OwnedOutputsKey).ParseIntoArrayLines(Plan.HistoricalOwned);
+		TArray<FString> Stored;
+		Metadata.GetValue(&Target, OutputsKey).ParseIntoArrayLines(Stored);
+		TArray<FString> Live;
+		if (Previous && Previous->Request.PublicationId == Plan.Request.PublicationId &&
+			Previous->Request.Template == Plan.Request.Template && Previous->Identity == Plan.Identity.ToString() &&
+			CanonicalReference(Previous->Request.Target) == FSoftObjectPath(&Target) &&
+			CanonicalReference(Previous->Request.Source) == CanonicalReference(Plan.Request.Source))
+		{
+			CollectPublicationOutputs(Template, Target, Live);
+		}
+		TArray<FString> Moved;
+		for (const FString& Old : Stored)
+		{
+			const FString Leaf = FPackageName::GetLongPackageAssetName(Old);
+			const FSoftObjectPath Path(Old + TEXT(".") + Leaf);
+			const FString Redirect = CanonicalReference(Path).GetLongPackageName();
+			if (Redirect == Old && FPackageName::DoesPackageExist(Old))
+			{
+				if (bReuse) Plan.HistoricalOutputs.AddUnique(Old);
+				continue;
+			}
+			// After redirector fixup require a unique, same-name destination in BOTH the publication
+			// record and the saved definition's dependency graph. Never adopt a global name match.
+			TArray<FString> Matches;
+			if (!Live.IsEmpty() && !Previous->GetOutermost()->IsDirty())
+			{
+				for (const auto& Output : Previous->Outputs)
+				{
+					const FString Candidate = CanonicalReference(Output.ToSoftObjectPath()).GetLongPackageName();
+					if ((Redirect != Old ? Candidate == Redirect : FPackageName::GetLongPackageAssetName(Candidate) == Leaf) &&
+						Live.Contains(Candidate) && !Stored.Contains(Candidate) && FPackageName::DoesPackageExist(Candidate) &&
+						(!Plan.HistoricalOwned.Contains(Old) || (Previous->bOwnershipKnown && Plan.PreviousOwnedPackages.Contains(FName(*Candidate)))))
+						Matches.AddUnique(Candidate);
+				}
+			}
+			if (Matches.Num() != 1 || Moved.Contains(Matches[0]))
+			{
+				if (bReuse || !Matches.IsEmpty() || Redirect != Old)
+					return Fail(Error, TEXT("Cannot verify a unique published destination for historical output: ") + Old);
+				continue; // A changed request may regenerate a missing output.
+			}
+			const FString& Destination = Matches[0];
+			Moved.Add(Destination);
+			if (bReuse) Plan.HistoricalOutputs.AddUnique(Destination);
+			if (Plan.HistoricalOwned.Remove(Old)) Plan.HistoricalOwned.AddUnique(Destination);
+			Plan.Steps.Add(TEXT("Resolve moved output ") + Old + TEXT(" -> ") + Destination);
+		}
+		if (bReuse) CollectPublicationOutputs(Template, Target, Plan.HistoricalOutputs);
+		Plan.bRepairOutputMetadata = bReuse && !Moved.IsEmpty();
+		if (!Moved.IsEmpty())
+		{
+			FPackageReadback Disk(Moved);
+			for (const FString& Name : Moved)
+			{
+				UObject* Output = Disk.Read(Name);
+				UObject* Current = FSoftObjectPath(Name + TEXT(".") + FPackageName::GetLongPackageAssetName(Name)).TryLoad();
+				if (!Output || !Current || Current->GetOutermost()->IsDirty() || Output->GetClass() != Current->GetClass())
+					return Fail(Error, TEXT("Cannot independently verify moved publication output: ") + Name);
+			}
+		}
+		return true;
+	}
+}
+
+bool FAssetCreationPlan::PreviewInternal(const FAssetCreationRequest& InRequest, const FAssetCreationRequest* InFailedCreation,
+	FAssetCreationPlan& OutPlan, FString& OutError)
 {
 	using namespace AssetCreation;
 	OutPlan = {};
@@ -1007,24 +1229,13 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	OutPlan.Request = InRequest;
 	OutPlan.bExplicitPublicationId = InRequest.PublicationId.IsValid();
 	OutPlan.bCreate = InRequest.Target.IsNull();
-	if (OutPlan.bCreate && OutPlan.Request.SourceParameters.IsEmpty())
+	if (InFailedCreation && (OutPlan.bCreate || !Template->PrepareProducts ||
+		!FPackageName::IsValidObjectPath(InRequest.Target.ToString()) || !InRequest.Target.GetSubPathString().IsEmpty()))
 	{
-		FAssetCreationRequest Stored;
-		OutPlan.Request.SourceParameters = ReadSourceRequest(InRequest.Source, InRequest.Template, Stored)
-			? Stored.SourceParameters : Template->DefaultSourceParameters;
+		return Fail(OutError, TEXT("Recovery requires a product-producing template and the existing top-level target."));
 	}
-	if (Template->NormalizeRequest && !Template->NormalizeRequest(OutPlan.Request, OutError))
-	{
-		return false;
-	}
-	if (OutPlan.bCreate)
-	{
-		for (const auto& Default : Template->Defaults)
-		{
-			if (!OutPlan.Request.Fields.Contains(Default.Key)) OutPlan.Request.Fields.Add(Default.Key, Default.Value);
-		}
-	}
-	if (!OutPlan.Request.RequestId.IsValid())
+	if (!NormalizeCreationRequest(*Template, OutPlan.bCreate || InFailedCreation, OutPlan.Request, OutError)) return false;
+	if (!OutPlan.Request.RequestId.IsValid() && !InFailedCreation)
 	{
 		if (OutPlan.bCreate)
 		{
@@ -1033,7 +1244,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		}
 		else OutPlan.Request.RequestId = FGuid::NewGuid();
 	}
-	if (!OutPlan.Request.PublicationId.IsValid()) OutPlan.Request.PublicationId = OutPlan.Request.RequestId;
+	if (!OutPlan.Request.PublicationId.IsValid() && !InFailedCreation) OutPlan.Request.PublicationId = OutPlan.Request.RequestId;
 	OutPlan.Version = Template->Version;
 	UObject* Existing = nullptr;
 	bool bResumingPreparedRequest = false;
@@ -1053,19 +1264,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	};
 	if (OutPlan.bCreate)
 	{
-		const FString& Name = OutPlan.Request.Name;
-		const FString& Relative = OutPlan.Request.RelativePath;
-		if (Name.IsEmpty() || Name.Contains(TEXT("/")) || Name.Contains(TEXT("\\")) || Relative.StartsWith(TEXT("/")) ||
-			Relative.Contains(TEXT("\\")) || Relative.Contains(TEXT("..")))
-		{
-			return Fail(OutError, TEXT("Invalid asset name or relative path."));
-		}
-		const FString Root = ResolveTargetRoot(*Template, OutPlan.Request.Source);
-		OutPlan.Package = Root / Relative / (TEXT("DA_") + Name);
-		if (!FPackageName::IsValidLongPackageName(OutPlan.Package))
-		{
-			return Fail(OutError, TEXT("Invalid target package: ") + OutPlan.Package);
-		}
+		if (!ResolveCreationPackage(*Template, OutPlan.Request, OutPlan.Package, OutError)) return false;
 		if (FPackageName::DoesPackageExist(OutPlan.Package) || FindPackage(nullptr, *OutPlan.Package))
 		{
 			const FSoftObjectPath Target(OutPlan.Package + TEXT(".") + FPackageName::GetLongPackageAssetName(OutPlan.Package));
@@ -1085,8 +1284,48 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		{
 			return Fail(OutError, TEXT("Update requires a saved definition of this template's type: ") + InRequest.Target.ToString());
 		}
-		const FString Pending = Existing->GetOutermost()->GetMetaData().GetValue(Existing, PendingKey);
-		if (!Pending.IsEmpty())
+		OutPlan.Package = Existing->GetOutermost()->GetName();
+		FMetaData& Metadata = Existing->GetOutermost()->GetMetaData();
+		const FString Pending = Metadata.GetValue(Existing, PendingKey);
+		if (InFailedCreation)
+		{
+			FString OriginalPackage;
+			FGuid OriginalId;
+			if (Pending.IsEmpty() || !Metadata.GetValue(Existing, PreparedKey).IsEmpty() ||
+				!Metadata.GetValue(Existing, RecordKey).IsEmpty() || !Metadata.GetValue(Existing, OutputsKey).IsEmpty() ||
+				!Metadata.GetValue(Existing, OwnedOutputsKey).IsEmpty() || !Metadata.GetValue(Existing, OwnershipKey).IsEmpty())
+			{
+				return Fail(OutError, TEXT("The target must be a reservation without prepared, completed or owned outputs."));
+			}
+			if (InRequest.Target != FSoftObjectPath(Existing) || Existing->GetClass() != Template->DefinitionClass ||
+				!ResolveCreationPackage(*Template, *InFailedCreation, OriginalPackage, OutError) ||
+				OriginalPackage != OutPlan.Package || !Existing->GetPrimaryAssetId().IsValid() ||
+				Existing->GetPrimaryAssetId().PrimaryAssetName != Existing->GetFName())
+			{
+				return Fail(OutError, TEXT("The reserved target does not have the original package and primary asset identity."));
+			}
+			if (!MatchFailedCreation(*Template, *InFailedCreation, OutPlan.Request, Pending, OriginalId,
+				OutPlan.FailedCreationRequest, OutError)) return false;
+			OutPlan.Request.RequestId = OriginalId;
+			OutPlan.Request.PublicationId = InFailedCreation->PublicationId.IsValid() ? InFailedCreation->PublicationId : OriginalId;
+			if (!CanRecoverReservation(*Existing, OutPlan.Request, OutError)) return false;
+			OutPlan.VerifiedFailedCreateJson = Json(RequestJson(OutPlan.FailedCreationRequest));
+			OutPlan.bExplicitPublicationId = true;
+			OutPlan.bResumeReservation = true;
+		}
+		else if (!Pending.IsEmpty() && Metadata.GetValue(Existing, PreparedKey).IsEmpty() &&
+			!Metadata.GetValue(Existing, ReservationKey).IsEmpty())
+		{
+			FString OriginalPackage;
+			if (Pending != OutPlan.Request.RequestId.ToString() ||
+				!Parse(Metadata.GetValue(Existing, ReservationKey), PreparedRequest, OutError) ||
+				PreparedRequest.RequestId != OutPlan.Request.RequestId || PreparedRequest.PublicationId != OutPlan.Request.PublicationId ||
+				!ResolveCreationPackage(*Template, PreparedRequest, OriginalPackage, OutError) || OriginalPackage != OutPlan.Package ||
+				!Metadata.GetValue(Existing, RecordKey).IsEmpty())
+				return Fail(OutError, TEXT("Another request owns the reserved publication: ") + OutPlan.Package);
+			OutPlan.bResumeReservation = true;
+		}
+		else if (!Pending.IsEmpty())
 		{
 			bool bPrepared = false;
 			if (Pending != OutPlan.Request.RequestId.ToString() || !ReadExistingRequest(*Existing, PreparedRequest, OutError, bPrepared) ||
@@ -1094,7 +1333,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 				return Fail(OutError, TEXT("A different or unreadable publication is pending for ") + OutPlan.Package);
 			bResumingPreparedRequest = true;
 		}
-		if (!InRequest.PublicationId.IsValid())
+		if (!OutPlan.bResumeReservation && !InRequest.PublicationId.IsValid())
 		{
 			FAssetCreationRequest Stored;
 			FString Error;
@@ -1108,13 +1347,13 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 				if (!OutPlan.Request.PublicationId.IsValid()) OutPlan.Request.PublicationId = FGuid::NewGuid();
 			}
 		}
-		else if (bResumingPreparedRequest)
+		else if (!OutPlan.bResumeReservation && bResumingPreparedRequest)
 		{
 			const FGuid ExistingId = PreparedRequest.PublicationId.IsValid() ? PreparedRequest.PublicationId : PreparedRequest.RequestId;
 			if (!ExistingId.IsValid() || ExistingId != OutPlan.Request.PublicationId)
 				return Fail(OutError, TEXT("The pending publication ID does not match the selected target."));
 		}
-		else
+		else if (!OutPlan.bResumeReservation)
 		{
 			FAssetCreationRequest Stored;
 			FString Error;
@@ -1131,7 +1370,6 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 				(!Template->CanMigrateSource || !Template->CanMigrateSource(Stored, InRequest)))
 				return Fail(OutError, TEXT("The source cannot change without a verified publication migration."));
 		}
-		OutPlan.Package = Existing->GetOutermost()->GetName();
 		if (!Pending.IsEmpty() && Pending != OutPlan.Request.RequestId.ToString())
 			return Fail(OutError, TEXT("Another publication is pending for ") + OutPlan.Package);
 	}
@@ -1159,6 +1397,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 			}
 		}
 	}
+	const UAssetPublicationRecord* PreviousPublication = nullptr;
 	TSharedPtr<FJsonObject> Record;
 	if (Existing)
 	{
@@ -1177,6 +1416,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 				if (GetPublicationCatalog() && !FindPublicationAssets(Publications, OutError)) return false;
 				if (const UAssetPublicationRecord* Previous = Publications.FindRef(PreviousId))
 				{
+					PreviousPublication = Previous;
 					OutPlan.PreviousPublicationRecordPackage = Previous->GetOutermost()->GetFName();
 					for (const auto& Output : Previous->OwnedOutputs)
 					{
@@ -1222,7 +1462,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 		OutPlan.Request.Build = State.Build;
 		OutPlan.SourceRevision = State.Revision;
 		OutPlan.SourceHash = State.Hash;
-		if (OutPlan.bCreate && Template->InitializeSourceFields &&
+		if ((OutPlan.bCreate || OutPlan.bResumeReservation) && Template->InitializeSourceFields &&
 			!Template->InitializeSourceFields(*Source, OutPlan.Request, OutError)) return false;
 		if (Template->InspectSource && !Template->InspectSource(*Source, OutPlan.Request, OutPlan.Steps, OutError)) return false;
 		if (Template->FingerprintInputs && !Template->FingerprintInputs(*Source, OutPlan.Request, OutPlan.InputHash, OutError)) return false;
@@ -1341,7 +1581,7 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 				AfterField.Write(*Draft, ProposedValue);
 			}
 			else if (!InRequest.Overwrite.Contains(Entry.Key) &&
-				((!OutPlan.bCreate && !bHasManagedBaseline) || bCurrentDiffersFromPrevious))
+				((!OutPlan.bCreate && !OutPlan.bResumeReservation && !bHasManagedBaseline) || bCurrentDiffersFromPrevious))
 			{
 				OutPlan.Conflicts.Add(Entry.Key, bHasManagedBaseline
 					? TEXT("Manual edit conflicts with the requested update")
@@ -1380,9 +1620,43 @@ bool FAssetCreationPlan::Preview(const FAssetCreationRequest& InRequest, FAssetC
 	{
 		if (!Template->ValidatePreview(*Candidate, OutPlan.Request, OutError)) return false;
 	}
+	if (OutPlan.bResumeReservation && !InFailedCreation && !SameCreateRequest(PreparedRequest, OutPlan.Request))
+	{
+		return Fail(OutError, TEXT("The reserved publication must be resumed with its original request."));
+	}
+	if (InFailedCreation)
+	{
+		if (!OutPlan.RelatedOwners.IsEmpty())
+			return Fail(OutError, TEXT("A reserved publication cannot write fields on other assets."));
+		const FString Filename = FPackageName::LongPackageNameToFilename(OutPlan.Package, FPackageName::GetAssetPackageExtension());
+		for (const TCHAR* Extension : {TEXT("uexp"), TEXT("ubulk"), TEXT("uptnl"), TEXT("m.ubulk"), TEXT("upayload")})
+		{
+			if (IFileManager::Get().FileExists(*FPaths::ChangeExtension(Filename, Extension)))
+				return Fail(OutError, TEXT("Reservation recovery requires a definition in a single package file."));
+		}
+		const FString TargetHash = FAssetBuildFiles::PackageHash(OutPlan.Package);
+		if (TargetHash.IsEmpty()) return Fail(OutError, TEXT("The reserved package could not be read from disk."));
+		FString Inputs;
+		AppendRequestIdentityPart(Inputs, TargetHash);
+		AppendRequestIdentityPart(Inputs, OutPlan.Identity.ToString());
+		AppendRequestIdentityPart(Inputs, OutPlan.SourceHash);
+		AppendRequestIdentityPart(Inputs, OutPlan.InputHash);
+		AppendRequestIdentityPart(Inputs, Json(RequestJson(OutPlan.Request)));
+		const FTCHARToUTF8 Bytes(*Inputs);
+		OutPlan.ReservationRecoveryHash = FSHA1::HashBuffer(Bytes.Get(), Bytes.Length()).ToString();
+	}
 	else if (Template->Validate && !Template->Validate(*Candidate, OutError)) return false;
+	if (Existing && !PlanHistoricalOutputs(OutPlan, *Template, *Existing, PreviousPublication, OutError)) return false;
 	OutPlan.Steps.Insert((Existing ? TEXT("Update ") : TEXT("Create ")) + OutPlan.Package + TEXT("  ") + OutPlan.Identity.ToString(), 0);
 	return true;
+}
+
+void FAssetCreationPlan::MarkReservedTarget(UObject& Target) const
+{
+	using namespace AssetCreation;
+	FMetaData& Metadata = Target.GetOutermost()->GetMetaData();
+	Metadata.SetValue(&Target, PendingKey, *Request.RequestId.ToString());
+	Metadata.SetValue(&Target, ReservationKey, *Json(RequestJson(Request)));
 }
 
 namespace AssetCreation
@@ -1437,10 +1711,14 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	FAssetCreationPlan Current;
 	FAssetCreationRequest RecheckRequest = Request;
 	if (!bExplicitPublicationId) RecheckRequest.PublicationId.Invalidate();
-	if (!Preview(RecheckRequest, Current, OutResult)) return false;
+	const bool bRecovering = !ReservationRecoveryHash.IsEmpty();
+	if (!PreviewInternal(RecheckRequest, bRecovering ? &FailedCreationRequest : nullptr, Current, OutResult)) return false;
 	if (Current.SourceRevision != SourceRevision || Current.SourceHash != SourceHash || Current.InputHash != InputHash || Current.Version != Version ||
 		Current.Package != Package || Current.Identity != Identity || Current.PreviousRecord != PreviousRecord ||
 		Current.PreviousPublicationRecordPackage != PreviousPublicationRecordPackage ||
+		Current.HistoricalOutputs != HistoricalOutputs || Current.HistoricalOwned != HistoricalOwned ||
+		Current.bRepairOutputMetadata != bRepairOutputMetadata ||
+		Current.bResumeReservation != bResumeReservation || Current.ReservationRecoveryHash != ReservationRecoveryHash ||
 		!Current.SlotRevisions.OrderIndependentCompareEqual(SlotRevisions) ||
 		!Current.RelatedOwners.OrderIndependentCompareEqual(RelatedOwners) || !Current.Before.OrderIndependentCompareEqual(Before) ||
 		!Current.After.OrderIndependentCompareEqual(After))
@@ -1448,32 +1726,72 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 
 	const FAssetCreationTemplate* Template = FindTemplate(Request.Template);
 	const FName AssetName(*FPackageName::GetLongPackageAssetName(Package));
-	TSharedRef<FJsonObject> Record = RequestJson(Request);
-	Record->SetNumberField(TEXT("version"), Version);
-	if (!Request.Source.IsNull()) Record->SetStringField(TEXT("sourceHash"), SourceHash);
-	if (!InputHash.IsEmpty()) Record->SetStringField(TEXT("inputHash"), InputHash);
-	Record->SetStringField(TEXT("identity"), Identity.ToString());
-	Record->SetStringField(TEXT("target"), Package + TEXT(".") + AssetName.ToString());
-	TSharedRef<FJsonObject> ManagedFields = MakeShared<FJsonObject>();
-	for (const auto& Entry : Managed) ManagedFields->SetStringField(Entry.Key.ToString(), Entry.Value);
-	Record->SetObjectField(TEXT("managed"), ManagedFields);
+	TSharedRef<FJsonObject> Record = CompletionRecord(*this);
 	const FString NewRecord = Json(Record);
 	UObject* Target = Request.Target.ResolveObject();
+	FString ReservedFilename;
+	TArray64<uint8> ReservedFile;
+	TArray<uint8> ReservedObject;
+	TMap<FName, FString> ReservedMetadata;
+	TArray<FString> NewRecoveryOutputs;
+	bool bRecoveryCommitted = false;
+	if (bRecovering)
+	{
+		ReservedFilename = FPackageName::LongPackageNameToFilename(Package, FPackageName::GetAssetPackageExtension());
+		if (!Target || !FFileHelper::LoadFileToArray(ReservedFile, *ReservedFilename))
+			return Reject(Package, TEXT("Could not snapshot the reserved package."));
+		FObjectWriter Writer(Target, ReservedObject);
+		if (const TMap<FName, FString>* Values = FMetaData::GetMapForObject(Target)) ReservedMetadata = *Values;
+	}
+	ON_SCOPE_EXIT
+	{
+		if (bRecovering && !bRecoveryCommitted && Target)
+		{
+			FString Error;
+			TArray64<uint8> CurrentFile;
+			const bool bUnchanged = FFileHelper::LoadFileToArray(CurrentFile, *ReservedFilename) && CurrentFile == ReservedFile;
+			if (!bUnchanged && !FVoxelEditorAssetIO::SaveBytesAtomically(ReservedFile, ReservedFilename, Error))
+			{
+				const FString Backup = FPaths::ProjectSavedDir() / TEXT("Automation/AssetCreator/Recovery") /
+					(FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".uasset"));
+				FString BackupError;
+				OutResult += TEXT("\nCould not restore the original package: ") + Error;
+				OutResult += FVoxelEditorAssetIO::SaveBytesAtomically(ReservedFile, Backup, BackupError)
+					? TEXT("\nOriginal package backup: ") + Backup : TEXT("\nCould not save the recovery backup: ") + BackupError;
+				Packages.Add(Package, TEXT("RecoveryRequired"));
+			}
+			else
+			{
+				FObjectReader Reader(Target, ReservedObject);
+				FMetaData& Metadata = Target->GetOutermost()->GetMetaData();
+				Metadata.SetObjectValues(Target, MoveTemp(ReservedMetadata));
+				Target->GetOutermost()->SetDirtyFlag(false);
+				Packages.Add(Package, TEXT("Restored"));
+
+				const FString RecordPackage = PublicationRoot() / Request.PublicationId.ToString(EGuidFormats::Digits);
+				NewRecoveryOutputs.AddUnique(RecordPackage);
+				TArray<FAssetData> Assets;
+				for (const FString& Name : NewRecoveryOutputs)
+				{
+					const FSoftObjectPath Path(Name + TEXT(".") + FPackageName::GetLongPackageAssetName(Name));
+					if (UObject* Output = Path.ResolveObject()) Assets.Emplace(Output);
+				}
+				if (!Assets.IsEmpty() && ObjectTools::DeleteAssets(Assets, false) != Assets.Num())
+					OutResult += TEXT("\nSome new recovery outputs could not be removed safely; review the listed packages.");
+			}
+		}
+	};
 	const bool bCompleted = Target && !bFieldsChanged && MatchesRecord(PreviousRecord, Record) &&
 		Target->GetOutermost()->GetMetaData().GetValue(Target, PendingKey).IsEmpty();
 	const bool bPrepared = Target && MatchesRecord(Target->GetOutermost()->GetMetaData().GetValue(Target, PreparedKey), Record);
-	TArray<FString> ProductPackages;
-	TArray<FString> OwnedPackages;
-	if (Target) Target->GetOutermost()->GetMetaData().GetValue(Target, OwnedOutputsKey).ParseIntoArrayLines(OwnedPackages);
-	if (Target && (bCompleted || bPrepared))
-	{
-		Target->GetOutermost()->GetMetaData().GetValue(Target, OutputsKey).ParseIntoArrayLines(ProductPackages);
-	}
+	TArray<FString> ProductPackages = HistoricalOutputs;
+	TArray<FString> OwnedPackages = HistoricalOwned;
 	if (!bCompleted && !bPrepared && Template->PrepareProducts && !Request.Source.IsNull())
 	{
 		UObject* Source = Request.Source.ResolveObject();
 		TMap<FString, FString> Products;
 		const bool bReady = Template->PrepareProducts(*Source, *this, Products, OwnedPackages, OutResult);
+		if (bRecovering && bReady) NewRecoveryOutputs = OwnedPackages;
 		for (const auto& Entry : Products)
 		{
 			Packages.Add(Entry.Key, Entry.Value);
@@ -1497,7 +1815,6 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 		Target = NewObject<UObject>(CreatePackage(*Package), Template->DefinitionClass, AssetName, RF_Public | RF_Standalone | RF_Transactional);
 		FAssetRegistryModule::AssetCreated(Target);
 	}
-	if (bPrepared || bCompleted) CollectPublicationOutputs(*Template, *Target, ProductPackages);
 	for (const FString& Name : ProductPackages) Packages.FindOrAdd(Name, TEXT("Pending"));
 	UPackage* TargetPackage = Target->GetOutermost();
 	FMetaData& Metadata = TargetPackage->GetMetaData();
@@ -1627,7 +1944,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 				Metadata.SetValue(Target, PreparedKey, *NewRecord);
 				Metadata.SetValue(Target, OutputsKey, *FString::Join(ProductPackages, TEXT("\n")));
 				Metadata.SetValue(Target, OwnedOutputsKey, *FString::Join(OwnedPackages, TEXT("\n")));
-				if (bCreate || OldOwnership == TEXT("1")) Metadata.SetValue(Target, OwnershipKey, TEXT("1"));
+				if (bCreate || bResumeReservation || OldOwnership == TEXT("1")) Metadata.SetValue(Target, OwnershipKey, TEXT("1"));
 			}
 			for (UObject* Owner : Changed) Owner->PostEditChange();
 			if (!SaveOutput(*Top, OutResult))
@@ -1716,14 +2033,17 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 	{
 		// Publish the completion record only after the definition and every dependent output passed disk readback.
 		const FString Pending = Metadata.GetValue(Target, PendingKey);
+		const FString Reservation = Metadata.GetValue(Target, ReservationKey);
 		Metadata.SetValue(Target, RecordKey, *NewRecord);
 		Metadata.RemoveValue(Target, PendingKey);
 		Metadata.RemoveValue(Target, PreparedKey);
+		Metadata.RemoveValue(Target, ReservationKey);
 		if (!SaveOutput(*Target, OutResult))
 		{
 			Metadata.SetValue(Target, RecordKey, *PreviousRecord);
 			Metadata.SetValue(Target, PendingKey, *Pending);
 			Metadata.SetValue(Target, PreparedKey, *NewRecord);
+			if (!Reservation.IsEmpty()) Metadata.SetValue(Target, ReservationKey, *Reservation);
 			TargetPackage->SetDirtyFlag(false);
 			Packages.Add(Package, TEXT("RecordSaveFailed"));
 			return false;
@@ -1739,6 +2059,7 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 			Metadata.SetValue(Target, RecordKey, *PreviousRecord);
 			Metadata.SetValue(Target, PendingKey, *Pending);
 			Metadata.SetValue(Target, PreparedKey, *NewRecord);
+			if (!Reservation.IsEmpty()) Metadata.SetValue(Target, ReservationKey, *Reservation);
 			if (!SaveOutput(*Target, OutResult))
 			{
 				Packages.Add(Package, TEXT("RecoveryRequired"));
@@ -1748,10 +2069,39 @@ bool FAssetCreationPlan::Execute(FString& OutResult, TMap<FString, FString>* Out
 		}
 		Packages.Add(Package, TEXT("Verified"));
 	}
+	if (bRepairOutputMetadata)
+	{
+		// Only persist the resolved list after every output has passed independent readback.
+		const FString OldProducts = Metadata.GetValue(Target, OutputsKey);
+		const FString OldOwned = Metadata.GetValue(Target, OwnedOutputsKey);
+		const FString Products = FString::Join(ProductPackages, TEXT("\n"));
+		const FString Owned = FString::Join(OwnedPackages, TEXT("\n"));
+		Metadata.SetValue(Target, OutputsKey, *Products);
+		Metadata.SetValue(Target, OwnedOutputsKey, *Owned);
+		bool bVerified = SaveOutput(*Target, OutResult);
+		if (bVerified)
+		{
+			FPackageReadback Disk({Package});
+			UObject* Saved = Disk.Read(Package);
+			bVerified = Saved && Saved->GetOutermost()->GetMetaData().GetValue(Saved, OutputsKey) == Products &&
+				Saved->GetOutermost()->GetMetaData().GetValue(Saved, OwnedOutputsKey) == Owned &&
+				MatchesRecord(Saved->GetOutermost()->GetMetaData().GetValue(Saved, RecordKey), Record);
+		}
+		if (!bVerified)
+		{
+			Metadata.SetValue(Target, OutputsKey, *OldProducts);
+			Metadata.SetValue(Target, OwnedOutputsKey, *OldOwned);
+			FString RestoreError;
+			if (!SaveOutput(*Target, RestoreError)) return Reject(Package, TEXT("Output metadata recovery required: ") + RestoreError);
+			return Reject(Package, TEXT("Moved publication metadata could not be verified: ") + Package);
+		}
+		Packages.Add(Package, TEXT("Verified"));
+	}
 	const bool bOwnershipKnown = Metadata.GetValue(Target, OwnershipKey) == TEXT("1");
 	FString OutputCleanupWarning;
 	// Update the active native references before removing products retired by this publication.
 	if (!UpdateReferences(Record, ProductPackages, OwnedPackages, bOwnershipKnown, OutResult)) return false;
+	bRecoveryCommitted = true;
 	if (bOwnershipKnown)
 	{
 		const TArray<FString> OwnedBeforeCleanup = OwnedPackages;
@@ -2235,7 +2585,7 @@ bool FAssetCreationPlan::SyncReferences(FString& OutError)
 	return SavePublicationCatalog(Publications, OutError);
 }
 
-bool FAssetCreationPlan::Parse(const FString& InJson, FAssetCreationRequest& OutRequest, FString& OutError)
+bool FAssetCreationPlan::Parse(const FString& InJson, FAssetCreationRequest& OutRequest, FString& OutError, bool bNormalizeTargetRelativePath)
 {
 	TSharedPtr<FJsonObject> Object;
 	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(InJson), Object) || !Object)
@@ -2311,7 +2661,7 @@ bool FAssetCreationPlan::Parse(const FString& InJson, FAssetCreationRequest& Out
 		for (const FString& Field : Values) OutRequest.Overwrite.Add(FName(*Field));
 	}
 	// 已有发布记录以目标资产的实际目录为准，兼容模板根目录调整前保存的相对路径。
-	if (!OutRequest.Target.IsNull())
+	if (bNormalizeTargetRelativePath && !OutRequest.Target.IsNull())
 	{
 		const FAssetCreationTemplate* Template = FindTemplate(OutRequest.Template);
 		const FString TargetPackage = OutRequest.Target.GetLongPackageName();
@@ -2409,6 +2759,116 @@ FString FAssetCreationPlan::RunBatch(const FString& InJson, bool bExecute, bool*
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FReservedPublicationRecoveryTest, "WHFramework.Asset.Creator.ReservedPublicationRecovery",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FReservedPublicationRecoveryTest::RunTest(const FString& Parameters)
+{
+	using namespace AssetCreation;
+	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Root = TEXT("/Game/Automation/Recovery_") + Suffix;
+	const TGuardValue<FString> UseFixturePublications(TestPublicationRoot, Root / TEXT("Publications"));
+	const FName TemplateName(*(TEXT("Recovery_") + Suffix));
+	const FGuid Revision = FGuid::NewGuid();
+	bool bRejectReadback = false;
+	FAssetCreationTemplate Template;
+	Template.Name = TemplateName;
+	Template.Root = Root;
+	Template.DefinitionClass = UVoxelMaterialSet::StaticClass();
+	Template.SourceClass = UVoxelMaterialSet::StaticClass();
+	Template.ValidateSource = [Revision](UObject&, FAssetCreationSourceState& State, FString&)
+	{
+		State.Revision = Revision;
+		return true;
+	};
+	Template.PrepareProducts = [](UObject&, const FAssetCreationPlan&, TMap<FString, FString>&, TArray<FString>&, FString&)
+	{
+		return true;
+	};
+	Template.Validate = [&bRejectReadback](UObject& Target, FString& Error)
+	{
+		return !bRejectReadback || !Target.GetOutermost()->GetName().StartsWith(TEXT("/Temp/AssetCreatorReadback/")) ||
+			Fail(Error, TEXT("Injected independent readback failure."));
+	};
+	if (!TestTrue(TEXT("Register fixture template"), FAssetCreationPlan::Register(MoveTemp(Template)))) return false;
+	FString Error;
+	UObject* Source = FVoxelEditorAssetIO::LoadOrCreate(UVoxelMaterialSet::StaticClass(), Root / TEXT("Source"), Error);
+	FAssetCreationRequest Failed;
+	Failed.Template = TemplateName;
+	Failed.Name = TEXT("Fixture");
+	Failed.Source = FSoftObjectPath(Source);
+	Failed.SourceParameters = TEXT("Original settings");
+	const FString PackageName = Root / TEXT("DA_Fixture");
+	const FString ObjectPath = PackageName + TEXT(".DA_Fixture");
+	const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+	FGuid ReservedId;
+	TestTrue(TEXT("Derive the initial request ID"), CreateStableRequestId(Failed, ReservedId));
+	FAssetCreationPlan Plan;
+	UObject* Fixture = FVoxelEditorAssetIO::LoadOrCreate(UVoxelMaterialSet::StaticClass(), PackageName, Error);
+	ON_SCOPE_EXIT
+	{
+		FAssetCreationPlan::Unregister(TemplateName);
+		TMap<FGuid, UAssetPublicationRecord*> Records;
+		FString CleanupError;
+		if (FindPublicationAssets(Records, CleanupError) && Records.Contains(ReservedId))
+		{
+			if (!FAssetCreationPlan::RemoveReference(ReservedId, CleanupError)) AddError(CleanupError);
+		}
+		if (UAssetPublicationCatalog* Catalog = GetPublicationCatalog())
+		{
+			if (ObjectTools::DeleteAssets({FAssetData(Catalog)}, false) != 1) AddError(TEXT("Could not remove the recovery fixture catalog."));
+		}
+		if (Fixture && ObjectTools::DeleteAssets({FAssetData(Fixture)}, false) != 1) AddError(TEXT("Could not remove the recovery fixture."));
+		if (Source && ObjectTools::DeleteAssets({FAssetData(Source)}, false) != 1) AddError(TEXT("Could not remove the recovery fixture source."));
+	};
+	if (!TestNotNull(TEXT("Create fixture source"), Source)) return false;
+	if (!TestTrue(TEXT("Save fixture source"), SaveOutput(*Source, Error))) { AddError(Error); return false; }
+	if (!TestTrue(TEXT("Seed the fixture catalog"), SavePublicationCatalog({}, Error))) { AddError(Error); return false; }
+	if (!TestNotNull(TEXT("Create fixture"), Fixture)) return false;
+	FMetaData& Metadata = Fixture->GetOutermost()->GetMetaData();
+	Metadata.SetValue(Fixture, PendingKey, *ReservedId.ToString());
+	if (!TestTrue(TEXT("Save the legacy reservation fixture"), SaveOutput(*Fixture, Error))) { AddError(Error); return false; }
+	const FString OriginalHash = FAssetBuildFiles::FileHash(Filename);
+	FAssetCreationRequest Replacement = Failed;
+	Replacement.SourceParameters = TEXT("Corrected settings");
+	Replacement.Target = FSoftObjectPath(ObjectPath);
+	FAssetCreationPlan Reservation;
+	Reservation.Request = Failed;
+	Reservation.Request.RequestId = ReservedId;
+	Reservation.Request.PublicationId = ReservedId;
+	Reservation.MarkReservedTarget(*Fixture);
+	TestTrue(TEXT("A newly reserved target accepts its original create request"), FAssetCreationPlan::Preview(Failed, Plan, Error));
+	TestTrue(TEXT("The reservation still requires product generation"), Plan.bResumeReservation);
+	TestFalse(TEXT("An ordinary retry cannot change the reserved request"), FAssetCreationPlan::Preview(Replacement, Plan, Error));
+	Metadata.RemoveValue(Fixture, ReservationKey);
+	FAssetCreationRequest Wrong = Failed;
+	Wrong.SourceParameters = TEXT("A different failed request");
+	TestFalse(TEXT("Reject a different request claiming the target"), FAssetCreationPlan::PreviewReservationRecovery(Wrong, Replacement, Plan, Error));
+	Metadata.SetValue(Fixture, RecordKey, TEXT("completed"));
+	TestFalse(TEXT("Reject completed metadata"), FAssetCreationPlan::PreviewReservationRecovery(Failed, Replacement, Plan, Error));
+	Metadata.RemoveValue(Fixture, RecordKey);
+	Metadata.SetValue(Fixture, OwnedOutputsKey, TEXT("/Game/Shared"));
+	TestFalse(TEXT("Reject an output-bearing reservation"), FAssetCreationPlan::PreviewReservationRecovery(Failed, Replacement, Plan, Error));
+	Metadata.RemoveValue(Fixture, OwnedOutputsKey);
+	if (!TestTrue(TEXT("Preview original-path recovery"), FAssetCreationPlan::PreviewReservationRecovery(Failed, Replacement, Plan, Error))) { AddError(Error); return false; }
+	TestEqual(TEXT("Preview preserves the original file"), FAssetBuildFiles::FileHash(Filename), OriginalHash);
+	TestEqual(TEXT("Preview preserves the original publication ID"), Plan.Request.PublicationId, ReservedId);
+	bRejectReadback = true;
+	TestFalse(TEXT("An independent readback error fails recovery"), Plan.Execute(Error));
+	TestTrue(TEXT("The injected failure was exercised"), Error.Contains(TEXT("Injected independent readback failure")));
+	TestEqual(TEXT("Failed recovery restores the exact file"), FAssetBuildFiles::FileHash(Filename), OriginalHash);
+	TestEqual(TEXT("Failed recovery restores pending metadata"), FString(Metadata.GetValue(Fixture, PendingKey)), ReservedId.ToString());
+	TestTrue(TEXT("Failed recovery removes the staged metadata"), Metadata.GetValue(Fixture, PreparedKey).IsEmpty());
+	bRejectReadback = false;
+	if (!TestTrue(TEXT("Retry the verified recovery"), Plan.Execute(Error))) { AddError(Error); return false; }
+	FAssetCreationRequest Saved;
+	TestTrue(TEXT("Read the completed record through the normal entry"), FAssetCreationPlan::ReadRequest(*Fixture, Saved, Error));
+	TestEqual(TEXT("Keep the target path"), Saved.Target, FSoftObjectPath(Fixture));
+	TestEqual(TEXT("Keep the original publication ID"), Saved.PublicationId, ReservedId);
+	TestFalse(TEXT("A completed target cannot be adopted a second time"), FAssetCreationPlan::PreviewReservationRecovery(Failed, Replacement, Plan, Error));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FOrphanedPublicationSourceSettingsTest, "WHFramework.Asset.Creator.OrphanedSourceSettings",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

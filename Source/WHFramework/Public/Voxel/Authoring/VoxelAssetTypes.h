@@ -311,6 +311,9 @@ struct WHFRAMEWORK_API FVoxelAssetData
 	UPROPERTY(EditAnywhere, Category="Animation", meta=(AllowedClasses="/Script/IKRig.IKRigDefinition", DisplayName="SourceIKRig"))
 	FSoftObjectPath SourceIKRig;
 
+	UPROPERTY(EditAnywhere, Category = "Animation")
+	TMap<FName, FName> MontageSlotGroups;
+
 	UPROPERTY(EditAnywhere)
 	FVoxelAssetPaths Paths;
 

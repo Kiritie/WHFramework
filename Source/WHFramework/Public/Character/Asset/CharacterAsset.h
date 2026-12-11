@@ -172,7 +172,7 @@ public:
 	TSoftObjectPtr<USkeletalMesh> AnimationReferenceMesh;
 
 	/** Montage slot name mapped to its group on the built skeleton. */
-	UPROPERTY()
+	UPROPERTY(EditAnywhere, Category="Animation")
 	TMap<FName, FName> MontageSlotGroups;
 
 	UPROPERTY(VisibleAnywhere, Category="Build")

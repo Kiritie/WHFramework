@@ -10,21 +10,50 @@ class UAssetSourceEditorToolset : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
+	/** 按文件内容重连已跟踪的单片段 FBX。新旧文件须同时存在，预览不改源，应用后需另行保存。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Write"))
+	static FString RelinkCharacterAnimationFiles(const FString& SourcePath, const TArray<FString>& NewFiles, bool bApply = false);
+
+	/** 读取 Character/Object 的源材质、各图像绑定及可选源图，不加载或修改生成材质。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Read"))
+	static FString InspectMeshSourceMaterials(const FString& SourcePath);
+
+	/** 按槽重导给定通道，省略的保留。可选独立粗糙度与金属度或 G/B 合图。仅当提供完全匹配的覆盖路径时移除此槽覆盖。不保存。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Write"))
+	static FString ImportMeshSourceMaterialTextures(const FString& SourcePath, const FString& MaterialId,
+		const FString& BaseColorFile = TEXT(""), const FString& NormalFile = TEXT(""), const FString& MetallicRoughnessFile = TEXT(""),
+		const FString& ExpectedOverride = TEXT(""), const FString& RoughnessFile = TEXT(""), const FString& MetallicFile = TEXT(""));
+
+	/** 按源材质与源图 ID 修改一个通道。ImageId 为空即清空，修改可撤销，并由调用者单独保存。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Write"))
+	static FString SetMeshSourceMaterialImage(const FString& SourcePath, const FString& MaterialId,
+		const FString& Channel, const FString& ImageId);
+
+	/** 按源网格部件和材质 ID 执行与详情选择器相同的子树材质分配。修改可撤销，需单独保存。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Write"))
+	static FString SetMeshSourcePartMaterial(const FString& SourcePath, const FString& PartId, const FString& MaterialId);
+
 	/** Create an unsaved character source from an existing editable source or template using the normal character factory. */
 	UFUNCTION(meta = (AICallable))
 	static FString CreateCharacterSourceFromTemplate(const FString& SourcePath, const FString& FolderPath, const FString& AssetName);
 
-	/** Export the stored publication request as a reusable preset. */
+	/** Export the stored publication request. bCrossSource writes reusable rules for templates that support it. */
 	UFUNCTION(meta = (AICallable))
-	static FString ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath);
+	static FString ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bCrossSource = false);
 
-	/** Import a preset into the stored request after a successful publication preview. */
+	/** Preview a preset against RequestJson (the current form), or the saved source request if omitted. For an update, set the target in the form. With bApply=false, bIncludePreviewRequest returns the effective preview request as JSON. Apply saves source settings only. */
 	UFUNCTION(meta = (AICallable))
-	static FString ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bApply);
+	static FString ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bApply,
+		const FString& RequestJson = TEXT(""), bool bIncludePreviewRequest = false);
 
 	/** Preview or republish an existing target with its saved source settings. */
 	UFUNCTION(meta = (AICallable))
 	static FString RepublishSavedSourceSettings(const FString& TargetPath, bool bApply);
+
+	/** Recover an unfinished initial publication in place using its original and corrected request JSON objects. Apply requires the hash from preview. */
+	UFUNCTION(meta = (AICallable))
+	static FString RecoverReservedPublication(const FString& FailedCreateJson, const FString& ReplacementJson,
+		const FString& ExpectedPreflightHash, bool bApply = false);
 
 	/** 根据实际发布目标刷新引用面板数据。 */
 	UFUNCTION(meta = (AICallable))
@@ -41,6 +70,10 @@ public:
 	/** 源资产退役时，预检或删除指定发布及其同模板源配置。 */
 	UFUNCTION(meta = (AICallable))
 	static FString DeletePublicationWithSourceSettings(const FString& PublicationId, bool bApply);
+
+	/** Delete one exact saved Character, Object or Voxel source and reclaim eligible build products without a dialog. Retire its publications first. */
+	UFUNCTION(meta = (AICallable))
+	static FString DeleteManagedAssetSource(const FString& SourcePath);
 
 	/** 预检已删除源资产的指定模板配置。仅在传入本次预检回执后保存目录配置。 */
 	UFUNCTION(meta = (AICallable))

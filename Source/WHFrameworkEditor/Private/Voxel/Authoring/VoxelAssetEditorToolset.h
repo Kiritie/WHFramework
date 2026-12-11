@@ -64,6 +64,10 @@ public:
 	UFUNCTION(meta = (AICallable))
 	static FString GetSource(const FString& SourcePath);
 
+	/** 只读列出调色板材质和当前版本，供 ApplyEdits 的 SetPalette 操作使用。 */
+	UFUNCTION(meta = (AICallable, AIAccessMode = "Read"))
+	static FString GetSourcePalette(const FString& SourcePath);
+
 	/** 导出包含源数据、历史与恢复属性的校验快照；默认不压缩。 */
 	UFUNCTION(meta = (AICallable))
 	static FString ExportSnapshot(const FString& SourcePath, const FString& Filename, bool bCompress = false);

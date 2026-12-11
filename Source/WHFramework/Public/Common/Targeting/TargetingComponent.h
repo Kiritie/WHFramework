@@ -11,6 +11,7 @@ class UWorldWidgetBase;
 class UUserWidget;
 class UWidgetComponent;
 class APlayerController;
+struct FWorldWidgetMapping;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FTargetLockOn, AActor*, TargetActor);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FTargetLockOff, AActor*, TargetActor);
@@ -76,12 +77,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Targeting|Widget")
 	TSubclassOf<UWorldWidgetBase> LockedOnWidgetClass;
 
-	// 附加LockedOn小部件的套接字名称
-	//
-	// 您应该使用它来配置小部件应该附加到的Bone或Socket名称，并允许
-	// 随着目标角色的动画移动的小部件(例如:spine_03)
-	//
-	// 将其设置为None以将Widget组件附加到根组件而不是网格
+	// 镜头和标记共用的目标点名称。优先取骨骼或插槽，其次取同名组件 Tag，最后取根组件。
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Targeting|Widget")
 	FName LockedOnWidgetParentSocket = FName("spine_03");
 
@@ -177,11 +173,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Targeting")
 	AActor* GetLockedOnTargetActor() const;
 
+	FVector GetLockedTargetPoint() const;
+
 	// 返回true / false系统是否针对参与者
 	UFUNCTION(BlueprintCallable, Category = "Targeting")
 	bool IsLocked() const;
 
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FDWCharacterLockPointTest;
+#endif
+
 	UPROPERTY()
 	AActor* OwnerActor;
 
@@ -197,6 +199,9 @@ private:
 
 	UPROPERTY()
 	AActor* LockedOnTargetActor;
+
+	TWeakObjectPtr<USceneComponent> LockedTargetPointComponent;
+	FName LockedTargetPointSocket;
 
 	FTimerHandle LineOfSightBreakTimerHandle;
 	FTimerHandle SwitchingTargetTimerHandle;
@@ -240,6 +245,7 @@ private:
 
 	//~ Widget
 
+	FWorldWidgetMapping ResolveTargetPoint(const AActor& TargetActor) const;
 	void CreateAndAttachTargetLockedOnWidgetComponent(AActor* TargetActor);
 
 	//~ Targeting

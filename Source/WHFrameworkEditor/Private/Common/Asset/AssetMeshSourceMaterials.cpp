@@ -3,6 +3,8 @@
 #include "Common/Asset/AssetSourceTextureEditor.h"
 #include "Common/Asset/AssetMeshSourceData.h"
 #include "Engine/Texture2D.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -200,6 +202,176 @@ bool AssetMeshSourceMaterials::Read(FName Slot, UMaterialInterface* Material, co
 		}
 	}
 	return Error.IsEmpty();
+}
+
+void AssetMeshSourceMaterials::ResolveTextureRoles(const FString& ModelFile, FCharacterSourceData& Data, TArray<FString>& Warnings)
+{
+	// Match whole texture-set stems, never pixel colour or directory order.
+	const auto TextureSet = [](FString Name)
+	{
+		Name.ToLowerInline();
+		Name.ReplaceInline(TEXT("-"), TEXT("_"));
+		Name.ReplaceInline(TEXT("."), TEXT("_"));
+		return Name;
+	};
+	const auto Stem = [](FString Name)
+	{
+		for (const TCHAR* Suffix : {TEXT("_base_color"), TEXT("_basecolor"), TEXT("_albedo"), TEXT("_diffuse"),
+			TEXT("_color"), TEXT("_normal"), TEXT("_norm"), TEXT("_nrm"), TEXT("_n"), TEXT("_d")})
+		{
+			if (Name.RemoveFromEnd(Suffix)) break;
+		}
+		return Name;
+	};
+	TMap<FString, TArray<FString>> Files;
+	const FString Directory = FPaths::GetPath(ModelFile);
+	for (const FString& Folder : {Directory / TEXT("Textures"), Directory})
+	{
+		TArray<FString> Names;
+		IFileManager::Get().FindFiles(Names, *(Folder / TEXT("*")), true, false);
+		for (const FString& Name : Names)
+		{
+			const FString Ext = FPaths::GetExtension(Name).ToLower();
+			if (Ext == TEXT("png") || Ext == TEXT("jpg") || Ext == TEXT("jpeg"))
+				Files.FindOrAdd(TextureSet(FPaths::GetBaseFilename(Name))).Add(Folder / Name);
+		}
+	}
+	TMap<FString, TArray<int32>> Imported;
+	for (int32 Index = 0; Index < Data.Textures.Num(); ++Index)
+		Imported.FindOrAdd(TextureSet(Data.Textures[Index].Name.ToString())).Add(Index);
+
+	for (FCharacterSourceMaterial& Surface : Data.Materials)
+	{
+		if (!Surface.SharedMaterial.IsNull()) continue;
+		TArray<FString> Sets;
+		for (int32 Index : {Surface.BaseColorTexture, Surface.NormalTexture})
+		{
+			if (Data.Textures.IsValidIndex(Index)) Sets.AddUnique(Stem(TextureSet(Data.Textures[Index].Name.ToString())));
+		}
+		Sets.AddUnique(TextureSet(Surface.Name.ToString()));
+		if (Data.Materials.Num() == 1) Sets.AddUnique(TextureSet(FPaths::GetBaseFilename(ModelFile)));
+		const auto FindImage = [&](std::initializer_list<const TCHAR*> Suffixes) -> int32
+		{
+			for (const FString& Set : Sets)
+			{
+				FString Match;
+				for (const TCHAR* Suffix : Suffixes)
+				{
+					const FString Key = Set + Suffix;
+					const auto* Existing = Imported.Find(Key);
+					const auto* Paths = Files.Find(Key);
+					if (!Existing && !Paths) continue;
+					if (!Match.IsEmpty() || (Existing ? Existing->Num() : Paths->Num()) != 1)
+					{
+						Warnings.Add(FString::Printf(TEXT("%s: ambiguous texture set '%s' for slot %s (%s). Select the image manually."), *ModelFile, *Set, *Surface.Name.ToString(), *Suffixes.begin()));
+						return INDEX_NONE;
+					}
+					Match = Key;
+				}
+				if (Match.IsEmpty()) continue;
+				if (const auto* Existing = Imported.Find(Match)) return (*Existing)[0];
+				const FString& File = Files.FindChecked(Match)[0];
+				FCharacterSourceTexture Image;
+				FString Error;
+				if (!AssetSourceTextureEditor::ReadImageFile(File, Image, Error))
+				{
+					Warnings.Add(ModelFile + TEXT(" | ") + Surface.Name.ToString() + TEXT(" | ") + File + TEXT(": ") + Error);
+					return INDEX_NONE;
+				}
+				const int32 Index = Data.Textures.Add(MoveTemp(Image));
+				Imported.FindOrAdd(Match).Add(Index);
+				return Index;
+			}
+			return INDEX_NONE;
+		};
+		if (Surface.BaseColorTexture == INDEX_NONE)
+			Surface.BaseColorTexture = FindImage({TEXT("_basecolor"), TEXT("_base_color"), TEXT("_albedo"), TEXT("_diffuse"), TEXT("_color")});
+		if (Surface.NormalTexture == INDEX_NONE)
+		{
+			Surface.NormalTexture = FindImage({TEXT("_normal"), TEXT("_nrm"), TEXT("_norm"), TEXT("_n")});
+			if (Surface.NormalTexture != INDEX_NONE) Surface.NormalUV = Surface.BaseColorUV;
+		}
+		if (Surface.MetallicRoughnessTexture == INDEX_NONE && Surface.RoughnessTexture == INDEX_NONE && Surface.MetallicTexture == INDEX_NONE)
+		{
+			Surface.MetallicRoughnessTexture = FindImage({TEXT("_rm"), TEXT("_orm"), TEXT("_metallicroughness"),
+				TEXT("_metallic_roughness"), TEXT("_occlusionroughnessmetallic")});
+			if (Surface.MetallicRoughnessTexture != INDEX_NONE)
+			{
+				Surface.MetallicRoughnessUV = Surface.BaseColorTexture != INDEX_NONE ? Surface.BaseColorUV : Surface.NormalUV;
+				Surface.Roughness = Surface.Metallic = 1.f;
+			}
+		}
+		if (Surface.MetallicRoughnessTexture == INDEX_NONE)
+		{
+			if (Surface.RoughnessTexture == INDEX_NONE)
+			{
+				Surface.RoughnessTexture = FindImage({TEXT("_roughness"), TEXT("_rough")});
+				if (Surface.RoughnessTexture != INDEX_NONE) Surface.Roughness = 1.f;
+			}
+			if (Surface.MetallicTexture == INDEX_NONE)
+			{
+				Surface.MetallicTexture = FindImage({TEXT("_metallic"), TEXT("_metalness")});
+				if (Surface.MetallicTexture != INDEX_NONE) Surface.Metallic = 1.f;
+			}
+		}
+	}
+	for (const auto& Pair : Files)
+	{
+		const FString& Key = Pair.Key;
+		if (Imported.Contains(Key)) continue;
+		const bool bScalar = Key.EndsWith(TEXT("_metallic")) || Key.EndsWith(TEXT("_metalness")) ||
+			Key.EndsWith(TEXT("_roughness")) || Key.EndsWith(TEXT("_rough"));
+		const bool bPacked = Key.EndsWith(TEXT("_rm")) || Key.EndsWith(TEXT("_orm")) ||
+			Key.EndsWith(TEXT("_metallicroughness")) || Key.EndsWith(TEXT("_metallic_roughness")) ||
+			Key.EndsWith(TEXT("_occlusionroughnessmetallic"));
+		if (!bScalar && !bPacked && !Key.EndsWith(TEXT("_normal")) && !Key.EndsWith(TEXT("_basecolor"))) continue;
+		TArray<FString> Slots;
+		for (const auto& Slot : Data.Materials)
+			if (Slot.SharedMaterial.IsNull()) Slots.Add(Slot.Name.ToString());
+		if (!Slots.IsEmpty()) Warnings.Add(FString::Printf(TEXT("%s | slot(s) %s: unmatched image %s. Check set name or existing connections."),
+			*ModelFile, *FString::Join(Slots, TEXT(", ")), *Pair.Value[0]));
+	}
+
+	// A single imported image can feed both colour and data inputs. Keep colour pixels and settings intact.
+	TSet<int32> Colour;
+	for (const auto& Surface : Data.Materials) Colour.Add(Surface.BaseColorTexture);
+	TMap<int32, int32> Normals;
+	TMap<int32, int32> Masks;
+	const auto Configure = [&](int32& Index, TextureCompressionSettings Compression, TMap<int32, int32>& Remap)
+	{
+		if (!Data.Textures.IsValidIndex(Index)) return;
+		if (const int32* Existing = Remap.Find(Index))
+		{
+			Index = *Existing;
+			return;
+		}
+		const int32 Original = Index;
+		if (Colour.Contains(Index) || (Compression == TC_Masks && Normals.Contains(Index)))
+		{
+			FCharacterSourceTexture Copy = Data.Textures[Index];
+			const FString Base = Copy.Name.ToString() + (Compression == TC_Masks ? TEXT("_Masks") : TEXT("_Normal"));
+			Copy.Name = FName(*Base);
+			for (int32 Number = 2; Data.Textures.ContainsByPredicate([&Copy](const auto& Entry) { return Copy.Name == Entry.Name; }); ++Number)
+				Copy.Name = FName(*FString::Printf(TEXT("%s_%d"), *Base, Number));
+			Index = Data.Textures.Add(MoveTemp(Copy));
+		}
+		Remap.Add(Original, Index);
+		Data.Textures[Index].bSRGB = false;
+		Data.Textures[Index].Compression = Compression;
+	};
+	for (auto& Surface : Data.Materials) Configure(Surface.NormalTexture, TC_Normalmap, Normals);
+	for (auto& Surface : Data.Materials)
+	{
+		Configure(Surface.MetallicRoughnessTexture, TC_Masks, Masks);
+		Configure(Surface.RoughnessTexture, TC_Masks, Masks);
+		Configure(Surface.MetallicTexture, TC_Masks, Masks);
+	}
+	for (int32 Index : Colour)
+	{
+		if (!Data.Textures.IsValidIndex(Index)) continue;
+		Data.Textures[Index].bSRGB = true;
+		Data.Textures[Index].Compression = TC_Default;
+	}
 }
 
 bool AssetMeshSourceMaterials::Write(const FCharacterSourceData& Data, const TMap<FName, TSoftObjectPtr<UMaterialInterface>>& Overrides,

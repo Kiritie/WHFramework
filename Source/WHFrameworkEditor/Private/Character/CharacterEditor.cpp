@@ -1,5 +1,6 @@
 #include "Character/CharacterEditor.h"
 #include "Common/Asset/AssetRigAttachments.h"
+#include "Common/Asset/AssetMeshMaterialEdits.h"
 #include "Misc/ITransaction.h"
 #include "Character/CharacterEditorSelectionDetails.h"
 
@@ -154,9 +155,12 @@ namespace
 			Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, GenerationSettings)));
 			Builder.HideCategory(TEXT("Design Images"));
 			Builder.HideCategory(TEXT("Source"));
-			if (Asset->Data.Bones.IsEmpty() && (Asset->Inputs.IsEmpty() || !Asset->GetSourceMesh()))
+			const USkeletalMesh* ImportedMesh = Asset->Data.Vertices.IsEmpty() && Asset->Data.Bones.IsEmpty() ? Asset->GetSourceMesh() : nullptr;
+			const bool bHasBones = !Asset->Data.Bones.IsEmpty() || (ImportedMesh && ImportedMesh->GetRefSkeleton().GetRawBoneNum() > 0);
+			if (!bHasBones)
 			{
 				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, SourceIKRig)));
+				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UCharacterAsset, MontageSlotGroups)));
 			}
 			if (Asset->MaterialOverrides.IsEmpty() || (!Asset->Data.Materials.IsEmpty() &&
 				FCharacterAssetEditorService::FindUnmatchedMaterialOverrides(*Asset, Asset->Data).IsEmpty()))
@@ -1028,7 +1032,8 @@ void FCharacterEditor::RemoveReferenceImage(int32 Index)
 bool FCharacterEditor::MatchesContext(const FTransactionContext& InContext,
 	const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const
 {
-	return AssetRigAttachments::MatchUndoContext(Source, InContext, TransactionObjects, bUndoRedoSocketEdit);
+	return AssetRigAttachments::MatchUndoContext(Source, InContext, TransactionObjects, bUndoRedoSocketEdit) &&
+		InContext.Context != AssetMeshMaterialEdits::TransactionContext;
 }
 
 void FCharacterEditor::PostUndo(bool bSuccess)
@@ -1058,8 +1063,12 @@ void FCharacterEditor::OpenSourceImport(bool bAnimation)
 	const FText Title = bAnimation ? LOCTEXT("SelectFbxAnimation", "Select FBX Animation") : LOCTEXT("SelectCharacterModel", "Select Character Model");
 	const TCHAR* Filters = bAnimation ? TEXT("FBX (*.fbx)|*.fbx") :
 		TEXT("All Character Models (*.glb;*.gltf;*.fbx;*.obj)|*.glb;*.gltf;*.fbx;*.obj|GLB (*.glb)|*.glb|glTF (*.gltf)|*.gltf|FBX (*.fbx)|*.fbx|OBJ (*.obj)|*.obj");
-	const FString Directory = Source->SourceFile.IsEmpty() ? FPaths::ProjectDir() :
+	FString Directory = Source->SourceFile.IsEmpty() ? FPaths::ProjectDir() :
 		FPaths::GetPath(FPaths::ConvertRelativePathToFull(Source->SourceFile));
+	if (bAnimation && !Source->SourceFile.IsEmpty() && FPaths::DirectoryExists(Directory / TEXT("Animations")))
+	{
+		Directory /= TEXT("Animations");
+	}
 	const FString Filename = AssetAuthoringTransfer::ChooseImportFile(Title, Directory, Filters);
 	if (Filename.IsEmpty() || !GEditor || GEditor->PlayWorld || GEditor->bIsSimulatingInEditor)
 	{
@@ -2970,3 +2979,19 @@ TSharedRef<SDockTab> FCharacterEditor::SpawnTab(FName Tab)
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Common/Asset/AssetAnimationSettingsTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCharacterAnimationSettingsTest, "WHFramework.Asset.AnimationSettings.Character",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCharacterAnimationSettingsTest::RunTest(const FString& Parameters)
+{
+	return AssetAnimationSettingsTest::Check<UCharacterAsset>(*this, [](IDetailsView& Details, UCharacterAsset* Source)
+	{
+		Details.RegisterInstancedCustomPropertyLayout(UCharacterAsset::StaticClass(),
+			FOnGetDetailCustomizationInstance::CreateLambda([] { return MakeShared<FCharacterAssetDetailsCustomization>(MakeShared<FAssetBuildReferenceStatus>()); }));
+	});
+}
+#endif

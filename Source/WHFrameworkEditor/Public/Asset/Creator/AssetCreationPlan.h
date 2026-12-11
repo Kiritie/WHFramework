@@ -39,6 +39,8 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	bool bUsesBuild = false;
 	FString Root;
 	TArray<FName> Fields;
+	// When set, only these definition fields may travel through a same-source preset.
+	TOptional<TSet<FName>> PresetFields;
 	// Maps a field on the definition to compatible product kinds, in priority order.
 	TMap<FName, TArray<FName>> ProductSlots;
 	// Slots consumed by a source adapter rather than copied into a definition field.
@@ -58,6 +60,8 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationTemplate
 	// Presets contain reusable settings, not a source, build or publication identity.
 	TFunction<bool(UObject*, const FString&, FString&, bool&, FString&)> ExportPresetParameters;
 	TFunction<bool(UObject*, const FString&, FString&, FString&)> ImportPresetParameters;
+	TFunction<bool(const FAssetCreationRequest&, FString&, FString&)> ExportCrossSourcePreset;
+	TFunction<bool(const FAssetCreationRequest&, const FString&, FString&, FString&)> ImportCrossSourcePreset;
 	TFunction<bool(FAssetCreationRequest&, FString&)> NormalizeRequest;
 	// Allows a template to verify a replacement source for an existing publication.
 	TFunction<bool(const FAssetCreationRequest&, const FAssetCreationRequest&)> CanMigrateSource;
@@ -157,7 +161,14 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	FString PreviousRecord;
 	FName PreviousPublicationRecordPackage;
 	TSet<FName> PreviousOwnedPackages;
+	TArray<FString> HistoricalOutputs;
+	TArray<FString> HistoricalOwned;
+	bool bRepairOutputMetadata = false;
+	FString ReservationRecoveryHash;
+	FString VerifiedFailedCreateJson;
+	FAssetCreationRequest FailedCreationRequest;
 	bool bCreate = false;
+	bool bResumeReservation = false;
 	bool bExplicitPublicationId = false;
 	bool bFieldsChanged = false;
 
@@ -173,15 +184,18 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	static bool SaveSourceRequests(const TArray<FAssetCreationRequest>& InRequests, FString& OutError);
 	static bool RetireOrphanedSourceRequests(const FSoftObjectPath& InSource, const TArray<FName>& InTemplates, bool bExecute,
 		const FString& ExpectedPreflightHash, FString& OutPreflightHash, TArray<FAssetCreationRequest>& OutRequests, FString& OutError);
-	static bool ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError);
+	static bool ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError, bool bCrossSource = false);
 	static bool ImportPreset(FAssetCreationRequest& InOutRequest, const FString& InPath, FString& OutError);
 	static TArray<FName> GetTemplates();
 	static const FAssetCreationTemplate* FindTemplate(FName InName);
 	static FString ResolveTargetRoot(const FAssetCreationTemplate& InTemplate, const FSoftObjectPath& InSource);
 	static TArray<FVoxelAssetProduct> GetSlotProducts(const UObject& Source, const TArray<FName>& Kinds);
 	static bool Preview(const FAssetCreationRequest& InRequest, FAssetCreationPlan& OutPlan, FString& OutError);
+	static bool PreviewReservationRecovery(const FAssetCreationRequest& InFailedCreation, const FAssetCreationRequest& InReplacement,
+		FAssetCreationPlan& OutPlan, FString& OutError);
+	void MarkReservedTarget(UObject& Target) const;
 	bool Execute(FString& OutResult, TMap<FString, FString>* OutPackages = nullptr) const;
-	static bool Parse(const FString& InJson, FAssetCreationRequest& OutRequest, FString& OutError);
+	static bool Parse(const FString& InJson, FAssetCreationRequest& OutRequest, FString& OutError, bool bNormalizeTargetRelativePath = true);
 	static FString RunBatch(const FString& InJson, bool bExecute, bool* OutSucceeded = nullptr, FString* OutJson = nullptr);
 	static bool ReadRequest(UObject& InTarget, FAssetCreationRequest& OutRequest, FString& OutError);
 	static bool ReadPublicationReferences(TArray<TSharedPtr<FJsonValue>>& OutEntries, FString& OutError);
@@ -190,4 +204,8 @@ struct WHFRAMEWORKEDITOR_API FAssetCreationPlan
 	static bool SetPublicationOwnership(const FGuid& InPublicationId, const TArray<FString>& InOwnedOutputs, FString& OutError);
 	static bool RemoveReference(const FGuid& InPublicationId, FString& OutError);
 	static bool DeletePublication(const FGuid& InPublicationId, bool bExecute, TArray<FString>& OutPaths, FString& OutError, bool bRemoveSourceSettings = false);
+
+private:
+	static bool PreviewInternal(const FAssetCreationRequest& InRequest, const FAssetCreationRequest* InFailedCreation,
+		FAssetCreationPlan& OutPlan, FString& OutError);
 };

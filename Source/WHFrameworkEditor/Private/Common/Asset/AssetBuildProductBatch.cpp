@@ -130,7 +130,7 @@ bool FAssetBuildProductBatch::Capture(const FAssetBuildProductPlan& Plan, FStrin
 	return true;
 }
 
-bool FAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FString& OutError)
+bool FAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FString& OutError, const TMap<FName, FName>& MontageSlotGroups)
 {
 	if (!IsInGameThread() || !bCaptured || bStarted)
 	{
@@ -154,6 +154,15 @@ bool FAssetBuildProductBatch::Apply(TFunctionRef<bool()> IsCancelled, FString& O
 			: Entry->Kind == TEXT("Skeleton")
 			? FAssetBuildProductUpdate::ApplySkeletonPose(*CastChecked<USkeleton>(Entry->Existing.Get()), *CastChecked<USkeleton>(Entry->Staged.Get()), *Entry->StagedMesh.Get(), OutError)
 			: FAssetBuildProductUpdate::Apply(Entry->Kind, *Entry->Existing.Get(), *Entry->Staged.Get(), References, OutError, bNativeModel);
+		if (bApplied && !Entry->bNew && Entry->Kind == TEXT("Skeleton"))
+		{
+			USkeleton* Skeleton = CastChecked<USkeleton>(Entry->Existing.Get());
+			for (const auto& Slot : MontageSlotGroups)
+			{
+				Entry->PreviousSlotGroups.Add(Slot.Key, Skeleton->ContainsSlotName(Slot.Key) ? Skeleton->GetSlotGroupName(Slot.Key) : NAME_None);
+				Skeleton->SetSlotGroupName(Slot.Key, Slot.Value);
+			}
+		}
 		if (!bApplied)
 		{
 			const FString Failure = OutError;
@@ -214,6 +223,13 @@ bool FAssetBuildProductBatch::Restore(FString& OutError)
 		FEntry& Entry = *Entries[Index];
 		if (!Entry.bNeedsRestore) continue;
 		FString Error;
+		// UE's runtime slot lookup is not serialized in the skeleton snapshot.
+		for (const auto& Slot : Entry.PreviousSlotGroups)
+		{
+			USkeleton* Skeleton = CastChecked<USkeleton>(Entry.Existing.Get());
+			if (Slot.Value.IsNone()) Skeleton->RemoveSlotName(Slot.Key);
+			else Skeleton->SetSlotGroupName(Slot.Key, Slot.Value);
+		}
 		const bool bEntryRestored = Entry.Kind == TEXT("Skeleton")
 			? Entry.SkeletonSnapshot && Entry.SkeletonSnapshot->Restore(Error)
 			: FAssetBuildProductUpdate::Apply(Entry.Kind, *Entry.Existing.Get(), *Entry.Backup.Get(), NoReferences, Error, bNativeModel);
@@ -366,6 +382,13 @@ bool FVoxelAssetBuildSkeletonPlanTest::RunTest(const FString& Parameters)
 	AddedMesh.PackageHash = TEXT("generated");
 	FAssetBuildProductBatch NewMeshBatch;
 	TestTrue(TEXT("An existing skeleton can be paired with a new mesh"), NewMeshBatch.Capture(Plan, Error));
+	const FName Slot(TEXT("TestUpperBody"));
+	const TMap<FName, FName> Slots{{Slot, FName(TEXT("TestGroup"))}};
+	if (!TestTrue(TEXT("Apply authored slots to the retained skeleton"), NewMeshBatch.Apply([] { return false; }, Error, Slots))) return false;
+	TestTrue(TEXT("The retained skeleton contains the new slot"), OldSkeleton->ContainsSlotName(Slot));
+	TestEqual(TEXT("The authored group is preserved"), OldSkeleton->GetSlotGroupName(Slot), FName(TEXT("TestGroup")));
+	TestTrue(TEXT("Rollback restores the original skeleton"), NewMeshBatch.Restore(Error));
+	TestFalse(TEXT("Rollback removes the new runtime slot mapping"), OldSkeleton->ContainsSlotName(Slot));
 	return true;
 }
 #endif

@@ -1,5 +1,6 @@
 #include "Voxel/Authoring/VoxelAssetToolkit.h"
 #include "Common/Asset/AssetRigAttachments.h"
+#include "Common/Asset/AssetMeshMaterialEdits.h"
 #include "Misc/ITransaction.h"
 
 #include "Voxel/Authoring/VoxelAssetReferences.h"
@@ -3711,7 +3712,8 @@ void FVoxelAssetToolkit::ClearCandidateIfOwnedBy(FName InOwner)
 bool FVoxelAssetToolkit::MatchesContext(const FTransactionContext& InContext,
 	const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const
 {
-	return AssetRigAttachments::MatchUndoContext(Asset.Get(), InContext, TransactionObjects, bUndoRedoSocketEdit);
+	return AssetRigAttachments::MatchUndoContext(Asset.Get(), InContext, TransactionObjects, bUndoRedoSocketEdit) &&
+		InContext.Context != AssetMeshMaterialEdits::TransactionContext;
 }
 
 void FVoxelAssetToolkit::PostUndo(bool bInSuccess)

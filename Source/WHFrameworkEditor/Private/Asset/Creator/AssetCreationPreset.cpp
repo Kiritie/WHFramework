@@ -4,7 +4,7 @@
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonSerializer.h"
 
-bool FAssetCreationPlan::ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError)
+bool FAssetCreationPlan::ExportPreset(const FAssetCreationRequest& InRequest, const FString& InPath, FString& OutError, bool bCrossSource)
 {
 	const FAssetCreationTemplate* Template = FindTemplate(InRequest.Template);
 	if (!Template)
@@ -17,18 +17,31 @@ bool FAssetCreationPlan::ExportPreset(const FAssetCreationRequest& InRequest, co
 	Root->SetNumberField(TEXT("version"), 1);
 	Root->SetStringField(TEXT("template"), InRequest.Template.ToString());
 
-	TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
-	for (const auto& Field : InRequest.Fields)
-	{
-		if (Template->Fields.Contains(Field.Key) && !InRequest.Slots.Contains(Field.Key))
-		{
-			Fields->SetStringField(Field.Key.ToString(), Field.Value);
-		}
-	}
-	Root->SetObjectField(TEXT("fields"), Fields);
-
 	FString Parameters = InRequest.SourceParameters;
-	if (Template->ExportPresetParameters && (!InRequest.Source.IsNull() || !Parameters.IsEmpty()))
+	if (bCrossSource)
+	{
+		if (!Template->ExportCrossSourcePreset || !Template->ImportCrossSourcePreset)
+		{
+			OutError = TEXT("This publication template does not support cross-source presets.");
+			return false;
+		}
+		if (!Template->ExportCrossSourcePreset(InRequest, Parameters, OutError)) return false;
+		Root->SetBoolField(TEXT("crossSource"), true);
+	}
+	else
+	{
+		TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
+		for (const auto& Field : InRequest.Fields)
+		{
+			if (Template->Fields.Contains(Field.Key) && !InRequest.Slots.Contains(Field.Key) &&
+				(!Template->PresetFields || Template->PresetFields->Contains(Field.Key)))
+			{
+				Fields->SetStringField(Field.Key.ToString(), Field.Value);
+			}
+		}
+		Root->SetObjectField(TEXT("fields"), Fields);
+	}
+	if (!bCrossSource && Template->ExportPresetParameters && (!InRequest.Source.IsNull() || !Parameters.IsEmpty()))
 	{
 		UObject* Source = InRequest.Source.TryLoad();
 		if (Parameters.IsEmpty() && Source && Template->SourceDefaults)
@@ -109,7 +122,20 @@ bool FAssetCreationPlan::ImportPreset(FAssetCreationRequest& InOutRequest, const
 		return false;
 	}
 
-	if (Root->HasField(TEXT("source")))
+	if (Root->HasField(TEXT("crossSource")))
+	{
+		bool bCrossSource = false;
+		if (!Root->TryGetBoolField(TEXT("crossSource"), bCrossSource) || !bCrossSource ||
+			Root->HasField(TEXT("source")) || !Fields.IsEmpty() || Parameters.IsEmpty() || !Template->ImportCrossSourcePreset)
+		{
+			OutError = TEXT("Invalid or unsupported cross-source publication preset.");
+			return false;
+		}
+		FString Imported;
+		if (!Template->ImportCrossSourcePreset(InOutRequest, Parameters, Imported, OutError)) return false;
+		Parameters = MoveTemp(Imported);
+	}
+	else if (Root->HasField(TEXT("source")))
 	{
 		FString SourcePath;
 		if (!Root->TryGetStringField(TEXT("source"), SourcePath) || SourcePath.IsEmpty() ||
@@ -135,6 +161,8 @@ bool FAssetCreationPlan::ImportPreset(FAssetCreationRequest& InOutRequest, const
 	}
 	for (auto& Field : Fields)
 	{
+		// Older files may contain target-owned fields. Leave their conflict choices intact too.
+		if (Template->PresetFields && !Template->PresetFields->Contains(Field.Key)) continue;
 		InOutRequest.Fields.Add(Field.Key, MoveTemp(Field.Value));
 		InOutRequest.Slots.Remove(Field.Key);
 		InOutRequest.KeepCurrent.Remove(Field.Key);

@@ -7,8 +7,12 @@
 #include "Common/Targeting/TargetingAgentInterface.h"
 #include "EngineUtils.h"
 #include "Camera/CameraComponent.h"
+#include "Components/MeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Debug/DebugModuleTypes.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "TimerManager.h"
@@ -223,6 +227,17 @@ AActor* UTargetingComponent::GetLockedOnTargetActor() const
 	return LockedOnTargetActor;
 }
 
+FVector UTargetingComponent::GetLockedTargetPoint() const
+{
+	if (const USceneComponent* TargetPoint = LockedTargetPointComponent.Get())
+	{
+		const FVector Location = LockedTargetPointSocket.IsNone()
+			? TargetPoint->GetComponentLocation() : TargetPoint->GetSocketLocation(LockedTargetPointSocket);
+		return Location + LockedOnWidgetRelativeLocation;
+	}
+	return IsValid(LockedOnTargetActor) ? LockedOnTargetActor->GetActorLocation() + LockedOnWidgetRelativeLocation : FVector::ZeroVector;
+}
+
 bool UTargetingComponent::IsLocked() const
 {
 	return bTargetLocked && LockedOnTargetActor;
@@ -339,6 +354,9 @@ void UTargetingComponent::TargetLockOn(AActor* TargetToLockOn)
 	SetupLocalPlayerController();
 
 	bTargetLocked = true;
+	const FWorldWidgetMapping TargetPoint = ResolveTargetPoint(*TargetToLockOn);
+	LockedTargetPointComponent = TargetPoint.SceneComp;
+	LockedTargetPointSocket = TargetPoint.SocketName;
 	if (bShouldDrawLockedOnWidget)
 	{
 		CreateAndAttachTargetLockedOnWidgetComponent(TargetToLockOn);
@@ -396,11 +414,44 @@ void UTargetingComponent::TargetLockOff()
 	}
 
 	LockedOnTargetActor = nullptr;
+	LockedTargetPointComponent.Reset();
+	LockedTargetPointSocket = NAME_None;
 }
 
 void UTargetingComponent::SetShouldControlRotation(bool bValue)
 {
 	ControlRotation(bShouldControlRotation = bValue);
+}
+
+FWorldWidgetMapping UTargetingComponent::ResolveTargetPoint(const AActor& TargetActor) const
+{
+	if (!LockedOnWidgetParentSocket.IsNone())
+	{
+		const ACharacter* Character = Cast<ACharacter>(&TargetActor);
+		if (Character)
+		{
+			if (USkeletalMeshComponent* Mesh = Character->GetMesh(); Mesh && Mesh->DoesSocketExist(LockedOnWidgetParentSocket))
+			{
+				return FWorldWidgetMapping(Mesh, LockedOnWidgetParentSocket, FVector::ZeroVector);
+			}
+		}
+		else
+		{
+			TInlineComponentArray<UMeshComponent*> Meshes(&TargetActor);
+			for (UMeshComponent* Mesh : Meshes)
+			{
+				if (Mesh->DoesSocketExist(LockedOnWidgetParentSocket))
+				{
+					return FWorldWidgetMapping(Mesh, LockedOnWidgetParentSocket, FVector::ZeroVector);
+				}
+			}
+		}
+		if (USceneComponent* Anchor = TargetActor.FindComponentByTag<USceneComponent>(LockedOnWidgetParentSocket))
+		{
+			return FWorldWidgetMapping(Anchor, NAME_None, FVector::ZeroVector);
+		}
+	}
+	return FWorldWidgetMapping(TargetActor.GetRootComponent(), NAME_None, FVector::ZeroVector);
 }
 
 void UTargetingComponent::CreateAndAttachTargetLockedOnWidgetComponent(AActor* TargetActor)
@@ -411,21 +462,13 @@ void UTargetingComponent::CreateAndAttachTargetLockedOnWidgetComponent(AActor* T
 		return;
 	}
 
-	UMeshComponent* MeshComponent = TargetActor->FindComponentByClass<UMeshComponent>();
-	USceneComponent* ParentComponent = MeshComponent && LockedOnWidgetParentSocket != NAME_None ? MeshComponent : TargetActor->GetRootComponent();
-
 	if (!OwnerPlayerController || !OwnerPlayerController->IsLocalController()) return;
 	UWidgetModule* Widgets = UWidgetModule::GetPtr(GetWorld());
 	if (!Widgets) return;
 	FWidgetSpawnParameter Spawn(TargetActor);
 	Spawn.OwningPlayer = OwnerPlayerController;
-	TargetLockedOnWidget = Widgets->CreateWorldWidget(
-		LockedOnWidgetClass,
-		FWorldWidgetMapping(
-			ParentComponent,
-			LockedOnWidgetParentSocket,
-			LockedOnWidgetRelativeLocation),
-		Spawn);
+	TargetLockedOnWidget = Widgets->CreateWorldWidget(LockedOnWidgetClass,
+		FWorldWidgetMapping(LockedTargetPointComponent.Get(), LockedTargetPointSocket, LockedOnWidgetRelativeLocation), Spawn);
 }
 
 TArray<AActor*> UTargetingComponent::GetAllActorsOfClass(const TSubclassOf<AActor> ActorClass) const
@@ -548,7 +591,7 @@ FRotator UTargetingComponent::GetControlRotationOnTarget(const AActor* OtherActo
 	const FRotator ControlRotation = OwnerPlayerController->GetControlRotation();
 
 	const FVector CharacterLocation = OwnerActor->GetActorLocation() + OwnerActor->GetActorRotation().RotateVector(LocationOffset);
-	const FVector OtherActorLocation = OtherActor->GetActorLocation();
+	const FVector OtherActorLocation = GetLockedTargetPoint();
 
 	// Find look at rotation
 	const FRotator LookRotation = FRotationMatrix::MakeFromX(OtherActorLocation - CharacterLocation).Rotator();

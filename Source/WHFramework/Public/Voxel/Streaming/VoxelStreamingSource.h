@@ -146,6 +146,7 @@ struct WHFRAMEWORK_API FVoxelStreamingSource
 	int32 Priority = 0;
 	bool bLocalView = false;
 	uint64 RegistrationOrder = 0;
+	uint64 RelocationSerial = 0;
 	int32 SchedulingPriority = INDEX_NONE;
 	EVoxelStreamingCapability Capabilities = EVoxelStreamingCapability::None;
 

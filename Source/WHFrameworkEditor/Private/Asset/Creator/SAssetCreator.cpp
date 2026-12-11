@@ -166,6 +166,7 @@ void SAssetCreator::Rebuild()
 	FieldOwners.Reset();
 	FieldDrafts.Reset();
 	SourceSettingsViews.Reset();
+	const FAssetCreationTemplate* PresetTemplate = FAssetCreationPlan::FindTemplate(Request.Template);
 	Form->AddSlot().AutoHeight().Padding(0, 0, 0, 12)
 	[
 		SNew(SHorizontalBox)
@@ -177,7 +178,13 @@ void SAssetCreator::Rebuild()
 		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0)
 		[SNew(SButton).Text(LOCTEXT("ImportPreset", "Import Preset")).OnClicked(this, &SAssetCreator::ImportPreset)]
 		+ SHorizontalBox::Slot().AutoWidth()
-		[SNew(SButton).Text(LOCTEXT("ExportPreset", "Export Preset")).OnClicked(this, &SAssetCreator::ExportPreset)]
+		[SNew(SButton).Text(LOCTEXT("ExportPreset", "Export Preset")).OnClicked(this, &SAssetCreator::ExportPreset, false)]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
+		[
+			SNew(SButton).Text(LOCTEXT("ExportCrossSourcePreset", "Export Cross-Source Preset"))
+			.Visibility(PresetTemplate && PresetTemplate->ExportCrossSourcePreset ? EVisibility::Visible : EVisibility::Collapsed)
+			.OnClicked(this, &SAssetCreator::ExportPreset, true)
+		]
 	];
 	if (bRepublish)
 	{
@@ -329,7 +336,7 @@ void SAssetCreator::Rebuild()
 	Form->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Report; })];
 }
 
-FReply SAssetCreator::ExportPreset()
+FReply SAssetCreator::ExportPreset(bool bCrossSource)
 {
 	const FAssetCreationTemplate* Template = FAssetCreationPlan::FindTemplate(Request.Template);
 	if (!Template)
@@ -347,7 +354,8 @@ FReply SAssetCreator::ExportPreset()
 	}
 	if (!Desktop || !Desktop->SaveFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(nullptr),
 		LOCTEXT("ExportPresetTitle", "Export publication preset").ToString(), PresetDirectory,
-		TEXT("PublicationPreset.json"), TEXT("Publication preset (*.json)|*.json"), 0, Files) || Files.IsEmpty()) return FReply::Handled();
+		bCrossSource ? TEXT("CrossSourcePreset.json") : TEXT("PublicationPreset.json"),
+		TEXT("Publication preset (*.json)|*.json"), 0, Files) || Files.IsEmpty()) return FReply::Handled();
 	FAssetCreationRequest PresetRequest = Request;
 	for (const auto& Entry : FieldDrafts)
 	{
@@ -363,7 +371,7 @@ FReply SAssetCreator::ExportPreset()
 		}
 	}
 	FString Error;
-	if (!FAssetCreationPlan::ExportPreset(PresetRequest, Files[0], Error))
+	if (!FAssetCreationPlan::ExportPreset(PresetRequest, Files[0], Error, bCrossSource))
 		Report = FText::FromString(Error);
 	else Report = LOCTEXT("PresetSaved", "Publication preset exported.");
 	return FReply::Handled();

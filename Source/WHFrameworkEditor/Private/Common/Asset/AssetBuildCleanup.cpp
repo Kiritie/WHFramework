@@ -61,6 +61,8 @@ namespace
 			TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
 			Entry->SetStringField(TEXT("sourceId"), Product.Source.ToString(EGuidFormats::Digits));
 			Entry->SetStringField(TEXT("kind"), Product.Kind.ToString());
+			Entry->SetStringField(TEXT("sourceName"), Product.SourceName.ToString());
+			Entry->SetBoolField(TEXT("stagedReplacement"), Product.bStagedReplacement);
 			Entry->SetStringField(TEXT("asset"), Product.Asset.ToString());
 			Entry->SetStringField(TEXT("hash"), Product.PackageHash);
 			Products.Add(MakeShared<FJsonValueObject>(Entry));
@@ -99,7 +101,7 @@ namespace
 		for (const TSharedPtr<FJsonValue>& Value : *Products)
 		{
 			const TSharedPtr<FJsonObject> Entry = Value.IsValid() ? Value->AsObject() : nullptr;
-			FString ProductSourceId, Kind, Asset, Hash;
+			FString ProductSourceId, Kind, Asset, Hash, SourceName;
 			FVoxelAssetProduct Product;
 			if (!Entry || !Entry->TryGetStringField(TEXT("sourceId"), ProductSourceId) || !FGuid::ParseExact(ProductSourceId, EGuidFormats::Digits, Product.Source) ||
 				!Entry->TryGetStringField(TEXT("kind"), Kind) || !Entry->TryGetStringField(TEXT("asset"), Asset) ||
@@ -109,10 +111,15 @@ namespace
 				return false;
 			}
 			Product.Kind = FName(*Kind);
+			const bool bHasSourceName = Entry->TryGetStringField(TEXT("sourceName"), SourceName);
+			Product.SourceName = FName(*SourceName);
+			const bool bHasStagedReplacement = Entry->TryGetBoolField(TEXT("stagedReplacement"), Product.bStagedReplacement);
 			Product.Asset = FSoftObjectPath(Asset);
 			Product.PackageHash = Hash;
 			const FVoxelAssetProduct* Existing = Restored.FindByPredicate([&](const FVoxelAssetProduct& Item) { return Item.Asset == Product.Asset; });
-			if (Existing && (Existing->Source != Product.Source || Existing->Kind != Product.Kind || Existing->PackageHash != Product.PackageHash))
+			if (Existing && (Existing->Source != Product.Source || Existing->Kind != Product.Kind || Existing->PackageHash != Product.PackageHash ||
+				(bHasSourceName && Existing->SourceName != Product.SourceName) ||
+				(bHasStagedReplacement && Existing->bStagedReplacement != Product.bStagedReplacement)))
 			{
 				OutError = TEXT("Retired-product recovery conflicts with the current manifest: ") + Asset;
 				return false;
@@ -170,7 +177,6 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 	for (const FVoxelAssetProduct& Product : Build.Products) KnownPackages.Add(Product.Asset.GetLongPackageFName());
 	for (const FVoxelAssetProduct& Product : Build.RetiredProducts) KnownPackages.Add(Product.Asset.GetLongPackageFName());
 	TMap<FName, FVoxelAssetProduct> Candidates;
-	TMap<FName, FString> UntrackedFiles;
 	TSet<FSoftObjectPath> Missing;
 	TArray<FString> Files;
 	TArray<FString> RemainingReasons;
@@ -221,27 +227,11 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 		const FName PackageName(*Package);
 		FGuid ProductId;
 		if (KnownPackages.Contains(PackageName) || !FGuid::ParseExact(Name, EGuidFormats::Digits, ProductId) || !ProductId.IsValid()) continue;
-		const FString File = DirectoryFilename / Filename;
-		Files.Add(File);
-		UntrackedFiles.Add(PackageName, File);
+		RemainingReasons.Add(Package + TEXT(": no current or retired build ownership record"));
 	}
 	FString SourceFile;
 	if (FPackageName::TryConvertLongPackageNameToFilename(Source.GetOutermost()->GetName(), SourceFile, FPackageName::GetAssetPackageExtension())) Files.Add(SourceFile);
 	Registry.ScanModifiedAssetFiles(Files);
-	for (const auto& Entry : UntrackedFiles)
-	{
-		TArray<FAssetData> Assets;
-		const FString Package = Entry.Key.ToString();
-		const FSoftObjectPath Expected(Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package));
-		if (!Registry.GetAssetsByPackageName(Entry.Key, Assets) || Assets.Num() != 1 || Assets[0].GetSoftObjectPath() != Expected ||
-			Assets[0].IsRedirector())
-		{
-			RemainingReasons.Add(Package + TEXT(": could not verify the managed asset"));
-			continue;
-		}
-		FVoxelAssetProduct& Product = Candidates.Add(Entry.Key);
-		Product.Asset = Expected;
-	}
 	bool bChanged;
 	do
 	{
@@ -256,7 +246,7 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 				return Name != Source.GetOutermost()->GetFName() && !Candidates.Contains(Name);
 			}))
 			{
-				if (!UntrackedFiles.Contains(It.Key())) RemainingReasons.Add(It.Key().ToString() + TEXT(": referenced or absent from the asset registry"));
+				RemainingReasons.Add(It.Key().ToString() + TEXT(": referenced or absent from the asset registry"));
 				It.RemoveCurrent();
 				bChanged = true;
 			}
@@ -338,6 +328,7 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 		}
 	}
 	TSet<FName> RemainingPackages = DeletablePackages;
+	TMap<FSoftObjectPath, FString> RetentionReasons;
 	while (!RemainingPackages.IsEmpty())
 	{
 		// Keep each connected set together for dependency checks and avoid
@@ -364,7 +355,15 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 			if (UObject* Object = FAssetBuildFiles::LoadUnmodifiedAsset(Candidates.FindChecked(Package).Asset)) Objects.Add(Object);
 			else break;
 		}
-		if (Objects.Num() == Group.Num()) DeleteProducts(Objects);
+		if (Objects.Num() == Group.Num())
+		{
+			DeleteProducts(Objects, &RetentionReasons);
+		}
+		else
+		{
+			for (FName Package : Group)
+				RetentionReasons.Add(Candidates.FindChecked(Package).Asset, TEXT("could not load every product in its deletion group"));
+		}
 	}
 	for (const FVoxelAssetProduct& Product : Original)
 	{
@@ -374,15 +373,10 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 			HasAnyPackageFile(Filename))
 		{
 			Build.RetiredProducts.Add(Product);
-			RemainingReasons.Add(Product.Asset.ToString() + (DeletablePackages.Contains(FName(*Product.Asset.GetLongPackageName()))
-				? TEXT(": editor deletion did not complete") : TEXT(": still referenced after saving the source")));
-		}
-	}
-	for (const auto& Entry : UntrackedFiles)
-	{
-		if (DeletablePackages.Contains(Entry.Key) && HasAnyPackageFile(Entry.Value))
-		{
-			RemainingReasons.Add(Entry.Key.ToString() + TEXT(": editor deletion did not complete"));
+			const FString* Reason = RetentionReasons.Find(Product.Asset);
+			RemainingReasons.Add(Product.Asset.ToString() + TEXT(": ") + (Reason ? *Reason
+				: DeletablePackages.Contains(Product.Asset.GetLongPackageFName()) ? TEXT("editor deletion did not complete")
+				: TEXT("still referenced after saving the source")));
 		}
 	}
 	if (!Build.RetiredProducts.IsEmpty())
@@ -406,7 +400,7 @@ bool FAssetBuildCleanup::Cleanup(UObject& Source, FVoxelAssetBuild& Build, const
 	return true;
 }
 
-void FAssetBuildCleanup::DeleteProducts(const TArray<UObject*>& Objects)
+void FAssetBuildCleanup::DeleteProducts(const TArray<UObject*>& Objects, TMap<FSoftObjectPath, FString>* OutReasons)
 {
 	if (Objects.IsEmpty() || !GEditor) return;
 
@@ -494,6 +488,26 @@ void FAssetBuildCleanup::DeleteProducts(const TArray<UObject*>& Objects)
 	}
 	for (const TSharedPtr<FPendingDelete>& Pending : *DeleteModel.GetPendingDeletedAssets())
 	{
+		if (OutReasons)
+		{
+			TArray<FString> Reasons;
+			if (Pending->IsReferencedInMemoryByUndo()) Reasons.Add(TEXT("retained by the editor undo history"));
+			if (Pending->RemainingDiskReferences > 0) Reasons.Add(TEXT("referenced by another saved package"));
+			if (Pending->RemainingMemoryReferences > 0)
+			{
+				TArray<FString> Referencers;
+				for (const FReferencerInformation& Item : Pending->MemoryReferences.ExternalReferences)
+				{
+					if (Item.Referencer && !DeleteModel.IsObjectInPendingDeletes(Item.Referencer))
+					{
+						Referencers.AddUnique(Item.Referencer->GetPathName());
+						if (Referencers.Num() == 8) break;
+					}
+				}
+				Reasons.Add(TEXT("live referencers: ") + FString::Join(Referencers, TEXT(", ")));
+			}
+			if (!Reasons.IsEmpty()) OutReasons->Add(FSoftObjectPath(Pending->GetObject()), FString::Join(Reasons, TEXT(", ")));
+		}
 		if (Pending->IsReferencedInMemoryByUndo() || Pending->RemainingDiskReferences > 0 || Pending->RemainingMemoryReferences > 0)
 		{
 			UE_LOG(LogTemp, Warning, TEXT("Build product %s was retained: undo reference=%d, disk references=%d, memory references=%d."),

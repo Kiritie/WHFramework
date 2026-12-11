@@ -1,5 +1,6 @@
 #include "Scene/Object/ObjectEditor.h"
 #include "Common/Asset/AssetRigAttachments.h"
+#include "Common/Asset/AssetMeshMaterialEdits.h"
 #include "Misc/ITransaction.h"
 #include "Scene/Object/ObjectEditorSelectionDetails.h"
 
@@ -155,9 +156,12 @@ namespace
 			Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, GenerationSettings)));
 			Builder.HideCategory(TEXT("Design Images"));
 			Builder.HideCategory(TEXT("Source"));
-			if (Asset->Data.Bones.IsEmpty() && (Asset->Inputs.IsEmpty() || !Asset->GetSourceMesh()))
+			const USkeletalMesh* ImportedMesh = Asset->Data.Vertices.IsEmpty() && Asset->Data.Bones.IsEmpty() ? Asset->GetSourceMesh() : nullptr;
+			const bool bHasBones = !Asset->Data.Bones.IsEmpty() || (ImportedMesh && ImportedMesh->GetRefSkeleton().GetRawBoneNum() > 0);
+			if (!bHasBones)
 			{
 				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, SourceIKRig)));
+				Builder.HideProperty(Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UObjectAsset, MontageSlotGroups)));
 			}
 			if (!Asset->Data.Materials.IsEmpty() || Asset->MaterialOverrides.IsEmpty())
 			{
@@ -1028,7 +1032,8 @@ void FObjectEditor::RemoveReferenceImage(int32 Index)
 bool FObjectEditor::MatchesContext(const FTransactionContext& InContext,
 	const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const
 {
-	return AssetRigAttachments::MatchUndoContext(Source, InContext, TransactionObjects, bUndoRedoSocketEdit);
+	return AssetRigAttachments::MatchUndoContext(Source, InContext, TransactionObjects, bUndoRedoSocketEdit) &&
+		InContext.Context != AssetMeshMaterialEdits::TransactionContext;
 }
 
 void FObjectEditor::PostUndo(bool bSuccess)
@@ -2984,3 +2989,19 @@ TSharedRef<SDockTab> FObjectEditor::SpawnTab(FName Tab)
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Common/Asset/AssetAnimationSettingsTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FObjectAnimationSettingsTest, "WHFramework.Asset.AnimationSettings.Object",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FObjectAnimationSettingsTest::RunTest(const FString& Parameters)
+{
+	return AssetAnimationSettingsTest::Check<UObjectAsset>(*this, [](IDetailsView& Details, UObjectAsset* Source)
+	{
+		Details.RegisterInstancedCustomPropertyLayout(UObjectAsset::StaticClass(),
+			FOnGetDetailCustomizationInstance::CreateLambda([] { return MakeShared<FObjectAssetDetailsCustomization>(MakeShared<FAssetBuildReferenceStatus>()); }));
+	});
+}
+#endif

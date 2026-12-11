@@ -22,6 +22,35 @@
 #include "Widget/Screen/UserWidgetBase.h"
 #include "Widget/WidgetModuleStatics.h"
 
+namespace
+{
+	bool HasPlayerViewportRoot(const UUserWidget& Screen, const APlayerController& Player)
+	{
+		const UWorld* World = Player.GetWorld();
+		const UGameInstance* Instance = World ? World->GetGameInstance() : nullptr;
+		const bool bIncludeUnowned = Instance && Instance->GetLocalPlayers().Num() == 1;
+		TSet<const UWidget*> Visited;
+		for (const UWidget* Current = &Screen; Current && !Visited.Contains(Current);)
+		{
+			Visited.Add(Current);
+			if (const UUserWidget* UserWidget = Cast<UUserWidget>(Current))
+			{
+				const APlayerController* Owner = UserWidget->GetOwningPlayer();
+				if (UserWidget->GetWorld() != World || (Owner && Owner != &Player)) return false;
+				if (UserWidget->IsInViewport()) return Owner || bIncludeUnowned;
+			}
+			if (const UWidget* Parent = Current->GetParent())
+			{
+				Current = Parent;
+				continue;
+			}
+			const UUserWidget* Container = Current->GetTypedOuter<UUserWidget>();
+			Current = Container && Container->GetRootWidget() == Current ? Container : nullptr;
+		}
+		return false;
+	}
+}
+
 void FTestingWidgetObservation::CollectPlayerScreens(APlayerController& Player, TArray<UUserWidget*>& Screens)
 {
 	Screens.Reset();
@@ -191,11 +220,7 @@ TSharedRef<FJsonObject> FTestingWidgetObservation::Capture(APlayerController& Pl
 	{
 		const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(FName(*WidgetTag), false);
 		UUserWidgetBase* Screen = Tag.IsValid() ? UWidgetModuleStatics::GetUserWidgetByTag(&Player, Tag) : nullptr;
-		const UGameInstance* Instance = Player.GetWorld()->GetGameInstance();
-		const APlayerController* Owner = Screen ? Screen->GetOwningPlayer() : nullptr;
-		const bool bOwnedByPlayer = Owner ? Owner == &Player : Instance && Instance->GetLocalPlayers().Num() == 1;
-		if (!Screen || Screen->GetWorld() != Player.GetWorld() || !Screen->IsInViewport() || !bOwnedByPlayer ||
-			!Screen->IsWidgetOpened() || !IsControlAvailable(Screen))
+		if (!Screen || !HasPlayerViewportRoot(*Screen, Player) || !Screen->IsWidgetOpened() || !IsControlAvailable(Screen))
 		{
 			Result->SetBoolField(TEXT("success"), false);
 			Result->SetStringField(TEXT("error"), TEXT("Widget tag is invalid or the player screen is not available."));

@@ -94,7 +94,7 @@ bool FVoxelAssetBuildCommit::Execute(UVoxelAsset& Source, const FVoxelAssetBuild
 			OutError += TEXT(" Cannot finalize rollback journal: ") + RestoreError;
 		}
 	};
-	if (!Batch.Apply(IsCancelled, OutError))
+	if (!Batch.Apply(IsCancelled, OutError, Source.Data.MontageSlotGroups))
 	{
 		Rollback();
 		return false;

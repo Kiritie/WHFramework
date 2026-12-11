@@ -15,7 +15,7 @@ const FVoxelAssetProduct* FindGeneratedProduct(const FVoxelAssetBuild& Build, co
 	if (Active && !Active->PackageHash.IsEmpty()) return Active;
 	return Build.RetiredProducts.FindByPredicate([&](const FVoxelAssetProduct& Product)
 	{
-		return Product.Source == Source && Product.Kind == Kind;
+		return !Product.bStagedReplacement && Product.Source == Source && Product.Kind == Kind;
 	});
 }
 }
@@ -60,12 +60,13 @@ bool FVoxelAssetBuildProductPlan::Create(const FVoxelAssetBuild& Previous, const
 		TSet<FName>& Kinds = RetiredIdentities.FindOrAdd(Product.Source);
 		const FVoxelAssetProduct* Active = Previous.FindProduct(Product.Source, Product.Kind);
 		if (!Product.Source.IsValid() || Product.Kind.IsNone() || Product.Asset.IsNull() || Product.PackageHash.IsEmpty() ||
-			Kinds.Contains(Product.Kind) || PreviousGeneratedPaths.Contains(Product.Asset) || (Active && !Active->PackageHash.IsEmpty()))
+			PreviousGeneratedPaths.Contains(Product.Asset) ||
+			(!Product.bStagedReplacement && (Kinds.Contains(Product.Kind) || (Active && !Active->PackageHash.IsEmpty()))))
 		{
 			OutError = TEXT("A retired build product has an invalid or ambiguous identity.");
 			return false;
 		}
-		Kinds.Add(Product.Kind);
+		if (!Product.bStagedReplacement) Kinds.Add(Product.Kind);
 		PreviousGeneratedPaths.Add(Product.Asset);
 	}
 	FVoxelAssetBuildProductPlan Plan;
@@ -148,7 +149,7 @@ bool FVoxelAssetBuildProductPlan::BuildCommittedManifest(const FVoxelAssetBuild&
 	{
 		Candidate.RetiredProducts.RemoveAll([&Replacement](const FVoxelAssetProduct& Product)
 		{
-			return Product.Source == Replacement.Source && Product.Kind == Replacement.Kind;
+			return Product.Asset == Replacement.Existing;
 		});
 	}
 	Candidate.RetiredProducts.Append(RemovedProducts);
@@ -227,15 +228,19 @@ bool FVoxelAssetBuildProductPlanTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("The temporary object is the replacement source"), Plan.Replacements[0].Staged == Staged.Products[0].Asset);
 	}
 	Previous.RetiredProducts.Add(Previous.Products[1]);
+	FVoxelAssetProduct PendingStage = Previous.Products[1];
+	PendingStage.Asset = FSoftObjectPath(TEXT("/Game/OldStage.OldStage"));
+	PendingStage.bStagedReplacement = true;
+	Previous.RetiredProducts.Insert(PendingStage, 0);
 	Previous.Products.RemoveAt(1);
 	Add(Staged, Removed, TEXT("Animation"), TEXT("/Game/Restored.Restored"), true);
 	if (!TestTrue(TEXT("A retired identity can be reused"), FVoxelAssetBuildProductPlan::Create(Previous, Staged, Plan, Error))) return false;
 	TestTrue(TEXT("The restored product targets its original asset"), Plan.Replacements.ContainsByPredicate([&Previous, Removed](const FAssetBuildProductReplacement& Pair)
 	{
-		return Pair.Source == Removed && Pair.Existing == Previous.RetiredProducts[0].Asset;
+		return Pair.Source == Removed && Pair.Existing == Previous.RetiredProducts[1].Asset;
 	}));
 	Staged.Products.Pop();
-	Previous.Products.Add(Previous.RetiredProducts[0]);
+	Previous.Products.Add(Previous.RetiredProducts[1]);
 	Previous.RetiredProducts.Reset();
 	const FVoxelAssetProduct Duplicate = Staged.Products[0];
 	Staged.Products.Add(Duplicate);

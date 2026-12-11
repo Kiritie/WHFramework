@@ -412,6 +412,28 @@ FString UVoxelAssetEditorToolset::GetSource(const FString& SourcePath)
 	return Json;
 }
 
+FString UVoxelAssetEditorToolset::GetSourcePalette(const FString& SourcePath)
+{
+	const UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);
+	if (!Source) return TEXT("Error: voxel source not found.");
+	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetStringField(TEXT("source"), Source->GetPathName());
+	Result->SetStringField(TEXT("revision"), Source->Revision.ToString(EGuidFormats::DigitsWithHyphens));
+	Result->SetBoolField(TEXT("dirty"), Source->GetOutermost()->IsDirty());
+	TArray<TSharedPtr<FJsonValue>> Palette;
+	Palette.Reserve(Source->Data.Palette.Num());
+	for (const FVoxelAssetPalette& Entry : Source->Data.Palette)
+	{
+		const TSharedPtr<FJsonObject> Row = FJsonObjectConverter::UStructToJsonObject(Entry);
+		if (!Row) return TEXT("Error: cannot serialize voxel palette.");
+		Palette.Add(MakeShared<FJsonValueObject>(Row));
+	}
+	Result->SetArrayField(TEXT("palette"), MoveTemp(Palette));
+	FString Json;
+	FJsonSerializer::Serialize(Result, TJsonWriterFactory<>::Create(&Json));
+	return Json;
+}
+
 FString UVoxelAssetEditorToolset::CopySourceData(const FString& SourcePath, const FString& ExpectedSourceRevision, const FString& TargetPath, const FString& ExpectedTargetRevision)
 {
 	const UVoxelAsset* Source = LoadObject<UVoxelAsset>(nullptr, *SourcePath);

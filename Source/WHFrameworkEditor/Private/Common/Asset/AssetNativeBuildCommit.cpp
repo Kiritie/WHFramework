@@ -4,6 +4,13 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Common/Asset/AssetBuildFileBackup.h"
 #include "Common/Asset/AssetBuildProductBatch.h"
+#include "Common/Asset/AssetBuildCleanup.h"
+#include "Common/Asset/ScopedGeneratedAssetTransaction.h"
+#include "Engine/Texture2D.h"
+#include "HAL/FileManager.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+#include "Scene/Object/Asset/ObjectAsset.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
@@ -28,7 +35,7 @@ namespace
 }
 
 bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previous, FVoxelAssetBuild& Staged, const FString& Directory,
-	TFunctionRef<bool(const FVoxelAssetBuild&, FString&)> Validate, FString& OutError)
+	TFunctionRef<bool(const FVoxelAssetBuild&, FString&)> Validate, FString& OutError, const TMap<FName, FName>& MontageSlotGroups)
 {
 	const FString AssetFamily = FPaths::GetCleanFilename(FPaths::GetPath(Directory));
 	if (!FAssetBuildFileBackup::CheckNoPending(Staged.SourceId, AssetFamily, OutError)) return false;
@@ -60,9 +67,36 @@ bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previou
 			}
 			Match = &Old;
 		}
+		if (!Match)
+		{
+			// A returning product may still have a valid published package in
+			// the retired set. Only reclaim a single independently verified match.
+			const UObject* Generated = FAssetBuildFiles::LoadUnmodifiedAsset(Product.Asset);
+			for (const FVoxelAssetProduct& Old : Previous.RetiredProducts)
+			{
+				if (!Generated || Old.bStagedReplacement || !IsOwnedNativeProduct(Old, Directory) ||
+					!HasSameNativeProductIdentity(Old, Product) ||
+					!FAssetBuildFiles::MatchesPackageHash(Old.Asset, Old.PackageHash) ||
+					Previous.Products.ContainsByPredicate([&Old](const FVoxelAssetProduct& Item) { return Item.Asset == Old.Asset; }))
+					continue;
+				const UObject* Existing = FAssetBuildFiles::LoadUnmodifiedAsset(Old.Asset);
+				if (!Existing || Existing->GetClass() != Generated->GetClass()) continue;
+				if (Match)
+				{
+					OutError = TEXT("Multiple retired products match the returning build identity of ") + Product.Asset.ToString();
+					return false;
+				}
+				Match = &Old;
+			}
+		}
 		if (!Match || Match->Asset == Product.Asset)
 		{
-			if (!Match) Plan.NewProducts.Add(Product);
+			if (!Match)
+			{
+				Plan.NewProducts.Add(Product);
+				UE_LOG(LogTemp, Display, TEXT("New build package %s: no reusable product for %s / %s."),
+					*Product.Asset.ToString(), *Product.Kind.ToString(), *Product.SourceName.ToString());
+			}
 			continue;
 		}
 		if (!FAssetBuildFiles::MatchesPackageHash(Match->Asset, Match->PackageHash))
@@ -80,6 +114,8 @@ bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previou
 		if (Existing->GetClass() != Generated->GetClass())
 		{
 			Plan.NewProducts.Add(Product);
+			UE_LOG(LogTemp, Display, TEXT("New build package %s: %s cannot replace %s at %s."),
+				*Product.Asset.ToString(), *Generated->GetClass()->GetName(), *Existing->GetClass()->GetName(), *Match->Asset.ToString());
 			continue;
 		}
 		FAssetBuildProductReplacement& Replacement = Plan.Replacements.AddDefaulted_GetRef();
@@ -89,7 +125,8 @@ bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previou
 		Replacement.Staged = Product.Asset;
 		Destinations.Products.Add(*Match);
 		ReplacedStagingPaths.Add(Product.Asset);
-		Candidate.RetiredProducts.Add(Product);
+		FVoxelAssetProduct& ReplacedStage = Candidate.RetiredProducts.Add_GetRef(Product);
+		ReplacedStage.bStagedReplacement = true;
 		Product.Asset = Match->Asset;
 	}
 	if (Plan.Replacements.IsEmpty()) return FAssetBuildFiles::SaveManifest(Source, Previous, Staged, OutError);
@@ -155,7 +192,12 @@ bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previou
 		}
 		OutError += TEXT(" Rollback could not be completed: ") + MemoryError + TEXT(" ") + BackupError;
 	};
-	if (!Batch.Apply([] { return false; }, OutError) || !Batch.Save(SavePackage, [] { return false; }, OutError))
+	if (!Batch.Apply([] { return false; }, OutError, MontageSlotGroups))
+	{
+		Rollback();
+		return false;
+	}
+	if (!Batch.Save(SavePackage, [] { return false; }, OutError))
 	{
 		Rollback();
 		return false;
@@ -203,3 +245,105 @@ bool FAssetNativeBuildCommit::Execute(UObject& Source, FVoxelAssetBuild& Previou
 	Backup.DiscardFinalized();
 	return true;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNativeBuildReuseTest, "WHFramework.Asset.NativeBuild.ReusesRetiredTexture",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNativeBuildReuseTest::RunTest(const FString& Parameters)
+{
+	const FGuid Id = FGuid::NewGuid();
+	const FString Name = TEXT("OA_Reuse_") + Id.ToString(EGuidFormats::Digits);
+	const FString SourcePath = TEXT("/Game/Developers/Temp/DW034") / Name;
+	UPackage* SourcePackage = CreatePackage(*SourcePath);
+	UObjectAsset* Source = NewObject<UObjectAsset>(SourcePackage, *Name, RF_Public | RF_Standalone);
+	Source->Id = Id;
+	const FString Directory = Source->GetManagedDirectory();
+	TArray<FSoftObjectPath> FixtureProducts;
+	FString Error;
+	ON_SCOPE_EXIT
+	{
+		FAssetRegistryModule::AssetCreated(Source);
+		TArray<UObject*> Objects{Source};
+		for (const auto& Path : FixtureProducts)
+			if (Path.ResolveObject() && FPackageName::DoesPackageExist(Path.GetLongPackageName()))
+				Objects.Add(Path.ResolveObject());
+		FAssetBuildCleanup::DeleteProducts(Objects);
+		for (const auto& Path : FixtureProducts)
+			TestFalse(TEXT("Only the fixture product is removed"), FPackageName::DoesPackageExist(Path.GetLongPackageName()));
+		TestFalse(TEXT("The fixture source is removed"), FPackageName::DoesPackageExist(SourcePath));
+		const FString DirectoryName = FPaths::GetPath(FPackageName::LongPackageNameToFilename(Directory / TEXT("Placeholder"), TEXT(".uasset")));
+		IFileManager::Get().DeleteDirectory(*DirectoryName, false, false);
+	};
+	const auto Build = [&Id](const FString& Hash)
+	{
+		FVoxelAssetBuild Result;
+		Result.Id = FGuid::NewGuid();
+		Result.SourceId = Id;
+		Result.SourceHash = Hash;
+		Result.bSaved = true;
+		return Result;
+	};
+	const auto Texture = [&](FName Kind, FName Role, uint8 Value, FVoxelAssetProduct& Out)
+	{
+		const FString TextureName = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+		UPackage* Package = CreatePackage(*(Directory / TextureName));
+		UTexture2D* Object = NewObject<UTexture2D>(Package, *TextureName, RF_Public | RF_Standalone);
+		const uint8 Pixel[] = {Value, Value, Value, 255};
+		Object->Source.Init(1, 1, 1, 1, TSF_BGRA8, Pixel);
+		Out.Source = Id;
+		Out.Kind = Kind;
+		Out.SourceName = Role;
+		Out.Asset = FSoftObjectPath(Object);
+		FixtureProducts.Add(Out.Asset);
+		FAssetRegistryModule::AssetCreated(Object);
+		if (!FAssetBuildFiles::Save(Object, Error)) return false;
+		Out.PackageHash = FAssetBuildFiles::PackageHash(Package->GetName());
+		return !Out.PackageHash.IsEmpty();
+	};
+	FVoxelAssetProduct OldSurface, Icon;
+	if (!Texture(TEXT("Texture"), TEXT("Roughness"), 8, OldSurface) || !Texture(TEXT("Icon"), NAME_None, 24, Icon))
+	{
+		AddError(Error);
+		return false;
+	}
+	Source->LastBuild = Build(TEXT("previous"));
+	Source->LastBuild.Products.Add(Icon);
+	Source->LastBuild.RetiredProducts.Add(OldSurface);
+	if (!FAssetBuildFiles::Save(Source, Error)) { AddError(Error); return false; }
+	for (uint8 Value : {64, 96})
+	{
+		FVoxelAssetProduct Surface;
+		{
+			const FScopedGeneratedAssetTransaction Generated;
+			FVoxelAssetBuild Staged = Build(FString::FromInt(Value));
+			Staged.Products.Add(Icon);
+			if (!Texture(TEXT("Texture"), TEXT("Roughness"), Value, Surface)) { AddError(Error); return false; }
+			Staged.Products.Add(Surface);
+			if (!FAssetNativeBuildCommit::Execute(*Source, Source->LastBuild, Staged, Directory,
+				[](const FVoxelAssetBuild&, FString&) { return true; }, Error))
+			{
+				AddError(Error);
+				return false;
+			}
+		}
+		const FVoxelAssetProduct* Current = Source->LastBuild.FindProduct(Id, TEXT("Texture"));
+		if (!TestNotNull(TEXT("The material map returned to the build"), Current)) return false;
+		TestEqual(TEXT("Keep the same published texture path on each build"), Current->Asset, OldSurface.Asset);
+		TestTrue(TEXT("The update changed the saved texture content"), Current->PackageHash != OldSurface.PackageHash);
+		if (!FAssetBuildCleanup::Cleanup(*Source, Source->LastBuild, Directory, Id, {}, Error))
+		{
+			AddError(Error);
+			return false;
+		}
+		TestFalse(TEXT("The staging file does not survive cleanup"), FPackageName::DoesPackageExist(Surface.Asset.GetLongPackageName()));
+		TestTrue(TEXT("The stable published package still exists"), FPackageName::DoesPackageExist(OldSurface.Asset.GetLongPackageName()));
+	}
+	FVoxelAssetProduct Unknown;
+	if (!Texture(TEXT("Texture"), TEXT("Untracked"), 42, Unknown)) { AddError(Error); return false; }
+	TestFalse(TEXT("Cleanup reports untracked packages"), FAssetBuildCleanup::Cleanup(*Source, Source->LastBuild, Directory, Id, {}, Error));
+	TestTrue(TEXT("Unknown ownership is explained"), Error.Contains(TEXT("no current or retired build ownership record")));
+	TestTrue(TEXT("Untracked package is preserved"), FPackageName::DoesPackageExist(Unknown.Asset.GetLongPackageName()));
+	return !HasAnyErrors();
+}
+#endif

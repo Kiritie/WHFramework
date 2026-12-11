@@ -1,3 +1,4 @@
+#include "Asset/AssetSourceEditorToolset.h"
 #include "Character/Asset/CharacterAssetEditorLibrary.h"
 
 #include "Character/Asset/CharacterAsset.h"
@@ -101,6 +102,20 @@ bool UCharacterAssetEditorLibrary::ImportCharacterFBX(UCharacterAsset* Source, c
 		Editor->RefreshAfterModelImport(Report);
 	}
 	return true;
+}
+
+FString UAssetSourceEditorToolset::RelinkCharacterAnimationFiles(const FString& SourcePath, const TArray<FString>& NewFiles, bool bApply)
+{
+	UCharacterAsset* Source = Cast<UCharacterAsset>(FSoftObjectPath(SourcePath).TryLoad());
+	if (!Source || Source->GetPathName() != SourcePath) return TEXT("Error: specify the exact Character source object path.");
+	FString Report;
+	if (!FCharacterAssetEditorService::RelinkAnimationFiles(*Source, NewFiles, bApply, Report)) return TEXT("Error: ") + Report;
+	if (bApply)
+	{
+		if (FCharacterEditor* Editor = FindOpenCharacterEditor(Source))
+			Editor->RefreshAfterAnimationImport(NewFiles[0], Report, false);
+	}
+	return Report;
 }
 
 bool UCharacterAssetEditorLibrary::ImportAnimationFBX(UCharacterAsset* Source, const FString& Filename, FString& Report, bool bReplaceEditedInputs)

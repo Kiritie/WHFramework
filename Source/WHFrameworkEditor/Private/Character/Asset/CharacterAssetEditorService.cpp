@@ -35,6 +35,7 @@
 #include "Rig/IKRigDefinition.h"
 #include "Retargeter/IKRetargeter.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/AssetMontageSlots.h"
 #include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "InterchangeAssetImportData.h"
 #include "InterchangeManager.h"
@@ -77,6 +78,7 @@
 #include "Voxel/Authoring/VoxelAssetAutoBinding.h"
 #include "Asset/Creator/AssetBuildFiles.h"
 #include "Common/Asset/AssetBuildCleanup.h"
+#include "Common/Asset/ScopedExternalAssetVisibility.h"
 
 namespace CharacterAssetEditing
 {
@@ -329,8 +331,18 @@ namespace CharacterAssetEditing
 		return true;
 	}
 
+	bool ValidateMontageSlots(const UCharacterAsset& Source, const FVoxelAssetBuild& Build, FString& Error)
+	{
+		if (Source.MontageSlotGroups.IsEmpty()) return true;
+		const FVoxelAssetProduct* Product = Build.FindProduct(Source.Id, TEXT("SkeletalMesh"));
+		const USkeletalMesh* Mesh = Product ? Cast<USkeletalMesh>(Product->Asset.TryLoad()) : nullptr;
+		const USkeleton* Skeleton = Mesh ? Mesh->GetSkeleton() : nullptr;
+		return AssetMontageSlots::Validate(Skeleton, Source.MontageSlotGroups, Error);
+	}
+
 	bool ValidateEmbeddedProducts(const UCharacterAsset& Source, const FVoxelAssetBuild& Build, FString& Error)
 	{
+		if (!ValidateMontageSlots(Source, Build, Error)) return false;
 		const auto LoadProduct = [&Build](const FGuid& Id, FName Kind) -> UObject*
 		{
 			const FVoxelAssetProduct* Entry = Build.FindProduct(Id, Kind);
@@ -860,6 +872,7 @@ namespace CharacterAssetEditing
 			}
 			static const FName PoseCheckName(TEXT("LimbCheck"));
 			Clip.bIncludeInBuild = Old ? Old->bIncludeInBuild : Clip.Name != PoseCheckName;
+			if (Old) Clip.bLoop = Old->bLoop;
 			Clip.bLocked = Old && Old->bLocked;
 			Result.Add(MoveTemp(Clip));
 		}
@@ -908,6 +921,7 @@ namespace CharacterAssetEditing
 			Error = TEXT("The FBX yielded no animation takes: ") + Absolute;
 			return false;
 		}
+		if (!AssetAnimationReplace::ApplyLoopManifest(Absolute, Source.Data.Animations, Clips, Error)) return false;
 		AssetAnimationReplace::PreserveEmbeddedSourceName(Source.SourceFile, Absolute, Source.Data.Animations, Clips);
 		if (bOnlyTrackedClips)
 		{
@@ -1141,6 +1155,7 @@ namespace CharacterAssetEditing
 	bool CreateRetargetProducts(const UCharacterAsset& Source, USkeletalMesh& Mesh, const FString& Directory,
 		FVoxelAssetBuild& Build, TArray<UObject*>& Created, FString& Error)
 	{
+		const FScopedExternalAssetVisibility Visibility(Directory);
 		UIKRigDefinition* Rig = NewCharacterBuildObject<UIKRigDefinition>(Directory);
 		Created.Add(Rig);
 		if (!AssetAuthoringRetarget::ConfigureRig(*Rig, Mesh, Error))
@@ -1181,6 +1196,7 @@ namespace CharacterAssetEditing
 	bool AddBuildRigProducts(const UCharacterAsset& Source, USkeletalMesh& Mesh, const FString& Directory,
 		TArray<UObject*>& Created, FString& Error)
 	{
+		const FScopedExternalAssetVisibility Visibility(Directory);
 		if (!Source.Data.RuntimeIKChains.IsEmpty())
 		{
 			UIKRigDefinition* Rig = NewCharacterBuildObject<UIKRigDefinition>(Directory);
@@ -1433,7 +1449,7 @@ namespace CharacterAssetEditing
 			[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
 			{
 				return ValidatePackages(Candidate.Products, OutValidationError) && ValidateEmbeddedProducts(Source, Candidate, OutValidationError);
-			}, Error);
+			}, Error, Source.MontageSlotGroups);
 		return bComplete;
 	}
 
@@ -1708,6 +1724,7 @@ bool FCharacterAssetEditorService::PrepareImport(const UCharacterAsset& Source, 
 	{
 		return false;
 	}
+	AssetMeshSourceMaterials::ResolveTextureRoles(Absolute, Data, Warnings);
 	PreserveCharacterSurfaceIds(Data.Textures, Source.Data.Textures);
 	PreserveCharacterSurfaceIds(Data.Materials, Source.Data.Materials);
 	for (const FName Slot : FindUnmatchedMaterialOverrides(Source, Data))
@@ -1755,6 +1772,103 @@ bool FCharacterAssetEditorService::ApplyImport(UCharacterAsset& Source, FCharact
 	Source.FileHash = MoveTemp(Prepared.Hash);
 	Source.MarkPackageDirty();
 	Error = MoveTemp(Prepared.Warnings);
+	return true;
+}
+
+bool FCharacterAssetEditorService::RelinkAnimationFiles(UCharacterAsset& Source, const TArray<FString>& NewFiles,
+	bool bApply, FString& Report)
+{
+	using namespace CharacterAssetEditing;
+	Report.Reset();
+	if (!CanEdit(Source, Report)) return false;
+	const auto Reject = [&Report](const FString& Reason) { Report = Reason; return false; };
+	if (NewFiles.IsEmpty() || NewFiles.Num() > Source.AnimationFiles.Num())
+		return Reject(TEXT("Specify one existing FBX copy per tracked single-take animation."));
+
+	// File records have no historical digest. Compare both files while the originals still exist.
+	TMap<FString, TArray<int32>> Tracked;
+	for (int32 Index = 0; Index < Source.AnimationFiles.Num(); ++Index)
+	{
+		const FString Old = FPaths::ConvertRelativePathToFull(Source.AnimationFiles[Index].Filename);
+		if (IFileManager::Get().FileSize(*Old) <= 0) continue;
+		const FString Hash = FAssetBuildFiles::FileHash(Old);
+		if (!Hash.IsEmpty()) Tracked.FindOrAdd(Hash).Add(Index);
+	}
+
+	struct FRelink
+	{
+		int32 FileIndex;
+		int32 ClipIndex;
+		FString Filename;
+		FName Name;
+	};
+	TArray<FRelink> Changes;
+	TSet<FGuid> Selected;
+	TSet<FName> Names;
+	const FString Model = FPaths::ConvertRelativePathToFull(Source.SourceFile);
+	for (const FString& Filename : NewFiles)
+	{
+		const FString Absolute = FPaths::ConvertRelativePathToFull(Filename);
+		const FString Stem = FPaths::GetBaseFilename(Absolute);
+		if (!FPaths::GetExtension(Absolute).Equals(TEXT("fbx"), ESearchCase::IgnoreCase) ||
+			Stem.IsEmpty() || Stem.Len() >= NAME_SIZE || !FName::IsValidXName(Stem, INVALID_OBJECTNAME_CHARACTERS) ||
+			IFileManager::Get().FileSize(*Absolute) <= 0 || FPaths::IsSamePath(Absolute, Model))
+			return Reject(TEXT("Expected an existing standalone animation FBX with a valid clip name: ") + Filename);
+
+		const TArray<int32>* Matches = Tracked.Find(FAssetBuildFiles::FileHash(Absolute));
+		if (!Matches || Matches->Num() != 1)
+			return Reject(TEXT("Expected exactly one byte-matching tracked FBX. Keep the original until relinking succeeds: ") + Filename);
+		const int32 FileIndex = (*Matches)[0];
+		const auto& File = Source.AnimationFiles[FileIndex];
+		if (File.Clips.Num() != 1 || !File.Clips[0].IsValid() ||
+			FPaths::IsSamePath(FPaths::ConvertRelativePathToFull(File.Filename), Model))
+			return Reject(TEXT("Only standalone single-clip files can be relinked: ") + File.Filename);
+		const FGuid Id = File.Clips[0];
+		const FName Name(*Stem);
+		if (Name.IsNone() || Selected.Contains(Id) || Names.Contains(Name))
+			return Reject(TEXT("Duplicate clip or invalid destination name: ") + Stem);
+		Selected.Add(Id);
+		Names.Add(Name);
+		for (const auto& Other : Source.AnimationFiles)
+		{
+			if (&Other != &File && (Other.Clips.Contains(Id) ||
+				FPaths::IsSamePath(FPaths::ConvertRelativePathToFull(Other.Filename), Absolute)))
+				return Reject(TEXT("Ambiguous clip tracking or destination already in use: ") + Filename);
+		}
+		int32 ClipIndex = INDEX_NONE;
+		for (int32 Index = 0; Index < Source.Data.Animations.Num(); ++Index)
+		{
+			const auto& Clip = Source.Data.Animations[Index];
+			if (Clip.Id == Id)
+			{
+				if (ClipIndex != INDEX_NONE) return Reject(TEXT("Duplicate tracked clip ID: ") + Id.ToString());
+				ClipIndex = Index;
+			}
+			else if (Clip.Name == Name) return Reject(TEXT("Clip name already in use: ") + Stem);
+		}
+		if (ClipIndex == INDEX_NONE) return Reject(TEXT("Missing tracked clip: ") + Id.ToString());
+		const auto& Clip = Source.Data.Animations[ClipIndex];
+		Report += FString::Printf(TEXT("\n%s %s -> %s loop=%d markers=%d locked=%d build=%d | %s -> %s"),
+			*Id.ToString(EGuidFormats::Digits), *Clip.Name.ToString(), *Stem, Clip.bLoop, Clip.Markers.Num(),
+			Clip.bLocked, Clip.bIncludeInBuild, *File.Filename, *Absolute);
+		if (Clip.Name != Name || !FPaths::IsSamePath(FPaths::ConvertRelativePathToFull(File.Filename), Absolute))
+			Changes.Add(FRelink{FileIndex, ClipIndex, IFileManager::Get().ConvertToRelativePath(*Absolute), Name});
+	}
+	if (bApply && !Changes.IsEmpty())
+	{
+		const bool bEdited = HasLocalEdits(Source);
+		const FScopedTransaction Transaction(NSLOCTEXT("CharacterEditor", "RelinkAnimations", "Relink Character Animation Files"));
+		Source.Modify();
+		for (const FRelink& Change : Changes)
+		{
+			Source.AnimationFiles[Change.FileIndex].Filename = Change.Filename;
+			Source.Data.Animations[Change.ClipIndex].Name = Change.Name;
+		}
+		if (!bEdited) Source.ImportedDataHash = EmbeddedDataHash(Source.Data);
+		Source.MarkPackageDirty();
+	}
+	Report = FString::Printf(TEXT("%s %d file(s). No files were moved or saved."),
+		bApply ? TEXT("Relinked") : TEXT("Preview:"), Changes.Num()) + Report;
 	return true;
 }
 
@@ -2037,7 +2151,8 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 	}
 	if (!ValidateSlots(*Mesh, Source, Error)) return false;
 	const FString Hash = Fingerprint(Source);
-	if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error))
+	if (Source.LastBuild.IsSavedFor(Source.Id) && Source.LastBuild.SourceHash == Hash && ValidatePackages(Source.LastBuild.Products, Error) &&
+		ValidateMontageSlots(Source, Source.LastBuild, Error))
 	{
 		bSavedBuild = !Source.GetOutermost()->IsDirty() || FAssetBuildFiles::Save(&Source, Error);
 		return bSavedBuild;
@@ -2076,6 +2191,7 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 			ObjectTools::DeleteObjectsUnchecked(Created);
 		}
 	};
+	const FScopedGeneratedAssetTransaction GeneratedAssetTransaction;
 	// Advanced Copy consolidates packages and closes every open asset editor.
 	// Duplicate just this source's native assets and fix references inside those copies.
 	TMap<UObject*, UObject*> Replacements;
@@ -2246,14 +2362,14 @@ bool FCharacterAssetEditorService::Build(UCharacterAsset& Source, FString& Error
 			return false;
 		}
 	}
-	if (!ValidatePackages(Build.Products, Error)) return false;
+	if (!ValidatePackages(Build.Products, Error) || !ValidateMontageSlots(Source, Build, Error)) return false;
 	RecordRetiredProducts(Source, Build);
 	Build.bSaved = true;
 	bComplete = FAssetNativeBuildCommit::Execute(Source, Source.LastBuild, Build, Directory,
-		[](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
+		[&Source](const FVoxelAssetBuild& Candidate, FString& OutValidationError)
 		{
-			return ValidatePackages(Candidate.Products, OutValidationError);
-		}, Error);
+			return ValidatePackages(Candidate.Products, OutValidationError) && ValidateMontageSlots(Source, Candidate, OutValidationError);
+		}, Error, Source.MontageSlotGroups);
 	bSavedBuild = bComplete;
 	return bComplete;
 }
@@ -2277,6 +2393,7 @@ bool FCharacterAssetEditorService::ValidateSource(UObject& Object, FAssetCreatio
 		return false;
 	}
 	if (!CharacterAssetEditing::ValidatePackages(Source->LastBuild.Products, Error)) return false;
+	if (Source->Data.Vertices.IsEmpty() && !CharacterAssetEditing::ValidateMontageSlots(*Source, Source->LastBuild, Error)) return false;
 	if (!Source->Data.Vertices.IsEmpty() && !CharacterAssetEditing::ValidateEmbeddedProducts(*Source, Source->LastBuild, Error)) return false;
 	State.Build = Source->LastBuild.Id;
 	State.Revision = Source->LastBuild.Id;

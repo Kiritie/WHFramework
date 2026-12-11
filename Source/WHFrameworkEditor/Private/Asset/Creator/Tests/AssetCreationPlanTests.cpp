@@ -144,6 +144,11 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	Template.Root = Root;
 	Template.DefinitionClass = UAssetCreationPlanTestDefinition::StaticClass();
 	Template.Fields = {TEXT("FirstValue"), TEXT("LastValue")};
+	Template.CollectOutputs = [](const UObject& Object, TArray<FString>& Outputs)
+	{
+		const auto& Definition = *CastChecked<UAssetCreationPlanTestDefinition>(&Object);
+		if (Definition.First) Outputs.AddUnique(Definition.First->GetOutermost()->GetName());
+	};
 	Template.FieldOwner = [](UObject& Object, FName Field) -> UObject*
 	{
 		const UAssetCreationPlanTestDefinition& Definition = *CastChecked<UAssetCreationPlanTestDefinition>(&Object);
@@ -191,6 +196,23 @@ bool FAssetCreationPlanRecoveryTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Retry verifies remaining package"), Packages.FindRef(LastPackage), FString(TEXT("Verified")));
 	TestTrue(TEXT("Completed request can be reopened"), FAssetCreationPlan::ReadRequest(*Target, Reopened, Result));
 	TestEqual(TEXT("Completed request keeps its stable identity"), Reopened.RequestId, Request.RequestId);
+	// A normal UE move updates native references but leaves the original package in string metadata.
+	FMetaData& Metadata = Target->GetOutermost()->GetMetaData();
+	const FName OutputKey(TEXT("AssetCreatorOutputPackages"));
+	Metadata.SetValue(Target, OutputKey, *(Root / TEXT("Old/Unknown")));
+	TestFalse(TEXT("Missing historical output is rejected at preview"), FAssetCreationPlan::Preview(Request, Plan, Result));
+	const FString Old = Root / TEXT("Old/First");
+	Metadata.SetValue(Target, OutputKey, *Old);
+	if (!FVoxelEditorAssetIO::Save(Target, Result)) { AddError(Result); return false; }
+	if (!FAssetCreationPlan::Preview(Request, Plan, Result)) { AddError(Result); return false; }
+	TestTrue(TEXT("Preview maps only the moved output"), Plan.bRepairOutputMetadata &&
+		Plan.HistoricalOutputs.Contains(FirstPackage) && !Plan.HistoricalOutputs.Contains(Old));
+	TestEqual(TEXT("Preview leaves metadata unchanged"), Metadata.GetValue(Target, OutputKey), Old);
+	Packages.Reset();
+	if (!Plan.Execute(Result, &Packages)) { AddError(Result); return false; }
+	TestTrue(TEXT("Only current path is cold read"), Packages.Contains(FirstPackage) && !Packages.Contains(Old));
+	TestEqual(TEXT("Repaired output metadata"), Metadata.GetValue(Target, OutputKey), FirstPackage);
+	TestTrue(TEXT("Retry no longer needs migration"), FAssetCreationPlan::Preview(Request, Plan, Result) && !Plan.bRepairOutputMetadata);
 	return true;
 }
 

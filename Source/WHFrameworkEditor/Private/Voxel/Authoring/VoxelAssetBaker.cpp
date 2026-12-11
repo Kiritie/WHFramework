@@ -38,6 +38,8 @@
 #include "Retargeter/IKRetargeter.h"
 #include "RetargetEditor/IKRetargeterController.h"
 #include "Common/Asset/AssetAuthoringRetarget.h"
+#include "Common/Asset/AssetMontageSlots.h"
+#include "Common/Asset/ScopedExternalAssetVisibility.h"
 #include "Common/Asset/ScopedGeneratedAssetTransaction.h"
 #include "JsonObjectConverter.h"
 #include "Materials/Material.h"
@@ -422,6 +424,8 @@ bool FVoxelAssetBaker::ValidateProducts(const FVoxelAssetBuild& InBuild, FString
 		};
 		const USkeletalMesh* Mesh = Cast<USkeletalMesh>(Resolve(TEXT("SkeletalMesh")));
 		const USkeleton* Skeleton = Cast<USkeleton>(Resolve(TEXT("Skeleton")));
+		if (InOwner && !InOwner->Data.Bones.IsEmpty() &&
+			!AssetMontageSlots::Validate(Skeleton, InOwner->Data.MontageSlotGroups, OutError)) return false;
 		if (Mesh && (!Skeleton || Mesh->GetSkeleton() != Skeleton))
 		{
 			OutError = TEXT("The built voxel mesh does not use its recorded skeleton. Rebuild this source.");
@@ -1237,6 +1241,8 @@ bool FVoxelAssetBuildJob::BuildReferenceSkeleton(bool bPreview)
 			Error = TEXT("Configured skeleton is missing or has unsaved changes.");
 			return false;
 		}
+		// Shared skeletons are read-only. Their owner must supply the requested slots.
+		if (!AssetMontageSlots::Validate(Skeleton, Data.MontageSlotGroups, Error)) return false;
 		const FReferenceSkeleton& Existing = Skeleton->GetReferenceSkeleton();
 		if (Existing.GetRawBoneNum() != Rig.Bones.Num())
 		{
@@ -1479,6 +1485,15 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh,
 		if (!bPreview)
 		{
 			Skeleton->RegisterSlotNode(TEXT("DefaultSlot"));
+			for (const auto& Slot : Data.MontageSlotGroups)
+			{
+				if (Slot.Key.IsNone() || Slot.Value.IsNone())
+				{
+					Error = TEXT("Give every montage slot and group a name.");
+					return false;
+				}
+				Skeleton->SetSlotGroupName(Slot.Key, Slot.Value);
+			}
 			for (const FAnimationAuthoringClip& Clip : Data.Clips)
 			{
 				if (!Clip.bIncludeInBuild)
@@ -1521,6 +1536,7 @@ bool FVoxelAssetBuildJob::BuildSkeletalMesh(const FVoxelAssetMeshResult& InMesh,
 
 bool FVoxelAssetBuildJob::BuildRuntimeIKRig()
 {
+	const FScopedExternalAssetVisibility Visibility(Data.Paths.Meshes);
 	const FString RigPath = AssetPath(Data.Paths.Animations, TEXT("IK_Runtime_"), Data.Name, Data.Id);
 	bool bFound = false;
 	UIKRigDefinition* RuntimeRig = Cast<UIKRigDefinition>(Reuse(*UIKRigDefinition::StaticClass(), RigPath, Data.Id, TEXT("RuntimeIKRig"), bFound));
@@ -1591,6 +1607,7 @@ bool FVoxelAssetBuildJob::BuildRuntimeIKRig()
 
 bool FVoxelAssetBuildJob::BuildRetargetAssets()
 {
+	const FScopedExternalAssetVisibility Visibility(Data.Paths.Meshes);
 	if (!Step(LOCTEXT("RetargetAssets", "Build IK rig and retargeter"))) return false;
 	const FString RigPath = AssetPath(Data.Paths.Animations, TEXT("IK_"), Data.Name, Data.Id);
 	bool bFound = false;

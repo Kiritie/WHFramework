@@ -3,6 +3,7 @@
 #include "Async/Async.h"
 #include "Character/Asset/CharacterAsset.h"
 #include "Common/Asset/AssetMeshLocalReferencePicker.h"
+#include "Common/Asset/AssetMeshMaterialEdits.h"
 #include "Common/Asset/AssetMeshSourceGeometry.h"
 #include "Character/CharacterEditor.h"
 #include "Character/Outliner/CharacterOutlinerReferenceDrag.h"
@@ -41,20 +42,9 @@ namespace
 		return nullptr;
 	}
 
-	TBitArray<> GetMeshBranch(const FCharacterSourceData& Data, int32 Root)
-	{
-		TBitArray<> Branch(false, Data.Parts.Num());
-		for (int32 Index = Root; Index < Data.Parts.Num(); ++Index)
-		{
-			const int32 Parent = Data.Parts[Index].Parent;
-			Branch[Index] = Index == Root || (Parent >= 0 && Parent < Index && Branch[Parent]);
-		}
-		return Branch;
-	}
-
 	int32 GetMeshMaterial(const FCharacterSourceData& Data, int32 Root)
 	{
-		const TBitArray<> Branch = GetMeshBranch(Data, Root);
+		const TBitArray<> Branch = AssetMeshMaterialEdits::MeshBranch(Data, Root);
 		int32 Slot = INDEX_NONE;
 		for (const FCharacterSourceFace& Face : Data.Faces)
 		{
@@ -267,101 +257,53 @@ bool FCharacterEditor::CanEditObjectReference(FName Property, FGuid Owner) const
 	{
 		if (ObjectDetailsData->GetStruct() != FCharacterMeshPartDetails::StaticStruct() || SelectedMeshPart != Owner) return false;
 		const int32 Root = Data.Parts.IndexOfByPredicate([Owner](const FCharacterSourceMeshPart& Part) { return Part.Id == Owner; });
-		if (Root == INDEX_NONE || AssetMeshSourceGeometry::IsPartLocked(Data, Root)) return false;
-		const TBitArray<> Branch = GetMeshBranch(Data, Root);
-		for (TConstSetBitIterator<> It(Branch); It; ++It)
-		{
-			if (Data.Parts[It.GetIndex()].bLocked) return false;
-		}
-		return true;
+		return AssetMeshMaterialEdits::CanAssignMeshMaterial(Data, Root);
 	}
 	if (!GetTextureField(Property) || ObjectDetailsData->GetStruct() != FCharacterMaterialDetails::StaticStruct() ||
 		!Data.Materials.IsValidIndex(SelectedMaterialIndex)) return false;
 	const FCharacterSourceMaterial& Material = Data.Materials[SelectedMaterialIndex];
-	return Material.Id == Owner && Material.SharedMaterial.IsNull() && !Source->MaterialOverrides.Contains(Material.Name);
+	return Material.Id == Owner && AssetMeshMaterialEdits::CanEditMaterial(*Source, Material);
 }
 
 bool FCharacterEditor::SetObjectReference(FName Property, FGuid Owner, FGuid Reference)
 {
 	if (!CanEditObjectReference(Property, Owner)) return false;
-	const FCharacterSourceData& Data = Source->Data;
-	const auto LocateReference = [Reference](const auto& Entry) { return Entry.Id == Reference; };
+	bool bChanged = false;
+	FString Error;
 	if (Property == GET_MEMBER_NAME_CHECKED(FCharacterMeshPartDetails, Material))
 	{
-		const int32 Material = Reference.IsValid() ? Data.Materials.IndexOfByPredicate(LocateReference) : INDEX_NONE;
-		if (Material == INDEX_NONE) return false;
-		const int32 Root = Data.Parts.IndexOfByPredicate([Owner](const auto& Part) { return Part.Id == Owner; });
-		const TBitArray<> Branch = GetMeshBranch(Data, Root);
-		struct FMaterialDelta
-		{
-			TArray<TPair<int32, int32>> Parts;
-			TArray<TPair<int32, int32>> Faces;
-		};
-		const TSharedRef<FMaterialDelta> Delta = MakeShared<FMaterialDelta>();
-		for (TConstSetBitIterator<> It(Branch); It; ++It)
-		{
-			const int32 Index = It.GetIndex();
-			const FCharacterSourceMeshPart& Part = Data.Parts[Index];
-			if ((Part.Kind == ECharacterSourceMeshPartKind::Section || Part.Material != INDEX_NONE) && Part.Material != Material)
-			{
-				Delta->Parts.Emplace(Index, Part.Material);
-			}
-		}
-		for (int32 Index = 0; Index < Data.Faces.Num(); ++Index)
-		{
-			const FCharacterSourceFace& Face = Data.Faces[Index];
-			if (Face.Material != Material && Data.Parts.IsValidIndex(Face.Part) && Branch[Face.Part])
-			{
-				Delta->Faces.Emplace(Index, Face.Material);
-			}
-		}
-		if (Delta->Parts.IsEmpty() && Delta->Faces.IsEmpty()) return true;
-		const auto Write = [Delta, Material](bool bApply)
-		{
-			return [Delta, Material, bApply](UCharacterAsset& Asset)
-			{
-				for (const auto& Entry : Delta->Parts) Asset.Data.Parts[Entry.Key].Material = bApply ? Material : Entry.Value;
-				for (const auto& Entry : Delta->Faces) Asset.Data.Faces[Entry.Key].Material = bApply ? Material : Entry.Value;
-			};
-		};
-		CommitObjectEdit(LOCTEXT("AssignMeshMaterial", "Assign Character Mesh Material"), Write(true), Write(false));
+		return AssetMeshMaterialEdits::Assign<FCharacterEditor>(*Source, Owner, Reference, GetToolkitFName(),
+			LOCTEXT("AssignMeshMaterial", "Assign Character Mesh Material"), bChanged, Error);
 	}
-	else
-	{
-		const int32 Index = Reference.IsValid() ? Data.Textures.IndexOfByPredicate(LocateReference) : INDEX_NONE;
-		if (Reference.IsValid() && Index == INDEX_NONE) return false;
-		const auto Field = GetTextureField(Property);
-		const int32 Previous = Data.Materials[SelectedMaterialIndex].*Field;
-		if (Index == Previous) return true;
-		const auto Write = [Owner, Field](int32 Value)
-		{
-			return [Owner, Field, Value](UCharacterAsset& Asset)
-			{
-				if (FCharacterSourceMaterial* Material = Asset.Data.Materials.FindByPredicate([Owner](const auto& Entry) { return Entry.Id == Owner; }))
-				{
-					Material->*Field = Value;
-				}
-			};
-		};
-		CommitObjectEdit(LOCTEXT("AssignMaterialImage", "Assign Character Material Image"), Write(Index), Write(Previous));
-	}
-	const bool bMeshAssignment = Property == GET_MEMBER_NAME_CHECKED(FCharacterMeshPartDetails, Material);
-	const int32 MaterialIndex = SelectedMaterialIndex;
-	const bool bBaseColorChanged = Property == GET_MEMBER_NAME_CHECKED(FCharacterMaterialDetails, BaseColorImage);
-	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this)), bMeshAssignment, MaterialIndex, bBaseColorChanged]
+	return AssetMeshMaterialEdits::Set<FCharacterEditor>(*Source, Owner, GetTextureField(Property), Reference,
+		GetToolkitFName(), LOCTEXT("AssignMaterialImage", "Assign Character Material Image"), bChanged, Error);
+}
+
+void FCharacterEditor::RefreshSourceMeshMaterial()
+{
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this))]
 	{
 		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin())
 		{
-			if (bMeshAssignment) Editor->Refresh();
-			else
-			{
-				Editor->RefreshMaterialPreview(TSet<int32>{MaterialIndex});
-				if (bBaseColorChanged) Editor->RefreshImagePreview();
-				Editor->RefreshBuildReferences();
-			}
+			Editor->Refresh();
 		}
 	});
-	return true;
+}
+
+void FCharacterEditor::RefreshSourceMaterialImage(FGuid MaterialId, bool bBaseColorChanged)
+{
+	AsyncTask(ENamedThreads::GameThread, [Weak = TWeakPtr<FCharacterEditor>(SharedThis(this)), MaterialId, bBaseColorChanged]
+	{
+		if (const TSharedPtr<FCharacterEditor> Editor = Weak.Pin())
+		{
+			const int32 Slot = Editor->Source ? AssetMeshMaterialEdits::FindUnique(Editor->Source->Data.Materials, MaterialId) : INDEX_NONE;
+			if (Slot == INDEX_NONE) return;
+			Editor->RefreshMaterialPreview(TSet<int32>{Slot});
+			if (bBaseColorChanged) Editor->RefreshImagePreview();
+			Editor->RefreshBuildReferences();
+			if (Editor->SelectedMaterialIndex == Slot) Editor->RefreshSelectionDetails();
+		}
+	});
 }
 
 void FCharacterEditor::ApplyObjectDetails()

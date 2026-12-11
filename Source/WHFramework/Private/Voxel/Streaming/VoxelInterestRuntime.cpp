@@ -178,7 +178,8 @@ EVoxelSourceChange FVoxelInterestRuntime::ClassifySourceChange(const FVoxelStrea
 	const FVoxelStreamingSourceView& B = InB.View;
 	const EVoxelSourceChange All = EVoxelSourceChange::Priority | EVoxelSourceChange::RuntimeDemand |
 		EVoxelSourceChange::FineResidency | EVoxelSourceChange::PageLayout | EVoxelSourceChange::CoarseTopology;
-	if (InA.Id != InB.Id || InA.Capabilities != InB.Capabilities || InA.Purpose != InB.Purpose ||
+	if (InA.Id != InB.Id || InA.RelocationSerial != InB.RelocationSerial ||
+		InA.Capabilities != InB.Capabilities || InA.Purpose != InB.Purpose ||
 		InA.bInheritWorldView != InB.bInheritWorldView)
 	{
 		return All;
@@ -410,6 +411,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		if (PlanningResources) State.FineResidency.BindResources(PlanningResources.ToSharedRef(), PlanningConsumer);
 		const uint64 AcceptedResidency = State.FineResidency.GetResidencyRevision();
 		const bool bHadFineResidency = State.bHasFineResidency;
+		const bool bRelocated = State.Source.RelocationSerial != Source.RelocationSerial;
 		const EVoxelSourceChange Change = ClassifySourceChange(State.Source, Source, InSettings, PreviousInterest.Sources.Find(Source.Id));
 		FVoxelStreamingSource PreviousAtCurrentCenter = State.Source;
 		PreviousAtCurrentCenter.Center = Source.Center;
@@ -453,8 +455,10 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 			const uint64 PreviousResidency = State.FineResidency.GetResidencyRevision();
 			const uint64 PreviousRuntimeDemand = State.FineResidency.GetRuntimeDemandRevision();
 			const bool bLocalMovement = !Source.InitialLayoutCenter && Source.bLocalView && Source.Has(EVoxelStreamingCapability::Collision);
-			const FIntVector* PreviousProof = InFeedback ? InFeedback->LastAcceptedPositions.Find(Source.Id) : nullptr;
-			if (bLocalMovement && bHadFineResidency && PreviousProof &&
+			// 传送有独立的落点准备流程，移动安全从新落点开始取证。
+			const FIntVector* PreviousProof = bRelocated ? &Source.Center :
+				(InFeedback ? InFeedback->LastAcceptedPositions.Find(Source.Id) : nullptr);
+			if (bLocalMovement && bHadFineResidency && !bRelocated && PreviousProof &&
 				!State.FineResidency.TrackMovementCorridor(State.Source.Center, *PreviousProof, ConfigurationError))
 			{
 				OutInterest.Reset();
@@ -474,7 +478,7 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 				FVoxelFineSafetyContext Safety;
 				Safety.WorldEpoch = InFeedback->WorldEpoch;
 				Safety.CoverageRootSerial = InFeedback->CoverageRootSerial;
-				Safety.LastAcceptedPosition = InFeedback->LastAcceptedPositions.FindRef(Source.Id);
+				Safety.LastAcceptedPosition = PreviousProof ? *PreviousProof : FIntVector::ZeroValue;
 				Safety.PredictionSeconds = Source.View.FinePredictionSeconds;
 				const auto Coverage = [InFeedback, InSectionLookup](const FIntVector& Key)
 				{
@@ -769,7 +773,12 @@ bool FVoxelInterestRuntime::UpdateSnapshot(TConstArrayView<FVoxelStreamingSource
 		Algo::AllOf(InSources, [&PreviousInterest](const FVoxelStreamingSource& Source)
 		{
 			const auto* Previous = PreviousInterest.Sources.Find(Source.Id);
-			return !Source.InitialLayoutCenter && Previous && Previous->Source.Capabilities == Source.Capabilities &&
+			if (!Previous) return false;
+			// 静止的传送预热源只提供近景和碰撞，可随玩家近景一起发布。
+			const bool bStablePrewarm = !Source.Has(EVoxelStreamingCapability::WorldVisual) &&
+				(Source.Purpose == EVoxelStreamingSourcePurpose::TravelPrewarm || Source.Purpose == EVoxelStreamingSourcePurpose::RespawnPrewarm) &&
+				Source.InitialLayoutCenter == Previous->Source.InitialLayoutCenter && Source.Center == Previous->Source.Center;
+			return (!Source.InitialLayoutCenter || bStablePrewarm) && Previous->Source.Capabilities == Source.Capabilities &&
 				Previous->Source.Purpose == Source.Purpose && Previous->Source.View.SurfaceRadiusCells == Source.View.SurfaceRadiusCells &&
 				Previous->Source.View.MacroRadiusCells == Source.View.MacroRadiusCells &&
 				VoxelCoarseFootprint::GetRadius(Previous->Source, 0) == VoxelCoarseFootprint::GetRadius(Source, 0) &&

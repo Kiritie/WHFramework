@@ -1,6 +1,8 @@
 #include "VoxelAssetBuildCommit.h"
 #include "VoxelAssetIconSource.h"
 #include "Common/Asset/AssetBuildCleanup.h"
+#include "Asset/Creator/AssetBuildFiles.h"
+#include "Misc/ScopeExit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetDeleteModel.h"
@@ -42,7 +44,7 @@ bool FVoxelAssetBuildCommit::CleanupBuildOutputs(UVoxelAsset& Source, FString& O
 		Source.GetManagedRoot() / Source.Data.Id.ToString(EGuidFormats::Digits), Source.Data.Id, FString(), OutWarning);
 }
 
-bool FVoxelAssetBuildCommit::CleanupStaged(const UVoxelAsset& Source, const FVoxelAssetBuild& Staged, const FVoxelAssetBuild& Committed, FString& OutWarning)
+bool FVoxelAssetBuildCommit::CleanupStaged(UVoxelAsset& Source, const FVoxelAssetBuild& Staged, const FVoxelAssetBuild& Committed, FString& OutWarning)
 {
 	OutWarning.Reset();
 	if (!IsInGameThread() || !GEditor || !Staged.bSaved || !Committed.bSaved || Staged.Id != Committed.Id ||
@@ -52,6 +54,34 @@ bool FVoxelAssetBuildCommit::CleanupStaged(const UVoxelAsset& Source, const FVox
 		return false;
 	}
 	const FString ManagedDirectory = Source.GetManagedRoot() / Source.Data.Id.ToString(EGuidFormats::Digits);
+	// Keep verified, superseded packages eligible for a later cleanup if the
+	// editor cannot remove them now. Never rediscover them by filename alone.
+	TArray<FVoxelAssetProduct> Verified;
+	ON_SCOPE_EXIT
+	{
+		if (!Verified.IsEmpty() && Source.LastBuild.Id == Committed.Id && Source.LastBuild.IsSavedFor(Source.Data.Id) &&
+			!Source.GetOutermost()->IsDirty())
+		{
+			FVoxelAssetBuild PendingBuild = Source.LastBuild;
+			for (const FVoxelAssetProduct& Product : Verified)
+			{
+				if (FPackageName::DoesPackageExist(Product.Asset.GetLongPackageName()) &&
+					!PendingBuild.RetiredProducts.ContainsByPredicate([&Product](const auto& Entry) { return Entry.Asset == Product.Asset; }))
+				{
+					FVoxelAssetProduct& Pending = PendingBuild.RetiredProducts.Add_GetRef(Product);
+					Pending.bStagedReplacement = true;
+				}
+			}
+			if (PendingBuild.RetiredProducts.Num() != Source.LastBuild.RetiredProducts.Num())
+			{
+				FString Error;
+				if (!FAssetBuildFiles::SaveManifest(Source, Source.LastBuild, PendingBuild, Error))
+				{
+					UE_LOG(LogTemp, Warning, TEXT("Could not record staged packages for retry: %s"), *Error);
+				}
+			}
+		}
+	};
 	TArray<UObject*> Objects;
 	TSet<FName> CandidatePackages;
 	TArray<FString> FilesToScan;
@@ -71,6 +101,7 @@ bool FVoxelAssetBuildCommit::CleanupStaged(const UVoxelAsset& Source, const FVox
 			OutWarning = TEXT("A staged product changed or is outside the managed directory; cleanup was skipped.");
 			return false;
 		}
+		Verified.Add(Product);
 		UObject* Object = Product.Asset.TryLoad();
 		if (!Object || Object->GetOutermost()->IsDirty())
 		{

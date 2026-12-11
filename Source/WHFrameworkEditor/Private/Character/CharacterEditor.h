@@ -54,6 +54,9 @@ public:
 	virtual void RegisterTabSpawners(const TSharedRef<FTabManager>& Manager) override;
 	virtual void UnregisterTabSpawners(const TSharedRef<FTabManager>& Manager) override;
 	virtual void PostUndo(bool bSuccess) override;
+	void RefreshSourceMaterialImage(FGuid MaterialId, bool bBaseColorChanged);
+	void RefreshAfterMaterialImport() { Refresh(); }
+	void RefreshSourceMeshMaterial();
 	virtual void PostRedo(bool bSuccess) override;
 	virtual bool MatchesContext(const FTransactionContext& InContext,
 		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const override;

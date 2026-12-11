@@ -5,6 +5,9 @@
 
 namespace AssetAnimationReplace
 {
+	bool ApplyLoopManifest(const FString& Filename, const TArray<FAnimationAuthoringClip>& Existing,
+		TArray<FAnimationAuthoringClip>& Imported, FString& Error);
+
 	inline void PreserveEmbeddedSourceName(const FString& ModelSource, const FString& AnimationSource,
 		const TArray<FAnimationAuthoringClip>& Existing, TArray<FAnimationAuthoringClip>& Imported)
 	{
@@ -26,6 +29,7 @@ namespace AssetAnimationReplace
 			Imported[0].Name = Embedded->Name;
 			Imported[0].Id = Embedded->Id;
 			Imported[0].bIncludeInBuild = Embedded->bIncludeInBuild;
+			Imported[0].bLoop = Embedded->bLoop;
 			Imported[0].bLocked = Embedded->bLocked;
 		}
 	}
@@ -104,6 +108,7 @@ namespace AssetAnimationReplace
 			{
 				Clip.Id = Previous->Id;
 				Clip.bIncludeInBuild = Previous->bIncludeInBuild;
+				Clip.bLoop = Previous->bLoop;
 				Clip.bLocked = Previous->bLocked;
 			}
 			ImportedFile.Clips.Add(Clip.Id);

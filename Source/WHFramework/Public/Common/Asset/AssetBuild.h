@@ -85,6 +85,10 @@ struct WHFRAMEWORK_API FVoxelAssetProduct
 	// Authored name recorded with the build for reference display.
 	UPROPERTY()
 	FName SourceName;
+
+	// A superseded staging package has a verified owner but cannot replace a published product.
+	UPROPERTY()
+	bool bStagedReplacement = false;
 };
 
 USTRUCT()

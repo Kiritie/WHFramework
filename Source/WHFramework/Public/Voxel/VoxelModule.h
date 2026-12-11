@@ -287,7 +287,7 @@ public:
 	const FVoxelWorldSaveData& GetDefaultWorldData() const { return DefaultData; }
 
 	FGuid RegisterSource(UObject* InOwner, const FVoxelStreamingSource& InSource);
-	bool UpdateSource(const FGuid& InId, const FVoxelStreamingSource& InSource);
+	bool UpdateSource(const FGuid& InId, const FVoxelStreamingSource& InSource, bool bInRelocated = false);
 	void UnregisterSource(const FGuid& InId);
 	EVoxelPlayerClaimPreparation PreparePlayerClaim(const FGuid& InSource, const UObject* InExpectedOwner,
 		UObject* InPawn, const FGuid& InPawnIncarnation, const FVoxelPlayerClaimToken& InPreviousToken,

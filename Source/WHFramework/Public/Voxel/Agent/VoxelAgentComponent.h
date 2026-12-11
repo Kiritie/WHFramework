@@ -186,7 +186,7 @@ private:
 	bool Send(
 		FVoxelEditIntent InIntent);
 
-	void RefreshSource();
+	void RefreshSource(bool bInRelocated = false);
 	void ResetBirthClaim();
 
 	bool IsCollisionReadyAt(

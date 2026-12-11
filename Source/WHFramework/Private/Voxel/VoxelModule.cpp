@@ -225,7 +225,8 @@ struct FVoxelInterestSourceCapture
 		for (auto& Motion : Motions)
 		{
 			const auto& Original = Values[Motion.Index];
-			if (Original.Id == Source.Id && Original.RegistrationOrder == Source.RegistrationOrder)
+			if (Original.Id == Source.Id && Original.RegistrationOrder == Source.RegistrationOrder &&
+				Original.RelocationSerial == Source.RelocationSerial)
 			{
 				Motion.Center = Source.Center;
 				Motion.Velocity = Source.VelocityCellsPerSecond;
@@ -2005,7 +2006,7 @@ FGuid UVoxelModule::RegisterSource(UObject* InOwner, const FVoxelStreamingSource
 	return Id;
 }
 
-bool UVoxelModule::UpdateSource(const FGuid& InId, const FVoxelStreamingSource& InSource)
+bool UVoxelModule::UpdateSource(const FGuid& InId, const FVoxelStreamingSource& InSource, const bool bInRelocated)
 {
 	FSource* Source = Sources.Find(InId);
 	if (!Source || !Source->Owner.IsValid())
@@ -2013,7 +2014,14 @@ bool UVoxelModule::UpdateSource(const FGuid& InId, const FVoxelStreamingSource& 
 		return false;
 	}
 	FVoxelStreamingSource Updated = InSource;
-	if (Source->PlayerClaim.bPlayerOwned && Source->Value.InitialLayoutCenter)
+	Updated.RelocationSerial = Source->Value.RelocationSerial;
+	if (bInRelocated)
+	{
+		check(Updated.RelocationSerial < MAX_uint64);
+		++Updated.RelocationSerial;
+		Updated.InitialLayoutCenter.Reset();
+	}
+	else if (Source->PlayerClaim.bPlayerOwned && Source->Value.InitialLayoutCenter)
 	{
 		const FIntVector Claimed = Source->PlayerClaim.Token.CandidateCell;
 		if (Updated.Center.X == Claimed.X && Updated.Center.Y == Claimed.Y &&
@@ -3474,7 +3482,8 @@ bool UVoxelModule::CanCommitTerrainInterest(const FVoxelInterestSet& InSnapshot)
 	for (const auto& Pair : InSnapshot.Sources)
 	{
 		const FSource* Source = Sources.Find(Pair.Key);
-		if (!Source || !Source->Owner.IsValid()) return false;
+		if (!Source || !Source->Owner.IsValid() ||
+			Source->Value.RelocationSerial != Pair.Value.Source.RelocationSerial) return false;
 		if (Pair.Value.Source.Has(EVoxelStreamingCapability::FineVisual) &&
 			(!Pair.Value.FineBounds.IsValid() || !Runtime->GetChangeHierarchy().IsVersionSnapshotCurrent(*InSnapshot.SafetyVersions, Pair.Value.FineBounds))) return false;
 		const auto& Movement = Pair.Value.MovementReceipt;
@@ -3512,6 +3521,8 @@ void UVoxelModule::CommitTerrainInterest(TSharedPtr<const FVoxelInterestSet, ESP
 			}
 			Pair.Value.PlannedValue = Accepted->Source;
 			const auto& Movement = Accepted->MovementReceipt;
+			if (Previous && Previous->Source.RelocationSerial != Accepted->Source.RelocationSerial)
+				Pair.Value.LastAcceptedPosition = Accepted->Source.Center;
 			if (Movement.bValid)
 			{
 				if (Pair.Value.LastAcceptedPosition == Movement.From)
@@ -3569,6 +3580,7 @@ bool UVoxelModule::IsTerrainSafeAt(const FGuid& InSource, const FBox& InWorldBou
 	const FSource* RegisteredSource = Sources.Find(InSource);
 	if (!IsReady() || !Source || !RegisteredSource || !RegisteredSource->Owner.IsValid() ||
 		RegisteredSource->Value.Id != Source->Source.Id ||
+		RegisteredSource->Value.RelocationSerial != Source->Source.RelocationSerial ||
 		RegisteredSource->Value.Capabilities != Source->Source.Capabilities ||
 		RegisteredSource->Value.Purpose != Source->Source.Purpose ||
 		RegisteredSource->Value.bInheritWorldView != Source->Source.bInheritWorldView || !InWorldBounds.IsValid ||

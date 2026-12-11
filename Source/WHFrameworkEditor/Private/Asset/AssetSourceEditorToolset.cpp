@@ -16,6 +16,7 @@
 #include "Engine/World.h"
 #include "Hash/Blake3.h"
 #include "IAssetTools.h"
+#include "JsonObjectConverter.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
@@ -62,27 +63,89 @@ FString UAssetSourceEditorToolset::CreateCharacterSourceFromTemplate(const FStri
 	return Created ? TEXT("Created unsaved character source: ") + Created->GetPathName() : TEXT("Error: the character source could not be created.");
 }
 
-FString UAssetSourceEditorToolset::ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath)
+FString UAssetSourceEditorToolset::ExportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bCrossSource)
 {
 	FAssetCreationRequest Request;
 	FString Error;
 	if (!FAssetCreationPlan::ReadSourceRequest(FSoftObjectPath(SourcePath), FName(*TemplateName), Request)) return TEXT("Error: No saved source request.");
 	if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true)) return TEXT("Error: Could not create preset directory.");
-	return FAssetCreationPlan::ExportPreset(Request, FilePath, Error) ? TEXT("Preset exported: ") + FilePath : TEXT("Error: ") + Error;
+	return FAssetCreationPlan::ExportPreset(Request, FilePath, Error, bCrossSource) ? TEXT("Preset exported: ") + FilePath : TEXT("Error: ") + Error;
 }
 
-FString UAssetSourceEditorToolset::ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath, bool bApply)
+FString UAssetSourceEditorToolset::ImportPublicationPreset(const FString& SourcePath, const FString& TemplateName, const FString& FilePath,
+	bool bApply, const FString& RequestJson, bool bIncludePreviewRequest)
 {
+	if (bApply && bIncludePreviewRequest) return TEXT("Error: Preview request readback requires bApply=false.");
+	const FSoftObjectPath Source(SourcePath);
+	const FName Template(*TemplateName);
+	const bool bUseForm = !RequestJson.IsEmpty();
 	FAssetCreationRequest Request;
 	FString Error;
-	if (!FAssetCreationPlan::ReadSourceRequest(FSoftObjectPath(SourcePath), FName(*TemplateName), Request)) return TEXT("Error: No saved source request.");
+	if (Source.IsNull() || !FAssetCreationPlan::FindTemplate(Template))
+	{
+		return TEXT("Error: Select a source asset and a publication template.");
+	}
+	if (bUseForm)
+	{
+		if (!FAssetCreationPlan::Parse(RequestJson, Request, Error, /*bNormalizeTargetRelativePath=*/false)) return TEXT("Error: ") + Error;
+		if (Request.Source != Source || Request.Template != Template)
+		{
+			return TEXT("Error: The form request does not match the selected source and template.");
+		}
+	}
+	else
+	{
+		if (!FAssetCreationPlan::ReadSourceRequest(Source, Template, Request))
+		{
+			return TEXT("Error: No saved source request. Supply the current publication form in RequestJson.");
+		}
+		Request.Build.Invalidate();
+	}
+
+	if (!Request.Target.IsNull())
+	{
+		UObject* Target = Request.Target.TryLoad();
+		if (!Target || FSoftObjectPath(Target) != Request.Target)
+		{
+			return TEXT("Error: Select the exact published target path.");
+		}
+		FAssetCreationRequest Published;
+		if (!FAssetCreationPlan::ReadRequest(*Target, Published, Error)) return TEXT("Error: ") + Error;
+		const FGuid PublishedId = Published.PublicationId.IsValid() ? Published.PublicationId : Published.RequestId;
+		if (!PublishedId.IsValid() || Published.Target != Request.Target || Published.Source != Source || Published.Template != Template ||
+			(Request.PublicationId.IsValid() && Request.PublicationId != PublishedId) ||
+			(bUseForm && ((!Request.Name.IsEmpty() && Request.Name != Published.Name) ||
+				(!Request.RelativePath.IsEmpty() && Request.RelativePath != Published.RelativePath))))
+		{
+			return TEXT("Error: The request does not match the target's published identity.");
+		}
+		Request.PublicationId = PublishedId;
+		Request.Name = Published.Name;
+		Request.RelativePath = Published.RelativePath;
+	}
+	else if (bUseForm && Request.PublicationId.IsValid())
+	{
+		return TEXT("Error: A publication ID requires its published target path.");
+	}
 	if (!FAssetCreationPlan::ImportPreset(Request, FilePath, Error)) return TEXT("Error: ") + Error;
-	// A preset changes settings for the current source build, independent of when the draft was saved.
-	Request.Build.Invalidate();
 	FAssetCreationPlan Plan;
 	if (!FAssetCreationPlan::Preview(Request, Plan, Error)) return TEXT("Error: ") + Error;
+	if (bIncludePreviewRequest)
+	{
+		const TSharedPtr<FJsonObject> EffectiveRequest = FJsonObjectConverter::UStructToJsonObject(Plan.Request);
+		if (!EffectiveRequest.IsValid()) return TEXT("Error: Could not serialize the effective preview request.");
+		const TSharedRef<FJsonObject> Receipt = MakeShared<FJsonObject>();
+		Receipt->SetBoolField(TEXT("previewSucceeded"), true);
+		Receipt->SetBoolField(TEXT("requestSaved"), false);
+		Receipt->SetStringField(TEXT("package"), Plan.Package);
+		Receipt->SetObjectField(TEXT("previewRequest"), EffectiveRequest);
+		FString Json;
+		return FJsonSerializer::Serialize(Receipt, TJsonWriterFactory<>::Create(&Json))
+			? Json : TEXT("Error: Could not serialize the preview receipt.");
+	}
 	if (bApply && !FAssetCreationPlan::SaveSourceRequests({Plan.Request}, Error)) return TEXT("Error: ") + Error;
-	return bApply ? TEXT("Preset imported after publication preview.") : TEXT("Preset and publication preview succeeded; no request was saved.");
+	const TCHAR* Result = bApply ? TEXT("Preset imported after publication preview.") : TEXT("Preset and publication preview succeeded; no request was saved.");
+	return FString::Printf(TEXT("%s\n%s\nPublication ID: %s"), Result, *Plan.Package, *Plan.Request.PublicationId.ToString());
 }
 
 FString UAssetSourceEditorToolset::RepublishSavedSourceSettings(const FString& TargetPath, bool bApply)
@@ -123,6 +186,7 @@ namespace
 		FGuid Id;
 		TArray<FString> Paths;
 		FString Error;
+		TGuardValue<bool> UnattendedScriptGuard(GIsRunningUnattendedScript, true);
 		const bool bSucceeded = FGuid::Parse(PublicationId, Id) && FAssetCreationPlan::DeletePublication(Id, bApply, Paths, Error, bRemoveSourceSettings);
 		if (!Id.IsValid())
 		{
@@ -219,6 +283,39 @@ namespace
 		Result->SetBoolField(TEXT("resolvedSourceExists"), FPaths::FileExists(ImportData->GetFirstFilename()));
 		return FString();
 	}
+}
+
+FString UAssetSourceEditorToolset::RecoverReservedPublication(const FString& FailedCreateJson, const FString& ReplacementJson,
+	const FString& ExpectedPreflightHash, bool bApply)
+{
+	const TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("applied"), false);
+	FAssetCreationRequest Failed;
+	FAssetCreationRequest Replacement;
+	FAssetCreationPlan Plan;
+	FString Error;
+	if (!FAssetCreationPlan::Parse(FailedCreateJson, Failed, Error) ||
+		!FAssetCreationPlan::Parse(ReplacementJson, Replacement, Error) ||
+		!FAssetCreationPlan::PreviewReservationRecovery(Failed, Replacement, Plan, Error))
+	{
+		return SourceReply(Result, Error);
+	}
+	Result->SetStringField(TEXT("preflightHash"), Plan.ReservationRecoveryHash);
+	Result->SetStringField(TEXT("verifiedFailedCreateJson"), Plan.VerifiedFailedCreateJson);
+	Result->SetStringField(TEXT("target"), Plan.Request.Target.ToString());
+	Result->SetStringField(TEXT("identity"), Plan.Identity.ToString());
+	Result->SetStringField(TEXT("requestId"), Plan.Request.RequestId.ToString());
+	Result->SetStringField(TEXT("publicationId"), Plan.Request.PublicationId.ToString());
+	if (bApply)
+	{
+		if (ExpectedPreflightHash != Plan.ReservationRecoveryHash)
+			return SourceReply(Result, TEXT("The recovery preflight no longer matches. Preview the same requests again."));
+		FString Report;
+		if (!Plan.Execute(Report)) return SourceReply(Result, Report);
+		Result->SetBoolField(TEXT("applied"), true);
+		Result->SetStringField(TEXT("report"), Report);
+	}
+	return SourceReply(Result, FString());
 }
 
 FString UAssetSourceEditorToolset::RetireOrphanedPublicationSourceSettings(const FString& SourcePath, const TArray<FString>& TemplateNames,

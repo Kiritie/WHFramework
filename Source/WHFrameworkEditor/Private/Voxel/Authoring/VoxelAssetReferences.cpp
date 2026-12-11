@@ -44,6 +44,7 @@ namespace
 			auto& Values = *reinterpret_cast<FVoxelAssetSettingsFields*>(Fields->GetStructMemory());
 			Values.LOD = Source->Data.LOD;
 			Values.SourceIKRig = Source->Data.SourceIKRig;
+			Values.MontageSlotGroups = Source->Data.MontageSlotGroups;
 			Values.bStaticFoliageWind = Source->Data.bStaticFoliageWind;
 			const auto Provider = MakeShared<FStructOnScopeStructureDataProvider>(Fields);
 			const auto Revision = MakeShared<FGuid>(Source->Revision);
@@ -62,6 +63,7 @@ namespace
 						FVoxelAssetData Candidate = Source->Data;
 						if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD)) Candidate.LOD = Values.LOD;
 						else if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, SourceIKRig)) Candidate.SourceIKRig = Values.SourceIKRig;
+						else if (Field == GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, MontageSlotGroups)) Candidate.MontageSlotGroups = Values.MontageSlotGroups;
 						else if (Candidate.Bones.IsEmpty()) Candidate.bStaticFoliageWind = Values.bStaticFoliageWind;
 						FString Error;
 						if (FVoxelAssetEditing::Commit(*Source, *Revision, Candidate, LOCTEXT("EditSettings", "Edit Voxel Asset Settings"), Error))
@@ -105,6 +107,11 @@ namespace
 				if (IDetailPropertyRow* Retarget = Animation.AddExternalStructureProperty(Provider, RetargetField))
 				{
 					Bind(*Retarget, RetargetField);
+				}
+				const FName SlotsField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, MontageSlotGroups);
+				if (IDetailPropertyRow* Slots = Animation.AddExternalStructureProperty(Provider, SlotsField))
+				{
+					Bind(*Slots, SlotsField);
 				}
 			}
 			const FName LODField = GET_MEMBER_NAME_CHECKED(FVoxelAssetSettingsFields, LOD);
@@ -152,3 +159,26 @@ void FVoxelAssetReferences::Register(IDetailsView& Details, UVoxelAsset* Asset, 
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Common/Asset/AssetAnimationSettingsTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelAnimationSettingsTest, "WHFramework.Asset.AnimationSettings.Voxel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelAnimationSettingsTest::RunTest(const FString& Parameters)
+{
+	FVoxelAssetData Data;
+	const FString Original = FVoxelAssetEditing::Fingerprint(Data);
+	Data.MontageSlotGroups.Add(TEXT("UpperBody"), TEXT("DefaultGroup"));
+	Data.MontageSlotGroups.Add(TEXT("Other"), TEXT("Extra"));
+	const FString Edited = FVoxelAssetEditing::Fingerprint(Data);
+	TestNotEqual(TEXT("Slot edits invalidate the source fingerprint"), Original, Edited);
+	Data.MontageSlotGroups.KeySort(FNameLexicalLess());
+	TestEqual(TEXT("Map order does not change the fingerprint"), FVoxelAssetEditing::Fingerprint(Data), Edited);
+	return AssetAnimationSettingsTest::Check<UVoxelAsset>(*this, [](IDetailsView& Details, UVoxelAsset* Source)
+	{
+		FVoxelAssetReferences::Register(Details, Source, {}, {});
+	});
+}
+#endif

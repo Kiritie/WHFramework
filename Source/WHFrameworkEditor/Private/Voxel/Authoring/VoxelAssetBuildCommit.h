@@ -14,6 +14,6 @@ public:
 	static bool RecoverRetired(UVoxelAsset& Source, FString& OutError);
 	// Best-effort removal of superseded staging products after Execute returns.
 	// A referenced or modified package is left intact.
-	static bool CleanupStaged(const UVoxelAsset& Source, const FVoxelAssetBuild& Staged, const FVoxelAssetBuild& Committed, FString& OutWarning);
+	static bool CleanupStaged(UVoxelAsset& Source, const FVoxelAssetBuild& Staged, const FVoxelAssetBuild& Committed, FString& OutWarning);
 	static bool CleanupBuildOutputs(UVoxelAsset& Source, FString& OutWarning);
 };

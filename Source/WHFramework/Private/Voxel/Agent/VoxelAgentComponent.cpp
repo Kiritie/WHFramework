@@ -741,7 +741,7 @@ bool UVoxelAgentComponent::BuildStreamingSource(const bool bInLocalView, FVoxelS
 	return true;
 }
 
-void UVoxelAgentComponent::RefreshSource()
+void UVoxelAgentComponent::RefreshSource(const bool bInRelocated)
 {
 	if (!Module.IsValid())
 	{
@@ -830,7 +830,8 @@ void UVoxelAgentComponent::RefreshSource()
 	else if (!VoxelModule->
 		UpdateSource(
 			SourceId,
-			Source) &&
+			Source,
+			bInRelocated) &&
 		!VoxelModule->IsSourceOwnedBy(SourceId, this) &&
 		!VoxelModule->IsSourceOwnedBy(SourceId, GetOwner()))
 	{
@@ -899,7 +900,7 @@ bool UVoxelAgentComponent::IsBirthSourceCommitted() const
 
 void UVoxelAgentComponent::NotifyTravelTeleported()
 {
-	RefreshSource();
+	RefreshSource(true);
 	if (Module.IsValid())
 	{
 		Module->ForceVoxelStreamingRefresh();
